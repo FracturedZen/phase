@@ -2242,12 +2242,11 @@ fn a_pause_in_the_first_clause_keeps_the_runs_reading() {
             readings(else_clause.context.settled_damage_guards.as_slice()),
             vec![(champion, DamageGuardReading::Holds)]
         );
-        // strict-failure: the printed second target is "target creature that player or that
-        // planeswalker's controller controls", the Champion. Searing Blaze's parse (Command Zone
-        // #175, and a listed confirmed misparse) announces no target for that clause, and the
-        // engine binds it to the first target, P1, as the unpaused spell does; P1's Pariah brings
-        // that damage to the Champion. This row holds the parked clause to the unpaused binding.
-        assert_eq!(else_clause.targets, vec![TargetRef::Player(P1)]);
+        // CR 601.2c + CR 614.15: the printed second target is "target creature that player or
+        // that planeswalker's controller controls", the Champion. The base clause parked on the
+        // "instead" node's else branch announces its own target at cast (#10235), so the parked
+        // clause holds the Champion rather than inheriting the first target, P1.
+        assert_eq!(else_clause.targets, vec![TargetRef::Object(champion)]);
         let walker = runner
             .state()
             .objects
