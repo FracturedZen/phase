@@ -266,8 +266,9 @@ fn conjurers_bauble_with_empty_graveyard_activates_and_still_draws() {
 /// `optional_targeting: false` members of the "up to one target" sub-class:
 /// Boseiju Reaches Skyward, Conjurer's Bauble, Dovin's Dismissal, Treason of
 /// Isengard. The fifth, Once and Future, is observationally inert under this
-/// phase because its placement clause mints no target slot — see
-/// `once_and_future_known_bad_else_ability_placement_gets_no_target_slot`.
+/// phase because its placement clause minted no target slot at this phase's
+/// base (it is minted since #10235) — see
+/// `once_and_future_else_ability_placement_gets_its_own_target_slot`.
 ///
 /// Paired positive reach guard:
 /// `conjurers_bauble_places_its_declared_target_on_the_bottom` — the same
@@ -4078,44 +4079,26 @@ fn once_and_future_board() -> (GameRunner, ObjectId, ObjectId, ObjectId, ObjectI
     (runner, once_and_future, g1, g2, lib_pre)
 }
 
-/// KNOWN-BAD STRUCTURAL RECORD — Once and Future's placement clause is not
-/// reachable from slot enumeration, so this phase cannot resize it.
-///
-/// CR 601.2c's multi-instance paragraph ("if the spell uses the word 'target'
-/// in multiple places, the same object or player can be chosen once for each
-/// instance") plus CR 115.1 would have this card announce TWO target sets: one
+/// Once and Future announces BOTH target sets (CR 601.2c, CR 115.1): one
 /// required for "return target card", one `0..=1` for "put up to one OTHER
-/// target card". The engine announces ONE.
+/// target card".
 ///
-/// WHY. The parser lowers the card around its Adamant rider: the root is the
+/// The parser lowers the card around its Adamant rider: the root is the
 /// "return target card" `ChangeZone`, the root's `sub_ability` is the Adamant
 /// `ConditionInstead` node, and the placement clause is that node's
-/// `else_ability`. `collect_target_slots_inner` (`game/ability_utils.rs`)
-/// recurses into `sub_ability` only — it never visits `else_ability` — so the
-/// placement's slot is never minted.
+/// `else_ability`. Slot enumeration now walks a `ConditionInstead` node's
+/// `else_ability` (CR 601.2c + CR 614.15, #10235), so the placement clause's
+/// slot is minted with its `multi_target = up_to(Fixed(1))` size.
 ///
-/// WHAT THIS PHASE DOES TO THE CARD. The parser change DOES attach
-/// `multi_target = up_to(Fixed(1))` to that `else_ability` node. Nothing reads
-/// it: with no slot, `ability.targets` stays empty and the node falls back to
-/// its parent's single target, so `put_on_top::resolve` computes
-/// `expected == 1` both ways — `collected_targets.len()` post-change,
-/// `count: Fixed(1)` at base. The phase is OBSERVATIONALLY INERT on this card,
-/// which is why it is owed no behavioural row.
+/// This row was the known-bad structural record of that missing slot; it now
+/// pins the fixed shape.
 ///
-/// GREEN AT THIS PHASE'S BASE, and base-independently so: this phase does not
-/// touch `collect_target_slots_inner`, so the slot count is one on both sides.
-/// Its non-vacuity comes from the reach guard that the cast reached a target
-/// prompt at all, paired with the positive assertion that the single offered
-/// slot is the RETURN clause's — it offers BOTH graveyard cards, which the
-/// placement's `Another` filter could not.
-/// That reach guard plus in-row positive is not one of the green-at-base
-/// standard's three named pairings, so this row complies BY DISCLOSURE and is
-/// reported, as the module header states.
-///
-/// Update this row when `else_ability` target slots are minted; the slot count
-/// is then 2 and the sibling row below stops recording a defect.
+/// NOTE: the placement filter's `Another` property is source-relative during
+/// a cast (no `recipient_id`), so the placement slot offers BOTH graveyard
+/// cards; distinctness from the sibling clause's target ("one OTHER target
+/// card") is not expressed by this lowering.
 #[test]
-fn once_and_future_known_bad_else_ability_placement_gets_no_target_slot() {
+fn once_and_future_else_ability_placement_gets_its_own_target_slot() {
     let (mut runner, once_and_future, g1, g2, _lib_pre) = once_and_future_board();
     let card_id = runner.state().objects[&once_and_future].card_id;
 
@@ -4132,62 +4115,41 @@ fn once_and_future_known_bad_else_ability_placement_gets_no_target_slot() {
         WaitingFor::TargetSelection { target_slots, .. } => target_slots,
         other => panic!("Once and Future must stop at its target prompt, got {other:?}"),
     };
-    // REACH GUARD: a prompt with slots exists at all, so the count below is not
-    // read off a cast that never announced anything.
-    assert!(
-        !target_slots.is_empty(),
-        "reach guard: the cast must offer at least one target slot"
+    assert_eq!(
+        target_slots.len(),
+        2,
+        "the return clause and the else-branch placement clause each announce a slot, got {target_slots:?}"
     );
-    // POSITIVE / DISCRIMINATOR: the one slot that IS minted belongs to the
-    // RETURN clause, identified by the slot's own `effect_kind`. A slot minted
-    // for the placement clause would carry
-    // `EffectKind::PutAtLibraryPosition`; this one carries
-    // `EffectKind::ChangeZone` (destination Hand). This is what proves the
-    // instrument read the right prompt.
-    //
-    // NOTE for a later reader: the placement filter's `Another` property does
-    // NOT distinguish the two graveyard cards and must not be used here.
-    // `FilterProp::Another` (`game/filter.rs`) has TWO branches: it is
-    // recipient-relative when the evaluation carries a `recipient_id` (CR
-    // 613.4c, per-recipient layer contexts), and source-relative otherwise.
-    // Target-slot enumeration during a cast carries no `recipient_id`, so the
-    // source-relative branch is the one that applies here — and neither
-    // graveyard card is the source, so a placement slot would offer BOTH.
-    // Either way it is never relative to the SIBLING clause's declared target,
-    // which is what the Oracle's "one OTHER target card" means. That
-    // distinctness constraint is not expressed by this lowering.
     assert_eq!(
         target_slots[0].effect_kind,
         EffectKind::ChangeZone,
-        "the minted slot must be the RETURN clause's, got {:?}",
+        "the first slot must be the RETURN clause's, got {:?}",
         target_slots[0]
     );
     assert!(
-        !target_slots
-            .iter()
-            .any(|slot| slot.effect_kind == EffectKind::PutAtLibraryPosition),
-        "no slot may belong to the placement clause, got {target_slots:?}"
-    );
-    // The return clause's filter admits both graveyard cards, so the fixture is
-    // not degenerate: the prompt really had a choice to make.
-    assert!(
+        !target_slots[0].optional,
+        "the return target is required, got {:?}",
         target_slots[0]
-            .legal_targets
-            .contains(&TargetRef::Object(g1))
-            && target_slots[0]
-                .legal_targets
-                .contains(&TargetRef::Object(g2)),
-        "the return slot must offer both graveyard cards, got {:?}",
-        target_slots[0].legal_targets
     );
-    // RECORDED: one slot, not two. CR 601.2c would announce a second,
-    // `0..=1`-sized set for "put up to one other target card".
     assert_eq!(
-        target_slots.len(),
-        1,
-        "RECORDED: the `else_ability` placement clause mints no target slot, so only \
-         the return clause's slot is announced, got {target_slots:?}"
+        target_slots[1].effect_kind,
+        EffectKind::PutAtLibraryPosition,
+        "the second slot must be the placement clause's, got {:?}",
+        target_slots[1]
     );
+    assert!(
+        target_slots[1].optional,
+        "up to one other target card is optional, got {:?}",
+        target_slots[1]
+    );
+    for slot in &target_slots {
+        assert!(
+            slot.legal_targets.contains(&TargetRef::Object(g1))
+                && slot.legal_targets.contains(&TargetRef::Object(g2)),
+            "each slot offers both graveyard cards, got {:?}",
+            slot.legal_targets
+        );
+    }
 }
 
 /// KNOWN-BAD RUNTIME RECORD, PRE-EXISTING and NOT caused by this phase — the
@@ -4199,8 +4161,10 @@ fn once_and_future_known_bad_else_ability_placement_gets_no_target_slot() {
 /// Instead the slot-less placement clause falls back to the parent's target and
 /// places it, so the card never reaches hand.
 ///
-/// This is the runtime face of the structural defect recorded by
-/// `once_and_future_known_bad_else_ability_placement_gets_no_target_slot`, and
+/// This was the runtime face of the structural defect formerly recorded by
+/// `once_and_future_else_ability_placement_gets_its_own_target_slot` (the slot
+/// is minted since #10235, but an unfilled optional placement slot still falls
+/// back to the parent's target, so this row still records), and
 /// it is GREEN AT THIS PHASE'S BASE — measured green at base by running this
 /// module against base sources in a phase-1 review run, which reported this row
 /// `ok` in a result of 7 passed / 10 failed. That run recorded no freshness
