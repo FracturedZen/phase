@@ -78482,7 +78482,6 @@ fn compound_player_object_declines_player_shaped_object_conjunct() {
     );
 }
 
-
 // ── Issue #9588: target player/opponent + each creature they/that player control ─
 //
 // Chandra's Flame Wave / Chandra, Flame's Fury / The Great Work class: one amount
@@ -78501,16 +78500,17 @@ fn compound_player_object_target_player_that_player_controls() {
         Some(ControllerRef::TargetPlayer),
         "anaphor must bind to the declared player target"
     );
-    assert!(typed_of(target).type_filters.contains(&TypeFilter::Creature));
+    assert!(typed_of(target)
+        .type_filters
+        .contains(&TypeFilter::Creature));
 }
 
 #[test]
 fn compound_player_object_target_player_they_control_or_leaves() {
     // Chandra, Bold Pyromancer (-7): creature and planeswalker they control.
-    let clause = compound_player_first(
-        "target player and each creature and planeswalker they control",
-    )
-    .expect("target player + they control Or-leaves must parse");
+    let clause =
+        compound_player_first("target player and each creature and planeswalker they control")
+            .expect("target player + they control Or-leaves must parse");
     let (target, player_filter) = expect_damage_all(&clause);
     assert_eq!(*player_filter, Some(PlayerFilter::TargetPlayer));
     match target {

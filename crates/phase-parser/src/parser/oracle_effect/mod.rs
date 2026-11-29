@@ -26981,11 +26981,17 @@ fn try_parse_compound_player_object_damage(
             terminated(tag("you"), peek(tag(" and each "))),
         ),
         value(
-            (PlayerFilter::TargetPlayer, Some(ControllerRef::TargetPlayer)),
+            (
+                PlayerFilter::TargetPlayer,
+                Some(ControllerRef::TargetPlayer),
+            ),
             terminated(tag("target player"), peek(tag(" and each "))),
         ),
         value(
-            (PlayerFilter::TargetPlayer, Some(ControllerRef::TargetOpponent)),
+            (
+                PlayerFilter::TargetPlayer,
+                Some(ControllerRef::TargetOpponent),
+            ),
             terminated(tag("target opponent"), peek(tag(" and each "))),
         ),
     ))

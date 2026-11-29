@@ -11440,8 +11440,7 @@ mod tests {
         let life_before_opp = state.players[1].life;
         let life_before_self = state.players[0].life;
         let mut events = Vec::new();
-        resolve_all(&mut state, &ability, &mut events)
-            .expect("TargetPlayer DamageAll resolves");
+        resolve_all(&mut state, &ability, &mut events).expect("TargetPlayer DamageAll resolves");
 
         assert_eq!(
             state.players[1].life,
