@@ -1526,7 +1526,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn player_or_planeswalker_controller_controls_binds_parent_target_controller() {
         use super::*;
@@ -1561,10 +1560,8 @@ mod tests {
         );
         // Reversed order is a different sentence — fail closed.
         assert!(
-            parse_controller_phrase(
-                "that planeswalker's controller or that player controls"
-            )
-            .is_err()
+            parse_controller_phrase("that planeswalker's controller or that player controls")
+                .is_err()
         );
     }
 

@@ -24279,7 +24279,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn permanents_that_are_one_or_more_colors_full_target() {
         let (filter, rest) = parse_target("all permanents that are one or more colors");
