@@ -1152,6 +1152,10 @@ fn parse_keyword_match(text: &str) -> Option<KeywordMatch> {
             | "awaken"
             | "foretell"
             | "miracle"
+            // CR 702.185: Warp is parameterized (`Warp(ManaCost)`); "exiled card
+            // with warp" / Blade of the Swarm must match by discriminant (issue
+            // #10281 companion to prenominal exile).
+            | "warp"
     ) {
         let kind = match text {
             "flashback" => KeywordKind::Flashback,
@@ -1167,6 +1171,7 @@ fn parse_keyword_match(text: &str) -> Option<KeywordMatch> {
             // discriminant so a granted (cost-bearing) instance still matches.
             "foretell" => KeywordKind::Foretell, // allow-noncombinator: normalized keyword-token -> KeywordKind lookup (finite set, gated by matches! above), not Oracle-text dispatch
             "miracle" => KeywordKind::Miracle, // allow-noncombinator: normalized keyword-token -> KeywordKind lookup (finite set, gated by matches! above; mirrors flashback/cycling arms), not Oracle-text dispatch
+            "warp" => KeywordKind::Warp, // allow-noncombinator: normalized keyword-token -> KeywordKind lookup (finite set, gated by matches! above), not Oracle-text dispatch
             _ => unreachable!(),
         };
         return Some(KeywordMatch::Kind(kind));
