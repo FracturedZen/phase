@@ -17113,17 +17113,16 @@ this spell's mana cost.\nDestroy target attacking creature without flying.",
         );
     }
 
-    /// The detector reports POSITION, not spelling — so the families this fix
-    /// defers (an announced target, an anaphor) must still be visible. Without
-    /// this, deferring them would be silent rather than merely incomplete.
+    /// The announced-target family (Chandra's Flame Wave / The Great Work) is
+    /// now REPRESENTED (#9588): the target-player opener lowers to one
+    /// `DamageAll` carrying both audiences, so the detector must stay silent —
+    /// with the reach guard proving the line still hits the conjunct grammar.
     #[test]
-    fn damage_subject_conjunction_detector_sees_the_deferred_families() {
-        assert!(
-            damage_conjunction_fires(
-                "This spell deals 3 damage to target player and each creature that player controls.",
-                &["Sorcery"],
-            ),
-            "the announced-target family must be reported even though this change defers it"
+    fn damage_subject_conjunction_detector_silent_on_represented_target_family() {
+        assert_silent_with_anchor_present(
+            "This spell deals 3 damage to target player and each creature that player controls.",
+            &["Sorcery"],
+            "the announced-target family is represented (#9588) and must stay silent",
         );
     }
 

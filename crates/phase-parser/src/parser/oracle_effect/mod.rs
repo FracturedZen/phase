@@ -65197,9 +65197,15 @@ mod structural_marker_tests {
                 PossessiveRelation::Controls
             ))
         );
+        // CR 608.2c (#9588): "that player controls" closes the object conjunct
+        // when its antecedent is the announced player of the same compound
+        // subject (Chandra's Flame Wave), exactly like "they control".
+        assert_eq!(
+            parse_anaphoric_possessive_suffix("each creature that player controls"),
+            Some(("each creature", PossessiveRelation::Controls))
+        );
         for declined in [
             "you control",
-            "that player controls",
             "controlled by that player",
             "the chosen player controls",
         ] {

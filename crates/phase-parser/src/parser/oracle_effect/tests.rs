@@ -14754,14 +14754,14 @@ fn great_work_chapter_three_lowers_to_a_grant_then_a_self_flicker() {
     assert!(!tree_has_unimplemented(execute));
 }
 
-/// CR 608.2c: The Great Work chapter I (verbatim) stays HONESTLY gapped: the
-/// "and each creature they control" continuation is a target-anchored fan-out
-/// no splitter consumes, and the `try_parse_damage` compound-connector guard
-/// declines the half-parse instead of dealing 3 to the opponent while
-/// silently sparing their creatures. Reclaimed by the same future
-/// target-plus-each fan-out as Burns.
+/// CR 608.2c + CR 115.1 (#9588): The Great Work chapter I (verbatim) is the
+/// target-plus-each fan-out: "deals 3 damage to target opponent and each
+/// creature they control" lowers to ONE `DamageAll` whose player half is the
+/// announced target (`PlayerFilter::TargetPlayer`) and whose object half is
+/// scoped to that same opponent (`ControllerRef::TargetOpponent`), so neither
+/// audience is dropped and nothing is left unimplemented.
 #[test]
-fn great_work_chapter_one_fails_closed_on_creature_continuation() {
+fn great_work_chapter_one_targets_opponent_and_their_creatures() {
     let parsed = parse_oracle_text(
         "(As this Saga enters and after your draw step, add a lore counter.)\n\
          I — This Saga deals 3 damage to target opponent and each creature they control.\n\
@@ -14782,8 +14782,21 @@ fn great_work_chapter_one_fails_closed_on_creature_continuation() {
         .as_deref()
         .expect("chapter I trigger executes");
     assert!(
-        tree_has_unimplemented(execute),
-        "chapter I's dropped continuation must fail closed, got {execute:?}"
+        !tree_has_unimplemented(execute),
+        "chapter I must lower completely, got {execute:?}"
+    );
+    let Effect::DamageAll {
+        target: TargetFilter::Typed(target),
+        player_filter: Some(PlayerFilter::TargetPlayer),
+        ..
+    } = execute.effect.as_ref()
+    else {
+        panic!("expected target-opponent DamageAll fan-out, got {execute:?}");
+    };
+    assert_eq!(target.controller, Some(ControllerRef::TargetOpponent));
+    assert!(
+        execute.sub_ability.is_none(),
+        "one simultaneous action (CR 608.2f)"
     );
 }
 
