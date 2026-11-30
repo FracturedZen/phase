@@ -9329,8 +9329,6 @@ For              each kind of counter on Blue, Loyal Raptor, each other Dinosaur
         );
     }
 
-
-
     /// CR 603.4 + CR 700.4 + CR 120.1: Hawkeye, Avenging Archer's death-trigger
     /// intervening-if "if Hawkeye dealt damage to it this turn" is now hoisted to
     /// a `TriggerCondition::DealtDamageBySourceThisTurn`. Detector G (Condition_If)
