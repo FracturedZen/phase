@@ -2293,7 +2293,11 @@ pub(super) fn split_clause_sequence(text: &str) -> Vec<ClauseChunk> {
                         || inside_prefix_comma_and_continuation
                         || spellbook_draft_continuation;
                         if !suppress
-                            && (starts_bare_and_clause(remainder_trimmed)
+                            && ((starts_bare_and_clause(remainder_trimmed)
+                                && !whole_hand_reveal_keeps_fused_choose(
+                                    &before_lower,
+                                    remainder_trimmed,
+                                ))
                                 || reveal_hand_continues_with_conjugated_verb(
                                     &before_lower,
                                     remainder_trimmed,
@@ -2630,6 +2634,13 @@ fn reveal_hand_continues_with_conjugated_verb(before_lower: &str, remainder_trim
     if starts_prefix_clause(before_lower.trim_start()) {
         return false;
     }
+    ends_with_whole_hand_reveal(before_lower)
+        && super::chunk_continues_anchored_subject(remainder_trimmed)
+}
+
+/// CR 701.20a: true when the clause so far ends in "<subject> reveals their hand"
+/// (a whole-hand reveal, not a counted "reveals <N> cards from their hand").
+fn ends_with_whole_hand_reveal(before_lower: &str) -> bool {
     nom_primitives::scan_at_word_boundaries(before_lower, |input| {
         all_consuming(preceded(
             tag::<_, _, OracleError<'_>>("reveals "),
@@ -2638,7 +2649,20 @@ fn reveal_hand_continues_with_conjugated_verb(before_lower: &str, remainder_trim
         .parse(input)
     })
     .is_some()
-        && super::chunk_continues_anchored_subject(remainder_trimmed)
+}
+
+/// CR 701.20a + CR 608.2c (#9840 narrowed to counted reveals): the "you choose "
+/// bare-and boundary exists only for counted reveals ("reveals <N> cards from
+/// their hand and you choose one of them"). After a whole-hand reveal ("reveals
+/// their hand and you choose a nonland card from it" — Biting-Palm Ninja,
+/// Legion's End) the choose stays fused for the reveal's own continuation
+/// grammar, which binds the hand owner and the card filter.
+fn whole_hand_reveal_keeps_fused_choose(before_lower: &str, remainder_trimmed: &str) -> bool {
+    let remainder_lower = remainder_trimmed.to_ascii_lowercase();
+    tag::<_, _, OracleError<'_>>("you choose ")
+        .parse(remainder_lower.as_str())
+        .is_ok()
+        && ends_with_whole_hand_reveal(before_lower)
 }
 
 fn parse_search_exile_name_suffix(input: &str) -> Result<(&str, ()), nom::Err<OracleError<'_>>> {
@@ -4282,9 +4306,8 @@ fn starts_bare_and_clause_lower(s: &str) -> bool {
     // of them" → card_filter Any on the counted RevealHand) so the controller
     // picks among the revealed cards; the hand owner still chooses which N to
     // reveal (`CardSelectionMode::Chosen`). Whole-hand fused wording ("reveals
-    // their hand and you choose a nonland card from it") takes the same split
-    // → continuation path as the separate-sentence form (Thoughtseize),
-    // matching the Biting-Palm / Brain Maggot AST.
+    // their hand and you choose a nonland card from it") is held fused by
+    // `whole_hand_reveal_keeps_fused_choose` at the split site.
     //
     // Singleton `.or(value(...))` rather than another arm inside the you-group
     // `alt()` above: that tuple is already at nom's 21-arm `Choice` limit
