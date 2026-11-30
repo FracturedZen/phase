@@ -16,7 +16,8 @@ use engine::types::mana::ManaCost;
 use engine::types::player::PlayerId;
 use engine::types::GameLogEntry;
 use server_core::game_state_snapshot_wire_guard::{
-    guard_state_snapshot_broadcast, StateSnapshotParts,
+    guard_state_snapshot_broadcast, StateSnapshotParts, MAX_SNAPSHOT_EVENTS,
+    MAX_SNAPSHOT_LOG_ENTRIES,
 };
 use server_core::protocol::ServerMessage;
 use server_core::session::{
@@ -25,6 +26,7 @@ use server_core::session::{
 use server_core::takeback::RewindOption;
 use server_core::FullSessionKey;
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tracing::warn;
 
 #[cfg(test)]
 use tokio::sync::mpsc;
@@ -326,6 +328,7 @@ impl GameExecutor {
 }
 
 /// Borrow a complete decision without cloning its action and cost domains.
+#[derive(Clone, Copy)]
 pub(crate) struct DecisionInputs<'a> {
     pub(crate) legal_actions: &'a [GameAction],
     pub(crate) spell_costs: &'a HashMap<ObjectId, ManaCost>,
@@ -378,7 +381,41 @@ impl<'a> StateUpdateSource<'a> {
         }
     }
 
-    pub(crate) fn guard(&self) -> Result<(), String> {
+    /// Checks every bound except events and log, which `guarded` trims.
+    pub(crate) fn admissible(&self) -> Result<(), String> {
+        Self {
+            events: &[],
+            log_entries: &[],
+            ..*self
+        }
+        .check()
+    }
+
+    /// Trims events and log to their broadcast bounds, warning when it drops
+    /// any, then checks the bounds it cannot trim.
+    pub(crate) fn guarded(mut self, game_code: &str) -> Result<Self, String> {
+        // Newest entries are kept: the state is authoritative, events and log are presentation.
+        let events_dropped = self.events.len().saturating_sub(MAX_SNAPSHOT_EVENTS);
+        let log_dropped = self
+            .log_entries
+            .len()
+            .saturating_sub(MAX_SNAPSHOT_LOG_ENTRIES);
+        self.events = &self.events[events_dropped..];
+        self.log_entries = &self.log_entries[log_dropped..];
+        if events_dropped > 0 || log_dropped > 0 {
+            warn!(
+                game = %game_code,
+                revision = self.revision,
+                events_dropped,
+                log_dropped,
+                "state update events/log trimmed to broadcast bounds"
+            );
+        }
+        self.check()?;
+        Ok(self)
+    }
+
+    fn check(&self) -> Result<(), String> {
         let empty_costs = HashMap::new();
         let empty_by_object = HashMap::new();
         guard_state_snapshot_broadcast(StateSnapshotParts {
@@ -428,11 +465,34 @@ pub(crate) fn prepare_spectator_frames(
     frames.push((last.clone(), message));
 }
 
+/// Whether `sender` currently holds a seat delivery route in `game_code`.
+///
+/// One channel may hold both a seat route and a spectator registration: a
+/// spectator join does not retire the seat route, and a seat attach does not
+/// retire the registration. The seat projection is authoritative while the
+/// route exists; the registration is the fallback once it is gone. Delivery
+/// consults this predicate, never the captured route maps, so a seat route
+/// installed after frames were prepared still wins.
+pub(crate) fn seat_route_owns(
+    routes: &HashMap<String, HashMap<PlayerId, crate::socket_mailbox::Sender>>,
+    game_code: &str,
+    sender: &crate::socket_mailbox::Sender,
+) -> bool {
+    routes
+        .get(game_code)
+        .is_some_and(|players| players.values().any(|seat| seat.same_channel(sender)))
+}
+
 /// A spectator may switch games while projection runs. Recheck captured
 /// channels against the live registry under the same fence as that switch;
-/// never enqueue an old-room frame after the destination bootstrap.
+/// never enqueue an old-room frame after the destination bootstrap. A channel
+/// that currently owns a seat route gets its seat projection from the same
+/// publication and keeps its registration, so only its prepared spectator copy
+/// is discarded — including when the seat route was installed after the frames
+/// were prepared.
 pub(crate) async fn publish_spectator_frames(
     executor: &GameExecutor,
+    connections: &SharedConnections,
     routes: &SharedGameSpectators,
     game_code: &str,
     frames: Vec<(crate::socket_mailbox::Sender, ServerMessage)>,
@@ -440,12 +500,16 @@ pub(crate) async fn publish_spectator_frames(
     let mut failed = Vec::new();
     let mut discarded = Vec::new();
     {
+        // `connections` -> `game_spectators` is the declared downward order.
+        // Both are held across the check and the enqueue so a seat attach
+        // cannot land between them.
+        let seats = connections.lock().await;
         let registry = routes.lock().await;
         for (sender, message) in frames {
             let current = registry.get(game_code).is_some_and(|recipients| {
                 recipients.iter().any(|active| active.same_channel(&sender))
             });
-            if !current {
+            if !current || seat_route_owns(&seats, game_code, &sender) {
                 discarded.push(message);
             } else if sender
                 .send_recovering(message, |message| discarded.push(message))
@@ -470,6 +534,7 @@ pub(crate) struct StateUpdatePublisher {
     player_count: u8,
     players: HashMap<PlayerId, crate::socket_mailbox::Sender>,
     spectators: Vec<crate::socket_mailbox::Sender>,
+    seat_routes: SharedConnections,
     spectator_routes: Option<SharedGameSpectators>,
     spectator_frames: Vec<(crate::socket_mailbox::Sender, ServerMessage)>,
     failed_spectators: Vec<crate::socket_mailbox::Sender>,
@@ -508,6 +573,7 @@ impl StateUpdatePublisher {
             player_count,
             players,
             spectators,
+            seat_routes: connections.clone(),
             spectator_routes: game_spectators.cloned(),
             spectator_frames: Vec::new(),
             failed_spectators: Vec::new(),
@@ -550,8 +616,15 @@ impl StateUpdatePublisher {
             self = executor
                 .run(move || {
                     let source = StateUpdateSource::from_transition(&transition);
-                    if source.guard().is_ok() {
-                        self.publish(&source);
+                    let revision = source.revision;
+                    match source.guarded(&self.full_key.game_code) {
+                        Ok(source) => self.publish(&source),
+                        Err(reason) => warn!(
+                            game = %self.full_key.game_code,
+                            revision,
+                            %reason,
+                            "AI transition exceeds broadcast bounds; not published"
+                        ),
                     }
                     self
                 })
@@ -582,6 +655,7 @@ impl StateUpdatePublisher {
 
     /// Runs only inside a CPU job, after the caller's existing snapshot guard.
     pub(crate) fn publish(&mut self, source: &StateUpdateSource<'_>) {
+        let mut seated = Vec::new();
         for (&player, sender) in &self.players {
             // Preserve the old seat-range boundary without projecting seats
             // which have no connection to receive their snapshot.
@@ -601,9 +675,28 @@ impl StateUpdatePublisher {
                 None
             };
             let _ = sender.send_completion(message, command_id);
+            seated.push(sender);
         }
-        self.collect_closed_spectators();
-        if self.spectators.is_empty() {
+        let failed = &mut self.failed_spectators;
+        self.spectators.retain(|sender| {
+            if sender.is_closed() {
+                failed.push(sender.clone());
+                false
+            } else {
+                true
+            }
+        });
+        // A channel that just received its seat projection gets no spectator
+        // copy of this publication, even if its seat route is removed before
+        // the flush (lobby pruning does not take the session lease). The fence
+        // in `publish_spectator_frames` covers a seat route installed after.
+        let spectators: Vec<_> = self
+            .spectators
+            .iter()
+            .filter(|sender| !seated.iter().any(|seat| seat.same_channel(sender)))
+            .cloned()
+            .collect();
+        if spectators.is_empty() {
             return;
         }
         let Ok(message) = build_spectator_state_update_message(
@@ -615,7 +708,7 @@ impl StateUpdatePublisher {
         ) else {
             return;
         };
-        prepare_spectator_frames(&mut self.spectator_frames, &self.spectators, message);
+        prepare_spectator_frames(&mut self.spectator_frames, &spectators, message);
     }
 
     async fn flush_spectators(&mut self, executor: &GameExecutor) {
@@ -628,24 +721,13 @@ impl StateUpdatePublisher {
             .expect("prepared spectator frames have a captured registry");
         let failed = publish_spectator_frames(
             executor,
+            &self.seat_routes,
             routes,
             &self.full_key.game_code,
             std::mem::take(&mut self.spectator_frames),
         )
         .await;
         self.failed_spectators.extend(failed);
-    }
-
-    fn collect_closed_spectators(&mut self) {
-        let failed = &mut self.failed_spectators;
-        self.spectators.retain(|sender| {
-            if sender.is_closed() {
-                failed.push(sender.clone());
-                false
-            } else {
-                true
-            }
-        });
     }
 
     pub(crate) async fn finish(mut self, executor: &GameExecutor) {
@@ -766,7 +848,7 @@ mod tests {
                     main_deck: vec!["Network Test Land".to_string(); 60],
                     ..Default::default()
                 };
-                let deck = crate::resolve_deck(&app.db, &names).unwrap();
+                let deck = crate::resolve_deck(&app.db, &app.combos, &names).unwrap();
                 let choice = Some(DeckChoice::DeckList(Box::new(names)));
                 let mut manager = app.sessions.lock().await;
                 let (code, _) = manager
@@ -785,6 +867,7 @@ mod tests {
                     .join_with_reservation(deck, choice, "human".to_string(), None)
                     .unwrap();
                 session.start_game(&app.db).unwrap();
+                crate::socket_test_hooks::elect_contest_winner_to_play(session);
                 session.ai_seats.insert(PlayerId(0));
                 session.ai_configs.insert(
                     PlayerId(0),
@@ -903,7 +986,8 @@ mod tests {
             main_deck: vec!["Network Test Land".to_string(); 60],
             ..Default::default()
         };
-        let deck = crate::resolve_deck(&db, &names).unwrap();
+        let deck =
+            crate::resolve_deck(&db, &engine::database::ComboTable::default(), &names).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let game_db = Arc::new(
             crate::persistence::GameDb::open(
@@ -936,6 +1020,7 @@ mod tests {
                 )
                 .unwrap();
             session.start_game(&db).unwrap();
+            crate::socket_test_hooks::elect_contest_winner_to_play(session);
             for &player in roster {
                 session.ai_seats.insert(player);
                 session.ai_configs.insert(
@@ -1061,6 +1146,10 @@ mod tests {
             let spectators: SharedGameSpectators =
                 Arc::new(tokio::sync::Mutex::new(HashMap::new()));
             let drafts = Arc::new(tokio::sync::Mutex::new(crate::DraftSessionManager::new()));
+            let lobby = Arc::new(tokio::sync::Mutex::new(lobby_broker::Broker::new()));
+            let tournament_hosting = Arc::new(tokio::sync::Mutex::new(
+                server_core::TournamentHostingManager::new(),
+            ));
             let submit = |code: String, token: String, started: oneshot::Sender<()>| {
                 let executor = executor.clone();
                 let state = state.clone();
@@ -1069,6 +1158,8 @@ mod tests {
                 let connections = connections.clone();
                 let spectators = spectators.clone();
                 let drafts = drafts.clone();
+                let lobby = lobby.clone();
+                let tournament_hosting = tournament_hosting.clone();
                 async move {
                     let (tx, mut messages) = crate::socket_mailbox::channel();
                     connections
@@ -1087,6 +1178,8 @@ mod tests {
                         &state,
                         &db,
                         &drafts,
+                        &lobby,
+                        &tournament_hosting,
                         &connections,
                         &tx,
                         &game_db,
@@ -1164,13 +1257,161 @@ mod tests {
                     .unwrap();
                 let snapshot = snapshots.swap_remove(index);
                 assert_eq!(snapshot.mutation_revision, revision);
-                let restored = GameSession::from_persisted(snapshot.persisted, &db).unwrap();
+                let restored = GameSession::from_persisted(
+                    snapshot.persisted,
+                    &db,
+                    &engine::database::ComboTable::default(),
+                )
+                .unwrap();
                 let WaitingFor::MulliganDecision { pending, .. } = restored.state.waiting_for
                 else {
                     panic!("the durable game did not retain the other human's pending decision");
                 };
                 assert!(pending.iter().all(|entry| entry.player != PlayerId(0)));
             }
+        });
+    }
+
+    #[test]
+    fn ai_batch_publishes_oversized_transitions_trimmed_and_skips_only_untrimmable_ones() {
+        crate::socket_test_hooks::run_async_test(|| async {
+            use engine::game::zones::create_object;
+            use engine::types::game_state::WaitingFor;
+            use engine::types::identifiers::CardId;
+            use engine::types::log::{LogCategory, LogSegment};
+            use engine::types::phase::Phase;
+            use engine::types::zones::Zone;
+            use server_core::game_state_snapshot_wire_guard::MAX_SNAPSHOT_OBJECTS;
+
+            let events = |count: i32| -> Vec<GameEvent> {
+                (1..=count)
+                    .map(|amount| GameEvent::LifeChanged {
+                        player_id: PlayerId(0),
+                        amount,
+                        new_total: Default::default(),
+                    })
+                    .collect()
+            };
+            let log = |count: u32| -> Vec<GameLogEntry> {
+                (1..=count)
+                    .map(|seq| GameLogEntry {
+                        seq,
+                        game_number: 1,
+                        turn: 1,
+                        phase: Phase::PreCombatMain,
+                        category: LogCategory::Game,
+                        segments: vec![LogSegment::Text("entry".to_string())],
+                        presentation: Default::default(),
+                    })
+                    .collect()
+            };
+            let mut state = GameState::new_two_player(42);
+            state.phase = Phase::PreCombatMain;
+            state.waiting_for = WaitingFor::Priority {
+                player: PlayerId(0),
+            };
+            let mut crowded = state.clone();
+            for index in 0..=MAX_SNAPSHOT_OBJECTS as u64 {
+                create_object(
+                    &mut crowded,
+                    CardId(index),
+                    PlayerId(0),
+                    "Token".to_string(),
+                    Zone::Battlefield,
+                );
+            }
+            let small = AiTransition {
+                state_revision: 1,
+                state: state.clone(),
+                events: events(3),
+                log_entries: log(3),
+                decision: None,
+            };
+            let untrimmable = AiTransition {
+                state_revision: 2,
+                state: crowded,
+                events: Vec::new(),
+                log_entries: Vec::new(),
+                decision: None,
+            };
+            let oversized = AiTransition {
+                state_revision: 3,
+                decision: Some(DecisionSnapshot::from_state(&state)),
+                state,
+                events: events(MAX_SNAPSHOT_EVENTS as i32 + 500),
+                log_entries: log(MAX_SNAPSHOT_LOG_ENTRIES as u32 + 500),
+            };
+            let full_key = FullSessionKey {
+                game_code: "TRIM01".to_string(),
+                generation: 1,
+            };
+            let expected_small = serde_json::to_value(build_state_update_message(
+                &StateUpdateSource::from_transition(&small),
+                &full_key,
+                PlayerId(0),
+                Vec::new(),
+                &[],
+            ))
+            .unwrap();
+
+            let (tx, mut messages) = crate::socket_mailbox::channel();
+            let connections: SharedConnections =
+                Arc::new(tokio::sync::Mutex::new(HashMap::from([(
+                    full_key.game_code.clone(),
+                    HashMap::from([(PlayerId(0), tx)]),
+                )])));
+            let executor = GameExecutor::new(NonZeroUsize::MIN);
+            let publisher = StateUpdatePublisher::capture(
+                &connections,
+                None,
+                full_key,
+                2,
+                Vec::new(),
+                Vec::new(),
+            )
+            .await;
+            publisher
+                .publish_ai(&executor, vec![small, untrimmable, oversized])
+                .await
+                .finish(&executor)
+                .await;
+
+            let mut received = Vec::new();
+            while let Ok(message) = messages.try_recv() {
+                received.push(message);
+            }
+            let revisions: Vec<_> = received
+                .iter()
+                .map(|message| match message {
+                    ServerMessage::StateUpdate { state_revision, .. } => *state_revision,
+                    _ => 0,
+                })
+                .collect();
+            assert_eq!(revisions, [1, 3]);
+            assert_eq!(serde_json::to_value(&received[0]).unwrap(), expected_small);
+            let ServerMessage::StateUpdate {
+                state_revision,
+                events,
+                log_entries,
+                legal_actions,
+                ..
+            } = &received[1]
+            else {
+                panic!("expected the decision StateUpdate, got {:?}", received[1]);
+            };
+            assert_eq!(*state_revision, 3);
+            assert!(!legal_actions.is_empty());
+            assert_eq!(events.len(), MAX_SNAPSHOT_EVENTS);
+            assert!(matches!(
+                events.last(),
+                Some(GameEvent::LifeChanged { amount, .. })
+                    if *amount == MAX_SNAPSHOT_EVENTS as i32 + 500
+            ));
+            assert_eq!(log_entries.len(), MAX_SNAPSHOT_LOG_ENTRIES);
+            assert_eq!(
+                log_entries.last().map(|entry| entry.seq),
+                Some(MAX_SNAPSHOT_LOG_ENTRIES as u32 + 500)
+            );
         });
     }
 
@@ -1287,6 +1528,10 @@ mod tests {
             let spectators: SharedGameSpectators =
                 Arc::new(tokio::sync::Mutex::new(HashMap::new()));
             let draft_state = Arc::new(tokio::sync::Mutex::new(crate::DraftSessionManager::new()));
+            let lobby = Arc::new(tokio::sync::Mutex::new(lobby_broker::Broker::new()));
+            let tournament_hosting = Arc::new(tokio::sync::Mutex::new(
+                server_core::TournamentHostingManager::new(),
+            ));
             let mut identity = empty_identity();
             identity.set_session(code_b, PlayerId(0), token_b);
             let (queued, waiting) = oneshot::channel();
@@ -1303,6 +1548,8 @@ mod tests {
                         &state,
                         &db,
                         &draft_state,
+                        &lobby,
+                        &tournament_hosting,
                         &connections,
                         &tx,
                         &game_db,
