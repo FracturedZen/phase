@@ -5477,7 +5477,8 @@ mod tests {
         ] {
             let qty = parse_for_each_clause(phrase)
                 .unwrap_or_else(|| panic!("{phrase:?} must parse as PreviousEffectAmount"));
-            if phrase.contains("excess") { // allow-noncombinator: test fixture branch on input phrase, not parser dispatch
+            // allow-noncombinator: test fixture branch on input phrase, not parser dispatch
+            if phrase.contains("excess") {
                 assert_eq!(
                     qty,
                     QuantityRef::PreviousEffectAmount {
@@ -5490,10 +5491,16 @@ mod tests {
                 assert_eq!(qty, expected, "{phrase:?}");
             }
         }
-        // Reach-guard: object-set "this way" clauses stay on TrackedSetSize.
+        // Reach-guard: object-set "this way" clauses stay on the tracked-set
+        // count (CR 614.6: only cards that actually reached a graveyard), never
+        // the numeric PreviousEffectAmount look-back.
         assert_eq!(
             parse_for_each_clause("card put into a graveyard this way"),
-            Some(QuantityRef::TrackedSetSize)
+            Some(QuantityRef::FilteredTrackedSetSize {
+                filter: Box::new(TargetFilter::Typed(TypedFilter::new(TypeFilter::Card))),
+                caused_by: None,
+                destination: Some(Zone::Graveyard),
+            })
         );
     }
 
