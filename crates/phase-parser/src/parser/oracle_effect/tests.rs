@@ -101833,7 +101833,16 @@ fn blackmail_fused_reveal_choose_one_discards() {
         if is_gap(&node.effect) {
             gaps.push(format!("{:?}", node.effect));
         }
-        if matches!(&*node.effect, Effect::Discard { .. }) {
+        // CR 701.9a: main lowers "that player discards that card" to the
+        // specific-card DiscardCard bound to the parent (chosen) card.
+        if matches!(
+            &*node.effect,
+            Effect::Discard { .. }
+                | Effect::DiscardCard {
+                    target: TargetFilter::ParentTarget,
+                    ..
+                }
+        ) {
             saw_discard = true;
         }
         cur = node.sub_ability.as_deref();
