@@ -4477,16 +4477,19 @@ fn parse_trailing_where_x_quantity(tail: &str) -> Option<QuantityExpr> {
 ///    `state.last_created_token_ids` into the delayed ability's targets.
 pub(super) fn resolve_populated_token_anaphors(defs: &mut [AbilityDefinition]) {
     for i in 0..defs.len() {
-        // CR 608.2c: created-referent publishers are indistinguishable to a
-        // following same-chain anaphor — Token creators AND OtherProducers
-        // (Conjure, DraftFromSpellbook, face-down entry). Keying only on
-        // is_token_creator left conjure "It gains …" grants on SelfRef
-        // (Darigaaz #9871). Attachable-token detection still reads the
-        // Token-only shape.
+        // CR 608.2c: a conjured / spellbook-drafted card is, like a created
+        // token, the object a following same-chain anaphor names, so the
+        // conjure family joins the token creators here (Darigaaz #9871: "It
+        // gains …" after DraftFromSpellbook stayed on SelfRef). Keyword actions
+        // that create a token as one step (CR 701.16a investigate, amass, …)
+        // stay out: their token is not the antecedent of a printed noun phrase
+        // such as Disorder in the Court's "the exiled cards" (#5955), which
+        // must keep naming the exiled objects. Attachable-token detection
+        // still reads the Token-only shape.
         let Some(nearest_creator) = defs[..i]
             .iter()
             .rev()
-            .find(|d| publishes_chain_created_referent(&d.effect))
+            .find(|d| is_token_or_conjure_referent_effect(&d.effect))
         else {
             continue;
         };
@@ -4625,6 +4628,19 @@ pub(super) fn bind_plural_token_sacrifice(
     {
         *count = crate::types::ability::SacrificeSelection::EntireReferent;
     }
+}
+
+/// CR 111.1 + CR 608.2c: token creators plus the digital-only conjure family
+/// (Conjure, CreateCardCopyByName, DraftFromSpellbook), whose new card is the
+/// referent of a following same-chain "it" exactly as a created token is.
+fn is_token_or_conjure_referent_effect(effect: &Effect) -> bool {
+    is_token_creating_effect(effect)
+        || matches!(
+            effect,
+            Effect::Conjure { .. }
+                | Effect::CreateCardCopyByName { .. }
+                | Effect::DraftFromSpellbook { .. }
+        )
 }
 
 /// CR 111.1: is this a token-creation effect? The authority is
