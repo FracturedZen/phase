@@ -171,7 +171,7 @@ fn parser_maps_draft_clauses_to_the_right_destination() {
             tapped: false,
             selection: SpellbookSelection::Draft,
             face_down: false,
-            enter_with_counters: vec![],
+            ..
         }
     ));
     // An explicit battlefield destination has no intervening hand placement.
@@ -184,7 +184,7 @@ fn parser_maps_draft_clauses_to_the_right_destination() {
             tapped: false,
             selection: SpellbookSelection::Draft,
             face_down: false,
-            enter_with_counters: vec![],
+            ..
         }
     ));
     // CR 608.2c: both exile connectors (Kayla's ` and exile it`, Arms
@@ -244,6 +244,8 @@ fn chosen_battlefield_draft_publishes_one_admitted_card_with_no_origin_zone() {
         "Forest",
         Zone::Battlefield,
         true,
+        false,
+        vec![],
         &mut events,
     )
     .unwrap();
@@ -276,7 +278,7 @@ fn parser_honours_the_tapped_rider() {
             tapped: true,
             selection: SpellbookSelection::Draft,
             face_down: false,
-            enter_with_counters: vec![],
+            ..
         }
     ));
 }
