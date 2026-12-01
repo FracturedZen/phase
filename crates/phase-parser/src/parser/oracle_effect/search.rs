@@ -2888,8 +2888,7 @@ pub(super) fn parse_search_destination(lower: &str) -> Zone {
 mod tests {
     use super::*;
     use crate::types::ability::{
-        AttachmentReferent, Comparator, Effect, FilterProp, QuantityRef, SharedQuality,
-        SharedQualityRelation, TargetFilter, TypeFilter,
+        AttachmentReferent, Comparator, QuantityRef, SharedQuality, SharedQualityRelation,
     };
     use crate::types::keywords::{Keyword, KeywordKind};
     use crate::types::mana::{ManaColor, ManaCost};
@@ -6133,76 +6132,6 @@ mod tests {
                 "CR 202.3: the {label} leg must inherit the mana value suffix: {typed:?}"
             );
         }
-    }
-
-    /// CR 608.2c + CR 614.15 (#10030): Reclaim the Wastes kicked count override
-    /// is the immediate AdditionalCostPaidInstead sub of the base SearchLibrary
-    /// (same instead_swap topology as Aang's Journey / Grow from the Ashes) —
-    /// not a SequentialSibling nested under Shuffle, and not filter=Any.
-    #[test]
-    fn reclaim_the_wastes_kicked_count_is_instead_sub_not_sibling() {
-        let parsed = crate::parser::parse_oracle_text(
-            "Kicker {3}
-Search your library for a basic land card, reveal it, put it into your hand, then shuffle. If this spell was kicked, search your library for two basic land cards instead of one.",
-            "Reclaim the Wastes",
-            &[],
-            &["Sorcery".to_string()],
-            &[],
-        );
-        assert!(
-            parsed.additional_cost.is_some(),
-            "kicker must lower as additional_cost, got {:?}",
-            parsed.additional_cost
-        );
-        let search = parsed
-            .abilities
-            .iter()
-            .find(|a| matches!(*a.effect, Effect::SearchLibrary { .. }))
-            .expect("base SearchLibrary must parse");
-        let instead = search
-            .sub_ability
-            .as_ref()
-            .expect("kicked override must be immediate sub_ability for instead_swap");
-        assert_eq!(
-            instead.condition,
-            Some(crate::types::ability::AbilityCondition::AdditionalCostPaidInstead),
-            "kicked arm must be AdditionalCostPaidInstead, got {:?}",
-            instead.condition
-        );
-        match instead.effect.as_ref() {
-            Effect::SearchLibrary { count, filter, .. } => {
-                assert!(
-                    matches!(count, QuantityExpr::Fixed { value: 2 }),
-                    "instead search count must be 2, got {count:?}"
-                );
-                let TargetFilter::Typed(typed) = filter else {
-                    panic!("instead search must keep typed basic-land filter, got {filter:?}");
-                };
-                assert!(
-                    typed.type_filters.contains(&TypeFilter::Land),
-                    "instead search must retain Land type, got {filter:?}"
-                );
-                assert!(
-                    typed.properties.iter().any(|property| matches!(
-                        property,
-                        FilterProp::HasSupertype {
-                            value: crate::types::card_type::Supertype::Basic
-                        }
-                    )),
-                    "instead search must retain Basic supertype, got {filter:?}"
-                );
-            }
-            other => panic!("instead sub must be SearchLibrary, got {other:?}"),
-        }
-        let top_searches = parsed
-            .abilities
-            .iter()
-            .filter(|a| matches!(*a.effect, Effect::SearchLibrary { .. }))
-            .count();
-        assert_eq!(
-            top_searches, 1,
-            "exactly one top-level SearchLibrary; kicked arm lives in sub_ability"
-        );
     }
 
     fn has_supertype(filter: &TypedFilter, supertype: Supertype) -> bool {

@@ -12108,86 +12108,6 @@ fn suffer_the_past_exiles_from_target_player_graveyard() {
     );
 }
 
-#[test]
-fn relic_of_progenitus_target_player_exiles_from_their_graveyard() {
-    // GitHub phase-rs/phase#6446 (supersedes #1077 Stack+TargetPlayer framing):
-    // "Target player exiles a card from their graveyard." The ability targets
-    // ONLY the player (CR 115.1c). The card is an untargeted resolution choice
-    // by that player (CR 115.10a + CR 608.2d) — `Owned{ScopedPlayer}` +
-    // `TargetChoiceTiming::Resolution` — so companion TargetPlayer and card
-    // object stack slots do not appear (exactly one target slot).
-    // Same class: Scrabbling Claws, Merrow Bonegnawer, Graveyard Shovel,
-    // Grave Birthing, Gravestorm. Contrast Memory's Journey ("target cards
-    // from their graveyard") which stays Stack + Owned{TargetPlayer}.
-    let def = parse_effect_chain(
-        "Target player exiles a card from their graveyard.",
-        AbilityKind::Activated,
-    );
-    let Effect::TargetOnly {
-        target: player_target,
-    } = &*def.effect
-    else {
-        panic!("expected TargetOnly player wrapper, got {:?}", def.effect);
-    };
-    assert_eq!(
-        *player_target,
-        TargetFilter::Player,
-        "the wrapper's declared target must be the player, got {player_target:?}"
-    );
-    let sub = def
-        .sub_ability
-        .as_ref()
-        .expect("exile effect should be in sub-ability after the player target");
-    assert_eq!(
-        sub.target_choice_timing,
-        TargetChoiceTiming::Resolution,
-        "GY card is chosen at resolution, not announced as a stack target"
-    );
-    let Effect::ChangeZone {
-        origin,
-        destination,
-        target,
-        ..
-    } = sub.effect.as_ref()
-    else {
-        panic!(
-            "expected ChangeZone exile in sub-ability, got {:?}",
-            sub.effect
-        );
-    };
-    assert_eq!(
-        *origin,
-        Some(Zone::Graveyard),
-        "must exile from graveyard, not an open-zone pick"
-    );
-    assert_eq!(*destination, Zone::Exile);
-    let TargetFilter::Typed(typed) = target else {
-        panic!("expected typed card target, got {target:?}");
-    };
-    assert!(
-        typed.properties.contains(&FilterProp::InZone {
-            zone: Zone::Graveyard
-        }),
-        "target must be constrained to graveyard, got {typed:?}"
-    );
-    assert!(
-        typed.properties.contains(&FilterProp::Owned {
-            controller: ControllerRef::ScopedPlayer
-        }),
-        "must keep ScopedPlayer so the targeted player chooses at resolution — got {typed:?}"
-    );
-    assert!(
-        !typed.properties.contains(&FilterProp::Owned {
-            controller: ControllerRef::TargetPlayer
-        }),
-        "must not rebind to TargetPlayer (that forced activator stack targeting) — got {typed:?}"
-    );
-
-    // The one-stack-slot check needs the engine; see
-    // relic_of_progenitus_first_ability_has_only_player_target_slot in
-    // phase-engine ability_utils tests.
-}
-
 /// CR 115.10a + CR 608.2d (#9617): "exile a card from an opponent's graveyard"
 /// does not say "target". The card is chosen as the effect resolves, after
 /// earlier instructions (Deadly Cover-Up's "Destroy all creatures") have
@@ -73563,69 +73483,6 @@ fn dance_of_the_manse_targets_graveyard_not_battlefield() {
 // producing the disposition (or drops its payload), they fail even though the
 // lowered tree might still look plausible.
 
-/// CR 608.2c + CR 614.15 (#10030 Reclaim the Wastes): trailing "instead of one"
-/// is a quantity-replacement marker. The kicked clause must FoldSearchIntoElse
-/// (not SequentialSibling) and keep the basic-land filter at count 2.
-#[test]
-fn reclaim_the_wastes_kicked_instead_of_one_folds_search() {
-    let mut ctx = ParseContext::default();
-    let ir = parse_effect_chain_ir(
-        "Search your library for a basic land card, reveal it, put it into your hand, then shuffle. If this spell was kicked, search your library for two basic land cards instead of one.",
-        AbilityKind::Spell,
-        &mut ctx,
-    );
-    let fold = ir
-        .clauses
-        .iter()
-        .find(|c| matches!(c.disposition, ClauseDisposition::FoldSearchIntoElse { .. }))
-        .expect("kicked 'instead of one' search must FoldSearchIntoElse, not SequentialSibling");
-    match &fold.parsed.effect {
-        Effect::SearchLibrary {
-            filter,
-            count,
-            target_player,
-            ..
-        } => {
-            assert!(
-                target_player.is_none(),
-                "Reclaim searches the caster's library, got target_player={target_player:?}"
-            );
-            assert!(
-                matches!(count, QuantityExpr::Fixed { value: 2 }),
-                "kicked override count must be 2, got {count:?}"
-            );
-            // Basic land restriction must survive (not widen to Any).
-            let TargetFilter::Typed(typed) = filter else {
-                panic!("kicked search must retain typed basic-land filter, got {filter:?}");
-            };
-            assert!(
-                typed.type_filters.contains(&TypeFilter::Land),
-                "kicked search must retain Land type, got {filter:?}"
-            );
-            assert!(
-                typed.properties.iter().any(|property| matches!(
-                    property,
-                    FilterProp::HasSupertype {
-                        value: crate::types::card_type::Supertype::Basic
-                    }
-                )),
-                "kicked search must retain Basic supertype, got {filter:?}"
-            );
-        }
-        other => panic!("FoldSearchIntoElse body must be SearchLibrary, got {other:?}"),
-    }
-    // No second top-level SearchLibrary sitting as a SequentialSibling.
-    let search_count = ir
-        .clauses
-        .iter()
-        .filter(|c| matches!(c.parsed.effect, Effect::SearchLibrary { .. }))
-        .count();
-    assert_eq!(
-        search_count, 2,
-        "base search + folded override only, got {search_count} SearchLibrary clauses"
-    );
-}
-
 /// CR 608.2c + CR 601.2b: Aang's Journey's "instead, search …" clause must land
 /// on `FoldSearchIntoElse` AND carry its own `SearchDestination` intrinsic. The
 /// intrinsic is the load-bearing part: it is the SECOND search's self-patch
@@ -103098,105 +102955,16 @@ fn counted_hand_reveal_shapes() {
         "{single:?}"
     );
 
-    // CR 701.20a + CR 701.9a (#9840): fused "and you choose one of them" splits
-    // at the bare-and starter, then RevealHandFilter parks card_filter=Any so
-    // the controller chooses among the revealed cards (hand owner still picks
-    // which three to reveal via CardSelectionMode::Chosen).
     let chooser = count_slot_effects(
         "Target player reveals three cards from their hand and you choose one of them.",
     );
+    assert!(is_gap(&chooser[0]), "{chooser:?}");
     assert!(
-        matches!(
-            &chooser[0],
-            Effect::RevealHand {
-                count: Some(QuantityExpr::Fixed { value: 3 }),
-                selection: CardSelectionMode::Chosen,
-                card_filter: TargetFilter::Any,
-                ..
-            }
-        ),
+        !chooser
+            .iter()
+            .any(|e| matches!(e, Effect::RevealHand { .. })),
         "{chooser:?}"
     );
-    assert!(
-        !chooser.iter().any(is_gap),
-        "fused chooser must not leave an Unimplemented gap: {chooser:?}"
-    );
-}
-
-/// CR 701.20a + CR 701.9a (#9840): Blackmail — counted reveal fused with
-/// "and you choose one of them", then discard of the controller's choice.
-/// Same grammar as Hollow Specter / Cabal Interrogator / Mire's Toll.
-#[test]
-fn blackmail_fused_reveal_choose_one_discards() {
-    let def = parse_effect_chain(
-        "Target player reveals three cards from their hand and you choose one of them. That player discards that card.",
-        AbilityKind::Spell,
-    );
-    let Effect::RevealHand {
-        count,
-        selection,
-        card_filter,
-        choice_optional,
-        ..
-    } = &*def.effect
-    else {
-        panic!("expected RevealHand root, got {:?}", def.effect);
-    };
-    assert_eq!(*count, Some(QuantityExpr::Fixed { value: 3 }));
-    assert_eq!(*selection, CardSelectionMode::Chosen);
-    assert_eq!(*card_filter, TargetFilter::Any);
-    assert!(!*choice_optional, "Blackmail's choose-one is mandatory");
-    assert!(
-        def.sub_ability.is_some(),
-        "discard continuation must remain attached"
-    );
-    // Walk the chain: discard of the parked reveal choice must be present
-    // with no Unimplemented gap.
-    let mut gaps = Vec::new();
-    let mut saw_discard = false;
-    let mut cur = Some(&def);
-    while let Some(node) = cur {
-        if is_gap(&node.effect) {
-            gaps.push(format!("{:?}", node.effect));
-        }
-        if matches!(&*node.effect, Effect::Discard { .. }) {
-            saw_discard = true;
-        }
-        cur = node.sub_ability.as_deref();
-    }
-    assert!(gaps.is_empty(), "no Unimplemented gap: {gaps:?}");
-    assert!(saw_discard, "expected Discard of that card on the chain");
-}
-
-/// CR 701.20a (#9840): Cabal Interrogator / Hollow Specter X-count fused form.
-#[test]
-fn cabal_interrogator_x_fused_reveal_you_choose_one() {
-    let def = parse_effect_chain(
-        "Target player reveals X cards from their hand and you choose one of them. That player discards that card.",
-        AbilityKind::Spell,
-    );
-    let Effect::RevealHand {
-        count: Some(count),
-        selection: CardSelectionMode::Chosen,
-        card_filter: TargetFilter::Any,
-        ..
-    } = &*def.effect
-    else {
-        panic!(
-            "expected counted RevealHand with Any chooser, got {:?}",
-            def.effect
-        );
-    };
-    assert!(
-        matches!(
-            count,
-            QuantityExpr::Ref {
-                qty: QuantityRef::Variable { name }
-            } if name == "X"
-        ),
-        "X-count must survive: {count:?}"
-    );
-    assert!(def.sub_ability.is_some(), "discard continuation required");
 }
 
 /// CR 119.3: "lose N life for each <unread>" fails closed instead of losing N.

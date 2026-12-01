@@ -4158,20 +4158,16 @@ fn valid_target_blocks_event_source_lift(
 ) -> bool {
     match mode {
         TriggerMode::Discarded | TriggerMode::DiscardedAll | TriggerMode::Unattach => false,
-        // CR 608.2k + CR 603.6: on a put-into-a-graveyard trigger, a
+        // CR 608.2k + CR 603.6: on a self put-into-a-graveyard trigger, a
         // player-scoped `valid_target` (Accursed Witch's "attached to target
         // opponent" host, or the owner scope of "put into your graveyard" —
-        // Narcomoeba, Creeping Chill, and Angelic Renewal's "Whenever a
-        // creature is put into your graveyard from the battlefield") is never
-        // the "it"/"that card" anaphor, which names the card that moved
-        // (#9617 merge: the owner scope applies to a non-self mover as well, so
-        // Angelic Renewal's "If you do, return that card" binds the dead
-        // creature). Other player-targeted zone-change triggers can bind later
-        // instructions to that player (Thought Prison's "from it"), so they
-        // must retain ParentTarget.
+        // Narcomoeba, Creeping Chill) is never the "it" anaphor, which names
+        // the card that moved. Other player-targeted
+        // zone-change triggers can bind later instructions to that player
+        // (Thought Prison's "from it"), so they must retain ParentTarget.
         TriggerMode::ChangesZone
-            if destination == Some(Zone::Graveyard)
-                && valid_card.is_some()
+            if matches!(valid_card, Some(TargetFilter::SelfRef))
+                && destination == Some(Zone::Graveyard)
                 && valid_target.is_some_and(TargetFilter::is_player_scope) =>
         {
             false

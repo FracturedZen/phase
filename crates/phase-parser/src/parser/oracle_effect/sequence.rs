@@ -3658,12 +3658,6 @@ fn starts_clause_text_lower(s: &str) -> bool {
         // CR 701.33a-b + CR 608.2c: "abandon ..." starts its own clause (', then abandon this scheme' tails on ongoing schemes). Placed in this 20-arm group to stay within nom's 21-tuple limit.
         value((), tag("abandon ")),
     )))
-    // CR 608.2c + CR 122.1 + CR 601.2d: "…, then distribute N counters among …"
-    // is its own instruction (Invoke Justice, #9619). "distribute" is already a
-    // clause-head verb for gap diagnosis and `try_parse_distribute_counters`,
-    // but this table is what the `, then` splitter consults — without it the
-    // counters stay glued to the preceding ChangeZone and are dropped.
-    .or(value((), tag("distribute ")))
     .parse(s)
     .is_ok()
 }
@@ -4313,26 +4307,6 @@ fn starts_bare_and_clause_lower(s: &str) -> bool {
         value((), tag("you untap ")),
         value((), tag("that player ")),
     )))
-    // CR 701.20a + CR 701.9a (issue #9840): "reveals <N> cards from their hand
-    // and you choose one of them" — Blackmail, Hollow Specter, Cabal
-    // Interrogator, Mire's Toll, Taster of Wares. Without this arm the fused
-    // choose stays glued to the counted reveal noun, `all_consuming` on that
-    // noun fails, and the whole clause fails closed to Unimplemented. "you
-    // choose" is a subject+imperative boundary (same safety class as "you
-    // draw" / "you gain" / "may choose"), never a relative clause — unlike a
-    // blanket "you <PREDICATE_VERB>" rule, which would wrongly split "and you
-    // control". Splitting routes the chooser through `RevealHandFilter` ("one
-    // of them" → card_filter Any on the counted RevealHand) so the controller
-    // picks among the revealed cards; the hand owner still chooses which N to
-    // reveal (`CardSelectionMode::Chosen`). Whole-hand fused wording ("reveals
-    // their hand and you choose a nonland card from it") takes the same split
-    // → continuation path as the separate-sentence form (Thoughtseize),
-    // matching the Biting-Palm / Brain Maggot AST.
-    //
-    // Singleton `.or(value(...))` rather than another arm inside the you-group
-    // `alt()` above: that tuple is already at nom's 21-arm `Choice` limit
-    // (same reason `puts `/`untaps ` sit in the `.or()` chain).
-    .or(value((), tag("you choose ")))
     .or(alt((
         // CR 608.2k: "it [conjugated-verb]" is always subject + predicate, never a
         // noun phrase. "doesn't"/"can't"/"cannot" are restriction predicates; "gains"/
@@ -13914,88 +13888,6 @@ mod tests {
     fn comma_then_clause_still_splits() {
         let chunks = clause_texts("draw a card, then discard a card");
         assert_eq!(chunks, vec!["draw a card", "discard a card"]);
-    }
-
-    /// CR 608.2c + CR 122.1 + CR 601.2d (#9619): Invoke Justice's trailing
-    /// "distribute four +1/+1 counters among …" is a second instruction. The
-    /// `, then` splitter must peel it off so it reaches
-    /// `try_parse_distribute_counters` instead of being swallowed by the
-    /// graveyard ChangeZone (which then reports the card as fully supported).
-    #[test]
-    fn comma_then_distribute_counters_splits() {
-        let chunks = clause_texts(
-            "return target permanent card from your graveyard to the battlefield, then distribute four +1/+1 counters among any number of creatures and/or vehicles target player controls",
-        );
-        assert_eq!(
-            chunks,
-            vec![
-                "return target permanent card from your graveyard to the battlefield",
-                "distribute four +1/+1 counters among any number of creatures and/or vehicles target player controls",
-            ]
-        );
-    }
-
-    #[test]
-    fn invoke_justice_distribute_counters_chain() {
-        use crate::types::game_state_kinds::DistributionUnit;
-
-        let def = parse_effect_chain(
-            "Return target permanent card from your graveyard to the battlefield, then distribute four +1/+1 counters among any number of creatures and/or Vehicles target player controls.",
-            AbilityKind::Spell,
-        );
-        assert!(
-            matches!(
-                def.effect.as_ref(),
-                Effect::ChangeZone {
-                    origin: Some(Zone::Graveyard),
-                    destination: Zone::Battlefield,
-                    ..
-                }
-            ),
-            "return clause: {:?}",
-            def.effect
-        );
-        let sub = def
-            .sub_ability
-            .as_ref()
-            .expect("distribute counters must be a sub-ability");
-        match sub.effect.as_ref() {
-            Effect::PutCounter {
-                counter_type: CounterType::Plus1Plus1,
-                count: QuantityExpr::Fixed { value: 4 },
-                target,
-            } => {
-                assert!(
-                    filter_scoped_to_target_player(target),
-                    "counters go on creatures and/or Vehicles that player controls, got {target:?}"
-                );
-            }
-            other => panic!("expected distributed +1/+1 PutCounter, got {other:?}"),
-        }
-        assert_eq!(
-            sub.distribute,
-            Some(DistributionUnit::Counters("P1P1".to_string()))
-        );
-        let spec = sub
-            .multi_target
-            .as_ref()
-            .expect("any number of targets, capped by the four counters");
-        assert_eq!(spec.min, QuantityExpr::Fixed { value: 0 });
-        assert_eq!(spec.max, Some(QuantityExpr::Fixed { value: 4 }));
-        assert!(
-            !crate::parser::oracle::has_unimplemented(&def),
-            "Invoke Justice must not report a gap once both clauses lower: {def:?}"
-        );
-    }
-
-    fn filter_scoped_to_target_player(filter: &TargetFilter) -> bool {
-        match filter {
-            TargetFilter::Typed(tf) => tf.controller == Some(ControllerRef::TargetPlayer),
-            TargetFilter::Or { filters } => {
-                !filters.is_empty() && filters.iter().all(filter_scoped_to_target_player)
-            }
-            _ => false,
-        }
     }
 
     #[test]
