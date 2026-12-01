@@ -55069,7 +55069,7 @@ fn darigaaz_conjured_grant_binds_last_created_9871() {
         Effect::DraftFromSpellbook {
             destination: Zone::Exile,
             tapped: false,
-            random: true,
+            selection: SpellbookSelection::Random,
             face_down: true,
             enter_with_counters,
         } => {
@@ -55090,15 +55090,17 @@ fn darigaaz_conjured_grant_binds_last_created_9871() {
         .expect("the quoted grant must remain chained to the conjure");
     match &*grant.effect {
         Effect::GenericEffect {
-            affected: TargetFilter::LastCreated,
-            modifications,
-            ..
+            static_abilities, ..
         } => {
             assert!(
-                modifications
-                    .iter()
-                    .any(|m| matches!(m, ContinuousModification::GrantTrigger { .. })),
-                "expected GrantTrigger on the conjured card, got {modifications:?}"
+                static_abilities.iter().any(|static_def| {
+                    static_def.affected == Some(TargetFilter::LastCreated)
+                        && static_def
+                            .modifications
+                            .iter()
+                            .any(|m| matches!(m, ContinuousModification::GrantTrigger { .. }))
+                }),
+                "expected GrantTrigger on the conjured card (LastCreated), got {static_abilities:?}"
             );
         }
         other => panic!("expected GenericEffect grant on LastCreated (not SelfRef), got {other:?}"),
