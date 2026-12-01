@@ -2362,37 +2362,34 @@ pub(super) fn change_zone_selects_battlefield_permanent(
 pub(super) fn change_zone_target_choice_timing(
     origin: Option<Zone>,
     target: &TargetFilter,
-    // Explicit off-battlefield zones subsume the old `has_multi_target &&
-    // non-battlefield zone` gate. Callers still pass the flag.
-    _has_multi_target: bool,
+    has_multi_target: bool,
     fragment_lower: &str,
 ) -> TargetChoiceTiming {
-    let mut explicit_zones = target.extract_zones();
-    // Only an owner-scoped single zone ("from an opponent's graveyard") counts;
-    // an unscoped single-zone seed without an origin keeps its historical
-    // Stack timing.
-    let owner_scoped = matches!(
+    // CR 400.1 + CR 115.10a + CR 608.2d: a target filter that names more than
+    // one zone is a multi-origin population (Next of Kin's "from your hand or
+    // from the command zone"). The producer deliberately leaves `origin: None`
+    // because one `Zone` cannot hold the union, so the filter's own zones are
+    // the authority here too; without this the clause falls through to the
+    // battlefield/Stack default and the put card is treated as a stack target
+    // instead of a choice announced while applying the effect.
+    let target_zones = target.extract_zones();
+    // CR 115.10a + CR 608.2d: a card constrained to one owner's non-battlefield
+    // zone ("exile a card from an opponent's graveyard") with no "target" word
+    // is chosen as the effect resolves, even when `origin` is None. Deadly
+    // Cover-Up (#9617) is that shape: the exile is applied after "Destroy all
+    // creatures", so a creature this spell just destroyed is a legal pick.
+    // Unscoped single-zone seeds keep their historical Stack timing.
+    let owner_scoped_off_battlefield = matches!(
         target,
         TargetFilter::Typed(tf)
             if tf.properties.iter().any(|p| matches!(p, FilterProp::Owned { .. }))
-    );
-    if owner_scoped {
-        if let Some(zone) = target.extract_in_zone() {
-            if !explicit_zones.contains(&zone) {
-                explicit_zones.push(zone);
-            }
-        }
-    }
-    // CR 115.10a + CR 608.2d: a moved object constrained to a non-battlefield
-    // zone is chosen as the effect resolves when the text does not say
-    // "target", even if `origin` is None and the zone lives only on the filter.
-    // Deadly Cover-Up (#9617) is that shape: "exile a card from an opponent's
-    // graveyard" is applied after "Destroy all creatures", so a creature this
-    // spell just destroyed is a legal pick. Relic of Progenitus already took
-    // this arm via an explicit graveyard origin. Explicit "target cards …"
-    // (Memory's Journey) stay Stack.
+    ) && target
+        .extract_in_zone()
+        .is_some_and(|zone| zone != Zone::Battlefield);
     let off_battlefield_origin = origin.is_some_and(|zone| zone != Zone::Battlefield)
-        || explicit_zones.iter().any(|zone| *zone != Zone::Battlefield);
+        || owner_scoped_off_battlefield
+        || (has_multi_target || target_zones.len() > 1)
+            && target_zones.iter().any(|zone| *zone != Zone::Battlefield);
     if off_battlefield_origin {
         if nom_primitives::scan_contains(fragment_lower, "target ") {
             TargetChoiceTiming::Stack
