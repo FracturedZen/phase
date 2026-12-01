@@ -12183,21 +12183,9 @@ fn relic_of_progenitus_target_player_exiles_from_their_graveyard() {
         "must not rebind to TargetPlayer (that forced activator stack targeting) — got {typed:?}"
     );
 
-    // Exactly one stack slot (the player). Revert Resolution stamp or
-    // TargetPlayer rebind → companion + card slots → len 2 or 3.
-    let state = crate::types::game_state::GameState::new_two_player(42);
-    let resolved = crate::game::ability_utils::build_resolved_from_def(
-        &def,
-        crate::types::identifiers::ObjectId(1),
-        crate::types::player::PlayerId(0),
-    );
-    let slots = crate::game::ability_utils::build_target_slots(&state, &resolved)
-        .expect("Relic first ability must build target slots");
-    assert_eq!(
-        slots.len(),
-        1,
-        "exactly one stack target (the player); got {slots:?}"
-    );
+    // The one-stack-slot check needs the engine; see
+    // relic_of_progenitus_first_ability_has_only_player_target_slot in
+    // phase-engine ability_utils tests.
 }
 
 /// CR 115.10a + CR 608.2d (#9617): "exile a card from an opponent's graveyard"

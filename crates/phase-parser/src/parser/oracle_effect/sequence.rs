@@ -13937,7 +13937,7 @@ mod tests {
 
     #[test]
     fn invoke_justice_distribute_counters_chain() {
-        use crate::types::game_state::DistributionUnit;
+        use crate::types::game_state_kinds::DistributionUnit;
 
         let def = parse_effect_chain(
             "Return target permanent card from your graveyard to the battlefield, then distribute four +1/+1 counters among any number of creatures and/or Vehicles target player controls.",

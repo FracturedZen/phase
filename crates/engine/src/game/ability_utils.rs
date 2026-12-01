@@ -28994,6 +28994,28 @@ mod tests {
         );
     }
 
+    /// CR 115.1c + CR 115.10a + CR 608.2d (#6446, kept through #9617):
+    /// "Target player exiles a card from their graveyard." targets only the
+    /// player; the card is chosen at resolution, so exactly one stack slot.
+    #[test]
+    fn relic_of_progenitus_first_ability_has_only_player_target_slot() {
+        use crate::parser::oracle_effect::parse_effect_chain;
+
+        let def = parse_effect_chain(
+            "Target player exiles a card from their graveyard.",
+            AbilityKind::Activated,
+        );
+        let state = GameState::new_two_player(42);
+        let resolved = build_resolved_from_def(&def, ObjectId(1), PlayerId(0));
+        let slots = build_target_slots(&state, &resolved)
+            .expect("Relic first ability must build target slots");
+        assert_eq!(
+            slots.len(),
+            1,
+            "exactly one stack target (the player); got {slots:?}"
+        );
+    }
+
     #[test]
     fn ents_fury_spell_collects_ally_and_opponent_target_slots() {
         use crate::game::zones::create_object;
