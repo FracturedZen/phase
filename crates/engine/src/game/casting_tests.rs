@@ -28464,7 +28464,7 @@ fn deadly_cover_up_destroyed_creature_is_a_resolution_exile_choice() {
                     "destroy has not happened while the spell is still being cast"
                 );
                 runner
-                    .act(GameAction::DecideOptionalCost { pay: true })
+                    .act(GameAction::DecideOptionalCost { index: 0 })
                     .expect("collect evidence");
             }
             WaitingFor::CollectEvidenceChoice { cards, .. } => {
