@@ -5834,10 +5834,17 @@ pub(super) fn rewrite_parent_target_to_last_created(
                 // U.S.Agent's "Attach it to ~". Rebind that slot and leave the
                 // explicit host alone.
                 *attachment = TargetFilter::LastCreated;
-            } else if matches!(
-                target,
-                TargetFilter::SelfRef | TargetFilter::ParentTarget | TargetFilter::TriggeringSource
-            ) {
+            } else if !matches!(attachment, TargetFilter::LastCreated)
+                && matches!(
+                    target,
+                    TargetFilter::SelfRef | TargetFilter::ParentTarget | TargetFilter::TriggeringSource
+                )
+            {
+                // CR 701.3a + CR 608.2c: when the attachment is already the
+                // created object (Outfitted Jouster's conjured Equipment
+                // "attach them to ~"), the host is a different object, so an
+                // explicit `SelfRef` host is kept rather than collapsed onto
+                // what is being attached.
                 // CR 608.2c + CR 301.5b: after a token creator, "attach this
                 // Equipment to it" may have resolved the host pronoun through
                 // the source-default `SelfRef` path before this gated
