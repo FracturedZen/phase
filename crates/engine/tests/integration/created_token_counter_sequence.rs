@@ -903,6 +903,8 @@ fn spellbook_chain_board(
                 destination: Zone::Battlefield,
                 tapped: false,
                 selection,
+                face_down: false,
+                enter_with_counters: vec![],
             },
             plus_one_on_last_created(),
         ],
