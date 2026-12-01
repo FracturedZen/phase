@@ -2368,9 +2368,19 @@ pub(super) fn change_zone_target_choice_timing(
     fragment_lower: &str,
 ) -> TargetChoiceTiming {
     let mut explicit_zones = target.extract_zones();
-    if let Some(zone) = target.extract_in_zone() {
-        if !explicit_zones.contains(&zone) {
-            explicit_zones.push(zone);
+    // Only an owner-scoped single zone ("from an opponent's graveyard") counts;
+    // an unscoped single-zone seed without an origin keeps its historical
+    // Stack timing.
+    let owner_scoped = matches!(
+        target,
+        TargetFilter::Typed(tf)
+            if tf.properties.iter().any(|p| matches!(p, FilterProp::Owned { .. }))
+    );
+    if owner_scoped {
+        if let Some(zone) = target.extract_in_zone() {
+            if !explicit_zones.contains(&zone) {
+                explicit_zones.push(zone);
+            }
         }
     }
     // CR 115.10a + CR 608.2d: a moved object constrained to a non-battlefield
