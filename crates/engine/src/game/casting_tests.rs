@@ -28211,7 +28211,11 @@ fn drive_deadly(
                 // CR 608.2d (#9617): the untargeted graveyard exile is chosen
                 // while the spell resolves, after Destroy has filled the yard.
                 let bears = cards.iter().copied().find(|id| {
-                    runner.state().objects.get(id).map(|object| object.name.as_str())
+                    runner
+                        .state()
+                        .objects
+                        .get(id)
+                        .map(|object| object.name.as_str())
                         == Some("Grizzly Bears")
                 });
                 assert!(
@@ -28503,7 +28507,10 @@ fn deadly_cover_up_destroyed_creature_is_a_resolution_exile_choice() {
         }
     }
 
-    assert!(chose_exile, "the exile choice must be offered at resolution");
+    assert!(
+        chose_exile,
+        "the exile choice must be offered at resolution"
+    );
     assert_eq!(runner.state().objects[&bears].zone, Zone::Exile);
     assert_eq!(
         runner.state().objects[&hand_bears].zone,

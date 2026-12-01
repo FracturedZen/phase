@@ -3985,11 +3985,17 @@ fn magnanimous_magistrate_if_you_do_return_binds_triggering_source() {
         ..
     } = &*exec.effect
     else {
-        panic!("expected optional RemoveCounter head, got {:?}", exec.effect);
+        panic!(
+            "expected optional RemoveCounter head, got {:?}",
+            exec.effect
+        );
     };
     assert_eq!(*head_target, TargetFilter::SelfRef);
     assert!(exec.optional, "counter removal is optional");
-    let sub = exec.sub_ability.as_deref().expect("If you do return sub_ability");
+    let sub = exec
+        .sub_ability
+        .as_deref()
+        .expect("If you do return sub_ability");
     assert!(
         sub.condition
             .as_ref()
@@ -4023,7 +4029,10 @@ fn angelic_renewal_if_you_do_return_binds_triggering_source() {
         "Whenever a creature is put into your graveyard from the battlefield, you may sacrifice Angelic Renewal. If you do, return that card to the battlefield.",
         "Angelic Renewal",
     );
-    let exec = def.execute.as_deref().expect("Angelic Renewal trigger execute");
+    let exec = def
+        .execute
+        .as_deref()
+        .expect("Angelic Renewal trigger execute");
     let Effect::Sacrifice {
         target: head_target,
         ..
@@ -4033,7 +4042,10 @@ fn angelic_renewal_if_you_do_return_binds_triggering_source() {
     };
     assert_eq!(*head_target, TargetFilter::SelfRef);
     assert!(exec.optional, "sacrifice is optional");
-    let sub = exec.sub_ability.as_deref().expect("If you do return sub_ability");
+    let sub = exec
+        .sub_ability
+        .as_deref()
+        .expect("If you do return sub_ability");
     assert!(
         sub.condition
             .as_ref()

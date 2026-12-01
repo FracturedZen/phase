@@ -2382,9 +2382,7 @@ pub(super) fn change_zone_target_choice_timing(
     // this arm via an explicit graveyard origin. Explicit "target cards …"
     // (Memory's Journey) stay Stack.
     let off_battlefield_origin = origin.is_some_and(|zone| zone != Zone::Battlefield)
-        || explicit_zones
-            .iter()
-            .any(|zone| *zone != Zone::Battlefield);
+        || explicit_zones.iter().any(|zone| *zone != Zone::Battlefield);
     if off_battlefield_origin {
         if nom_primitives::scan_contains(fragment_lower, "target ") {
             TargetChoiceTiming::Stack
