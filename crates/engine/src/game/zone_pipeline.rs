@@ -229,6 +229,8 @@ pub(crate) fn deliver_outside_game_card_entry(
                                 destination: Zone::Battlefield,
                                 tapped: false,
                                 selection: crate::types::ability::SpellbookSelection::Chosen,
+                                face_down: false,
+                                enter_with_counters: vec![],
                             },
                             Vec::new(),
                             source_id,

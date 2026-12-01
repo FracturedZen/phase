@@ -225,6 +225,9 @@ pub fn complete_draft(
                 *id,
                 counter_type.clone(),
                 count,
+                // CR 122.1: the counters are placed as part of resolving the
+                // conjure instruction itself (not an ETB replacement).
+                crate::types::proposed_event::CounterCause::ResolvingEffect,
                 events,
             );
         }

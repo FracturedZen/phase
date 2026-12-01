@@ -3225,6 +3225,8 @@ fn filter_state_for_scope(state: &GameState, viewer: Option<PlayerId>) -> GameSt
         source_id,
         destination,
         tapped,
+        face_down,
+        ref enter_with_counters,
         ..
     } = state.waiting_for
     {
@@ -3235,6 +3237,8 @@ fn filter_state_for_scope(state: &GameState, viewer: Option<PlayerId>) -> GameSt
                 options: Vec::new(),
                 destination,
                 tapped,
+                face_down,
+                enter_with_counters: enter_with_counters.clone(),
             };
         }
     }
