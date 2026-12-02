@@ -13,7 +13,8 @@
   "quantityRef": {
     "highestNumber": "o número mais alto",
     "lowestNumber": "o número mais baixo",
-    "chosenNumber": "o número escolhido"
+    "chosenNumber": "o número escolhido",
+    "energyPaidOrLostThisTurn": "energia paga ou perdida neste turno"
   },
   "scryOutcome": {
     "title": "Vidência concluída",
@@ -71,7 +72,7 @@
   },
   "comboDetector": {
     "label": "Detector de combos (experimental)",
-    "title": "Detectar loops infinitos: encerrar loops obrigatórios automaticamente e mostrar recursos ∞ (desativado por padrão)",
+    "title": "Detectar loops infinitos: encerrar loops obrigatórios automaticamente, oferecer atalhos para loops que um jogador controla e mostrar recursos ∞ (desativado por padrão)",
     "off": "Desligado",
     "interactive": "Interativo"
   },
@@ -86,6 +87,7 @@
     "sandboxTools": "Ferramentas de Sandbox",
     "sandboxToolsTitle": "Ferramentas de Sandbox — configure qualquer estado de tabuleiro (`)",
     "openSandboxTools": "Abrir Ferramentas de Sandbox",
+    "clickMode": "Modo de clique",
     "clickModeButton": "Botão de modo de clique",
     "shown": "Visível",
     "hidden": "Oculto",
@@ -130,6 +132,8 @@
     "waiting": "Aguardando…",
     "seatLabel": "Assento {{id}}",
     "addAi": "Adicionar IA",
+    "chooseDeck": "Select a deck",
+    "seatRemovalPending": "Wait for the seat removal to finish before editing seats.",
     "remove": "Remover",
     "human": "Humano",
     "kick": "Expulsar",
@@ -179,6 +183,7 @@
       "exportedTo": "Exportado para {{path}}.",
       "exportRequested": "Exportação solicitada: {{filename}}.",
       "exportFailed": "Não foi possível exportar o estado do jogo.",
+      "exportFailedDetail": "Não foi possível exportar o estado do jogo. {{detail}}",
       "replayExported": "Replay salvo como {{filename}}.",
       "replayExportUnavailable": "Nenhuma gravação de replay disponível para esta partida.",
       "replayExportFailed": "Não foi possível exportar o replay."
@@ -254,6 +259,10 @@
         "title": "Painel de depuração avançada",
         "body": "Abra o painel de depuração avançada. A maioria dos jogadores deve começar pelas Ferramentas de Recuperação primeiro."
       },
+      "toggleClickMode": {
+        "title": "Alternar modo de clique",
+        "body": "Em partidas com Ferramentas de Sandbox, ativa ou desativa o modo de clique. Enquanto ativo, clicar em uma carta abre o menu de depuração dela (zonas, P/R, marcadores, palavras-chave) em vez de jogá-la."
+      },
       "reportOrExportState": {
         "title": "Reportar ou exportar estado",
         "body": "Se uma carta se comportar mal, exporte o estado atual do jogo para que a posição exata do tabuleiro possa ser reproduzida."
@@ -296,16 +305,13 @@
     "skip": "Toque para pular",
     "continue": "Toque para continuar",
     "you": "Você",
-    "youPlayFirst": "Você joga primeiro",
-    "playerPlaysFirst": "{{name}} joga primeiro",
+    "youWonRoll": "Você venceu a rolagem",
+    "playerWonRoll": "{{name}} venceu a rolagem",
     "heads": "Cara",
     "tails": "Coroa",
     "coinFlip": "Cara ou coroa",
     "wonCoinFlip": "{{name}} venceu o lançamento",
     "lostCoinFlip": "{{name}} perdeu o lançamento",
-    "turnOrder": "Ordem dos turnos",
-    "turnOrderItem": "Turno {{turn}}: {{name}}",
-    "youTakeTurn": "Você joga no turno {{turn}}",
     "ignoredDie": "Ignorado"
   },
   "chrome": {
@@ -326,6 +332,11 @@
     "heading": "Algo deu errado",
     "body": "O aplicativo encontrou um erro inesperado e não pode continuar nesta tela. Recarregar geralmente resolve.",
     "reload": "Recarregar"
+  },
+  "stateCodec": {
+    "actionInterrupted": "A transmissão do estado foi interrompida durante a ação",
+    "submissionNotSent": "A transmissão do estado está sendo restabelecida; esta ação não foi enviada.",
+    "reconnectSubmissionNotSent": "A conexão está sendo restabelecida; esta ação não foi enviada."
   },
   "actionError": {
     "title": "{{action}} falhou",
@@ -446,5 +457,66 @@
   },
   "savedDeckChanged": {
     "description": "Este baralho mudou antes de a tua ação ser executada, por isso nada foi alterado. Verifica o baralho e tenta novamente."
+  },
+  "colorPicker": {
+    "square": "Saturation and brightness",
+    "squareKeys": "Use left and right arrows for saturation and up and down arrows for brightness. Hold Shift for larger steps.",
+    "squareValue": "{{saturation}}% saturation, {{brightness}}% brightness",
+    "hue": "Hue",
+    "hex": "Hex color",
+    "invalidHex": "Enter 3 or 6 hexadecimal digits, optionally starting with #."
+  },
+  "sleeves": {
+    "button": "Sleeves",
+    "rename": "Renomear {{name}}",
+    "custom": "Imagem personalizada {{number}}",
+    "library": "Capas personalizadas",
+    "uploadImages": "Enviar imagens personalizadas em Configurações → Dados",
+    "manageImages": "Gerenciar imagens personalizadas em Configurações → Dados",
+    "delete": "Excluir",
+    "deleteNamed": "Excluir {{name}}",
+    "deleteTitle": "Excluir a capa personalizada?",
+    "deleteMessage": "Excluir esta imagem deste dispositivo?",
+    "deleteUsed": "Esta imagem é usada por {{uses}}. As seleções afetadas usarão outro verso de carta.",
+    "upload": "Carregar imagem para a capa",
+    "saving": "A guardar a capa…",
+    "errors": {
+      "secureContext": "Capas personalizadas precisam de uma conexão segura (HTTPS ou localhost).",
+      "limit": "Você pode guardar até 3 imagens personalizadas. Exclua uma antes de adicionar outra.",
+      "type": "Escolhe uma imagem PNG, JPEG ou WebP.",
+      "size": "Escolhe uma imagem de até 5 MB.",
+      "dimensions": "Escolhe uma imagem com até 4096 píxeis de cada lado.",
+      "decode": "Não foi possível ler a imagem ou convertê-la para WebP.",
+      "storage": "Não foi possível guardar a capa neste dispositivo."
+    },
+    "title": "Protetores de cartas",
+    "deck": "Protetor do deck",
+    "profile": "Protetor do perfil",
+    "inherit": "Usar o padrão do perfil",
+    "default": "Verso padrão da carta",
+    "showOpponents": "Mostrar protetores dos oponentes",
+    "patterns": {
+      "Panel": "Panel",
+      "Slash": "Slash",
+      "Waves": "Waves",
+      "Dunes": "Dunes",
+      "Facets": "Facets",
+      "Orbit": "Orbit",
+      "Lattice": "Lattice"
+    },
+    "colors": {
+      "slate": "Ardósia",
+      "coral": "Coral",
+      "lagoon": "Lagoa",
+      "moss": "Musgo",
+      "dune": "Duna",
+      "frost": "Geada",
+      "orbit": "Órbita",
+      "lattice": "Treliça"
+    },
+    "color": "Color",
+    "customColor": "Custom color",
+    "yourImage": "Your image",
+    "noImage": "None"
   }
 }

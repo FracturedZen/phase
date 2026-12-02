@@ -1,5 +1,7 @@
 //! Namor, Atlantean King — the attacked-player predicate and the
-//! "attacking that player" defending-player anaphor.
+//! "attacking that player" attacked-player anaphor (CR 508.7a: the player the
+//! attack was declared against, `FilterProp::Attacking { defender:
+//! DefendingPlayer { reading: AsDeclared } }`).
 //!
 //! Verbatim Oracle text (Scryfall oracle id
 //! `171a0a09-4aee-466c-aebd-3b0d4c1f51b4`):
@@ -136,7 +138,7 @@ fn power_toughness(runner: &GameRunner, id: ObjectId) -> (Option<i32>, Option<i3
 ///      `Pump { target: TargetFilter::Any }` sentinel — `other_lane` (and
 ///      Namor, and every other permanent) gets +2/+0.
 ///   2. Emit `Attacking { defender: None }` instead of
-///      `Some(DefendingPlayer)` and `other_lane` — attacking the OTHER
+///      `Some(DefendingPlayer { reading: AsDeclared })` and `other_lane` — attacking the OTHER
 ///      defender in the same declaration — is pumped.
 ///   3. Drop `FilterProp::Another` and Namor pumps itself.
 ///
@@ -189,7 +191,7 @@ fn namor_pumps_only_co_attackers_of_the_same_defender_cr_508_5a() {
 ///
 /// The latecomer is built to MATCH the pump filter in full — `CoreType::Creature`
 /// for the `type_filters`, controlled by P0, registered as an attacker against
-/// the SAME defending player for `Attacking { defender: DefendingPlayer }`, and
+/// the SAME defending player for `Attacking { defender: DefendingPlayer { reading: AsDeclared } }`, and
 /// distinct from Namor for `FilterProp::Another`. That is what makes the row
 /// discriminating: a latecomer that failed the filter anyway (no card types, not
 /// in `combat.attackers`) would assert the same `(2, 2)` under LIVE
@@ -250,7 +252,7 @@ fn namor_pump_is_a_resolution_snapshot_cr_611_2c() {
         object.base_toughness = Some(2);
     }
     // CR 508.1a: register it as an attacker against the SAME defender Namor is
-    // attacking, so `FilterProp::Attacking { defender: DefendingPlayer }` is
+    // attacking, so `FilterProp::Attacking { defender: DefendingPlayer { reading: AsDeclared } }` is
     // satisfied for it too.
     runner
         .state_mut()
@@ -263,13 +265,23 @@ fn namor_pump_is_a_resolution_snapshot_cr_611_2c() {
 
     // Reach-guard the negative: the latecomer really does satisfy the pump's
     // filter as of NOW. If it did not, the assertion below would hold under live
-    // re-evaluation too and would not discriminate CR 611.2c at all.
+    // re-evaluation too and would not discriminate CR 611.2c at all. The filter's
+    // "that player" is the player Namor's attack declared (CR 508.7a), which is
+    // read only with a trigger context, so the guard evaluates it with Namor's
+    // own trigger-source latch (Namor was declared attacking P1).
+    let namor_context = engine::game::triggers::trigger_source_context_for_latch(
+        runner.state(),
+        &runner.state().objects[&namor],
+    );
     assert!(
         engine::game::filter::matches_target_filter(
             runner.state(),
             latecomer,
             &namor_pump_filter(&runner, namor),
-            &engine::game::filter::FilterContext::from_source(runner.state(), namor),
+            &engine::game::filter::FilterContext {
+                trigger_source: Some(&namor_context),
+                ..engine::game::filter::FilterContext::from_source(runner.state(), namor)
+            },
         ),
         "reach guard: the latecomer must MATCH the pump filter live — otherwise \
          this row cannot discriminate a snapshot from a live rescan"
@@ -419,7 +431,7 @@ fn namor_does_not_fire_on_equal_life_totals_gt_not_ge() {
 /// **The row that proves the enumeration-door fix.** CR 603.3d: before
 /// `filter_needs_trigger_source`, the slot-build door
 /// (`targeting::find_legal_targets`) built a `FilterContext` with
-/// `trigger_source: None`, so `combat::defending_player_cr508_5` fell through to
+/// `trigger_source: None`, so `combat::attack_defender_cr508` fell through to
 /// its live-combat tail, whose `AttackersDeclared` arm is gated on
 /// `attacker_ids.len() == 1`. On this TWO-attacker board that yields `None`,
 /// every candidate fails `attacking_defender_matches`, the slot is EMPTY, and
@@ -726,4 +738,81 @@ fn first_trigger_target_slot(runner: &GameRunner) -> Vec<TargetRef> {
         runner.stack_names()
     );
     pinned
+}
+
+/// CR 508.3e + CR 508.5a: the firing for P2 ranges over the creatures attacking
+/// P2 even when the Mentor itself is attacking P1 and two creatures attack P2.
+/// Those two share one defending player, so the observer firing has one answer
+/// for "that player" and it is not the source's own defender.
+///
+/// Revert-failing: with the event's attackers answering only when exactly one
+/// is named, the source's own defender (P1) answers the P2 firing, so neither
+/// Bear is a legal target and neither gains first strike.
+#[test]
+fn ordruun_mentor_firing_for_a_group_attacking_one_player_targets_that_group() {
+    use engine::types::keywords::Keyword;
+
+    let mut scenario = GameScenario::new_n_player(3, 42);
+    scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+    let mentor = {
+        let mut builder = scenario.add_creature(P0, "Ordruun Mentor", 3, 2);
+        builder.from_oracle_text(
+            "Mentor (Whenever this creature attacks, put a +1/+1 counter on target attacking creature with lesser power.)\n\
+             Whenever you attack a player, target creature that's attacking that player gains first strike until end of turn.",
+        );
+        builder.id()
+    };
+    let bear_b = scenario.add_creature(P0, "Bear B", 2, 2).id();
+    let bear_c = scenario.add_creature(P0, "Bear C", 2, 2).id();
+
+    let mut runner = scenario.build();
+    evaluate_layers(runner.state_mut());
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[
+            (mentor, AttackTarget::Player(P1)),
+            (bear_b, AttackTarget::Player(P2)),
+            (bear_c, AttackTarget::Player(P2)),
+        ])
+        .expect("DeclareAttackers should succeed");
+
+    for _ in 0..80 {
+        match runner.state().waiting_for.clone() {
+            WaitingFor::Priority { .. } if runner.state().stack.is_empty() => break,
+            WaitingFor::Priority { .. } => {
+                runner
+                    .act(engine::types::actions::GameAction::PassPriority)
+                    .expect("pass priority");
+            }
+            WaitingFor::OrderTriggers { triggers, .. } => {
+                runner
+                    .act(engine::types::actions::GameAction::OrderTriggers {
+                        order: (0..triggers.len()).collect(),
+                    })
+                    .expect("order triggers");
+            }
+            WaitingFor::TriggerTargetSelection { .. } | WaitingFor::TargetSelection { .. } => {
+                runner.choose_first_legal_target().expect("choose a target");
+            }
+            other => panic!("unexpected waiting state while resolving Mentor triggers: {other:?}"),
+        }
+    }
+    assert!(runner.state().stack.is_empty(), "the stack must drain");
+
+    let first_strike = |id: ObjectId| {
+        runner
+            .state()
+            .objects
+            .get(&id)
+            .expect("object must exist")
+            .has_keyword(&Keyword::FirstStrike)
+    };
+    assert!(
+        first_strike(mentor),
+        "reach guard: the firing for P1 resolved and targeted the only creature attacking P1"
+    );
+    assert!(
+        first_strike(bear_b) || first_strike(bear_c),
+        "the firing for P2 must target a creature attacking P2"
+    );
 }

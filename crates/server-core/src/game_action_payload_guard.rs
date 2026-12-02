@@ -10,7 +10,10 @@
 //! The cap is deliberately generous — far above any realistic game state,
 //! including degenerate token-army boards — so it never rejects legitimate play;
 //! it only blocks payloads engineered to force large allocations/clones.
-use engine::types::actions::{DebugAction, DebugTokenRequest, GameAction, MAX_DEBUG_CREATE_COUNT};
+use engine::types::actions::{
+    DebugAction, DebugTokenRequest, GameAction, MAX_DEBUG_COUNTER_AMOUNT, MAX_DEBUG_CREATE_COUNT,
+    MAX_DEBUG_LIFE_AMOUNT,
+};
 use engine::types::counter::CounterType;
 use engine::types::game_state::{ManaChoice, ProductionOverride};
 use engine::types::mana::{ManaRestriction, ManaSourceSelection, SpellCostCriterion};
@@ -192,6 +195,7 @@ fn guard_mana_restrictions_payload(
             | ManaRestriction::OnlyForSpellFromZone(_)
             | ManaRestriction::CannotCastSpellFromZone(_)
             | ManaRestriction::OnlyForFaceDownSpell
+            | ManaRestriction::OnlyForSpellProperty(_)
             | ManaRestriction::OnlyForSpecialAction(_)
             | ManaRestriction::Impossible
             | ManaRestriction::ConvokePayment => {}
@@ -402,6 +406,22 @@ fn guard_debug_action_payload(action: &DebugAction) -> Result<(), String> {
         DebugAction::RemoveKeyword { keyword, .. } => {
             bound_serialized_json("Debug.RemoveKeyword.keyword", keyword)?;
         }
+        DebugAction::GainLife { amount, .. } | DebugAction::LoseLife { amount, .. } => {
+            if *amount > MAX_DEBUG_LIFE_AMOUNT {
+                return Err(format!(
+                    "Debug.LifeChange.amount {amount} exceeds the maximum {MAX_DEBUG_LIFE_AMOUNT}"
+                ));
+            }
+        }
+        // `counter_kind` is a unit-variant enum (a bounded scalar), so only the
+        // count needs a bound.
+        DebugAction::GivePlayerCounters { count, .. } | DebugAction::GiveEnergy { count, .. } => {
+            if *count > MAX_DEBUG_COUNTER_AMOUNT {
+                return Err(format!(
+                    "Debug.CounterGain.count {count} exceeds the maximum {MAX_DEBUG_COUNTER_AMOUNT}"
+                ));
+            }
+        }
         DebugAction::MoveToZone { .. }
         | DebugAction::RemoveObject { .. }
         | DebugAction::Sacrifice { .. }
@@ -441,6 +461,17 @@ pub fn guard_game_action_payload(action: &GameAction) -> Result<(), String> {
         GameAction::ChooseReplacementAndRemember { choice } => {
             if let engine::types::actions::ReplacementAutoChoice::Order { order } = choice {
                 bound_list("ChooseReplacementAndRemember.order", order.len())?;
+            }
+        }
+
+        // Un-card actions: the only client-supplied free-form text is the spoken
+        // word or number of a gesture.
+        GameAction::UnAction { action } => {
+            if let engine::types::un_actions::UnAction::PerformTell {
+                tell: engine::types::un_actions::UnTell::Said { text },
+            } = action
+            {
+                bound_string("UnAction.PerformTell.text", text)?;
             }
         }
 
@@ -493,6 +524,14 @@ pub fn guard_game_action_payload(action: &GameAction) -> Result<(), String> {
                 hybrid_announcement.len(),
             )?;
         }
+        GameAction::ArrangeLibraryTop { arrangements } => {
+            let mut budget = ManaSelectionPayloadBudget::default();
+            budget.consume_list("ArrangeLibraryTop.arrangements", arrangements.len())?;
+            for arrangement in arrangements {
+                budget.consume_list("ArrangeLibraryTop.top", arrangement.top.len())?;
+                budget.consume_list("ArrangeLibraryTop.bottom", arrangement.bottom.len())?;
+            }
+        }
         GameAction::SelectCards { cards } => {
             bound_list("SelectCards.cards", cards.len())?;
         }
@@ -529,7 +568,7 @@ pub fn guard_game_action_payload(action: &GameAction) -> Result<(), String> {
             // here so its wire bound is a conscious decision, not a silent gap.
             match count {
                 IterationCount::Fixed(n) => bound_batch_count("DeclareShortcut.count", *n)?,
-                IterationCount::UntilLethal => {}
+                IterationCount::WithoutEnd => {}
             }
             if let Some(template) = template {
                 bound_list("DeclareShortcut.template.decisions", template.decisions.len())?;
@@ -664,6 +703,19 @@ pub fn guard_game_action_payload(action: &GameAction) -> Result<(), String> {
         GameAction::RetargetSpell { new_targets, .. } => {
             bound_list("RetargetSpell.new_targets", new_targets.len())?;
         }
+        // CR 702.106a / CR 702.106f: an agenda names at most two cards; the
+        // reducer validates the exact count, this only bounds the wire payload.
+        GameAction::ChooseSecretAgendaNames { names } => {
+            if names.len() > 2 {
+                return Err(format!(
+                    "ChooseSecretAgendaNames.names has {} entries; at most 2 allowed",
+                    names.len()
+                ));
+            }
+            for (index, name) in names.iter().enumerate() {
+                bound_string(&format!("ChooseSecretAgendaNames.names[{index}]"), name)?;
+            }
+        }
         GameAction::ChooseOption { choice, .. } => {
             bound_string("ChooseOption.choice", choice)?;
         }
@@ -714,6 +766,8 @@ pub fn guard_game_action_payload(action: &GameAction) -> Result<(), String> {
         | GameAction::PlayFaceDown { .. }
         | GameAction::TurnFaceUp { .. }
         | GameAction::ChoosePlayDraw { .. }
+        | GameAction::ChooseStartingPlayer { .. }
+        | GameAction::ChooseDrawStepPlayer { .. }
         | GameAction::ChoosePile { .. }
         | GameAction::SubmitVoteCandidate { .. }
         | GameAction::ChooseBranch { .. }

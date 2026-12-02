@@ -11,6 +11,8 @@ import type {
   ObjectId,
   ObjectAction,
   ActionRejection,
+  TakebackEvent,
+  TakebackResolution,
 } from "../adapter/types";
 import type {
   InteractionPreview,
@@ -107,6 +109,16 @@ export function legalActionsFromWire(wire: LegalActionsWire): LegalActionsResult
  * seat or adopts reconnect state.
  *
  * Record incompatible changes: `node scripts/protocol-versions.mjs bump game --reason "description"`.
+ * Registry history: `protocol/changes/aa76d51e-f680-4177-b2d5-bda243c9e8bb.json`
+ * selects wire only. P2P action/interaction requests and their state_update,
+ * state_withheld, action_noop, action_rejected and action_failed completions
+ * carry requestId, echoed only to the submitting session. Later state frames
+ * carry completedRequestId for payload-free recovery; state_ack echoes the
+ * received completion id separately from its applied revision. Id-less
+ * publications cannot settle a stamped submission. Exact-match first contact
+ * rejects older peers. The existing unreleased wire record covers this
+ * contract; versions are registry-generated, not manually allocated below.
+ *
  * Historical introductions:
  *  141 — game_setup and state_update carry GameState whose effects carry
  *       Effect::FlipCoins { flips, .. } in place of FlipCoin, FlipCoins { count }
@@ -296,7 +308,7 @@ export function legalActionsFromWire(wire: LegalActionsWire): LegalActionsResult
  *       protocol 111.
  *  92 — GameState carries a deferred spell delivery for a spell paused on its
  *       own free-cast window. Older peers would leave the spell on the stack
- *       in no zone. The same bump adds the SpellCopyOrderChoice prompt.
+ *       in no zone. The same bump adds the MemberOrderChoice prompt.
  *       Bumped with full-game protocol 110.
  *  91 — GameState carries the CR 201.5a granter binding (ObjectScope
  *       GrantingObject / SpecificObject, TargetFilter GrantingObject.bound,
@@ -767,14 +779,14 @@ export type P2PMessage = P2PAuthorityWire & (
       events: GameEvent[];
       playerNames?: Record<number, string>;
     } & LegalActionsWire)
-  | { type: "action"; senderPlayerId: number; action: GameAction }
+  | { type: "action"; senderPlayerId: number; action: GameAction; requestId?: number }
   /** One click in the running Eye to Eye / Mouth to Mouth contest. No `senderPlayerId`
    *  and no timestamp: the host reads the seat from the authenticated connection and
    *  stamps the instant on its own clock, so a guest can claim neither. `contest` is
    *  the engine-authored identity of the contest the click was made in, so a frame
    *  delayed from an earlier contest is never counted in a later one. */
   | { type: "contest_click"; contest: number; seq: number }
-  | { type: "interaction"; senderPlayerId: number; submission: InteractionSubmission }
+  | { type: "interaction"; senderPlayerId: number; submission: InteractionSubmission; requestId?: number }
   | { type: "preview_mana_payment"; requestId: number; action: GameAction }
   /** Carries the request VERBATIM. No `senderPlayerId`: the host reads the
    *  seat from the authenticated connection, exactly as `preview_mana_payment`
@@ -783,6 +795,10 @@ export type P2PMessage = P2PAuthorityWire & (
   | { type: "preview_interaction"; request: InteractionPreviewRequest }
   | ({
       type: "state_update";
+      /** Echoed only to the session whose command this publication answers. */
+      requestId?: number;
+      /** An older command applied; its empty completion does not own this frame's events/logs. */
+      completedRequestId?: number;
       revision?: number;
       state: GameState;
       events: GameEvent[];
@@ -792,11 +808,15 @@ export type P2PMessage = P2PAuthorityWire & (
    * host ledger recording transmission cannot otherwise observe. Sent from
    * every arm that accepts a state-bearing frame, and from the stale-drop
    * branch of `state_update` — where it reports the newer revision the guest
-   * already holds, not the stale one it discarded. */
-  | { type: "state_ack"; revision: number }
-  | { type: "action_rejected"; rejection: ActionRejection }
-  | { type: "action_failed"; message: string }
-  | { type: "action_noop" }
+   * already holds, not the stale one it discarded. A completion id confirms
+   * receipt of that command's answer, independently of state progress. */
+  | { type: "state_ack"; revision: number; completedRequestId?: number }
+  /** Host → guest: the host applied this revision for the recipient but could
+   * not send it; it answers a pending action as applied. */
+  | { type: "state_withheld"; revision: number; requestId?: number; completedRequestId?: number }
+  | { type: "action_rejected"; rejection: ActionRejection; requestId?: number }
+  | { type: "action_failed"; message: string; requestId?: number }
+  | { type: "action_noop"; requestId?: number }
   | { type: "mana_payment_preview"; requestId: number; sourceIds: ObjectId[] }
   | { type: "mana_payment_preview_rejected"; requestId: number; rejection: ActionRejection }
   | { type: "mana_payment_preview_failed"; requestId: number; message: string }
@@ -810,6 +830,16 @@ export type P2PMessage = P2PAuthorityWire & (
   | { type: "concede" }
   /** Protected by a draft-installed match capability on the host. */
   | { type: "match_concede" }
+  /** Guest → host takeback controls. No seat field: the host reads the seat
+   *  from the authenticated connection, and no target: the authority rolls
+   *  back the last action. */
+  | { type: "request_takeback" }
+  | { type: "respond_takeback"; approve: boolean }
+  | { type: "cancel_takeback" }
+  /** Host → guest takeback notices, mapped only by `takebackEventToWire`. */
+  | { type: "takeback_requested"; requester: number; requesterName: string; voters: number[] }
+  | { type: "takeback_resolved"; resolution: TakebackResolution; resolvedBy: number | null }
+  | { type: "request_rejected"; reason: string }
   // Reconnect: guest presents prior token; host accepts (with fresh state) or rejects.
   | {
       type: "reconnect";
@@ -849,6 +879,8 @@ export type P2PMessage = P2PAuthorityWire & (
    * lease-bound; guests pin the first valid terminal id and never reconnect
    * after accepting the commitment for their filtered state. */
   | { type: "terminal_result"; result: P2PTerminalResult }
+  /** Guest → host: the exact statement already committed to IndexedDB. */
+  | { type: "terminal_result_receipt"; result: P2PTerminalResult }
   /** Native server AI became unable to advance the authoritative session.
    * The host sends this only after the final state revision it depends on. */
   | { type: "ai_driver_fault"; id: number; revision: number; message: string }
@@ -878,6 +910,7 @@ const VALID_TYPES = new Set([
   "preview_interaction",
   "state_update",
   "state_ack",
+  "state_withheld",
   "action_rejected",
   "action_failed",
   "action_noop",
@@ -892,12 +925,19 @@ const VALID_TYPES = new Set([
   "emote",
   "concede",
   "match_concede",
+  "request_takeback",
+  "respond_takeback",
+  "cancel_takeback",
+  "takeback_requested",
+  "takeback_resolved",
+  "request_rejected",
   "reconnect",
   "reconnect_ack",
   "reconnect_rejected",
   "kick",
   "host_left",
   "terminal_result",
+  "terminal_result_receipt",
   "ai_driver_fault",
   "player_kicked",
   "player_conceded",
@@ -910,14 +950,84 @@ const VALID_TYPES = new Set([
   "seat_snapshot",
 ]);
 
+export type TakebackWireMessage = Extract<
+  P2PMessage,
+  { type: "takeback_requested" | "takeback_resolved" | "request_rejected" }
+>;
+
+/** Host-side: project a takeback event onto its guest frame. */
+export function takebackEventToWire(event: TakebackEvent): TakebackWireMessage {
+  switch (event.type) {
+    case "takebackRequested":
+      return {
+        type: "takeback_requested",
+        requester: event.requester,
+        requesterName: event.requesterName,
+        voters: event.voters,
+      };
+    case "takebackResolved":
+      return {
+        type: "takeback_resolved",
+        resolution: event.resolution,
+        resolvedBy: event.resolvedBy,
+      };
+    case "requestRejected":
+      return { type: "request_rejected", reason: event.reason };
+  }
+}
+
+/** Guest-side: hydrate a takeback frame into the event every takeback-capable adapter emits. */
+export function takebackEventFromWire(msg: TakebackWireMessage): TakebackEvent {
+  switch (msg.type) {
+    case "takeback_requested":
+      return {
+        type: "takebackRequested",
+        requester: msg.requester,
+        requesterName: msg.requesterName,
+        voters: msg.voters,
+      };
+    case "takeback_resolved":
+      return {
+        type: "takebackResolved",
+        resolution: msg.resolution,
+        resolvedBy: msg.resolvedBy,
+      };
+    case "request_rejected":
+      return { type: "requestRejected", reason: msg.reason };
+  }
+}
+
 /** Validate an already-parsed object as a P2PMessage. Throws on malformed data. */
 export function validateMessage(raw: unknown): P2PMessage {
   if (typeof raw !== "object" || raw === null || !("type" in raw)) {
     throw new Error("Invalid message: missing type field");
   }
-  const msg = raw as { type: string };
+  const msg = raw as { type: string; requestId?: unknown; completedRequestId?: unknown };
   if (!VALID_TYPES.has(msg.type)) {
     throw new Error(`Invalid message type: ${msg.type}`);
+  }
+  switch (msg.type) {
+    case "action":
+    case "interaction":
+    case "state_update":
+    case "state_withheld":
+    case "state_ack":
+    case "action_rejected":
+    case "action_failed":
+    case "action_noop":
+    case "preview_mana_payment":
+    case "mana_payment_preview":
+    case "mana_payment_preview_rejected":
+    case "mana_payment_preview_failed":
+      // Completion receipts must survive JSON round trips with value identity.
+      // Interaction previews have a separate, string-valued request ID contract.
+      for (const field of ["requestId", "completedRequestId"] as const) {
+        const id = msg[field];
+        if (id !== undefined && (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0)) {
+          throw new Error(`Invalid message: ${field} must be a positive safe integer`);
+        }
+      }
+      break;
   }
   return raw as P2PMessage;
 }
