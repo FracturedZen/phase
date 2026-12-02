@@ -1847,11 +1847,8 @@ pub(crate) fn concrete_parent_target_filter(
 ///   resolves every slot against the chain root first; a slot with no referent
 ///   becomes `None`, and `condition_cannot_match` refuses the install only when
 ///   no alternative of the condition can match (issue #8758, PR #8881).
-/// - `TrackedSetFiltered { .. }`: the binder does not descend into it. Creation-
-///   time `bind_tracked_set_to_effect` already rewrites an empty-parent
-///   `ParentTarget` upgrade to plain `TrackedSet` (Ghostway #10255), so the
-///   under-match shape no longer reaches fire for that class; a non-empty
-///   parent keeps `TrackedSetFiltered { ParentTarget }` for incarnation pins.
+/// - `TrackedSetFiltered { .. }`: the binder does not descend into it, so a
+///   `ParentTarget` inside never degrades; unbound it under-matches, not over.
 ///
 /// The one printed carrier of a nested reference is Rhino's Rampage,
 /// `And { ParentTarget, Typed(creature an opponent controls) }`; it declares two
@@ -2255,11 +2252,7 @@ fn snapshot_quantity_ref(
 /// 3. Preserve the parsed `origin` (Battlefield for token cleanup, Exile for
 ///    cross-clause exiled-card references). When unset, `change_zone::resolve_all`
 ///    derives scan zones from tracked-set members at firing time.
-fn bind_tracked_set_to_effect(
-    effect: &mut Effect,
-    real_id: TrackedSetId,
-    parent_targets: &[TargetRef],
-) {
+fn bind_tracked_set_to_effect(effect: &mut Effect, real_id: TrackedSetId) {
     match effect {
         Effect::ChangeZoneAll {
             origin: _, target, ..
@@ -2320,25 +2313,7 @@ fn bind_tracked_set_to_effect(
                     bound_target.rebind_tracked_set_sentinel(real_id);
                     bound_target
                 }
-                // CR 603.7a + CR 608.2c (issue #10255): Ghostway / Lae'zel's
-                // Acrobatics-class "Exile each/all … Return those cards … next
-                // end step" is untargeted. "Those cards" names the tracked-set
-                // members themselves, not a parent target list. Wrapping bare
-                // `ParentTarget` as `TrackedSetFiltered { ParentTarget }` left
-                // an anaphor that `matches_target_filter` rejects when
-                // `target_incarnations` is empty, so the delayed return matched
-                // nothing. Empty parents → plain `TrackedSet`.
-                //
-                // CR 400.7 + CR 603.7c: a targeted flicker (Eerie Interlude)
-                // keeps `ParentTarget` inside the set so fire-time incarnation
-                // pins can reject a later zone-change successor. `SelfRef`
-                // likewise pins the return to the source incarnation latched at
-                // creation.
-                TargetFilter::ParentTarget | TargetFilter::ParentTargetSlot { .. }
-                    if parent_targets.is_empty() =>
-                {
-                    TargetFilter::TrackedSet { id: real_id }
-                }
+                // CR 400.7 + CR 603.7c: keeping `SelfRef` inside the set pins the return to the source incarnation latched at creation, so a card re-exiled meanwhile is a new object.
                 TargetFilter::ParentTarget
                 | TargetFilter::ParentTargetSlot { .. }
                 | TargetFilter::SelfRef => TargetFilter::TrackedSetFiltered {
@@ -2369,40 +2344,32 @@ fn bind_tracked_set_to_effect(
     }
 }
 
-fn bind_tracked_set_to_ability_definition(
-    ability: &mut AbilityDefinition,
-    real_id: TrackedSetId,
-    parent_targets: &[TargetRef],
-) {
-    bind_tracked_set_to_effect(&mut ability.effect, real_id, parent_targets);
+fn bind_tracked_set_to_ability_definition(ability: &mut AbilityDefinition, real_id: TrackedSetId) {
+    bind_tracked_set_to_effect(&mut ability.effect, real_id);
     if let Effect::CreateDelayedTrigger { effect, .. } = &mut *ability.effect {
-        bind_tracked_set_to_ability_definition(effect, real_id, parent_targets);
+        bind_tracked_set_to_ability_definition(effect, real_id);
     }
     if let Some(sub_ability) = ability.sub_ability.as_mut() {
-        bind_tracked_set_to_ability_definition(sub_ability, real_id, parent_targets);
+        bind_tracked_set_to_ability_definition(sub_ability, real_id);
     }
     if let Some(else_ability) = ability.else_ability.as_mut() {
-        bind_tracked_set_to_ability_definition(else_ability, real_id, parent_targets);
+        bind_tracked_set_to_ability_definition(else_ability, real_id);
     }
     for mode in &mut ability.mode_abilities {
-        bind_tracked_set_to_ability_definition(mode, real_id, parent_targets);
+        bind_tracked_set_to_ability_definition(mode, real_id);
     }
 }
 
 fn bind_tracked_set_to_ability_chain(ability: &mut ResolvedAbility, real_id: TrackedSetId) {
-    // Clone before the mutable effect borrow: the empty-vs-nonempty
-    // `ParentTarget` decision in `bind_tracked_set_to_effect` reads this list
-    // (Ghostway #10255 vs Eerie Interlude #7100).
-    let parent_targets = ability.targets.clone();
-    bind_tracked_set_to_effect(&mut ability.effect, real_id, &parent_targets);
+    bind_tracked_set_to_effect(&mut ability.effect, real_id);
     if let Effect::CreateDelayedTrigger { effect, .. } = &mut ability.effect {
-        bind_tracked_set_to_ability_definition(effect, real_id, &parent_targets);
+        bind_tracked_set_to_ability_definition(effect, real_id);
     }
     for (_, child) in ability.child_links_mut() {
         bind_tracked_set_to_ability_chain(child, real_id);
     }
     for mode in &mut ability.mode_abilities {
-        bind_tracked_set_to_ability_definition(mode, real_id, &parent_targets);
+        bind_tracked_set_to_ability_definition(mode, real_id);
     }
 }
 
@@ -5326,14 +5293,12 @@ mod tests {
         );
     }
 
-    /// CR 603.7a + CR 608.2c (issue #10255): Ghostway-class untargeted
-    /// "Exile each creature you control. Return those cards … next end step"
-    /// must bind the delayed return to a plain `TrackedSet`, not
-    /// `TrackedSetFiltered { ParentTarget }`. The latter under-matches when the
-    /// creating ability has no targets / incarnation pins, so the exiled
-    /// creatures never return.
+    /// CR 603.7a + CR 608.2c (issue #10255): Ghostway's untargeted delayed
+    /// return, as the parser now emits it (plural "those cards" after a mass
+    /// exile binds the tracked-set sentinel), returns every exiled member even
+    /// though the creating ability announced no targets.
     #[test]
-    fn untargeted_tracked_set_delayed_return_binds_plain_tracked_set() {
+    fn untargeted_those_cards_delayed_return_moves_tracked_set_members() {
         let mut state = GameState::new_two_player(42);
         let creature = crate::game::zones::create_object(
             &mut state,
@@ -5354,7 +5319,9 @@ mod tests {
                 library_shuffle: Default::default(),
                 origin: Some(Zone::Exile),
                 destination: Zone::Battlefield,
-                target: TargetFilter::ParentTarget,
+                target: TargetFilter::TrackedSet {
+                    id: TrackedSetId(0),
+                },
                 owner_library: false,
                 enter_transformed: false,
                 enters_under: None,
@@ -5367,7 +5334,6 @@ mod tests {
                 enters_modified_if: None,
             },
         );
-        // Empty targets — Ghostway announces none.
         let create = ResolvedAbility::new(
             Effect::CreateDelayedTrigger {
                 condition: DelayedTriggerCondition::AtNextPhase { phase: Phase::End },
@@ -5382,22 +5348,6 @@ mod tests {
         resolve(&mut state, &create, &mut events).expect("delayed trigger installs");
 
         let delayed = state.delayed_triggers[0].ability.clone();
-        assert!(
-            delayed.target_incarnations.is_empty(),
-            "untargeted flicker installs no incarnation pins"
-        );
-        assert!(
-            matches!(
-                &delayed.effect,
-                Effect::ChangeZoneAll {
-                    target: TargetFilter::TrackedSet { id },
-                    ..
-                } if *id == set_id
-            ),
-            "empty-parent ParentTarget upgrade must become plain TrackedSet, got {:?}",
-            delayed.effect
-        );
-
         crate::game::effects::resolve_ability_chain(&mut state, &delayed, &mut events, 0)
             .expect("delayed return resolves");
         assert_eq!(
@@ -7402,7 +7352,7 @@ mod tests {
             face_down_profile: None,
             enters_modified_if: None,
         };
-        bind_tracked_set_to_effect(&mut effect, TrackedSetId(3), &[]);
+        bind_tracked_set_to_effect(&mut effect, TrackedSetId(3));
         match &effect {
             Effect::ChangeZoneAll {
                 actor: upgraded,

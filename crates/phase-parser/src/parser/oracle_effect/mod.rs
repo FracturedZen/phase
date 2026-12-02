@@ -46301,6 +46301,27 @@ fn starts_with_plural_recall_anaphor(lower: &str) -> bool {
         .is_ok()
 }
 
+/// CR 608.2c + CR 603.7c (issue #10255): a clause led by a PLURAL "those
+/// <noun>" recall — Ghostway's "Return those cards to the battlefield …",
+/// Lae'zel's Acrobatics' "return those cards …". Like "Return them", the
+/// demonstrative names every member of the population the chain published,
+/// not one inherited referent. The caller additionally requires an
+/// untargeted mass publisher, so a targeted flicker (Eerie Interlude) keeps its
+/// `ParentTarget` binding and the CR 400.7 incarnation pins it carries.
+fn starts_with_plural_those_recall_anaphor(lower: &str) -> bool {
+    (
+        alt((tag::<_, _, OracleError<'_>>("return "), tag("put "))),
+        alt((
+            tag("those cards "),
+            tag("those exiled cards "),
+            tag("those creatures "),
+            tag("those permanents "),
+        )),
+    )
+        .parse(lower.trim_start())
+        .is_ok()
+}
+
 /// CR 608.2c + CR 603.7c: bind a delayed payload whose own clause begins with a
 /// PLURAL recall anaphor to the tracked set a prior instruction of this chain
 /// published.

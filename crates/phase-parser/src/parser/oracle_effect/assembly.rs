@@ -100,8 +100,9 @@ use super::{
     rewrite_rounding_mode, rewrite_singular_battlefield_recall_to_self,
     rewrite_that_type_mana_instead, scan_contains_phrase, singular_battlefield_recall,
     stamp_delayed_returns, starts_with_plural_recall_anaphor, starts_with_plural_subject_anaphor,
-    starts_with_singular_subject_anaphor, try_fold_token_repeat_into_count,
-    wire_optional_cast_decline_fallback, PrintedColorCarrier, PrintedColorCarrierScope,
+    starts_with_plural_those_recall_anaphor, starts_with_singular_subject_anaphor,
+    try_fold_token_repeat_into_count, wire_optional_cast_decline_fallback, PrintedColorCarrier,
+    PrintedColorCarrierScope,
 };
 
 /// CR 601.2c: True when the assembled head chose one or more players at
@@ -4517,8 +4518,20 @@ pub(crate) fn assemble_effect_chain_with_provenance(
             // published. Applied AFTER the origin stamp below, so the CR 400.7 zone
             // guard that stamp establishes rides along with the set binding;
             // changing the referent must not drop the zone the referent is in.
-            let plural_recall_delayed_payload =
-                any_prior_publishes && starts_with_plural_recall_anaphor(&source_text_lower);
+            //
+            // CR 603.7a + CR 608.2c (issue #10255): "Return those cards …" after
+            // an UNTARGETED mass exile (Ghostway: "Exile each creature you
+            // control") names that population too. With no target slot the
+            // inherited `ParentTarget` has no referent, so the delayed return
+            // matched nothing. A targeted publisher (Eerie Interlude) keeps its
+            // `ParentTarget` binding for the CR 400.7 incarnation pins.
+            let plural_recall_delayed_payload = any_prior_publishes
+                && (starts_with_plural_recall_anaphor(&source_text_lower)
+                    || (starts_with_plural_those_recall_anaphor(&source_text_lower)
+                        && defs.iter().any(|d| {
+                            matches!(&*d.effect, Effect::ChangeZoneAll { .. })
+                                && publishes_tracked_set_from_resolution(&d.effect)
+                        })));
             if any_prior_publishes {
                 let has_tracked_ref = contains_explicit_tracked_set_pronoun(&source_text_lower)
                     || contains_implicit_tracked_set_pronoun(&source_text_lower);

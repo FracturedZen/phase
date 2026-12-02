@@ -14286,6 +14286,93 @@ fn plural_recall_rebind_marks_the_delayed_payload_as_a_tracked_set_consumer() {
     );
 }
 
+/// CR 603.7a + CR 608.2c (issue #10255): Ghostway's untargeted "Exile each
+/// creature you control. Return those cards … at the beginning of the next end
+/// step." The delayed return names the exiled population, so it must bind the
+/// tracked-set sentinel. A bare `ParentTarget` has no referent here (no target
+/// slot), and the exiled creatures never came back.
+#[test]
+fn ghostway_those_cards_delayed_return_binds_tracked_set() {
+    let parsed = parse_oracle_text(
+        "Exile each creature you control. Return those cards to the battlefield under their owner's control at the beginning of the next end step.",
+        "Ghostway",
+        &[],
+        &["Instant".to_string()],
+        &[],
+    );
+    let delayed = parsed.abilities[0]
+        .sub_ability
+        .as_ref()
+        .expect("Ghostway's delayed return clause");
+    let Effect::CreateDelayedTrigger {
+        effect: payload,
+        uses_tracked_set,
+        ..
+    } = &*delayed.effect
+    else {
+        panic!(
+            "expected the end-step delayed trigger, got {:?}",
+            delayed.effect
+        );
+    };
+    assert!(
+        *uses_tracked_set,
+        "the return reads the published exile set"
+    );
+    assert!(
+        matches!(
+            &*payload.effect,
+            Effect::ChangeZone {
+                origin: Some(Zone::Exile),
+                destination: Zone::Battlefield,
+                target: TargetFilter::TrackedSet { id },
+                ..
+            } if *id == crate::types::identifiers::TrackedSetId(0)
+        ),
+        "return those cards after a mass exile must bind the tracked set: {:?}",
+        payload.effect
+    );
+}
+
+/// CR 400.7 + CR 603.7c (issue #7100 guard for #10255): Eerie Interlude's
+/// TARGETED exile keeps the `ParentTarget` payload so the delayed return stays
+/// pinned to the incarnations it targeted; only an untargeted mass publisher
+/// rebinds "those cards" to the whole tracked set.
+#[test]
+fn eerie_interlude_targeted_those_cards_return_keeps_parent_target() {
+    let parsed = parse_oracle_text(
+        "Exile any number of target creatures you control. Return those cards to the battlefield under their owner's control at the beginning of the next end step.",
+        "Eerie Interlude",
+        &[],
+        &["Instant".to_string()],
+        &[],
+    );
+    let delayed = parsed.abilities[0]
+        .sub_ability
+        .as_ref()
+        .expect("Eerie Interlude's delayed return clause");
+    let Effect::CreateDelayedTrigger {
+        effect: payload, ..
+    } = &*delayed.effect
+    else {
+        panic!(
+            "expected the end-step delayed trigger, got {:?}",
+            delayed.effect
+        );
+    };
+    assert!(
+        matches!(
+            &*payload.effect,
+            Effect::ChangeZone {
+                target: TargetFilter::ParentTarget,
+                ..
+            }
+        ),
+        "a targeted flicker keeps its ParentTarget payload: {:?}",
+        payload.effect
+    );
+}
+
 #[test]
 fn hideaway_ltb_put_exiled_card_binds_exiled_by_source() {
     let parsed = parse_oracle_text(
