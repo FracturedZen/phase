@@ -4630,9 +4630,10 @@ fn exactly_two_waiting_for_variants_carry_a_decision_template_and_both_are_redac
     let total = enum_variants(&enum_src, "WaitingFor").len();
     // 151: + `LibraryTopArrangement`, which carries no `DecisionTemplate`.
     // 152: + `ChooseDrawStepOrder`, which carries no `DecisionTemplate`.
+    // 153: + `AttachHostPlayerChoice`, which carries no `DecisionTemplate`.
     assert_eq!(
-        total, 152,
-        "`WaitingFor` has 152 variants at this tip, read off the `syn` parse. This number is \
+        total, 153,
+        "`WaitingFor` has 153 variants at this tip, read off the `syn` parse. This number is \
          pinned so a variant REMOVED is as visible as one added; if you added a variant and it \
          carries no `DecisionTemplate`, update this number. A wildly different count means the \
          reader lost its anchor, and every assertion below would then be measuring an empty enum"
@@ -4739,6 +4740,11 @@ fn exactly_two_waiting_for_variants_carry_a_decision_template_and_both_are_redac
     // `ChooseDrawStepOrder { player: PlayerId, candidates: Vec<PlayerId>, ordered: Vec<PlayerId> }`.
     // Its body holds NO `DecisionTemplate`, directly or through a field type, and carries only
     // public seat ids, so neither the carrier assertion nor the redaction loop changes.
+    // 152 ⇒ 153 is ADJUDICATED: CR 608.2d + CR 303.4 + CR 115.10a attach-host player choice
+    // (Lynde, Cheerful Tormentor, #9611) added `AttachHostPlayerChoice { player, candidates,
+    // attachments, source_id }`. Its body holds NO `DecisionTemplate` and carries only public
+    // seat ids and face-up battlefield object ids, so neither the carrier assertion nor the
+    // redaction loop changes.
 
     let carriers = carriers_in_source(&enum_src, "WaitingFor", &corpus, &marker, true);
     assert_eq!(
