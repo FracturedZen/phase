@@ -178,6 +178,8 @@ pub use play_trace::{
     NamedSpan, NamingCause, PeriodReach, PlayLocus, PlayTraceView, PromptClass, SpanSource,
     TraceEntry,
 };
+#[cfg(test)]
+mod lynde_upkeep_attach_9611;
 pub mod preview;
 pub mod printed_cards;
 pub mod priority;
@@ -209,8 +211,6 @@ pub mod stickers;
 #[path = "stickers_tests.rs"]
 mod stickers_tests;
 pub mod takeback;
-#[cfg(test)]
-mod lynde_upkeep_attach_9611;
 pub mod target_occurrences;
 pub mod targeting;
 pub mod text_substitution;

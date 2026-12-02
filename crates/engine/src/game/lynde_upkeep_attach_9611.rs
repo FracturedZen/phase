@@ -30,7 +30,11 @@ fn hand_len(runner: &GameRunner, player: PlayerId) -> usize {
 }
 
 fn attached_to(runner: &GameRunner, id: ObjectId) -> Option<AttachTarget> {
-    runner.state().objects.get(&id).and_then(|obj| obj.attached_to)
+    runner
+        .state()
+        .objects
+        .get(&id)
+        .and_then(|obj| obj.attached_to)
 }
 
 fn pass_until_prompt(runner: &mut GameRunner) {
@@ -106,7 +110,10 @@ fn lynde_upkeep_attaches_the_curse_on_you_to_the_only_opponent_and_draws() {
         runner.state().waiting_for
     );
     assert_eq!(attached_to(&runner, on_you), Some(AttachTarget::Player(P1)));
-    assert_eq!(attached_to(&runner, on_them), Some(AttachTarget::Player(P1)));
+    assert_eq!(
+        attached_to(&runner, on_them),
+        Some(AttachTarget::Player(P1))
+    );
     assert_eq!(hand_len(&runner, P0), 2);
     assert!(
         matches!(runner.state().waiting_for, WaitingFor::Priority { .. }),
@@ -118,8 +125,7 @@ fn lynde_upkeep_attaches_the_curse_on_you_to_the_only_opponent_and_draws() {
 #[test]
 fn lynde_upkeep_decline_leaves_the_curses_and_draws_nothing() {
     let (mut runner, ids) = prepare(2, &[("Curse of You", P0), ("Curse of Them", P1)]);
-    let WaitingFor::OptionalEffectChoice { player, .. } = runner.state().waiting_for.clone()
-    else {
+    let WaitingFor::OptionalEffectChoice { player, .. } = runner.state().waiting_for.clone() else {
         panic!(
             "Lynde's upkeep must offer the may-attach choice, got {:?}",
             runner.state().waiting_for

@@ -736,13 +736,9 @@ fn player_matches_attach_host(
     player: PlayerId,
 ) -> bool {
     match host {
-        TargetFilter::PlayerMatching { player: scope } => super::matches_player_scope(
-            state,
-            player,
-            scope,
-            ability.controller,
-            ability.source_id,
-        ),
+        TargetFilter::PlayerMatching { player: scope } => {
+            super::matches_player_scope(state, player, scope, ability.controller, ability.source_id)
+        }
         TargetFilter::Controller => player == ability.controller,
         TargetFilter::Opponent => {
             crate::game::players::is_opponent(state, ability.controller, player)
@@ -772,13 +768,7 @@ fn resolve_player_host_attach(
             Ok(AttachResolutionOutcome::Completed)
         }
         1 => {
-            deliver_attachments_to_player(
-                state,
-                attachment_ids,
-                candidates[0],
-                source_id,
-                events,
-            );
+            deliver_attachments_to_player(state, attachment_ids, candidates[0], source_id, events);
             Ok(AttachResolutionOutcome::Completed)
         }
         _ => {
@@ -803,7 +793,10 @@ fn deliver_attachments_to_player(
     events: &mut Vec<GameEvent>,
 ) {
     for &attachment_id in attachment_ids {
-        let already_on_host = state.objects.get(&attachment_id).and_then(|obj| obj.attached_to)
+        let already_on_host = state
+            .objects
+            .get(&attachment_id)
+            .and_then(|obj| obj.attached_to)
             == Some(AttachTarget::Player(host));
         if let Some(old_target) = attach_to_player(state, attachment_id, host) {
             events.push(GameEvent::Unattached {
@@ -812,7 +805,10 @@ fn deliver_attachments_to_player(
             });
         }
         let attached = !already_on_host
-            && state.objects.get(&attachment_id).and_then(|obj| obj.attached_to)
+            && state
+                .objects
+                .get(&attachment_id)
+                .and_then(|obj| obj.attached_to)
                 == Some(AttachTarget::Player(host));
         events.push(GameEvent::EffectResolved {
             kind: EffectKind::Attach,
@@ -853,10 +849,7 @@ pub(crate) fn finish_attach_host_player_choice(
         .expect("completed player-host attach must retain its active child")
         .expect("completed player-host attach must own its active child");
     let performed = !super::compound_run_unperformed(&operation)
-        && super::mandatory_parent_effect_performed(
-            &operation.effect,
-            &events[events_before..],
-        );
+        && super::mandatory_parent_effect_performed(&operation.effect, &events[events_before..]);
     if let Some(tail) = state
         .active_ability_continuation_frame_mut()
         .map(|frame| frame.pending.chain.as_mut())

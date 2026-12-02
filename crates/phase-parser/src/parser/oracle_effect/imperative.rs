@@ -9671,8 +9671,7 @@ fn bind_trailing_attached_to<'a>(
 ) -> (TargetFilter, &'a str) {
     let trimmed = rest.trim_start();
     let lower = trimmed.to_ascii_lowercase();
-    let Ok((after_lower, _)) =
-        tag::<_, _, OracleError<'_>>("attached to ").parse(lower.as_str())
+    let Ok((after_lower, _)) = tag::<_, _, OracleError<'_>>("attached to ").parse(lower.as_str())
     else {
         return (filter, rest);
     };
@@ -9687,8 +9686,7 @@ fn bind_trailing_attached_to<'a>(
     if tail_trim.is_empty() {
         return (bound, tail_trim);
     }
-    if let Ok((after_period, _)) =
-        all_consuming(tag::<_, _, OracleError<'_>>(".")).parse(tail_trim)
+    if let Ok((after_period, _)) = all_consuming(tag::<_, _, OracleError<'_>>(".")).parse(tail_trim)
     {
         return (bound, after_period);
     }
