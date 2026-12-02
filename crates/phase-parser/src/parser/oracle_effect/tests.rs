@@ -103226,7 +103226,10 @@ fn cabal_interrogator_x_fused_reveal_you_choose_one() {
         ..
     } = &*def.effect
     else {
-        panic!("expected counted RevealHand with Any chooser, got {:?}", def.effect);
+        panic!(
+            "expected counted RevealHand with Any chooser, got {:?}",
+            def.effect
+        );
     };
     assert!(
         matches!(
@@ -103237,10 +103240,7 @@ fn cabal_interrogator_x_fused_reveal_you_choose_one() {
         ),
         "X-count must survive: {count:?}"
     );
-    assert!(
-        def.sub_ability.is_some(),
-        "discard continuation required"
-    );
+    assert!(def.sub_ability.is_some(), "discard continuation required");
 }
 
 /// CR 119.3: "lose N life for each <unread>" fails closed instead of losing N.
