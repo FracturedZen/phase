@@ -688,6 +688,7 @@ fn drive_carried(
             | WaitingFor::DiscardToHandSize { .. }
             | WaitingFor::OptionalCostChoice { .. }
             | WaitingFor::ChooseGiftRecipient { .. }
+            | WaitingFor::AttachHostPlayerChoice { .. }
             | WaitingFor::SpliceOffer { .. }
             | WaitingFor::DefilerPayment { .. }
             | WaitingFor::OrderCostReductions { .. }

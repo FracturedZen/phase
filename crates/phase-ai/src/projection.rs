@@ -609,6 +609,7 @@ fn resolve_choice(
                 | GameAction::ChoosePileOpponent { .. }
                 | GameAction::ChooseAnnouncingOpponent { .. }
                 | GameAction::ChooseGiftRecipient { .. }
+                | GameAction::ChooseAttachHostPlayer { .. }
                 | GameAction::ChooseAssistPlayer { .. }
                 | GameAction::CommitAssistPayment { .. }
                 | GameAction::MulliganDecision { .. }

@@ -206,6 +206,7 @@ fn resolve_sigil(runner: &mut GameRunner, sigil: ObjectId, expected: [i32; 3]) {
             | WaitingFor::DiscardToHandSize { .. }
             | WaitingFor::OptionalCostChoice { .. }
             | WaitingFor::ChooseGiftRecipient { .. }
+            | WaitingFor::AttachHostPlayerChoice { .. }
             | WaitingFor::SpliceOffer { .. }
             | WaitingFor::DefilerPayment { .. }
             | WaitingFor::OrderCostReductions { .. }
