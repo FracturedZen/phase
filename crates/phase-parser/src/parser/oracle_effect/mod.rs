@@ -58076,14 +58076,6 @@ fn parse_effect_chain_ir_body(
                     }
                 )
             });
-        // CR 608.2k + CR 608.2c (issue #9620): an "If you do," continuation after
-        // an optional SelfRef cost (remove counters from ~ / sacrifice ~) names
-        // the trigger-event object, not the source — Magnanimous Magistrate
-        // ("you may remove … counters from this creature. If you do, return that
-        // card"), Angelic Renewal ("you may sacrifice this enchantment. If you
-        // do, return that card"). The Ajani/Tamiyo SelfRef-continuation class
-        // uses "then" compound linkage (no OptionalEffectPerformed gate) and is
-        // unaffected by excluding that gate here.
         // CR 608.2c + CR 701.27a: "untap ~, then transform it" (Civilized
         // Scholar, Cecil, Dark Knight's class) — the bare "it" of a transform
         // clause names the source object the prior clause named via `~`. Left as
@@ -58108,9 +58100,6 @@ fn parse_effect_chain_ir_body(
                 .clauses()
                 .last()
                 .is_some_and(|prev| parsed_clause_targets_self_ref(&prev.parsed))
-            && !condition
-                .as_ref()
-                .is_some_and(AbilityCondition::is_optional_effect_performed)
         {
             replace_target_with_self(&mut clause.effect);
         }
@@ -58276,14 +58265,14 @@ fn parse_effect_chain_ir_body(
         ) && matches!(clause.effect, Effect::SearchLibrary { .. })
             && !builder.is_empty()
         {
-            // Find a prior SearchLibrary with a SearchDestination(Hand) intrinsic.
-            // Skip Continue AND delivery Emit siblings (ChangeZone / Shuffle) that the
-            // antecedent search already published — Reclaim the Wastes prints
-            // "reveal … put … shuffle" before the kicked "instead of one" clause, so
-            // the immediately-previous non-Continue node is Shuffle, not the search.
-            // Gate on AdditionalCostPaidInstead (above) keeps independent later searches
-            // from folding (#10030).
-            let previous_is_search_with_hand_dest = builder.clauses().iter().rev().any(|c| {
+            // Find the last non-absorbed clause — it should be a SearchLibrary with
+            // a SearchDestination(Hand) intrinsic continuation.
+            let prev_non_absorbed = builder
+                .clauses()
+                .iter()
+                .rev()
+                .find(|c| !matches!(c.disposition, ClauseDisposition::Continue { .. }));
+            let previous_is_search_with_hand_dest = prev_non_absorbed.is_some_and(|c| {
                 matches!(c.parsed.effect, Effect::SearchLibrary { .. })
                     && matches!(
                         c.disposition.intrinsic(),
