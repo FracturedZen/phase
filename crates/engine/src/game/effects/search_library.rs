@@ -1,12 +1,14 @@
 use crate::game::filter::{
-    matches_target_filter, matches_target_filter_in_owner_zone, FilterContext,
+    matches_target_filter, matches_target_filter_in_owner_zone, objects_have_common_quality_value,
+    FilterContext,
 };
+use crate::game::game_object::ObjectIncarnationRefExt;
 use crate::game::quantity::resolve_quantity_with_targets;
 use crate::game::static_abilities::prohibition_scope_matches_player;
 use crate::types::ability::{
     Effect, EffectError, EffectKind, LibraryPosition, ParentTargetMissingReason, QuantityExpr,
-    ResolvedAbility, SearchOrderingHint, SearchSelectionConstraint, SharedQuality, SubAbilityLink,
-    TargetFilter, TargetRef,
+    ResolvedAbility, SearchOrderingHint, SearchSelectionConstraint, SharedQuality,
+    SharedQualityRelation, SubAbilityLink, TargetFilter, TargetRef,
 };
 use crate::types::card_type::is_land_subtype;
 use crate::types::events::{GameEvent, PlayerActionKind};
@@ -16,7 +18,7 @@ use crate::types::game_state::{
 };
 use crate::types::identifiers::ObjectIncarnationRef;
 use crate::types::player::PlayerId;
-use crate::types::statics::StaticMode;
+use crate::types::statics::{SearchProhibitionSubject, StaticMode};
 use crate::types::zones::Zone;
 
 /// CR 701.23a: Resolve `SearchLibrary.target_player` to the library owner's
@@ -27,7 +29,7 @@ use crate::types::zones::Zone;
 /// target object's controller at resolution time).
 ///
 /// Returns the caster as a safe fallback if neither resolves.
-fn resolve_library_owner(
+pub(super) fn resolve_library_owner(
     state: &GameState,
     ability: &ResolvedAbility,
     target_player: &TargetFilter,
@@ -111,29 +113,30 @@ fn searcher_is_library_owner(target_player: &TargetFilter) -> bool {
     )
 }
 
-/// CR 701.23 + CR 609.3: Check if any active CantSearchLibrary static on the battlefield
-/// muzzles the source of this search. `ability.controller` is the player who controls
-/// the spell/ability that would cause the search (the "cause"). If muzzled, the search
-/// is treated as an impossible action and produces no game-state change (CR 609.3).
-///
-/// E.g., Ashiok, Dream Render: `"Spells and abilities your opponents control can't cause
-/// their controller to search their library."` — cause=Opponents means the Ashiok
-/// controller's opponents' spells/abilities are muzzled.
-///
-/// NOTE: Ashiok's Oracle is grammatically "cause **their controller** to search **their**
-/// library" — both pronouns bind to the cause's controller (i.e., self-search only).
-/// The current implementation muzzles ALL searches caused by an opponent regardless of
-/// the searching player, which is a minor over-block for the rare case of an opponent's
-/// effect searching a non-controller's library (e.g., Splinter targeting). Most printed
-/// search effects are self-searches where the distinction does not matter. Tightening
-/// this to require `searcher == cause_controller` is tracked as a follow-up refinement.
-fn is_search_muzzled(state: &GameState, cause_controller: crate::types::player::PlayerId) -> bool {
+/// CR 701.23 + CR 101.2 + CR 609.3: A prohibited library search is
+/// impossible. The cause-controller form binds both pronouns in
+/// "their controller to search their library" to the cause's controller.
+fn is_library_search_prohibited(
+    state: &GameState,
+    searcher: PlayerId,
+    library_owner: PlayerId,
+    cause_controller: PlayerId,
+) -> bool {
     // CR 702.26b + CR 604.1: Functioning gate owned by `battlefield_active_statics`.
     for (bf_obj, def) in crate::game::functioning_abilities::battlefield_active_statics(state) {
-        let StaticMode::CantSearchLibrary { ref cause } = def.mode else {
+        let StaticMode::CantSearchLibrary { ref cause, subject } = def.mode else {
             continue;
         };
-        if prohibition_scope_matches_player(cause, cause_controller, bf_obj.id, state) {
+        let scoped_player = match subject {
+            SearchProhibitionSubject::Searcher => searcher,
+            SearchProhibitionSubject::CauseController
+                if searcher == cause_controller && library_owner == cause_controller =>
+            {
+                cause_controller
+            }
+            SearchProhibitionSubject::CauseController => continue,
+        };
+        if prohibition_scope_matches_player(cause, scoped_player, bf_obj.id, state) {
             return true;
         }
     }
@@ -158,6 +161,20 @@ fn library_search_top_limit(state: &GameState, searcher_id: PlayerId) -> Option<
         .min()
 }
 
+/// CR 701.23a + CR 608.2d: Each found card must be a distinct object from
+/// the offered search pool. Empty selections are structurally valid; callers
+/// separately enforce count policy, printed constraints, and scoped liveness.
+/// Borrows the selections without allocating or changing their delivery order.
+pub(crate) fn selection_is_distinct_subset(
+    chosen: &[crate::types::identifiers::ObjectId],
+    offered: &[crate::types::identifiers::ObjectId],
+) -> bool {
+    chosen
+        .iter()
+        .enumerate()
+        .all(|(index, id)| offered.contains(id) && !chosen[..index].contains(id))
+}
+
 /// CR 608.2c: Validate a chosen card-id set against the search-selection
 /// constraint propagated from `Effect::SearchLibrary.selection_constraint`.
 /// Centralized here so the resolver, the engine submission guard, and the AI
@@ -170,9 +187,20 @@ pub fn selection_satisfies_constraint(
 ) -> bool {
     match constraint {
         SearchSelectionConstraint::None => true,
-        SearchSelectionConstraint::DistinctQualities { qualities } => qualities
-            .iter()
-            .all(|quality| selection_has_distinct_quality(state, chosen, quality)),
+        SearchSelectionConstraint::SharesQualities {
+            qualities,
+            relation,
+        } => qualities.iter().all(|quality| match relation {
+            SharedQualityRelation::DoesNotShare => {
+                selection_has_distinct_quality(state, chosen, quality)
+            }
+            // CR 608.2d + CR 701.23a: "cards that share a <quality>" — the chosen
+            // set must have a value in common (CR 205.3i land types for Myriad
+            // Landscape); one or zero cards is a legal partial find (CR 701.23b).
+            SharedQualityRelation::Shares => {
+                objects_have_common_quality_value(state, chosen, quality)
+            }
+        }),
         SearchSelectionConstraint::TotalManaValue { comparator, value } => {
             let mut total = 0;
             for id in chosen {
@@ -621,6 +649,54 @@ fn continue_search_ordering(
     search_ordering_outcomes(state, next, disposition)
 }
 
+/// Bind the search's participants and apply the same prohibition for an
+/// optional offer and for execution.
+fn search_participants(
+    state: &GameState,
+    ability: &ResolvedAbility,
+    target_player: Option<&TargetFilter>,
+    source_zones: &[Zone],
+) -> Option<(PlayerId, PlayerId, bool)> {
+    let searched_zone_owner = match target_player {
+        // CR 608.2b: a declared player with no legal referent has no library to search.
+        Some(filter) if filter.names_one_player() => {
+            super::resolve_player_for_context_ref(state, ability, filter)?
+        }
+        Some(filter) if super::declared_player_slot_is_empty(state, ability, filter) => {
+            return None;
+        }
+        Some(filter) => resolve_library_owner(state, ability, filter),
+        None => ability.controller,
+    };
+    let searcher = match target_player {
+        Some(filter) if searcher_is_library_owner(filter) => searched_zone_owner,
+        _ => ability.controller,
+    };
+    let cause_controller = ability
+        .context
+        .resolving_controller
+        .unwrap_or(ability.controller);
+    let library_prohibited = source_zones.contains(&Zone::Library)
+        && is_library_search_prohibited(state, searcher, searched_zone_owner, cause_controller);
+    Some((searcher, searched_zone_owner, library_prohibited))
+}
+
+pub(super) fn optional_search_is_infeasible(state: &GameState, ability: &ResolvedAbility) -> bool {
+    let Effect::SearchLibrary {
+        target_player,
+        source_zones,
+        ..
+    } = &ability.effect
+    else {
+        return false;
+    };
+    search_participants(state, ability, target_player.as_ref(), source_zones).is_none_or(
+        |(_, _, library_prohibited)| {
+            library_prohibited && source_zones.iter().all(|zone| *zone == Zone::Library)
+        },
+    )
+}
+
 /// CR 701.23a + CR 701.23i: compute one effective search from immutable game
 /// state. Scoped/APNAP preparation calls this for every participant against the
 /// same snapshot and commits the complete group only after all preparations
@@ -658,33 +734,19 @@ pub(crate) fn prepare_effective_search(
                 ))
             }
         };
-    let library_muzzled = is_search_muzzled(state, ability.controller);
+    let Some((searcher, searched_zone_owner, library_prohibited)) =
+        search_participants(state, ability, target_player.as_ref(), &source_zones)
+    else {
+        return Ok(None);
+    };
     let effective_zones: Vec<_> = source_zones
         .into_iter()
-        .filter(|zone| !(library_muzzled && *zone == Zone::Library))
+        .filter(|zone| !(library_prohibited && *zone == Zone::Library))
         .collect();
     if effective_zones.is_empty() {
         return Ok(None);
     }
     let searched_library = effective_zones.contains(&Zone::Library);
-    let searched_zone_owner = match target_player.as_ref() {
-        // CR 608.2b: a declared player with no legal referent has no library to search.
-        Some(filter) if filter.names_one_player() => {
-            let Some(player) = super::resolve_player_for_context_ref(state, ability, filter) else {
-                return Ok(None);
-            };
-            player
-        }
-        Some(filter) if super::declared_player_slot_is_empty(state, ability, filter) => {
-            return Ok(None);
-        }
-        Some(filter) => resolve_library_owner(state, ability, filter),
-        None => ability.controller,
-    };
-    let searcher = match target_player.as_ref() {
-        Some(filter) if searcher_is_library_owner(filter) => searched_zone_owner,
-        _ => ability.controller,
-    };
     let owner = state
         .players
         .iter()
@@ -760,7 +822,7 @@ pub(crate) fn prepare_effective_search(
         })
         .transpose()
         .map_err(|error| EffectError::InvalidParam(error.to_string()))?;
-    let hidden_event = has_hidden_view.then(|| GameEvent::HiddenSearchViewed {
+    let hidden_event = has_hidden_view.then_some(GameEvent::HiddenSearchViewed {
         searcher,
         cards: viewed_cards,
         audience: learned_audience,
@@ -890,6 +952,65 @@ mod tests {
     use crate::types::mana::ManaCost;
     use crate::types::player::PlayerId;
     use crate::types::zones::Zone;
+
+    #[test]
+    fn distinct_subset_accepts_only_distinct_offered_objects_without_reordering() {
+        let mut state = GameState::new_two_player(42);
+        let a = add_library_creature(&mut state, 1, PlayerId(0), "Same name");
+        let b = add_library_creature(&mut state, 2, PlayerId(0), "Same name");
+        let c = add_library_creature(&mut state, 3, PlayerId(0), "Third");
+        let foreign = add_library_creature(&mut state, 4, PlayerId(1), "Same name");
+        let offered = [a, b, c];
+        assert!(selection_is_distinct_subset(&[], &[]));
+        assert!(selection_is_distinct_subset(&[], &offered));
+        let chosen = [c, a, b];
+        assert!(selection_is_distinct_subset(&chosen, &offered));
+        for invalid in [vec![a, a], vec![a, b, a], vec![a, foreign]] {
+            assert!(!selection_is_distinct_subset(&invalid, &offered));
+        }
+        assert!(!selection_is_distinct_subset(&[a], &[]));
+    }
+
+    /// Supplemental typed producer, not a real-card support claim.
+    #[test]
+    fn ordinary_submission_retains_printed_constraint_after_structural_validation() {
+        use crate::game::engine::{apply_as_current, EngineError};
+        use crate::types::actions::GameAction;
+        let mut state = GameState::new_two_player(42);
+        let a = add_library_creature_with_cmc(&mut state, 1, PlayerId(0), "Small", 2);
+        let b = add_library_creature_with_cmc(&mut state, 2, PlayerId(0), "Mid", 4);
+        let c = add_library_creature_with_cmc(&mut state, 3, PlayerId(0), "Large", 5);
+        let mut search = make_search_ability(TargetFilter::Any, 2);
+        let Effect::SearchLibrary {
+            selection_constraint,
+            ..
+        } = &mut search.effect
+        else {
+            unreachable!()
+        };
+        *selection_constraint = SearchSelectionConstraint::TotalManaValue {
+            comparator: Comparator::LE,
+            value: 6,
+        };
+        resolve(&mut state, &search, &mut Vec::new()).unwrap();
+        let WaitingFor::SearchChoice { cards, .. } = &state.waiting_for else {
+            panic!("typed producer must prompt")
+        };
+        assert!(selection_is_distinct_subset(&[a, c], cards));
+        let before = serde_json::to_value(&state).unwrap();
+        // CR 608.2c: structural legality does not override a printed set constraint.
+        assert!(matches!(
+            apply_as_current(&mut state, GameAction::SelectCards { cards: vec![a, c] }),
+            Err(EngineError::InvalidAction(_))
+        ));
+        assert_eq!(serde_json::to_value(&state).unwrap(), before);
+        apply_as_current(&mut state, GameAction::SelectCards { cards: vec![a, b] }).unwrap();
+        assert!(matches!(state.waiting_for, WaitingFor::Priority { .. }));
+        assert!(state.active_library_searches.is_empty());
+        assert!([a, b, c]
+            .iter()
+            .all(|id| state.objects[id].zone == Zone::Library));
+    }
 
     /// CR 701.23a + CR 701.23b + CR 608.2c: Completion without candidates
     /// publishes a missing object even when the synchronous search has a split destination.
@@ -1602,7 +1723,12 @@ mod tests {
     #[test]
     fn muzzled_mixed_zone_search_drops_library_provenance() {
         let mut state = GameState::new_two_player(42);
-        add_cant_search_library_permanent(&mut state, PlayerId(1), ProhibitionScope::Opponents);
+        add_cant_search_library_permanent(
+            &mut state,
+            PlayerId(1),
+            ProhibitionScope::Opponents,
+            SearchProhibitionSubject::CauseController,
+        );
         let gy = create_object(
             &mut state,
             CardId(10),
@@ -1865,6 +1991,8 @@ mod tests {
         );
         let put_step = ResolvedAbility::new(
             Effect::ChangeZone {
+                actor: crate::types::ability::LibraryInstructionActor::Controller,
+                library_shuffle: Default::default(),
                 origin: Some(Zone::Library),
                 destination: Zone::Battlefield,
                 target: TargetFilter::Any,
@@ -1969,6 +2097,8 @@ mod tests {
         // actual zone), as the parser now emits for multi-zone tutors.
         let put_step = ResolvedAbility::new(
             Effect::ChangeZone {
+                actor: crate::types::ability::LibraryInstructionActor::Controller,
+                library_shuffle: Default::default(),
                 origin: None,
                 destination: Zone::Battlefield,
                 target: TargetFilter::Any,
@@ -2046,6 +2176,8 @@ mod tests {
         );
         let put_step = ResolvedAbility::new(
             Effect::ChangeZone {
+                actor: crate::types::ability::LibraryInstructionActor::Controller,
+                library_shuffle: Default::default(),
                 origin: Some(Zone::Library),
                 destination: Zone::Hand,
                 target: TargetFilter::Any,
@@ -2298,6 +2430,8 @@ mod tests {
 
         let mut exile_step = ResolvedAbility::new(
             Effect::ChangeZone {
+                actor: crate::types::ability::LibraryInstructionActor::Controller,
+                library_shuffle: Default::default(),
                 origin: Some(Zone::Library),
                 destination: Zone::Exile,
                 target: TargetFilter::Any,
@@ -2495,15 +2629,15 @@ mod tests {
         )));
     }
 
+    /// CR 608.2g: accepting casts the exiled card while Beseech resolves, so the
+    /// "if it wasn't cast this way" hand fallback does not run.
     #[test]
-    fn beseech_bargained_accept_grants_cast_without_hand_fallback() {
+    fn beseech_bargained_accept_casts_during_resolution_without_hand_fallback() {
         use crate::game::ability_utils::build_resolved_from_def;
         use crate::game::effects::resolve_ability_chain;
         use crate::game::engine::apply;
         use crate::parser::oracle_effect::parse_effect_chain;
-        use crate::types::ability::{
-            AbilityKind, CastPermissionConstraint, CastingPermission, Comparator, QuantityExpr,
-        };
+        use crate::types::ability::AbilityKind;
         use crate::types::actions::GameAction;
 
         let mut state = GameState::new_two_player(42);
@@ -2549,20 +2683,16 @@ mod tests {
         .unwrap();
 
         let obj = state.objects.get(&found).unwrap();
-        assert_eq!(obj.zone, Zone::Exile);
+        assert_eq!(
+            obj.zone,
+            Zone::Stack,
+            "the found spell is cast during resolution"
+        );
         assert!(!state.players[0].hand.contains(&found));
-        assert!(obj.casting_permissions.iter().any(|permission| matches!(
-            permission,
-            CastingPermission::ExileWithAltCost {
-                cost,
-                constraint:
-                    Some(CastPermissionConstraint::ManaValue {
-                        comparator: Comparator::LE,
-                        value: QuantityExpr::Fixed { value: 4 },
-                    }),
-                ..
-            } if *cost == ManaCost::zero()
-        )));
+        assert!(
+            obj.casting_permissions.is_empty(),
+            "no standing permission is left behind"
+        );
     }
 
     #[test]
@@ -2586,6 +2716,8 @@ mod tests {
         );
         let put_plains_step = ResolvedAbility::new(
             Effect::ChangeZone {
+                actor: crate::types::ability::LibraryInstructionActor::Controller,
+                library_shuffle: Default::default(),
                 origin: Some(Zone::Library),
                 destination: Zone::Battlefield,
                 target: TargetFilter::Any,
@@ -2624,6 +2756,8 @@ mod tests {
         .sub_ability(put_plains_step);
         let put_forest_step = ResolvedAbility::new(
             Effect::ChangeZone {
+                actor: crate::types::ability::LibraryInstructionActor::Controller,
+                library_shuffle: Default::default(),
                 origin: Some(Zone::Library),
                 destination: Zone::Battlefield,
                 target: TargetFilter::Any,
@@ -2826,8 +2960,9 @@ mod tests {
         state.objects.get_mut(&bear).unwrap().power = Some(2);
         state.objects.get_mut(&hound).unwrap().power = Some(2);
         state.objects.get_mut(&drake).unwrap().power = Some(3);
-        let constraint = SearchSelectionConstraint::DistinctQualities {
+        let constraint = SearchSelectionConstraint::SharesQualities {
             qualities: vec![SharedQuality::Power],
+            relation: SharedQualityRelation::DoesNotShare,
         };
 
         assert!(selection_satisfies_constraint(
@@ -2867,13 +3002,14 @@ mod tests {
             obj.mana_cost = crate::types::mana::ManaCost::generic(3);
             obj.card_types.core_types = vec![CoreType::Sorcery];
         }
-        let constraint = SearchSelectionConstraint::DistinctQualities {
+        let constraint = SearchSelectionConstraint::SharesQualities {
             qualities: vec![
                 SharedQuality::ManaValue,
                 SharedQuality::Power,
                 SharedQuality::Toughness,
                 SharedQuality::CardType,
             ],
+            relation: SharedQualityRelation::DoesNotShare,
         };
 
         assert!(selection_satisfies_constraint(
@@ -2913,18 +3049,135 @@ mod tests {
             .unwrap()
             .card_types
             .core_types = vec![CoreType::Instant];
-        let constraint = SearchSelectionConstraint::DistinctQualities {
+        let constraint = SearchSelectionConstraint::SharesQualities {
             qualities: vec![
                 SharedQuality::Power,
                 SharedQuality::Toughness,
                 SharedQuality::CardType,
             ],
+            relation: SharedQualityRelation::DoesNotShare,
         };
 
         assert!(selection_satisfies_constraint(
             &state,
             &[creature, instant],
             &constraint
+        ));
+    }
+
+    /// Library land card named `name` carrying the given land subtypes.
+    fn add_typed_library_land(
+        state: &mut GameState,
+        card_id: u64,
+        name: &str,
+        subtypes: &[&str],
+    ) -> ObjectId {
+        let id = create_object(
+            state,
+            CardId(card_id),
+            PlayerId(0),
+            name.to_string(),
+            Zone::Library,
+        );
+        let obj = state.objects.get_mut(&id).unwrap();
+        obj.card_types.core_types.push(CoreType::Land);
+        obj.card_types.subtypes = subtypes.iter().map(|s| s.to_string()).collect();
+        id
+    }
+
+    /// CR 608.2d + CR 701.23a + CR 205.3i: `Shares` requires one value common to
+    /// the WHOLE chosen set; `DoesNotShare` (the control) is pairwise distinct.
+    #[test]
+    fn shares_qualities_requires_a_value_common_to_every_chosen_card() {
+        let mut state = GameState::new_two_player(42);
+        let forest_a = add_typed_library_land(&mut state, 1, "Forest", &["Forest"]);
+        let forest_b = add_typed_library_land(&mut state, 2, "Forest", &["Forest"]);
+        let island = add_typed_library_land(&mut state, 3, "Island", &["Island"]);
+        let forest_island =
+            add_typed_library_land(&mut state, 4, "Forest Island", &["Forest", "Island"]);
+        let island_swamp =
+            add_typed_library_land(&mut state, 5, "Island Swamp", &["Island", "Swamp"]);
+        let swamp_forest =
+            add_typed_library_land(&mut state, 6, "Swamp Forest", &["Swamp", "Forest"]);
+        let shares = |qualities: Vec<SharedQuality>| SearchSelectionConstraint::SharesQualities {
+            qualities,
+            relation: SharedQualityRelation::Shares,
+        };
+        let does_not_share =
+            |qualities: Vec<SharedQuality>| SearchSelectionConstraint::SharesQualities {
+                qualities,
+                relation: SharedQualityRelation::DoesNotShare,
+            };
+        let land_type = shares(vec![SharedQuality::LandType]);
+
+        // Positive reach guards: a shared land type is accepted.
+        assert!(selection_satisfies_constraint(
+            &state,
+            &[forest_a, forest_b],
+            &land_type
+        ));
+        assert!(selection_satisfies_constraint(
+            &state,
+            &[forest_island, island],
+            &land_type
+        ));
+        // No land type in common.
+        assert!(!selection_satisfies_constraint(
+            &state,
+            &[forest_a, island],
+            &land_type
+        ));
+        // Pairwise overlap is not enough: each pair of the three cards shares a
+        // land type, but no land type is common to all three.
+        assert!(selection_satisfies_constraint(
+            &state,
+            &[forest_island, island_swamp],
+            &land_type
+        ));
+        assert!(!selection_satisfies_constraint(
+            &state,
+            &[forest_island, island_swamp, swamp_forest],
+            &land_type
+        ));
+        // Below two cards the restriction is vacuous (CR 701.23b partial find).
+        assert!(selection_satisfies_constraint(&state, &[], &land_type));
+        assert!(selection_satisfies_constraint(
+            &state,
+            &[island],
+            &land_type
+        ));
+        // With two or more ids, a missing object fails the group.
+        assert!(!selection_satisfies_constraint(
+            &state,
+            &[forest_a, ObjectId(9_999)],
+            &land_type
+        ));
+
+        // `DoesNotShare` control on the same objects gives the opposite answer
+        // where the two readings differ.
+        let distinct_land_type = does_not_share(vec![SharedQuality::LandType]);
+        assert!(selection_satisfies_constraint(
+            &state,
+            &[forest_a, island],
+            &distinct_land_type
+        ));
+        assert!(!selection_satisfies_constraint(
+            &state,
+            &[forest_a, forest_b],
+            &distinct_land_type
+        ));
+
+        // Two qualities: every listed quality needs its own common value.
+        let land_type_and_name = shares(vec![SharedQuality::LandType, SharedQuality::Name]);
+        assert!(selection_satisfies_constraint(
+            &state,
+            &[forest_a, forest_b],
+            &land_type_and_name
+        ));
+        assert!(!selection_satisfies_constraint(
+            &state,
+            &[forest_island, island_swamp],
+            &land_type_and_name
         ));
     }
 
@@ -3274,6 +3527,7 @@ mod tests {
         state: &mut GameState,
         controller: PlayerId,
         cause: ProhibitionScope,
+        subject: SearchProhibitionSubject,
     ) -> ObjectId {
         let id = create_object(
             state,
@@ -3288,6 +3542,7 @@ mod tests {
         obj.static_definitions
             .push(StaticDefinition::new(StaticMode::CantSearchLibrary {
                 cause,
+                subject,
             }));
         id
     }
@@ -3298,7 +3553,12 @@ mod tests {
         // spell/ability resolving into a search is muzzled: no library inspection,
         // no turn-flag mutation, no SearchChoice state transition.
         let mut state = GameState::new_two_player(42);
-        add_cant_search_library_permanent(&mut state, PlayerId(0), ProhibitionScope::Opponents);
+        add_cant_search_library_permanent(
+            &mut state,
+            PlayerId(0),
+            ProhibitionScope::Opponents,
+            SearchProhibitionSubject::CauseController,
+        );
 
         // P1 library contains searchable creatures.
         let _bear = add_library_creature(&mut state, 1, PlayerId(1), "Bear");
@@ -3358,7 +3618,12 @@ mod tests {
     #[test]
     fn muzzled_mixed_search_keeps_hand_knowledge_without_library_provenance() {
         let mut state = GameState::new_two_player(42);
-        add_cant_search_library_permanent(&mut state, PlayerId(1), ProhibitionScope::Opponents);
+        add_cant_search_library_permanent(
+            &mut state,
+            PlayerId(1),
+            ProhibitionScope::Opponents,
+            SearchProhibitionSubject::CauseController,
+        );
         let hand_match = create_object(
             &mut state,
             CardId(81),
@@ -3503,6 +3768,7 @@ mod tests {
         add_library_creature(&mut state, 87, PlayerId(0), "Target");
         let ability = make_search_ability(TargetFilter::Any, 1);
         state.pending_scoped_library_search = Some(PendingScopedLibrarySearch {
+            completion: Default::default(),
             ability: Box::new(ability.clone()),
             phase: ScopedLibrarySearchPhase::CollectAcceptance {
                 remaining_players: Vec::new(),
@@ -3534,7 +3800,12 @@ mod tests {
         // CR 701.23: Ashiok's static is `cause = Opponents`. Its own controller's
         // searches are not muzzled.
         let mut state = GameState::new_two_player(42);
-        add_cant_search_library_permanent(&mut state, PlayerId(0), ProhibitionScope::Opponents);
+        add_cant_search_library_permanent(
+            &mut state,
+            PlayerId(0),
+            ProhibitionScope::Opponents,
+            SearchProhibitionSubject::CauseController,
+        );
 
         let _bear = add_library_creature(&mut state, 1, PlayerId(0), "Bear");
 
@@ -3574,7 +3845,12 @@ mod tests {
         // CR 701.23: "Your opponents can't search libraries." — cause=Opponents
         // muzzles an opponent's own library search (Mindlock Orb opponent variant).
         let mut state = GameState::new_two_player(42);
-        add_cant_search_library_permanent(&mut state, PlayerId(0), ProhibitionScope::Opponents);
+        add_cant_search_library_permanent(
+            &mut state,
+            PlayerId(0),
+            ProhibitionScope::Opponents,
+            SearchProhibitionSubject::Searcher,
+        );
 
         let _bear = add_library_creature(&mut state, 1, PlayerId(1), "Bear");
 
