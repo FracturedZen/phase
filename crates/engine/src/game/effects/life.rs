@@ -1,16 +1,20 @@
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
+use crate::game::arithmetic;
+use crate::game::engine::EngineError;
 use crate::game::quantity::resolve_quantity_with_targets;
 use crate::game::replacement::{self, ReplacementResult};
 use crate::types::ability::{Effect, EffectError, EffectKind, ResolvedAbility, TargetFilter};
 use crate::types::events::{GameEvent, LifeTotalReading};
 use crate::types::game_state::{
-    GameState, PendingEffectResolutionEvent, PendingEffectResolved, PendingLifeTotalAssignment,
-    WaitingFor,
+    GameState, IngressLifeWindow, PendingEffectResolutionEvent, PendingEffectResolved,
+    PendingLifeTotalAssignment, ResidentDrainPolicy, StagedLifeGainSubstitute, StagedLifeGains,
+    UnrepresentablePolicy, WaitingFor,
 };
 use crate::types::player::PlayerId;
 use crate::types::proposed_event::ProposedEvent;
-use crate::types::resolved_commands::ResolvedPlayerEdit;
+use crate::types::resolved_commands::{ResolvedPlayerEdit, ResolvedPlayerEditReplayInvariantError};
 
 /// Why a replacement-routed life change could not complete synchronously.
 ///
@@ -35,13 +39,111 @@ pub enum ReplacementDeferred {
     SubstitutionContinuation { applied: u32 },
 }
 
+/// A player-counter or energy change (on its own, or reached through a life
+/// change's substitute or continuation) whose final result the engine cannot
+/// represent: the final amount does not fit an `i32` delta, or the counter
+/// total or energy total would overflow. Nothing was mutated. A life change is
+/// never unrepresentable: its total and per-turn gained/lost counters saturate
+/// at their limits.
+///
+/// Representability is an engine limit, not a game rule: how the change is
+/// then treated is chosen by the caller's [`UnrepresentablePolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LifeChangeUnrepresentable {
+    pub player: PlayerId,
+}
+
+impl LifeChangeUnrepresentable {
+    /// The single place the compatibility skip policy logs a discarded change.
+    fn log_discarded(self, site: &'static str) {
+        tracing::warn!(
+            player = self.player.0,
+            site,
+            "engine-unrepresentable player-resource change skipped by compatibility policy"
+        );
+    }
+}
+
+impl From<LifeChangeUnrepresentable> for EngineError {
+    /// The typed carrier survives to the action boundary, which recognizes the
+    /// failure and restores its snapshot. Clients see only the stable
+    /// `InvalidAction` rejection code, never the diagnostic payload.
+    fn from(unrepresentable: LifeChangeUnrepresentable) -> Self {
+        EngineError::LifeChangeUnrepresentable {
+            player: unrepresentable.player,
+        }
+    }
+}
+
+/// Why an action-ingress life change did not complete synchronously.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifeChangeError {
+    /// The replacement/substitution pipeline paused for player input.
+    Deferred(ReplacementDeferred),
+    /// The final result is not representable; the ingress caller rejects.
+    Unrepresentable(LifeChangeUnrepresentable),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SubstitutionDrainOutcome {
     Completed,
     Deferred,
 }
 
-/// CR 119.1: Gain life — increase the player's life total.
+/// Final settle step of a life event: applies the (possibly replaced) event and
+/// reports the amount actually changed. The error widens to [`LifeChangeError`]
+/// (not just [`LifeChangeUnrepresentable`]) because the Horde no-life-total
+/// redirect substitutes a full mill resolution for the bare life mutation, and
+/// that mill can pause on its own replacement choice (CR 616.1) — which the
+/// settle must surface as [`LifeChangeError::Deferred`], never swallow.
+type LifeSettleFn = fn(
+    &mut GameState,
+    ProposedEvent,
+    UnrepresentablePolicy,
+    &mut Vec<GameEvent>,
+) -> Result<u32, LifeChangeError>;
+
+/// Runs `body` with a fresh action-ingress window open and returns its result
+/// together with the window as it stood at close. Any player-counter or energy
+/// settlement inside `body` that proves unrepresentable (a life change
+/// saturates instead) is recorded in the window instead
+/// of being skipped, so the ingress caller can reject the action. Windows nest:
+/// the prior window is restored untouched on close, so an inner window reports
+/// only to its own caller.
+pub(crate) fn within_ingress_life_window<T>(
+    state: &mut GameState,
+    body: impl FnOnce(&mut GameState) -> T,
+) -> (T, IngressLifeWindow) {
+    let prior = state
+        .ingress_life_window
+        .replace(IngressLifeWindow::default());
+    let result = body(state);
+    let window = std::mem::replace(&mut state.ingress_life_window, prior).unwrap_or_default();
+    (result, window)
+}
+
+/// The action-ingress rule for any player-resource change (life, a player
+/// counter, or energy): runs `body` under `UnrepresentablePolicy::Reject`
+/// inside a fresh ingress window. The body's own unrepresentable error is
+/// reported first; otherwise a failure recorded in the window (a nested
+/// ordinary settlement) outranks the body's result, because the whole
+/// action is rejected and rolled back by the boundary. A park made inside
+/// the window is stamped `Reject`, so its resume is held to the same rule.
+/// An engine numeric limit, not a CR 101.3 impossibility.
+pub(crate) fn within_rejecting_ingress_window<T>(
+    state: &mut GameState,
+    body: impl FnOnce(&mut GameState, UnrepresentablePolicy) -> Result<T, LifeChangeUnrepresentable>,
+) -> Result<T, LifeChangeUnrepresentable> {
+    let (result, window) =
+        within_ingress_life_window(state, |state| body(state, UnrepresentablePolicy::Reject));
+    match (result, window.failed_player) {
+        (Err(own), _) => Err(own),
+        (Ok(_), Some(player)) => Err(LifeChangeUnrepresentable { player }),
+        (Ok(value), None) => Ok(value),
+    }
+}
+
+/// CR 119.3: Gain life — adjust the player's life total.
 pub fn resolve_gain(
     state: &mut GameState,
     ability: &ResolvedAbility,
@@ -129,44 +231,165 @@ pub fn resolve_gain(
     Ok(())
 }
 
-/// Apply life gain, running through the replacement pipeline.
-/// Returns the actual amount of life gained (may differ due to replacements like Leyline of Hope).
-/// Returns `Err(ReplacementDeferred)` when multiple replacement effects compete and
-/// the player must choose which applies first (CR 616.1).
-pub fn apply_life_gain(
-    state: &mut GameState,
+/// The proposed `LifeGain` event for an entry, or `None` when the change is
+/// vacuous or suppressed before the replacement pipeline.
+pub(crate) fn proposed_life_gain(
+    state: &GameState,
     player_id: PlayerId,
     amount: u32,
-    events: &mut Vec<GameEvent>,
-) -> Result<u32, ReplacementDeferred> {
+) -> Option<ProposedEvent> {
     if amount == 0 {
-        return Ok(0);
+        return None;
     }
     // CR 119.7: Short-circuit BEFORE the replacement pipeline — "can't gain life"
     // suppresses the life gain event entirely (and any replacements that would
     // otherwise modify it).
     if crate::game::static_abilities::player_has_cant_gain_life(state, player_id) {
-        return Ok(0);
+        return None;
     }
-    let proposed = ProposedEvent::LifeGain {
+    Some(ProposedEvent::LifeGain {
         player_id,
         amount,
         applied: HashSet::new(),
+    })
+}
+
+/// CR 616.1: can this gain's replacement pipeline open a choice? CR 614.6 +
+/// CR 616.2: also check whether a substitute's action opens a choice on this
+/// board using the read-only replacement candidate scan.
+/// A zero or prohibited gain (CR 119.7) never reaches the pipeline.
+pub(crate) fn life_gain_may_prompt(state: &GameState, player_id: PlayerId, amount: u32) -> bool {
+    let Some(event) = proposed_life_gain(state, player_id, amount) else {
+        return false;
     };
+    let causes = replacement::proposed_event_prompt_cause(
+        state,
+        &event,
+        replacement::replacement_registry(),
+    );
+    causes.may_open_player_choice()
+        || causes.contains(replacement::ReplacementPromptCause::LifeGainSubstituteMayPrompt)
+}
+
+/// CR 616.1: can the life-loss event itself open a replacement choice?
+/// CR 119.8: a player who can't lose life never reaches the pipeline.
+pub(crate) fn life_loss_may_prompt(state: &GameState, player_id: PlayerId, amount: u32) -> bool {
+    proposed_life_loss(state, player_id, amount)
+        .is_some_and(|event| proposed_event_may_prompt(state, &event))
+}
+
+fn proposed_event_may_prompt(state: &GameState, event: &ProposedEvent) -> bool {
+    replacement::proposed_event_prompt_cause(state, event, replacement::replacement_registry())
+        .may_open_player_choice()
+}
+
+/// The proposed `LifeLoss` event for an entry, or `None` when the change is
+/// vacuous or suppressed before the replacement pipeline.
+pub(crate) fn proposed_life_loss(
+    state: &GameState,
+    player_id: PlayerId,
+    amount: u32,
+) -> Option<ProposedEvent> {
+    if amount == 0 {
+        return None;
+    }
+    // CR 119.8: A player who can't lose life is unaffected. Short-circuit
+    // before the replacement pipeline.
+    if crate::game::static_abilities::player_has_cant_lose_life(state, player_id) {
+        return None;
+    }
+    Some(ProposedEvent::LifeLoss {
+        player_id,
+        amount,
+        applied: HashSet::new(),
+    })
+}
+
+/// Collapses an ordinary-policy core result to the ordinary entries' contract.
+/// `IgnoreImpossible` never returns `Unrepresentable` from settlement: with an
+/// ingress window it records failure for the public boundary, and without one
+/// it uses the logged compatibility skip. This remains a defensive arm.
+fn ordinary_life_outcome(result: Result<u32, LifeChangeError>) -> Result<u32, ReplacementDeferred> {
+    match result {
+        Ok(applied) => Ok(applied),
+        Err(LifeChangeError::Deferred(deferred)) => Err(deferred),
+        Err(LifeChangeError::Unrepresentable(unrepresentable)) => {
+            debug_assert!(
+                false,
+                "IgnoreImpossible settlement records ingress failure or skips without returning an error"
+            );
+            unrepresentable.log_discarded("ordinary life entry");
+            Ok(0)
+        }
+    }
+}
+
+/// Runs an ingress life change under an open ingress window. A failure
+/// recorded anywhere inside the window (a substitute's or continuation's
+/// ordinary entry) outranks a deferral, because the whole action is rejected
+/// and rolled back by the boundary. The window, policy and fold are the shared
+/// `within_rejecting_ingress_window`; a deferral rides through it as a success
+/// value.
+fn run_ingress_life_change(
+    state: &mut GameState,
+    proposed: ProposedEvent,
+    settle: LifeSettleFn,
+    events: &mut Vec<GameEvent>,
+) -> Result<u32, LifeChangeError> {
+    let outcome = within_rejecting_ingress_window(state, |state, policy| {
+        match apply_life_change_core(state, proposed, settle, policy, events) {
+            Ok(applied) => Ok(Ok(applied)),
+            Err(LifeChangeError::Deferred(deferred)) => Ok(Err(deferred)),
+            Err(LifeChangeError::Unrepresentable(unrepresentable)) => Err(unrepresentable),
+        }
+    });
+    match outcome {
+        Ok(Ok(applied)) => Ok(applied),
+        Ok(Err(deferred)) => Err(LifeChangeError::Deferred(deferred)),
+        Err(unrepresentable) => Err(LifeChangeError::Unrepresentable(unrepresentable)),
+    }
+}
+
+/// The shared life-change core behind both policies: route `proposed` through
+/// the replacement pipeline and settle the result. The policy is chosen by the
+/// entry that calls this, never decided here.
+///
+/// Under `Reject` an unrepresentable final edit returns `Err` BEFORE the
+/// stashed post-replacement continuation drains (nothing settles; the action
+/// boundary discards the stash with everything else). Under `IgnoreImpossible`
+/// the settle step skips only the change the engine's numeric capacity cannot
+/// represent and the continuation drains exactly as it does for an applied
+/// change. That skip is an engine limit and a compatibility fallback for
+/// ordinary resolution outside a public action boundary (and for legacy
+/// serialized `PendingReplacement` policy payloads), NOT a CR 101.3
+/// impossibility: public boundaries reject the action and restore their entry
+/// state instead.
+fn apply_life_change_core(
+    state: &mut GameState,
+    proposed: ProposedEvent,
+    settle: LifeSettleFn,
+    policy: UnrepresentablePolicy,
+    events: &mut Vec<GameEvent>,
+) -> Result<u32, LifeChangeError> {
     match replacement::replace_event(state, proposed, events) {
         ReplacementResult::Execute(event) => {
-            let gained = apply_life_gain_after_replacement(state, event, events);
+            let applied = settle(state, event, policy, events)?;
             // CR 614.6 + CR 704.3: Drain any mandatory-post-effect continuation
             // (cross-event substitutes such as Lich; same-event work beyond the
             // applier's amount substitution) inside this resolution step so
             // SBAs and priority never fall between the (possibly substituted)
-            // life gain and its substitute. Mirrors the drain pattern in
+            // life change and its substitute. Mirrors the drain pattern in
             // `effects/draw.rs::draw_through_replacement`. The `Prevented` arm
             // below already drains via `drain_substitution_continuation`.
             match drain_substitution_continuation(state, events) {
-                SubstitutionDrainOutcome::Completed => Ok(gained),
+                SubstitutionDrainOutcome::Completed => Ok(applied),
                 SubstitutionDrainOutcome::Deferred => {
-                    Err(ReplacementDeferred::SubstitutionContinuation { applied: gained })
+                    // The root change is FINAL at this point — `applied` is what
+                    // the player actually received or paid. Only the substitute
+                    // is unfinished.
+                    Err(LifeChangeError::Deferred(
+                        ReplacementDeferred::SubstitutionContinuation { applied },
+                    ))
                 }
             }
         }
@@ -176,19 +399,288 @@ pub fn apply_life_gain(
             match drain_substitution_continuation(state, events) {
                 SubstitutionDrainOutcome::Completed => Ok(0),
                 SubstitutionDrainOutcome::Deferred => {
-                    // Fully prevented: the root gained nothing, whatever the
+                    // Fully prevented: the root changed nothing, whatever the
                     // substitute goes on to do.
-                    Err(ReplacementDeferred::SubstitutionContinuation { applied: 0 })
+                    Err(LifeChangeError::Deferred(
+                        ReplacementDeferred::SubstitutionContinuation { applied: 0 },
+                    ))
                 }
             }
         }
         ReplacementResult::NeedsChoice(player) => {
             // CR 616.1: Multiple competing replacements — player must choose.
+            debug_assert!(
+                state.ingress_life_window.is_none() || state.pending_replacement.is_some(),
+                "an ingress life change that parks must leave its stamped record pending"
+            );
+            state.waiting_for =
+                crate::game::replacement::replacement_choice_waiting_for(player, state);
+            Err(LifeChangeError::Deferred(
+                ReplacementDeferred::ReplacementChoice,
+            ))
+        }
+    }
+}
+
+/// Apply life gain, running through the replacement pipeline.
+/// Returns the actual amount of life gained (may differ due to replacements like Leyline of Hope).
+/// Returns `Err(ReplacementDeferred)` when multiple replacement effects compete and
+/// the player must choose which applies first (CR 616.1).
+///
+/// The gain itself always applies: the life total stops at its `i32` limit. A
+/// player-counter or energy settlement it reaches through a substitute or
+/// continuation that the engine cannot represent is not a CR 101.3
+/// impossibility. With an open ingress window, the owning public action rejects
+/// and restores its entry state; outside one, ordinary resolution and legacy
+/// parked records retain the compatibility behavior of logging and skipping the
+/// change. Direct action-ingress callers use [`try_apply_life_gain`] to reject
+/// it explicitly.
+pub fn apply_life_gain(
+    state: &mut GameState,
+    player_id: PlayerId,
+    amount: u32,
+    events: &mut Vec<GameEvent>,
+) -> Result<u32, ReplacementDeferred> {
+    let Some(proposed) = proposed_life_gain(state, player_id, amount) else {
+        return Ok(0);
+    };
+    ordinary_life_outcome(apply_life_change_core(
+        state,
+        proposed,
+        settle_life_gain,
+        UnrepresentablePolicy::IgnoreImpossible,
+        events,
+    ))
+}
+
+/// What staging one life gain produced (see [`stage_life_gain`]).
+///
+/// `Final` carries the event inline: every caller matches the result
+/// immediately, so boxing it would add an allocation per staged gain without
+/// saving retained state.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum StagedLifeGain {
+    /// The final post-replacement `ProposedEvent::LifeGain`, NOT yet applied:
+    /// the caller settles it later through [`apply_life_gain_after_replacement`].
+    Final(ProposedEvent),
+    /// Nothing is left to settle: the gain never reached the pipeline (amount
+    /// 0, or CR 119.7 "can't gain life"), was fully replaced, or settled inline
+    /// for this amount because a substitute continuation had to run with it.
+    Settled(u32),
+}
+
+/// CR 101.4 + CR 616.1: run one life gain's replacement pipeline WITHOUT
+/// writing the board, for a caller that settles several simultaneous gains
+/// together once every choice of the batch has been made. Every gain staged
+/// before the first settle reads the same board, so each one's replacement
+/// applicability (a "while you have N or less life" condition) is the
+/// pre-batch state, as CR 101.4 requires ("the actions happen
+/// simultaneously" once all choices are made).
+///
+/// The sibling of [`apply_life_gain`] (whose body is unchanged): the arms are
+/// the same except that a plain `Execute` returns the final event instead of
+/// settling it. Two arms cannot be deferred and finish inline exactly as
+/// [`apply_life_gain`] does: a fully replaced gain (`Prevented`) and an
+/// `Execute` with a resident post-replacement continuation.
+/// CR 614.6 + CR 704.3: the substitute must run in the same step as the root change, and its
+/// continuation stash holds one drain at a time. A CR 616.1 choice parks
+/// exactly as in [`apply_life_gain`]: nothing applied, `state.pending_replacement`
+/// owns the event and `Err(ReplacementChoice)` is returned.
+pub(crate) fn stage_life_gain(
+    state: &mut GameState,
+    player_id: PlayerId,
+    amount: u32,
+    events: &mut Vec<GameEvent>,
+) -> Result<StagedLifeGain, ReplacementDeferred> {
+    let Some(proposed) = proposed_life_gain(state, player_id, amount) else {
+        return Ok(StagedLifeGain::Settled(0));
+    };
+    match replacement::replace_event(state, proposed, events) {
+        ReplacementResult::Execute(event) if !state.has_post_replacement_drain() => {
+            Ok(StagedLifeGain::Final(event))
+        }
+        ReplacementResult::Execute(event) => {
+            let applied = apply_life_gain_after_replacement(state, event, events);
+            match drain_substitution_continuation(state, events) {
+                SubstitutionDrainOutcome::Completed => Ok(StagedLifeGain::Settled(applied)),
+                SubstitutionDrainOutcome::Deferred => {
+                    Err(ReplacementDeferred::SubstitutionContinuation { applied })
+                }
+            }
+        }
+        // CR 614.1a + CR 614.6: a cross-event substitute (Lich class).
+        ReplacementResult::Prevented => match drain_substitution_continuation(state, events) {
+            SubstitutionDrainOutcome::Completed => Ok(StagedLifeGain::Settled(0)),
+            SubstitutionDrainOutcome::Deferred => {
+                Err(ReplacementDeferred::SubstitutionContinuation { applied: 0 })
+            }
+        },
+        // CR 616.1: competing replacements, the affected player chooses.
+        ReplacementResult::NeedsChoice(player) => {
             state.waiting_for =
                 crate::game::replacement::replacement_choice_waiting_for(player, state);
             Err(ReplacementDeferred::ReplacementChoice)
         }
     }
+}
+
+/// Action-ingress life gain: like [`apply_life_gain`], except that a
+/// player-counter or energy settlement the engine cannot represent, reached
+/// through a substitute or continuation, is reported as
+/// [`LifeChangeError::Unrepresentable`] so the caller rejects the action and
+/// the action boundary restores its snapshot. The gain itself saturates and
+/// never fails. Opens the ingress window for the whole call, so a record
+/// parked here is stamped for rejection on resume.
+pub fn try_apply_life_gain(
+    state: &mut GameState,
+    player_id: PlayerId,
+    amount: u32,
+    events: &mut Vec<GameEvent>,
+) -> Result<u32, LifeChangeError> {
+    let Some(proposed) = proposed_life_gain(state, player_id, amount) else {
+        return Ok(0);
+    };
+    run_ingress_life_change(state, proposed, settle_life_gain, events)
+}
+
+/// Where staging a batch of simultaneous life gains stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedLifeGainOutcome {
+    /// Every recipient's gain has been through the replacement pipeline and is
+    /// staged, ready for [`settle_staged_life_gains`].
+    Staged,
+    /// A recipient's gain paused (a CR 616.1 replacement choice, or a
+    /// substitute's continuation). `state.waiting_for` owns the prompt and
+    /// `paused_on` names the recipient whose choice is pending, if any.
+    Deferred,
+}
+
+/// CR 101.4 + CR 119.3: the recipients of one simultaneous life gain in APNAP
+/// order. Players outside `recipients` are dropped; players the active player's
+/// turn order does not reach (eliminated seats) are kept last in their given order.
+pub fn order_life_gain_recipients(state: &GameState, recipients: &[PlayerId]) -> Vec<PlayerId> {
+    let mut ordered: Vec<PlayerId> = crate::game::players::apnap_order(state)
+        .into_iter()
+        .filter(|player| recipients.contains(player))
+        .collect();
+    let unreached: Vec<PlayerId> = recipients
+        .iter()
+        .copied()
+        .filter(|player| !ordered.contains(player))
+        .collect();
+    ordered.extend(unreached);
+    ordered
+}
+
+/// CR 101.4 + CR 119.3 + CR 616.1: stage a simultaneous life gain of `amount` for
+/// every player in `recipients` (already in APNAP order) by running each gain
+/// through the replacement pipeline WITHOUT applying it. A replacement condition
+/// (Phial of Galadriel: "while you have 5 or less life") therefore reads the life
+/// totals as they stood before any of the gains happened, and competing
+/// replacements surface their CR 616.1 choices in APNAP order. The staged gains
+/// are applied together by [`settle_staged_life_gains`]. A gain a cross-event
+/// substitute replaces outright (CR 614.6, Tainted Remedy) is staged the same way:
+/// its continuation is taken off the replacement slot and held in `staged`, so it
+/// cannot change a life total a later recipient's replacement still has to read,
+/// and two substitutes in one batch cannot overwrite each other.
+///
+/// On a pause the recipients not yet reached stay in `recipients`; the caller
+/// parks them and resumes this function after the prompt is answered, staging the
+/// answered recipient's surviving event itself (it is recorded in `paused_on`).
+pub fn stage_life_gains(
+    state: &mut GameState,
+    recipients: &mut Vec<PlayerId>,
+    amount: u32,
+    staged: &mut StagedLifeGains,
+    paused_on: &mut Option<PlayerId>,
+    events: &mut Vec<GameEvent>,
+) -> StagedLifeGainOutcome {
+    while !recipients.is_empty() {
+        let recipient = recipients.remove(0);
+        let Some(proposed) = proposed_life_gain(state, recipient, amount) else {
+            continue;
+        };
+        match replacement::replace_event(state, proposed, events) {
+            ReplacementResult::Execute(ProposedEvent::LifeGain {
+                player_id, amount, ..
+            }) => staged.gains.push((player_id, amount)),
+            ReplacementResult::Execute(other) => {
+                debug_assert!(false, "a life-gain proposal replaced into {other:?}");
+            }
+            // CR 614.6: a cross-event substitute (Lich, Tainted Remedy) replaces
+            // the gain outright. CR 101.4: it happens with the rest of the
+            // simultaneous batch, so hold it instead of running it now.
+            ReplacementResult::Prevented => {
+                staged.substitutes.extend(take_life_gain_substitute(state));
+            }
+            ReplacementResult::NeedsChoice(player) => {
+                state.waiting_for =
+                    crate::game::replacement::replacement_choice_waiting_for(player, state);
+                *paused_on = Some(recipient);
+                return StagedLifeGainOutcome::Deferred;
+            }
+        }
+    }
+    StagedLifeGainOutcome::Staged
+}
+
+/// CR 101.4 + CR 614.6: take the continuation a cross-event substitute (Lich,
+/// Tainted Remedy) just left in place of a staged life gain, with the replaced
+/// gain's amount, so it runs with the rest of the simultaneous batch instead of
+/// now. `None` when the replacement left no continuation to run.
+pub(crate) fn take_life_gain_substitute(state: &mut GameState) -> Option<StagedLifeGainSubstitute> {
+    let drain = state.take_ready_post_replacement_drain()?;
+    Some(StagedLifeGainSubstitute {
+        drain,
+        amount: state.last_effect_count,
+    })
+}
+
+/// CR 101.4 + CR 119.3: settle one simultaneous life gain once every recipient is
+/// staged. The surviving gains are applied together in the order staged, then any
+/// same-event continuation the replacements left drains (CR 614.6), then each
+/// substituted outcome runs its own continuation (CR 614.6: the replaced gain
+/// never happens and the modified event occurs instead, reading the amount of the
+/// gain it replaced). Returns the total life actually gained, or the deferral
+/// when a continuation paused for player input; the outcomes not yet run stay in
+/// `staged` for the caller to park.
+pub fn settle_staged_life_gains(
+    state: &mut GameState,
+    staged: &mut StagedLifeGains,
+    events: &mut Vec<GameEvent>,
+) -> Result<u32, ReplacementDeferred> {
+    let mut total = 0;
+    for (player_id, amount) in std::mem::take(&mut staged.gains) {
+        total += apply_life_gain_after_replacement(
+            state,
+            ProposedEvent::LifeGain {
+                player_id,
+                amount,
+                applied: HashSet::new(),
+            },
+            events,
+        );
+    }
+    let deferred = || ReplacementDeferred::SubstitutionContinuation { applied: total };
+    if matches!(
+        drain_substitution_continuation(state, events),
+        SubstitutionDrainOutcome::Deferred
+    ) {
+        return Err(deferred());
+    }
+    while !staged.substitutes.is_empty() {
+        let StagedLifeGainSubstitute { drain, amount } = staged.substitutes.remove(0);
+        state.last_effect_count = amount;
+        state.install_post_replacement_drain(drain, ResidentDrainPolicy::Replace);
+        if matches!(
+            drain_substitution_continuation(state, events),
+            SubstitutionDrainOutcome::Deferred
+        ) {
+            return Err(deferred());
+        }
+    }
+    Ok(total)
 }
 
 /// CR 614.1a + CR 614.6 — Issue #317: Drain a `post_replacement_continuation`
@@ -233,16 +725,23 @@ fn drain_substitution_continuation(
     }
 }
 
-/// CR 119.1: Apply a post-replacement `ProposedEvent::LifeGain` to the game state.
+/// CR 119.3: Settle a post-replacement `ProposedEvent::LifeGain`: the one
+/// place the final gain edit is made.
 ///
-/// Extracted from `apply_life_gain`'s Execute arm so the same mutation can be
-/// invoked by `handle_replacement_choice` when a player accepts a life-gain
-/// replacement choice. Caller is responsible for emitting `EffectResolved`.
-pub fn apply_life_gain_after_replacement(
+/// Order before anything observable: a recorded replacement-quantity overflow,
+/// then an ingress window that already failed. Either is handled per `policy`:
+/// `Reject` returns the typed error; `IgnoreImpossible` reports `Ok(0)` without
+/// a `LifeChanged`. An open ingress window records the failure for the owning
+/// public boundary to reject and restore; without one, ordinary resolution and
+/// legacy parked records use the logged compatibility skip. The final edit
+/// itself always applies: the life total and the gained-this-turn counter stop
+/// at their limits (`apply_final_life_change`).
+fn settle_life_gain(
     state: &mut GameState,
     event: ProposedEvent,
+    policy: UnrepresentablePolicy,
     events: &mut Vec<GameEvent>,
-) -> u32 {
+) -> Result<u32, LifeChangeError> {
     let ProposedEvent::LifeGain {
         player_id: pid,
         amount: gain_amount,
@@ -251,28 +750,40 @@ pub fn apply_life_gain_after_replacement(
     else {
         debug_assert!(
             false,
-            "apply_life_gain_after_replacement called with non-LifeGain ProposedEvent"
+            "settle_life_gain called with non-LifeGain ProposedEvent"
         );
-        return 0;
+        return Ok(0);
     };
-    // CR 119.8: gaining 0 life doesn't count as gaining life — no state
-    // mutation and no journal command; the event below still fires as before.
+    if let Some(settled) = settle_quantity_overflow(state, pid, policy, "life gain") {
+        return settled.map_err(LifeChangeError::Unrepresentable);
+    }
+    if ingress_window_has_failed(state) {
+        return Ok(0);
+    }
+
+    // Horde Magic (casual variant): the Horde seat has no life total, so life
+    // gain does nothing to it (mirrors the CR 119.7 "can't gain life" no-op
+    // shape, though here the cause is the absence of a life total, not a
+    // static ability). No mutation, no LifeChanged event.
+    if crate::game::horde::player_has_no_life_total(state, pid) {
+        return Ok(0);
+    }
+
+    // CR 119.9: gaining 0 life is no life-gain event, so nothing is mutated or
+    // journaled; the `LifeChanged` below still fires with amount 0, which no
+    // gain trigger reads as a gain.
     if gain_amount != 0 {
-        state
-            .resolve_and_apply_player_edit(
-                pid,
-                ResolvedPlayerEdit::Life {
-                    delta: gain_amount as i32,
-                },
-            )
-            .expect("post-replacement life gain must target a live player");
+        apply_final_life_change(state, pid, i64::from(gain_amount));
     }
     // CR 611.3a + CR 119: gate escalation on a live life-reading static.
-    crate::game::layers::mark_layers_full_if_life_reading_static_live(state);
+    crate::game::layers::mark_layers_full_if_dimension_read_live(
+        state,
+        crate::game::layers::LayerInvalidationDimension::LifeTotal,
+    );
     events.push(GameEvent::LifeChanged {
         player_id: pid,
-        amount: gain_amount as i32,
-        // CR 119.1: read back after the edit, so a run of life changes carries
+        amount: arithmetic::u32_to_i32_saturating(gain_amount),
+        // CR 119.3: read back after the edit, so a run of life changes carries
         // each intermediate total rather than only the final snapshot's.
         new_total: LifeTotalReading(
             state
@@ -282,66 +793,272 @@ pub fn apply_life_gain_after_replacement(
                 .map(|player| player.life),
         ),
     });
-    gain_amount
+    Ok(gain_amount)
 }
 
-/// CR 119.3: An effect that causes a player to lose life subtracts that much
+/// CR 107.14: The most energy ONE checked payment can remove from `player`.
+///
+/// The stored payment is a signed `i32` delta, and the same checked edit that subtracts it
+/// also advances the per-turn paid-or-lost tally (`types::game_state`'s
+/// `apply_resolved_player_edit`), so a reserve larger than the tally's remaining room is not
+/// payable even though the energy total alone would cover it. Shared by the `PayAmountChoice`
+/// mint and the submit-time guard so a prompt never publishes a maximum its settlement refuses.
+pub(crate) fn max_representable_energy_spend(player: &crate::types::player::Player) -> u32 {
+    player
+        .energy
+        .min(u32::MAX.saturating_sub(player.energy_paid_or_lost_this_turn))
+        .min(i32::MAX as u32)
+}
+
+/// CR 119.3: applies a final life change of `delta` through the writer as consecutive
+/// same-direction edits, each within the `i32` a journaled life edit carries. Saturating
+/// edits in one direction compose, so the result is that of one edit of `delta`.
+pub(crate) fn apply_final_life_change(state: &mut GameState, player: PlayerId, delta: i64) {
+    let mut remaining = delta;
+    while remaining != 0 {
+        let step = arithmetic::i64_to_i32_saturating(remaining);
+        let applied = apply_final_player_resource_edit(
+            state,
+            player,
+            ResolvedPlayerEdit::Life { delta: step },
+        );
+        debug_assert!(applied.is_ok(), "the writer's life arm saturates");
+        remaining -= i64::from(step);
+    }
+}
+
+/// Applies a final player-resource gain or life change through the scalar
+/// authority (`GameState::resolve_and_apply_player_edit`): the one adapter that
+/// maps its overflow to `LifeChangeUnrepresentable`. Callers pass a nonzero
+/// life delta, which the writer saturates and never fails, or a positive
+/// counter/energy delta, for which `ResourceOverflow` is the only failure a
+/// well-formed final event can produce; every other error is an invariant
+/// violation of the caller.
+pub(crate) fn apply_final_player_resource_edit(
+    state: &mut GameState,
+    player: PlayerId,
+    edit: ResolvedPlayerEdit,
+) -> Result<(), LifeChangeUnrepresentable> {
+    match state.resolve_and_apply_player_edit(player, edit) {
+        Ok(()) => Ok(()),
+        Err(ResolvedPlayerEditReplayInvariantError::ResourceOverflow) => {
+            if let Some(window) = state.ingress_life_window.as_mut() {
+                window.failed_player.get_or_insert(player);
+            }
+            Err(LifeChangeUnrepresentable { player })
+        }
+        Err(ResolvedPlayerEditReplayInvariantError::UnknownPlayer(_)) => {
+            unreachable!("post-replacement player-resource change must target a live player")
+        }
+        Err(
+            ResolvedPlayerEditReplayInvariantError::ZeroDelta
+            | ResolvedPlayerEditReplayInvariantError::ResourceUnderflow
+            | ResolvedPlayerEditReplayInvariantError::SpeedPreconditionMismatch { .. },
+        ) => unreachable!(
+            "a nonzero life delta or positive counter/energy delta reports only ResourceOverflow"
+        ),
+    }
+}
+
+/// Whether an open ingress window has already recorded an unrepresentable
+/// settlement: the action will be rejected, so no further player-resource edit
+/// (life, player counter, or energy) applies.
+pub(crate) fn ingress_window_has_failed(state: &GameState) -> bool {
+    state
+        .ingress_life_window
+        .is_some_and(|window| window.failed_player.is_some())
+}
+
+/// The failure branch of a settle step, per policy. `Reject` hands the typed
+/// error to the caller. `IgnoreImpossible` reports `Ok(0)` for an
+/// engine-unrepresentable player-counter or energy change (a life change
+/// saturates instead). An open ingress window records the failure so
+/// its public action boundary rejects and restores; with no window, ordinary
+/// resolution and legacy parked records log and skip it for compatibility. This
+/// fallback is an engine-capacity policy, not CR 101.3 impossibility.
+pub(crate) fn settle_unrepresentable(
+    state: &mut GameState,
+    unrepresentable: LifeChangeUnrepresentable,
+    policy: UnrepresentablePolicy,
+    site: &'static str,
+) -> Result<u32, LifeChangeUnrepresentable> {
+    match policy {
+        UnrepresentablePolicy::Reject => Err(unrepresentable),
+        UnrepresentablePolicy::IgnoreImpossible => {
+            match state.ingress_life_window.as_mut() {
+                Some(window) => {
+                    window.failed_player.get_or_insert(unrepresentable.player);
+                }
+                // The engine's numeric capacity, not a CR 101.3 impossibility:
+                // outside an open ingress window this is the compatibility
+                // fallback for ordinary resolution; the log records the skip.
+                None => unrepresentable.log_discarded(site),
+            }
+            Ok(0)
+        }
+    }
+}
+
+/// Consumes a replacement-quantity overflow recorded while this life, player
+/// counter or energy event was replaced. The overflowed result exceeds the
+/// engine's numeric range, so it takes the same failure branch as any other
+/// engine-unrepresentable player-resource change: `Reject` returns the typed error; `IgnoreImpossible` returns `Ok(0)`
+/// and either records failure for an open ingress window to reject and restore,
+/// or logs and skips under the outside-boundary compatibility policy. This is
+/// a capacity limit, not a CR 101.3 impossibility. Taken first so the record is
+/// always cleared, even when an ingress window has already failed. `None` when
+/// nothing was recorded.
+pub(crate) fn settle_quantity_overflow(
+    state: &mut GameState,
+    pid: PlayerId,
+    policy: UnrepresentablePolicy,
+    site: &'static str,
+) -> Option<Result<u32, LifeChangeUnrepresentable>> {
+    state.take_replacement_quantity_overflow().map(|_| {
+        settle_unrepresentable(
+            state,
+            LifeChangeUnrepresentable { player: pid },
+            policy,
+            site,
+        )
+    })
+}
+
+/// Applies a post-replacement `ProposedEvent::LifeGain` under the compatibility
+/// policy. The gain saturates at the life total's `i32` limit; an ingress
+/// window that already failed or a recorded replacement-quantity overflow is
+/// settled as `settle_life_gain` describes.
+///
+/// Extracted from `apply_life_gain`'s Execute arm so the same mutation can be
+/// invoked by `resolve_gain`. Caller is responsible for emitting `EffectResolved`.
+pub fn apply_life_gain_after_replacement(
+    state: &mut GameState,
+    event: ProposedEvent,
+    events: &mut Vec<GameEvent>,
+) -> u32 {
+    ordinary_settled_amount(settle_life_gain(
+        state,
+        event,
+        UnrepresentablePolicy::IgnoreImpossible,
+        events,
+    ))
+}
+
+/// Resume-path settle for a parked life gain: applies the event the player's
+/// `ChooseReplacement` answer delivered under the policy the parked record was
+/// stamped with. The gain saturates at the life total's `i32` limit. On a
+/// failure `settle_life_gain` reports, `Reject` returns the typed error so the
+/// boundary restores the record and prompt, and `IgnoreImpossible` reports
+/// `Ok(0)`; an open ingress window still makes its public action reject and
+/// restore, while a legacy payload resumed without one retains the logged
+/// compatibility skip.
+pub(crate) fn settle_life_gain_after_choice(
+    state: &mut GameState,
+    event: ProposedEvent,
+    policy: UnrepresentablePolicy,
+    events: &mut Vec<GameEvent>,
+) -> Result<u32, LifeChangeError> {
+    settle_life_gain(state, event, policy, events)
+}
+
+/// Compatibility-policy settle result as a plain amount. `IgnoreImpossible`
+/// records ingress failure for the public owner to reject and restore, or uses
+/// the logged skip outside a boundary; the `Err` arms are defensive. Only for
+/// settles that can never pause (life gain has no redirect): a settle that CAN
+/// pause must propagate [`LifeChangeError::Deferred`] to its caller instead of
+/// collapsing it here.
+fn ordinary_settled_amount(result: Result<u32, LifeChangeError>) -> u32 {
+    match result {
+        Ok(applied) => applied,
+        Err(LifeChangeError::Unrepresentable(unrepresentable)) => {
+            ordinary_settlement(Err(unrepresentable), 0, "ordinary life settle")
+        }
+        Err(LifeChangeError::Deferred(_)) => {
+            debug_assert!(
+                false,
+                "ordinary_settled_amount called on a settle that parked a prompt"
+            );
+            0
+        }
+    }
+}
+
+/// Compatibility-policy settle result for any player-resource settle step.
+/// `IgnoreImpossible` records ingress failure for the public owner to reject
+/// and restore, or uses the logged skip outside a boundary; the `Err` arm is
+/// defensive, and yields `skipped`.
+pub(crate) fn ordinary_settlement<T>(
+    result: Result<T, LifeChangeUnrepresentable>,
+    skipped: T,
+    site: &'static str,
+) -> T {
+    result.unwrap_or_else(|unrepresentable| {
+        debug_assert!(
+            false,
+            "compatibility settlement records ingress failure or skips outside a boundary"
+        );
+        unrepresentable.log_discarded(site);
+        skipped
+    })
+}
+
+/// CR 119.3: An effect that causes a player to lose life adjusts the total by
+/// subtracting that much
 /// from the player's life total.
 /// Returns the actual amount of life lost (may differ due to replacements like doubling).
 /// Returns `Err(ReplacementDeferred)` whenever the replacement/substitution
 /// pipeline pauses for player input.
+///
+/// The loss itself always applies: the life total stops at its `i32` limit. A
+/// player-counter or energy settlement it reaches through a substitute or
+/// continuation that the engine cannot represent is not a CR 101.3
+/// impossibility. An open ingress window makes the owning public action reject
+/// and restore; without one, ordinary resolution and legacy parked records use
+/// the logged compatibility skip. Direct action-ingress callers use
+/// [`try_apply_life_loss`] to reject explicitly.
 pub fn apply_life_loss(
     state: &mut GameState,
     player_id: PlayerId,
     amount: u32,
     events: &mut Vec<GameEvent>,
 ) -> Result<u32, ReplacementDeferred> {
-    if amount == 0 {
+    let Some(proposed) = proposed_life_loss(state, player_id, amount) else {
         return Ok(0);
-    }
-    // CR 119.8: A player who can't lose life is unaffected. Short-circuit
-    // before the replacement pipeline.
-    if crate::game::static_abilities::player_has_cant_lose_life(state, player_id) {
-        return Ok(0);
-    }
-    let proposed = ProposedEvent::LifeLoss {
-        player_id,
-        amount,
-        applied: HashSet::new(),
     };
-    match replacement::replace_event(state, proposed, events) {
-        ReplacementResult::Execute(event) => {
-            let lost = apply_life_loss_after_replacement(state, event, events);
-            // CR 614.6: A replacement that substitutes another effect must
-            // finish that effect before the original resolution may continue.
-            match drain_substitution_continuation(state, events) {
-                SubstitutionDrainOutcome::Completed => Ok(lost),
-                SubstitutionDrainOutcome::Deferred => {
-                    // The root loss is FINAL at this point — `lost` is what the
-                    // player actually paid. Only the substitute is unfinished.
-                    Err(ReplacementDeferred::SubstitutionContinuation { applied: lost })
-                }
-            }
-        }
-        ReplacementResult::Prevented => {
-            // CR 614.1a + CR 614.6 — Issue #317: Drain substitute effect
-            // stashed by cross-event-type replacement.
-            match drain_substitution_continuation(state, events) {
-                SubstitutionDrainOutcome::Completed => Ok(0),
-                SubstitutionDrainOutcome::Deferred => {
-                    // Fully prevented: no life left the player, so nothing
-                    // downstream may narrate a loss.
-                    Err(ReplacementDeferred::SubstitutionContinuation { applied: 0 })
-                }
-            }
-        }
-        ReplacementResult::NeedsChoice(player) => {
-            // CR 616.1: Multiple competing replacements — player must choose.
-            state.waiting_for =
-                crate::game::replacement::replacement_choice_waiting_for(player, state);
-            Err(ReplacementDeferred::ReplacementChoice)
-        }
-    }
+    ordinary_life_outcome(apply_life_change_core(
+        state,
+        proposed,
+        settle_life_loss,
+        UnrepresentablePolicy::IgnoreImpossible,
+        events,
+    ))
+}
+
+/// Action-ingress life loss: the loss twin of [`try_apply_life_gain`].
+pub fn try_apply_life_loss(
+    state: &mut GameState,
+    player_id: PlayerId,
+    amount: u32,
+    events: &mut Vec<GameEvent>,
+) -> Result<u32, LifeChangeError> {
+    try_apply_life_loss_with_prohibition_board(state, player_id, amount, None, events)
+}
+
+/// CR 614.12a + CR 119.4: entry payments judge life-loss prohibitions before
+/// entry, while replacements and settlement still operate on the live state.
+/// `None` uses the live board, as ordinary life loss does.
+pub(crate) fn try_apply_life_loss_with_prohibition_board(
+    state: &mut GameState,
+    player_id: PlayerId,
+    amount: u32,
+    prohibition_board: Option<&GameState>,
+    events: &mut Vec<GameEvent>,
+) -> Result<u32, LifeChangeError> {
+    let Some(proposed) = proposed_life_loss(prohibition_board.unwrap_or(state), player_id, amount)
+    else {
+        return Ok(0);
+    };
+    run_ingress_life_change(state, proposed, settle_life_loss, events)
 }
 
 /// CR 120.3a: Damage dealt to a player normally causes that player to lose
@@ -356,16 +1073,14 @@ pub fn apply_damage_life_loss(
     apply_life_loss(state, player_id, amount, events)
 }
 
-/// CR 119.3: Apply a post-replacement `ProposedEvent::LifeLoss` to the game state.
-///
-/// Extracted from `apply_life_loss`'s Execute arm so the same mutation can
-/// be invoked by `handle_replacement_choice` when a player accepts a life-loss
-/// replacement choice. Caller is responsible for emitting `EffectResolved`.
-pub fn apply_life_loss_after_replacement(
+/// CR 119.3: Settle a post-replacement `ProposedEvent::LifeLoss`: the loss twin
+/// of [`settle_life_gain`] (same order, same per-policy failure branch).
+fn settle_life_loss(
     state: &mut GameState,
     event: ProposedEvent,
+    policy: UnrepresentablePolicy,
     events: &mut Vec<GameEvent>,
-) -> u32 {
+) -> Result<u32, LifeChangeError> {
     let ProposedEvent::LifeLoss {
         player_id: pid,
         amount: loss_amount,
@@ -374,22 +1089,49 @@ pub fn apply_life_loss_after_replacement(
     else {
         debug_assert!(
             false,
-            "apply_life_loss_after_replacement called with non-LifeLoss ProposedEvent"
+            "settle_life_loss called with non-LifeLoss ProposedEvent"
         );
-        return 0;
+        return Ok(0);
     };
-    // CR 119.8: losing 0 life doesn't count as losing life — no state
-    // mutation and no journal command; the event below still fires as before.
+    if let Some(settled) = settle_quantity_overflow(state, pid, policy, "life loss") {
+        return settled.map_err(LifeChangeError::Unrepresentable);
+    }
+    if ingress_window_has_failed(state) {
+        return Ok(0);
+    }
+
+    // Horde Magic (casual variant): the Horde seat has no life total. Damage it
+    // suffers (CR 120.3a: damage to a player causes that much life loss) and any
+    // direct life loss (CR 119.3) is redirected to milling that many cards from
+    // the top of its own library — the milled count stands in for the "loss".
+    // The Horde's `life` is NOT decremented and `life_lost_this_turn` is NOT
+    // incremented, so it can never lose to the CR 704.5a life state-based
+    // action. Lifelink is unaffected: the dealer's life GAIN is a separate
+    // upstream `LifeGain` event, not routed through this loss-mutation point.
+    if crate::game::horde::player_has_no_life_total(state, pid) {
+        // Single authority for the Horde damage→mill redirect. It proposes a
+        // real Mill event through the replacement pipeline (so the Bruvac
+        // doubling class folds its count) and applies the community advanced
+        // legendary rule when the ruleset opts in (a milled legendary
+        // permanent enters + phases out instead of being buried). A mill
+        // replacement choice that parks mid-redirect surfaces here as a
+        // `Deferred` pause — the prompt is already in `waiting_for` — so the
+        // caller stops exactly as it would for a life-loss ordering choice.
+        match crate::game::horde::mill_from_loss(state, pid, loss_amount, events) {
+            crate::game::horde::MillFromLossOutcome::Settled => return Ok(loss_amount),
+            crate::game::horde::MillFromLossOutcome::Paused => {
+                return Err(LifeChangeError::Deferred(
+                    ReplacementDeferred::ReplacementChoice,
+                ));
+            }
+        }
+    }
+
+    // A loss of 0 changes nothing: no state mutation and no journal command;
+    // the event below still fires as before.
     if loss_amount != 0 {
         let before = crate::game::players::team_life_total(state, pid);
-        state
-            .resolve_and_apply_player_edit(
-                pid,
-                ResolvedPlayerEdit::Life {
-                    delta: -(loss_amount as i32),
-                },
-            )
-            .expect("post-replacement life loss must target a live player");
+        apply_final_life_change(state, pid, -i64::from(loss_amount));
         let after = crate::game::players::team_life_total(state, pid);
         // The clone-local preview observes the real edit before events or a
         // substitution continuation can introduce later, unrelated work.
@@ -403,10 +1145,13 @@ pub fn apply_life_loss_after_replacement(
     }
     // CR 611.3a + CR 119 + CR 120.3a: gate escalation on a live life-reading
     // static. Also the sink for non-infect player damage (deal_damage.rs).
-    crate::game::layers::mark_layers_full_if_life_reading_static_live(state);
+    crate::game::layers::mark_layers_full_if_dimension_read_live(
+        state,
+        crate::game::layers::LayerInvalidationDimension::LifeTotal,
+    );
     events.push(GameEvent::LifeChanged {
         player_id: pid,
-        amount: -(loss_amount as i32),
+        amount: -arithmetic::u32_to_i32_saturating(loss_amount),
         // CR 119.3: read back after the edit, so a run of combat-damage life
         // losses carries each intermediate total rather than only the final one.
         new_total: LifeTotalReading(
@@ -417,7 +1162,51 @@ pub fn apply_life_loss_after_replacement(
                 .map(|player| player.life),
         ),
     });
-    loss_amount
+    Ok(loss_amount)
+}
+
+/// CR 119.3: Apply a post-replacement `ProposedEvent::LifeLoss` under the
+/// compatibility policy. The loss saturates at the life total's `i32` limit;
+/// an ingress window that already failed or a recorded replacement-quantity
+/// overflow is settled as `settle_life_gain` describes.
+///
+/// Returns `Err` when the Horde no-life-total redirect parked a mill
+/// replacement choice mid-settle — the prompt is already in `waiting_for`.
+/// Callers must stop (or mirror their own `NeedsChoice` handling), never
+/// proceed as if the loss settled.
+///
+/// Extracted from `apply_life_loss`'s Execute arm. Caller is responsible for
+/// emitting `EffectResolved`.
+pub fn apply_life_loss_after_replacement(
+    state: &mut GameState,
+    event: ProposedEvent,
+    events: &mut Vec<GameEvent>,
+) -> Result<u32, ReplacementDeferred> {
+    match settle_life_loss(
+        state,
+        event,
+        UnrepresentablePolicy::IgnoreImpossible,
+        events,
+    ) {
+        Ok(applied) => Ok(applied),
+        Err(LifeChangeError::Deferred(deferred)) => Err(deferred),
+        Err(LifeChangeError::Unrepresentable(unrepresentable)) => Ok(ordinary_settlement(
+            Err(unrepresentable),
+            0,
+            "ordinary life settle",
+        )),
+    }
+}
+
+/// Resume-path settle for a parked life loss: the loss twin of
+/// [`settle_life_gain_after_choice`].
+pub(crate) fn settle_life_loss_after_choice(
+    state: &mut GameState,
+    event: ProposedEvent,
+    policy: UnrepresentablePolicy,
+    events: &mut Vec<GameEvent>,
+) -> Result<u32, LifeChangeError> {
+    settle_life_loss(state, event, policy, events)
 }
 
 /// Outcome of applying a life-total permutation via `apply_life_totals_assignment`.
@@ -431,6 +1220,27 @@ pub fn apply_life_loss_after_replacement(
 pub enum LifeAssignmentOutcome {
     Applied,
     Deferred,
+}
+
+/// CR 119.5: the signed change that takes `current` to `target`, exact.
+pub(super) fn life_total_difference(target: i32, current: i64) -> i64 {
+    i64::from(target) - current
+}
+
+/// CR 119.5: applies `difference` as one gain or one loss through the replacement pipeline.
+/// The amount is the difference's magnitude; one past `u32::MAX` stops there.
+pub(super) fn apply_life_difference(
+    state: &mut GameState,
+    player: PlayerId,
+    difference: i64,
+    events: &mut Vec<GameEvent>,
+) -> Result<u32, ReplacementDeferred> {
+    let amount = arithmetic::i64_to_u32_saturating(difference.abs());
+    match difference.cmp(&0) {
+        Ordering::Greater => apply_life_gain(state, player, amount, events),
+        Ordering::Less => apply_life_loss(state, player, amount, events),
+        Ordering::Equal => Ok(0),
+    }
 }
 
 /// CR 701.12c / CR 119.7 + CR 119.8: Apply a simultaneous life-total permutation.
@@ -456,33 +1266,33 @@ pub fn apply_life_totals_assignment(
     events: &mut Vec<GameEvent>,
 ) -> Result<LifeAssignmentOutcome, EffectError> {
     // CR 701.12c: snapshot every receiver's current life BEFORE any mutation so
-    // each delta is measured against the pre-permutation total.
-    let deltas: Vec<(PlayerId, i32)> = assignment
-        .iter()
-        .map(|&(pid, new_life)| {
-            let old = state
-                .players
-                .iter()
-                .find(|p| p.id == pid)
-                .map(|p| p.life)
-                .ok_or(EffectError::PlayerNotFound)?;
-            Ok((pid, new_life - old))
-        })
-        .collect::<Result<Vec<_>, EffectError>>()?;
+    // each delta is measured against the pre-permutation total. Each difference
+    // is exact in `i64`.
+    let mut deltas: Vec<(PlayerId, i64)> = Vec::with_capacity(assignment.len());
+    for &(pid, new_life) in assignment {
+        // Computes from the member's own stored field (CR 810.9a calls for the
+        // team's total).
+        let old = state
+            .players
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| i64::from(p.life))
+            .ok_or(EffectError::PlayerNotFound)?;
+        deltas.push((pid, life_total_difference(new_life, old)));
+    }
 
     for (index, (pid, diff)) in deltas.iter().copied().enumerate() {
-        let deferred = match diff.signum() {
-            1 => apply_life_gain(state, pid, diff as u32, events).err(),
-            -1 => apply_life_loss(state, pid, (-diff) as u32, events).err(),
-            _ => None,
-        };
-        if deferred.is_some() {
+        if apply_life_difference(state, pid, diff, events).is_err() {
             // CR 616.1: a competing replacement required a player choice; the
             // helper installed the WaitingFor and the resume path completes the
-            // remaining assignments.
+            // remaining assignments. The parked tail stores each difference
+            // saturated to `i32` (`PendingLifeTotalAssignment`).
             state.push_life_total_assignment(PendingLifeTotalAssignment {
                 completion_player,
-                remaining: deltas[index + 1..].to_vec(),
+                remaining: deltas[index + 1..]
+                    .iter()
+                    .map(|&(pid, diff)| (pid, arithmetic::i64_to_i32_saturating(diff)))
+                    .collect(),
                 completion: completion.clone(),
             });
             return Ok(LifeAssignmentOutcome::Deferred);
@@ -511,12 +1321,8 @@ pub(crate) fn drain_pending_life_total_assignment(
         pending.remaining.remove(0);
         state.push_life_total_assignment(pending);
 
-        let deferred = match diff.signum() {
-            1 => apply_life_gain(state, pid, diff as u32, events).err(),
-            -1 => apply_life_loss(state, pid, (-diff) as u32, events).err(),
-            _ => None,
-        };
-        if deferred.is_some() || !matches!(state.waiting_for, WaitingFor::Priority { .. }) {
+        let deferred = apply_life_difference(state, pid, i64::from(diff), events).is_err();
+        if deferred || !matches!(state.waiting_for, WaitingFor::Priority { .. }) {
             return;
         }
     }
@@ -599,7 +1405,7 @@ pub fn resolve_lose(
     Ok(())
 }
 
-pub(super) fn resolve_life_loss_target(
+pub(crate) fn resolve_life_loss_target(
     state: &GameState,
     ability: &ResolvedAbility,
     target_filter: Option<&TargetFilter>,
@@ -689,21 +1495,17 @@ pub fn resolve_set_life_total(
         // CR 810.9a: "If a cost or effect needs to know the value of an
         // individual player's life total, that cost or effect uses the
         // team's life total instead" — degenerates to `Player::life` outside
-        // team-based formats. CR 810.9c: the diff is still applied to only
-        // `target_player_id`'s own life, so the team total moves by exactly
-        // the gained/lost amount.
+        // team-based formats. CR 810.9c: the player gains or loses the
+        // necessary amount; the team's life total is adjusted by that change,
+        // which the writer stores on the player's own field first and caps at
+        // the `i32` limit it moves toward.
         if !state.players.iter().any(|p| p.id == target_player_id) {
             return Err(EffectError::PlayerNotFound);
         }
-        let current_life = crate::game::players::team_life_total(state, target_player_id);
-        let diff = amount - current_life;
+        let current_life = crate::game::players::team_life_sum(state, target_player_id);
+        let diff = life_total_difference(amount, current_life);
 
-        let deferred = match diff.signum() {
-            1 => apply_life_gain(state, target_player_id, diff as u32, events).err(),
-            -1 => apply_life_loss(state, target_player_id, (-diff) as u32, events).err(),
-            _ => None,
-        };
-        if deferred.is_some() {
+        if apply_life_difference(state, target_player_id, diff, events).is_err() {
             // CR 616.1: A competing replacement required a player choice; the
             // helper already installed the WaitingFor state. Return without
             // emitting EffectResolved — the resume path completes resolution.
@@ -727,6 +1529,7 @@ mod tests {
     use super::*;
     use crate::game::game_object::AttachTarget;
     use crate::game::zones::create_object;
+    use crate::types::ability::TurnWindow;
     use crate::types::ability::{
         AggregateFunction, ChooseOneOfKind, ControllerRef, QuantityExpr, QuantityRef,
         SharedQuality, StaticDefinition, TargetFilter, TargetRef, TypeFilter, TypedFilter,
@@ -759,6 +1562,126 @@ mod tests {
             )),
         );
         id
+    }
+
+    /// CR 616.1: `life_gain_may_prompt` / `life_loss_may_prompt` answer "can
+    /// this event's own replacement pipeline open a player choice". No
+    /// replacement: false. A lone mandatory "+1" modifier: false (it only
+    /// carries `MandatoryBodyContinuation`, which never prompts; this row is
+    /// what proves the gate is not that cause). "+1" with "twice": true
+    /// (ordering material). An optional replacement: true. The loss twin uses
+    /// Bloodletter of Aclazotz (a lone mandatory doubler on P1's loss during
+    /// P0's turn: false) and a typed optional loss replacement (true).
+    /// "Can't gain/lose life" (CR 119.7 / CR 119.8) and amount 0 never reach
+    /// the pipeline: false, each paired with the same board's positive row as
+    /// its reach-guard.
+    #[test]
+    fn life_change_may_prompt_reads_the_replacement_candidates() {
+        use crate::game::scenario::{GameScenario, P0, P1};
+        use crate::types::ability::{ReplacementDefinition, ReplacementMode};
+        use crate::types::replacements::ReplacementEvent;
+
+        const PLUS_ONE: &str = "If you would gain life, you gain that much life plus 1 instead.";
+        const TWICE: &str = "If you would gain life, you gain twice that much life instead.";
+        const BLOODLETTER: &str = "Flying\nIf an opponent would lose life during your turn, they lose twice that much life instead.";
+
+        fn add_optional(state: &mut GameState, event: ReplacementEvent) {
+            let id = create_object(
+                state,
+                CardId(951),
+                P0,
+                "Optional Replacement".to_string(),
+                Zone::Battlefield,
+            );
+            state
+                .objects
+                .get_mut(&id)
+                .unwrap()
+                .replacement_definitions
+                .push(
+                    ReplacementDefinition::new(event)
+                        .mode(ReplacementMode::Optional { decline: None })
+                        .description("Optional Replacement".to_string()),
+                );
+        }
+
+        let board = |gain_texts: &[&str], bloodletter: bool, optional: &[ReplacementEvent]| {
+            let mut scenario = GameScenario::new();
+            for text in gain_texts {
+                scenario.add_enchantment_from_oracle(P0, "Modifier", text);
+            }
+            if bloodletter {
+                scenario
+                    .add_creature(P0, "Bloodletter of Aclazotz", 2, 4)
+                    .from_oracle_text_with_keywords(&["Flying"], BLOODLETTER);
+            }
+            for event in optional {
+                add_optional(&mut scenario.state, event.clone());
+            }
+            let mut runner = scenario.build();
+            runner.state_mut().active_player = P0;
+            runner
+        };
+
+        let none = board(&[], false, &[]);
+        assert!(!life_gain_may_prompt(none.state(), P0, 2));
+        assert!(!life_loss_may_prompt(none.state(), P1, 2));
+
+        let lone = board(&[PLUS_ONE], true, &[]);
+        assert_eq!(
+            lone.state()
+                .objects
+                .values()
+                .filter(|obj| !obj.replacement_definitions.is_empty())
+                .count(),
+            2,
+            "reach-guard: both lone modifiers parsed into replacements"
+        );
+        assert!(!life_gain_may_prompt(lone.state(), P0, 2), "lone +1 gain");
+        assert!(!life_loss_may_prompt(lone.state(), P1, 2), "lone x2 loss");
+
+        let competing = board(&[PLUS_ONE, TWICE], true, &[ReplacementEvent::LoseLife]);
+        assert!(
+            life_gain_may_prompt(competing.state(), P0, 2),
+            "+1 and x2 gain"
+        );
+        assert!(
+            !life_gain_may_prompt(competing.state(), P0, 0),
+            "amount 0 gain"
+        );
+        assert!(
+            life_loss_may_prompt(competing.state(), P0, 2),
+            "optional loss (its controller's)"
+        );
+        assert!(
+            !life_loss_may_prompt(competing.state(), P0, 0),
+            "amount 0 loss"
+        );
+
+        // CR 119.7 / CR 119.8: "can't gain/lose life" short-circuits before
+        // the pipeline even with the choice-capable replacements present.
+        let mut locked = competing.state().clone();
+        add_life_lock_permanent(
+            &mut locked,
+            P0,
+            StaticMode::CantGainLife,
+            ControllerRef::You,
+        );
+        add_life_lock_permanent(
+            &mut locked,
+            P0,
+            StaticMode::CantLoseLife,
+            ControllerRef::You,
+        );
+        assert!(!life_gain_may_prompt(&locked, P0, 2), "can't gain life");
+        assert!(!life_loss_may_prompt(&locked, P0, 2), "can't lose life");
+
+        // A typed optional life-gain replacement opens a choice on its own.
+        let optional = board(&[], false, &[ReplacementEvent::GainLife]);
+        assert!(
+            life_gain_may_prompt(optional.state(), P0, 2),
+            "optional gain"
+        );
     }
 
     #[test]
@@ -916,8 +1839,9 @@ mod tests {
         let ability = ResolvedAbility::new(
             Effect::LoseLife {
                 amount: QuantityExpr::Ref {
-                    qty: QuantityRef::LifeLostThisTurn {
+                    qty: QuantityRef::LifeLost {
                         player: PlayerScope::Target,
+                        window: TurnWindow::ThisTurn,
                     },
                 },
                 target: None,
@@ -1051,7 +1975,7 @@ mod tests {
             .any(|e| matches!(e, GameEvent::LifeChanged { amount, .. } if *amount == -2)));
     }
 
-    /// CR 119.1 + CR 119.3: every `LifeChanged` reports the player's life total
+    /// CR 119.3: every `LifeChanged` reports the player's life total
     /// as it stands once that one change is applied — not the total after the
     /// whole action. A run of changes is therefore replayable one at a time,
     /// which is what lets a presentation layer show intermediate totals without
@@ -1583,7 +2507,7 @@ mod tests {
 
     /// CR 115.10a + CR 119.3 + CR 608.2c (Wound Reflection / Archfiend of Despair /
     /// Warlock Class L3): "each opponent loses life equal to the life they lost
-    /// this turn" resolves with a `LifeLostThisTurn { ScopedPlayer }` amount under
+    /// this turn" resolves with a `LifeLost { ScopedPlayer }` amount under
     /// `player_scope: Opponent`. Each iterated opponent must lose its OWN life lost
     /// this turn — NOT the source controller's. The controller's count is seeded
     /// high (99) as a trap: the prior `Controller`-scoped encoding drained every
@@ -1606,8 +2530,9 @@ mod tests {
         let mut ability = ResolvedAbility::new(
             Effect::LoseLife {
                 amount: QuantityExpr::Ref {
-                    qty: QuantityRef::LifeLostThisTurn {
+                    qty: QuantityRef::LifeLost {
                         player: PlayerScope::ScopedPlayer,
+                        window: TurnWindow::ThisTurn,
                     },
                 },
                 target: None,
@@ -1637,6 +2562,153 @@ mod tests {
             p2_life_before - 5,
             "opponent B must lose its own life lost (5), not the controller's 99"
         );
+    }
+
+    /// CR 101.4 + CR 616.1: `stage_life_gain` arms. (a) amount 0 and CR 119.7
+    /// "can't gain life" never reach the pipeline: `Settled(0)`, no change.
+    /// (b) a cross-event substitute (Lich: "draw that many cards instead")
+    /// cannot be deferred: it finishes inline (`Settled(0)`, cards drawn), and
+    /// an interactive substitute reports `SubstitutionContinuation`. (c) a
+    /// plain gain under a lone doubler stages its FINAL event and writes
+    /// nothing: no life change and no `LifeChanged` until the caller settles
+    /// it, then the settle applies exactly that event.
+    #[test]
+    fn stage_life_gain_arms() {
+        use crate::types::ability::{
+            AbilityDefinition, AbilityKind, PlayerFilter, ReplacementDefinition,
+        };
+        use crate::types::replacements::ReplacementEvent;
+
+        // (a)
+        let mut state = GameState::new_two_player(42);
+        let mut events = Vec::new();
+        assert_eq!(
+            stage_life_gain(&mut state, PlayerId(0), 0, &mut events),
+            Ok(StagedLifeGain::Settled(0))
+        );
+        add_life_lock_permanent(
+            &mut state,
+            PlayerId(0),
+            StaticMode::CantGainLife,
+            ControllerRef::You,
+        );
+        assert_eq!(
+            stage_life_gain(&mut state, PlayerId(0), 3, &mut events),
+            Ok(StagedLifeGain::Settled(0))
+        );
+        assert_eq!(state.players[0].life, 20);
+        assert!(events.is_empty());
+
+        // (b) Lich: drawn inline, nothing left to settle.
+        let mut state = GameState::new_two_player(42);
+        let lich = create_object(
+            &mut state,
+            CardId(500),
+            PlayerId(0),
+            "Lich".to_string(),
+            Zone::Battlefield,
+        );
+        state
+            .objects
+            .get_mut(&lich)
+            .unwrap()
+            .replacement_definitions = vec![ReplacementDefinition::new(ReplacementEvent::GainLife)
+            .execute(AbilityDefinition::new(
+                AbilityKind::Spell,
+                Effect::Draw {
+                    count: QuantityExpr::Ref {
+                        qty: QuantityRef::EventContextAmount,
+                    },
+                    target: TargetFilter::Controller,
+                },
+            ))]
+        .into();
+        for i in 0..5 {
+            create_object(
+                &mut state,
+                CardId(600 + i),
+                PlayerId(0),
+                format!("Library {i}"),
+                Zone::Library,
+            );
+        }
+        let hand_before = state.players[0].hand.len();
+        assert_eq!(
+            stage_life_gain(&mut state, PlayerId(0), 3, &mut Vec::new()),
+            Ok(StagedLifeGain::Settled(0))
+        );
+        assert_eq!(state.players[0].hand.len(), hand_before + 3, "(b) drew 3");
+        assert_eq!(state.players[0].life, 20);
+        assert!(!state.has_post_replacement_drain());
+
+        // (b) interactive substitute: the deferral is reported, not staged.
+        let mut state = GameState::new_two_player(42);
+        let source = create_object(
+            &mut state,
+            CardId(702),
+            PlayerId(0),
+            "Interactive Lich".to_string(),
+            Zone::Battlefield,
+        );
+        state
+            .objects
+            .get_mut(&source)
+            .unwrap()
+            .replacement_definitions = vec![ReplacementDefinition::new(ReplacementEvent::GainLife)
+            .execute(AbilityDefinition::new(
+                AbilityKind::Spell,
+                Effect::ChooseOneOf {
+                    chooser: PlayerFilter::Controller,
+                    branches: vec![AbilityDefinition::new(
+                        AbilityKind::Spell,
+                        Effect::GainLife {
+                            amount: QuantityExpr::Fixed { value: 1 },
+                            player: TargetFilter::Controller,
+                        },
+                    )],
+                    kind: ChooseOneOfKind::Ordinary,
+                },
+            ))]
+        .into();
+        assert_eq!(
+            stage_life_gain(&mut state, PlayerId(0), 4, &mut Vec::new()),
+            Err(ReplacementDeferred::SubstitutionContinuation { applied: 0 })
+        );
+
+        // (c) a lone doubler: the final event is 6, nothing written yet.
+        let mut scenario = crate::game::scenario::GameScenario::new();
+        scenario.add_enchantment_from_oracle(
+            PlayerId(0),
+            "Twice",
+            "If you would gain life, you gain twice that much life instead.",
+        );
+        let mut runner = scenario.build();
+        let state = runner.state_mut();
+        let mut events = Vec::new();
+        let staged = stage_life_gain(state, PlayerId(0), 3, &mut events);
+        let Ok(StagedLifeGain::Final(event)) = staged else {
+            panic!("(c) expected a staged final event, got {staged:?}");
+        };
+        assert!(
+            matches!(
+                event,
+                ProposedEvent::LifeGain {
+                    player_id: PlayerId(0),
+                    amount: 6,
+                    ..
+                }
+            ),
+            "(c) the doubled final event, got {event:?}"
+        );
+        assert_eq!(state.players[0].life, 20, "(c) staging writes nothing");
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, GameEvent::LifeChanged { .. })));
+        assert_eq!(
+            apply_life_gain_after_replacement(state, event, &mut events),
+            6
+        );
+        assert_eq!(state.players[0].life, 26);
     }
 
     /// Issue #317 (Lich): "If you would gain life, draw that many cards
@@ -1929,5 +3001,805 @@ mod tests {
         resolve_gain(&mut state, &ability, &mut events).unwrap();
         assert_eq!(state.players[1].life, 24, "target player (p1) gains 4 life");
         assert_eq!(state.players[0].life, 20, "controller (p0) is unaffected");
+    }
+
+    /// Through both entries a final life edit saturates; a nested player-counter
+    /// or energy settlement keeps one fallible core and an explicit policy per
+    /// entry (ordinary skip vs. action-ingress rejection).
+    mod representability {
+        use super::*;
+        use crate::game::effects::energy::{
+            add_energy_with_replacement, try_add_energy_with_replacement,
+        };
+        use crate::game::scenario::{GameRunner, GameScenario, P0, P1};
+        use crate::game::scenario_db::GameScenarioDbExt;
+        use crate::types::actions::GameAction;
+        use crate::types::game_state::IngressLifeWindow;
+        use crate::types::mana::{ManaType, ManaUnit};
+        use crate::types::phase::Phase;
+        use crate::types::proposed_event::CounterCause;
+
+        fn scenario() -> GameScenario {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario
+        }
+
+        fn add_card(scenario: &mut GameScenario, player: PlayerId, name: &str) -> ObjectId {
+            scenario.add_real_card(
+                player,
+                name,
+                Zone::Battlefield,
+                crate::test_support::shared_card_db(),
+            )
+        }
+
+        fn mana(color: ManaType) -> ManaUnit {
+            ManaUnit::new(color, ObjectId(9_999), false, Vec::new())
+        }
+
+        fn life_changed_count(events: &[GameEvent]) -> usize {
+            events
+                .iter()
+                .filter(|event| matches!(event, GameEvent::LifeChanged { .. }))
+                .count()
+        }
+
+        fn life_changed_amounts(events: &[GameEvent]) -> Vec<i32> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    GameEvent::LifeChanged { amount, .. } => Some(*amount),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn gain_life_effect_resolved(events: &[GameEvent]) -> bool {
+            events.iter().any(|event| {
+                matches!(
+                    event,
+                    GameEvent::EffectResolved {
+                        kind: EffectKind::GainLife,
+                        ..
+                    }
+                )
+            })
+        }
+
+        fn unrepresentable(player: PlayerId) -> LifeChangeError {
+            LifeChangeError::Unrepresentable(LifeChangeUnrepresentable { player })
+        }
+
+        /// Through both the ordinary and the `try_*` entries a life total
+        /// saturates at the `i32` limit it moves toward and the per-turn
+        /// counters count the rules amount. An amount past `i32::MAX` is carried
+        /// exactly and its event reports the clamp. One below the limit both
+        /// apply.
+        #[test]
+        fn ordinary_and_try_entries_saturate_at_the_life_limits() {
+            let mut state = GameState::new_two_player(42);
+            let player = PlayerId(0);
+
+            // Gain: life i32::MAX - 1, gain 2 lands on i32::MAX.
+            state.players[0].life = i32::MAX - 1;
+            let mut events = Vec::new();
+            assert_eq!(apply_life_gain(&mut state, player, 2, &mut events), Ok(2));
+            assert_eq!(state.players[0].life, i32::MAX);
+            assert_eq!(state.players[0].life_gained_this_turn, 2);
+            assert_eq!(life_changed_count(&events), 1);
+            state.players[0].life = i32::MAX - 1;
+            assert_eq!(
+                try_apply_life_gain(&mut state, player, 2, &mut events),
+                Ok(2)
+            );
+            assert_eq!(state.players[0].life, i32::MAX);
+            assert_eq!(state.players[0].life_gained_this_turn, 4);
+            assert_eq!(life_changed_count(&events), 2);
+            assert_eq!(state.ingress_life_window, None, "the window closes");
+
+            // Loss: life i32::MIN + 1, lose 2 lands on i32::MIN.
+            state.players[0].life = i32::MIN + 1;
+            assert_eq!(apply_life_loss(&mut state, player, 2, &mut events), Ok(2));
+            assert_eq!(state.players[0].life, i32::MIN);
+            assert_eq!(state.players[0].life_lost_this_turn, 2);
+            state.players[0].life = i32::MIN + 1;
+            assert_eq!(
+                try_apply_life_loss(&mut state, player, 2, &mut events),
+                Ok(2)
+            );
+            assert_eq!(state.players[0].life, i32::MIN);
+            assert_eq!(state.players[0].life_lost_this_turn, 4);
+            assert_eq!(life_changed_count(&events), 4);
+
+            // CR 119.3: an amount past i32::MAX is carried exactly through both
+            // entries; the total stops at the limit and the event reports the
+            // rules amount clamped to `[-i32::MAX, i32::MAX]`.
+            let wide_start = events.len();
+            state.players[0].life = 0;
+            assert_eq!(
+                apply_life_gain(&mut state, player, u32::MAX, &mut events),
+                Ok(u32::MAX)
+            );
+            assert_eq!(state.players[0].life, i32::MAX);
+            state.players[0].life = 0;
+            assert_eq!(
+                try_apply_life_gain(&mut state, player, u32::MAX, &mut events),
+                Ok(u32::MAX)
+            );
+            assert_eq!(state.players[0].life, i32::MAX);
+            assert_eq!(state.players[0].life_gained_this_turn, u32::MAX);
+            state.players[0].life = 0;
+            assert_eq!(
+                apply_life_loss(&mut state, player, u32::MAX, &mut events),
+                Ok(u32::MAX)
+            );
+            assert_eq!(state.players[0].life, i32::MIN);
+            state.players[0].life = 0;
+            assert_eq!(
+                try_apply_life_loss(&mut state, player, u32::MAX, &mut events),
+                Ok(u32::MAX)
+            );
+            assert_eq!(state.players[0].life, i32::MIN);
+            assert_eq!(state.players[0].life_lost_this_turn, u32::MAX);
+            assert_eq!(state.ingress_life_window, None, "the window closes");
+            assert_eq!(
+                life_changed_amounts(&events[wide_start..]),
+                vec![i32::MAX, i32::MAX, -i32::MAX, -i32::MAX]
+            );
+            assert_eq!(life_changed_count(&events), 8);
+
+            // One below the limit both apply.
+            state.players[0].life = i32::MAX - 2;
+            assert_eq!(apply_life_gain(&mut state, player, 2, &mut events), Ok(2));
+            assert_eq!(state.players[0].life, i32::MAX);
+            state.players[0].life = i32::MAX - 2;
+            assert_eq!(
+                try_apply_life_gain(&mut state, player, 2, &mut events),
+                Ok(2)
+            );
+            assert_eq!(state.players[0].life, i32::MAX);
+            assert_eq!(life_changed_count(&events), 10);
+        }
+
+        /// Windows nest: a `try_*` entry opened inside an outer window reports
+        /// only to its own caller and restores the outer window exactly.
+        #[test]
+        fn try_entry_restores_the_outer_ingress_window() {
+            let mut state = GameState::new_two_player(42);
+            let player = PlayerId(0);
+            let outer = Some(IngressLifeWindow {
+                failed_player: Some(PlayerId(1)),
+            });
+            let mut events = Vec::new();
+
+            state.ingress_life_window = outer;
+            // A failing inner window, with energy as the vehicle: an energy
+            // total past `u32::MAX` is still unrepresentable.
+            state.players[0].energy = u32::MAX - 1;
+            assert_eq!(
+                try_add_energy_with_replacement(
+                    &mut state,
+                    player,
+                    player,
+                    2,
+                    CounterCause::ResolvingEffect,
+                    &mut events
+                ),
+                Err(LifeChangeUnrepresentable { player })
+            );
+            assert_eq!(
+                state.ingress_life_window, outer,
+                "a failing inner window must leave the outer one untouched"
+            );
+            assert_eq!(state.players[0].energy, u32::MAX - 1);
+
+            state.players[0].life = i32::MAX - 2;
+            assert_eq!(
+                try_apply_life_gain(&mut state, player, 2, &mut events),
+                Ok(2)
+            );
+            assert_eq!(
+                state.ingress_life_window, outer,
+                "a representable inner call must restore the outer window exactly"
+            );
+        }
+
+        /// Inside an open ingress window an ordinary entry whose result is
+        /// unrepresentable (energy past `u32::MAX`) records its failure for the
+        /// ingress caller instead of skipping silently, and once a failure is
+        /// recorded no later settlement in that window edits life.
+        #[test]
+        fn ordinary_entry_inside_an_ingress_window_records_the_failure() {
+            let mut state = GameState::new_two_player(42);
+            let player = PlayerId(0);
+            let mut events = Vec::new();
+            state.players[0].life = i32::MAX - 1;
+            state.players[0].energy = u32::MAX - 1;
+
+            let (results, window) = within_ingress_life_window(&mut state, |state| {
+                let failing = add_energy_with_replacement(
+                    state,
+                    player,
+                    player,
+                    2,
+                    CounterCause::ResolvingEffect,
+                    &mut events,
+                );
+                // Representable on its own, but the window already failed.
+                let later = apply_life_gain(state, player, 1, &mut events);
+                (failing, later)
+            });
+
+            assert_eq!(results, (true, Ok(0)));
+            assert_eq!(
+                window,
+                IngressLifeWindow {
+                    failed_player: Some(player)
+                }
+            );
+            assert_eq!(state.players[0].life, i32::MAX - 1);
+            assert_eq!(state.players[0].life_gained_this_turn, 0);
+            assert_eq!(state.players[0].energy, u32::MAX - 1);
+            assert_eq!(life_changed_count(&events), 0);
+            assert_eq!(state.ingress_life_window, None, "the window closes");
+        }
+
+        /// Activates Lochmere Serpent's "{B}, Sacrifice a Swamp: You gain 1 life
+        /// and draw a card." with `doublers` in play, returning the runner, the
+        /// activation's events and P0's hand size before it.
+        fn activate_serpent_gain(
+            start_life: i32,
+            doublers: &[&str],
+        ) -> (GameRunner, Result<Vec<GameEvent>, EngineError>, usize) {
+            let mut scenario = scenario();
+            scenario.with_life(P0, start_life);
+            let serpent = add_card(&mut scenario, P0, "Lochmere Serpent");
+            for doubler in doublers {
+                add_card(&mut scenario, P0, doubler);
+            }
+            let sacrificed = add_card(&mut scenario, P0, "Swamp");
+            add_card(&mut scenario, P0, "Swamp");
+            scenario.with_mana_pool(P0, vec![mana(ManaType::Black)]);
+            scenario.with_library_top(P0, &["Filler One", "Filler Two"]);
+            let mut runner = scenario.build();
+            let hand_before = runner.state().players[0].hand.len();
+            let events = runner
+                .activate(serpent, 1)
+                .pay_with(&[sacrificed])
+                .try_resolve()
+                .map(|outcome| outcome.events().to_vec());
+            (runner, events, hand_before)
+        }
+
+        /// A public resolution whose gain would pass `i32::MAX` lands on the
+        /// limit, reports the rules amount, and finishes the rest of the
+        /// instruction ("draw a card").
+        #[test]
+        fn public_resolution_saturates_the_gain_and_finishes_the_instruction() {
+            // Control: one below the limit — 1 doubled to 2 reaches i32::MAX.
+            let (runner, events, hand_before) =
+                activate_serpent_gain(i32::MAX - 2, &["Rhox Faithmender"]);
+            let events = events.expect("the control activation must resolve");
+            assert!(
+                matches!(runner.state().waiting_for, WaitingFor::Priority { .. }),
+                "reach guard: the control activation must settle, got {:?}",
+                runner.state().waiting_for
+            );
+            assert_eq!(runner.life(P0), i32::MAX);
+            assert_eq!(runner.state().players[0].life_gained_this_turn, 2);
+            assert_eq!(runner.state().players[0].hand.len(), hand_before + 1);
+            assert!(gain_life_effect_resolved(&events));
+
+            // i32::MAX - 1 + 2 saturates at i32::MAX; the gain reports the
+            // rules amount and the draw still runs.
+            let (runner, events, hand_before) =
+                activate_serpent_gain(i32::MAX - 1, &["Rhox Faithmender"]);
+            let events = events.expect("the saturating gain must resolve the action");
+            assert_eq!(runner.life(P0), i32::MAX);
+            assert_eq!(runner.state().players[0].life_gained_this_turn, 2);
+            assert_eq!(
+                runner.state().players[0].hand.len(),
+                hand_before + 1,
+                "the resolution must run the draw"
+            );
+            assert!(
+                runner.state().stack.is_empty(),
+                "the ability finishes resolving"
+            );
+            assert!(matches!(
+                runner.state().waiting_for,
+                WaitingFor::Priority { .. }
+            ));
+            assert_eq!(life_changed_amounts(&events), vec![2]);
+            assert!(gain_life_effect_resolved(&events));
+        }
+
+        /// A parked life event whose resumed gain would pass `i32::MAX` lands on
+        /// the limit: the answering public action is accepted, the gain reports
+        /// the rules amount, and the rest of the instruction runs.
+        #[test]
+        fn parked_gain_resume_saturates_at_the_cap() {
+            let doublers = ["Rhox Faithmender", "Boon Reflection"];
+            for start_life in [i32::MAX - 4, i32::MAX - 3] {
+                let (mut runner, result, hand_before) =
+                    activate_serpent_gain(start_life, &doublers);
+                result.expect("the activation must stop at the ordering prompt");
+                assert!(
+                    matches!(
+                        runner.state().waiting_for,
+                        WaitingFor::ReplacementChoice { .. }
+                    ),
+                    "reach guard: two doublers must park an ordering prompt, got {:?}",
+                    runner.state().waiting_for
+                );
+                assert_eq!(
+                    runner
+                        .state()
+                        .pending_replacement
+                        .as_ref()
+                        .map(|pending| pending.unrepresentable_life_change),
+                    Some(UnrepresentablePolicy::Reject),
+                    "a gain parked inside the activation's action window is stamped Reject \
+                     for its resume"
+                );
+                let mut events = Vec::new();
+                let mut rejected = None;
+                for _ in 0..4 {
+                    if !matches!(
+                        runner.state().waiting_for,
+                        WaitingFor::ReplacementChoice { .. }
+                    ) {
+                        break;
+                    }
+                    match runner.act(GameAction::ChooseReplacement { index: 0 }) {
+                        Ok(result) => events.extend(result.events),
+                        Err(error) => {
+                            rejected = Some(error);
+                            break;
+                        }
+                    }
+                }
+                assert!(
+                    rejected.is_none(),
+                    "every answer must be accepted (start life {start_life}): {rejected:?}"
+                );
+                assert!(matches!(
+                    runner.state().waiting_for,
+                    WaitingFor::Priority { .. }
+                ));
+                assert_eq!(
+                    runner.state().players[0].hand.len(),
+                    hand_before + 1,
+                    "the draw after the gain must run (start life {start_life})"
+                );
+                assert_eq!(runner.life(P0), i32::MAX, "1 doubled twice is 4");
+                assert_eq!(runner.state().players[0].life_gained_this_turn, 4);
+                assert_eq!(life_changed_amounts(&events), vec![4]);
+            }
+        }
+
+        /// CR 701.12c + CR 616.1: a life-total assignment parked on its first
+        /// receiver's replacement-ordering choice stores each later difference
+        /// saturated to `i32` (`PendingLifeTotalAssignment`), and the resume
+        /// applies the stored tail. P1 controls Boon Reflection ("If you would
+        /// gain life, you gain twice that much life instead.") and Leyline of
+        /// Hope (its "If you would gain life, you gain that much life plus 1
+        /// instead."), so P1's gain, listed first, parks on the ordering prompt.
+        /// A tail difference of -3,000,000,000 is stored as `i32::MIN` and the
+        /// receiver loses 2,147,483,648 (the one narrowing the record's doc
+        /// names); a tail of -5 is stored and applied as -5.
+        #[test]
+        fn life_total_assignment_parks_and_resumes_a_saturated_tail() {
+            for (p0_life, p0_target, stored, p0_after) in [
+                (2_000_000_000, -1_000_000_000, i32::MIN, -147_483_648),
+                (20, 15, -5, 15),
+            ] {
+                let mut scenario = GameScenario::new();
+                scenario.with_life(P0, p0_life).with_life(P1, 20);
+                add_card(&mut scenario, P1, "Boon Reflection");
+                add_card(&mut scenario, P1, "Leyline of Hope");
+                let mut runner = scenario.build();
+
+                let mut events = Vec::new();
+                let outcome = apply_life_totals_assignment(
+                    runner.state_mut(),
+                    &[(P1, 30), (P0, p0_target)],
+                    P0,
+                    Some(PendingEffectResolved::new(
+                        EffectKind::ExchangeLifeTotals,
+                        ObjectId(100),
+                    )),
+                    &mut events,
+                )
+                .unwrap();
+
+                assert_eq!(outcome, LifeAssignmentOutcome::Deferred);
+                assert!(
+                    matches!(
+                        runner.state().waiting_for,
+                        WaitingFor::ReplacementChoice { player, .. } if player == P1
+                    ),
+                    "reach guard: P1's gain parks the ordering prompt, got {:?}",
+                    runner.state().waiting_for
+                );
+                let pending = runner
+                    .state()
+                    .active_life_total_assignment()
+                    .cloned()
+                    .expect("the tail is parked");
+                assert_eq!(pending.remaining, vec![(P0, stored)]);
+                let wire = serde_json::to_value(&pending).expect("the record serializes");
+                assert_eq!(
+                    wire["remaining"],
+                    serde_json::json!([[0, stored]]),
+                    "the parked tail keeps its `(player, i32)` wire shape"
+                );
+                let restored: PendingLifeTotalAssignment =
+                    serde_json::from_value(wire).expect("the record deserializes");
+                assert_eq!(restored, pending);
+
+                while matches!(
+                    runner.state().waiting_for,
+                    WaitingFor::ReplacementChoice { .. }
+                ) {
+                    runner
+                        .act(GameAction::ChooseReplacement { index: 0 })
+                        .expect("P1's ordering answer is accepted");
+                }
+
+                assert_eq!(runner.life(P0), p0_after);
+                assert_eq!(
+                    runner.state().players[0].life_lost_this_turn,
+                    stored.unsigned_abs()
+                );
+                assert!(
+                    runner.life(P1) > 30,
+                    "reach guard: both of P1's replacements applied to the gain"
+                );
+                assert!(runner.state().active_life_total_assignment().is_none());
+            }
+        }
+
+        /// Casts Dazzling Reflection ("You gain life equal to target creature's
+        /// power. The next time that creature would deal damage this turn,
+        /// prevent that damage.") on a P0 creature of `power` with `doublers` in
+        /// play; any ordering prompt is answered with index 0 and must be
+        /// accepted. Returns the runner, the cast's events and the spell.
+        fn cast_dazzling_reflection(
+            power: i32,
+            doublers: &[&str],
+        ) -> (GameRunner, Result<Vec<GameEvent>, EngineError>, ObjectId) {
+            cast_dazzling_reflection_answering(power, doublers, Some(0))
+        }
+
+        /// As [`cast_dazzling_reflection`], with the ordering answer chosen by the
+        /// caller: `None` halts the cast at the CR 616.1 prompt instead.
+        fn cast_dazzling_reflection_answering(
+            power: i32,
+            doublers: &[&str],
+            replacement_choice: Option<usize>,
+        ) -> (GameRunner, Result<Vec<GameEvent>, EngineError>, ObjectId) {
+            let mut scenario = scenario();
+            for doubler in doublers {
+                add_card(&mut scenario, P0, doubler);
+            }
+            let creature = scenario.add_creature(P0, "Test Behemoth", power, 1).id();
+            let spell = scenario.add_real_card(
+                P0,
+                "Dazzling Reflection",
+                Zone::Hand,
+                crate::test_support::shared_card_db(),
+            );
+            scenario.with_mana_pool(P0, vec![mana(ManaType::White), mana(ManaType::White)]);
+            let mut runner = scenario.build();
+            let cast = runner
+                .cast(spell)
+                // Both of the spell's target slots name the same creature; with
+                // Rhox Faithmender also on the battlefield the second slot has two
+                // legal creatures, so it must be declared explicitly.
+                .target_object(creature)
+                .target_object(creature);
+            let events = match replacement_choice {
+                Some(index) => cast.replacement_choice(index),
+                None => cast,
+            }
+            .try_resolve()
+            .map(|outcome| outcome.events().to_vec());
+            (runner, events, spell)
+        }
+
+        fn prevent_damage_resolved(events: &[GameEvent]) -> bool {
+            events.iter().any(|event| {
+                matches!(
+                    event,
+                    GameEvent::EffectResolved {
+                        kind: EffectKind::PreventDamage,
+                        ..
+                    }
+                )
+            })
+        }
+
+        /// Boon Reflection doubling 1,200,000,000 to 2,400,000,000 (past
+        /// `i32::MAX`) resolves the whole spell: the total stops at `i32::MAX`,
+        /// the gain counts the rules amount (CR 119.3), the event reports the
+        /// clamp, and the prevention and the graveyard move happen.
+        #[test]
+        fn ordinary_replacement_quantity_past_i32_resolves_and_saturates() {
+            // Control A: no doubler — the whole power is gained.
+            let (runner, events, _) = cast_dazzling_reflection(1_100_000_000, &[]);
+            let events = events.expect("the representable cast must resolve");
+            assert_eq!(runner.life(P0), 1_100_000_020);
+            assert!(prevent_damage_resolved(&events));
+
+            // Control B: Boon Reflection is live and applies when representable.
+            let (runner, events, _) = cast_dazzling_reflection(500_000_000, &["Boon Reflection"]);
+            let events = events.expect("the representable cast must resolve");
+            assert_eq!(runner.life(P0), 1_000_000_020);
+            assert!(prevent_damage_resolved(&events));
+
+            // Past `i32::MAX`: the whole spell resolves and the total saturates.
+            let (runner, events, spell) =
+                cast_dazzling_reflection(1_200_000_000, &["Boon Reflection"]);
+            let events = events.expect("a doubled gain past i32::MAX must resolve");
+            assert_eq!(runner.life(P0), i32::MAX);
+            assert_eq!(
+                runner.state().players[0].life_gained_this_turn,
+                2_400_000_000,
+                "the gained counter counts the rules amount"
+            );
+            assert_eq!(life_changed_amounts(&events), vec![i32::MAX]);
+            assert!(prevent_damage_resolved(&events));
+            assert!(
+                runner.state().players[0].graveyard.contains(&spell),
+                "the resolved spell moves to the graveyard"
+            );
+            assert!(runner.state().stack.is_empty());
+            assert!(matches!(
+                runner.state().waiting_for,
+                WaitingFor::Priority { .. }
+            ));
+            assert_eq!(runner.state().replacement_quantity_overflow, None);
+        }
+
+        /// A choice-resumed ordinary delivery whose later application passes
+        /// `i32::MAX` (600,000,000 → 1,200,000,000 → 2,400,000,000) is accepted
+        /// and saturates.
+        #[test]
+        fn choice_resumed_ordinary_quantity_past_i32_accepts_the_answer() {
+            // Reach guard: the same setup, left unanswered, halts at the CR 616.1
+            // ordering prompt for the two doublers, so the answer below is a real
+            // prompt answer rather than a no-prompt degenerate path.
+            let (prompted, _, _) = cast_dazzling_reflection_answering(
+                600_000_000,
+                &["Rhox Faithmender", "Boon Reflection"],
+                None,
+            );
+            assert!(
+                matches!(
+                    prompted.state().waiting_for,
+                    WaitingFor::ReplacementChoice {
+                        candidate_count: 2,
+                        ..
+                    }
+                ),
+                "reach guard: two doublers must park an ordering prompt, got {:?}",
+                prompted.state().waiting_for
+            );
+
+            // 600,000,000 doubled is 1,200,000,000; doubled again passes i32::MAX.
+            let (runner, events, spell) =
+                cast_dazzling_reflection(600_000_000, &["Rhox Faithmender", "Boon Reflection"]);
+            let events = events.expect("the answer past i32::MAX must be accepted");
+            assert_eq!(runner.life(P0), i32::MAX);
+            assert_eq!(
+                runner.state().players[0].life_gained_this_turn,
+                2_400_000_000,
+                "the gained counter counts the rules amount"
+            );
+            assert_eq!(life_changed_amounts(&events), vec![i32::MAX]);
+            assert!(matches!(
+                runner.state().waiting_for,
+                WaitingFor::Priority { .. }
+            ));
+            assert!(runner.state().players[0].graveyard.contains(&spell));
+            assert!(runner.state().stack.is_empty());
+            assert_eq!(runner.state().replacement_quantity_overflow, None);
+        }
+
+        /// The settle steps take a recorded overflow under each policy.
+        #[test]
+        fn settle_takes_the_replacement_quantity_overflow_under_each_policy() {
+            let player = PlayerId(0);
+            let source = ObjectId(1);
+            let gain_event = || ProposedEvent::LifeGain {
+                player_id: player,
+                amount: 3,
+                applied: HashSet::new(),
+            };
+            let loss_event = || ProposedEvent::LifeLoss {
+                player_id: player,
+                amount: 3,
+                applied: HashSet::new(),
+            };
+            let mut events = Vec::new();
+
+            // Ordinary entries: the capacity-exceeding change is skipped by the
+            // compatibility fallback outside a public action boundary.
+            let mut state = GameState::new_two_player(42);
+            state.record_replacement_quantity_overflow(source);
+            assert_eq!(apply_life_gain(&mut state, player, 3, &mut events), Ok(0));
+            assert_eq!(state.replacement_quantity_overflow, None);
+            state.record_replacement_quantity_overflow(source);
+            assert_eq!(apply_life_loss(&mut state, player, 3, &mut events), Ok(0));
+            assert_eq!(state.replacement_quantity_overflow, None);
+            assert_eq!(state.players[0].life, 20);
+            assert_eq!(state.players[0].life_gained_this_turn, 0);
+            assert_eq!(state.players[0].life_lost_this_turn, 0);
+            assert_eq!(life_changed_count(&events), 0);
+
+            // Reject policy, through the ingress entries: the loop head stops at
+            // the pre-set record and the settle step reports the error.
+            state.record_replacement_quantity_overflow(source);
+            assert_eq!(
+                try_apply_life_gain(&mut state, player, 3, &mut events),
+                Err(unrepresentable(player))
+            );
+            assert_eq!(state.replacement_quantity_overflow, None);
+            state.record_replacement_quantity_overflow(source);
+            assert_eq!(
+                try_apply_life_loss(&mut state, player, 3, &mut events),
+                Err(unrepresentable(player))
+            );
+            assert_eq!(state.replacement_quantity_overflow, None);
+
+            // Reject policy, resume path.
+            state.record_replacement_quantity_overflow(source);
+            assert_eq!(
+                settle_life_gain_after_choice(
+                    &mut state,
+                    gain_event(),
+                    UnrepresentablePolicy::Reject,
+                    &mut events
+                ),
+                Err(LifeChangeError::Unrepresentable(
+                    LifeChangeUnrepresentable { player }
+                ))
+            );
+            assert_eq!(state.replacement_quantity_overflow, None);
+            state.record_replacement_quantity_overflow(source);
+            assert_eq!(
+                settle_life_loss_after_choice(
+                    &mut state,
+                    loss_event(),
+                    UnrepresentablePolicy::Reject,
+                    &mut events
+                ),
+                Err(LifeChangeError::Unrepresentable(
+                    LifeChangeUnrepresentable { player }
+                ))
+            );
+            assert_eq!(state.replacement_quantity_overflow, None);
+
+            // Inside an open window an ordinary entry records the failure.
+            state.record_replacement_quantity_overflow(source);
+            let (result, window) = within_ingress_life_window(&mut state, |state| {
+                apply_life_gain(state, player, 3, &mut events)
+            });
+            assert_eq!(result, Ok(0));
+            assert_eq!(window.failed_player, Some(player));
+            assert_eq!(state.replacement_quantity_overflow, None);
+            state.record_replacement_quantity_overflow(source);
+            let (result, window) = within_ingress_life_window(&mut state, |state| {
+                apply_life_loss(state, player, 3, &mut events)
+            });
+            assert_eq!(result, Ok(0));
+            assert_eq!(window.failed_player, Some(player));
+            assert_eq!(state.replacement_quantity_overflow, None);
+
+            // A window that already failed still has the record taken.
+            state.ingress_life_window = Some(IngressLifeWindow {
+                failed_player: Some(PlayerId(1)),
+            });
+            state.record_replacement_quantity_overflow(source);
+            assert_eq!(apply_life_gain(&mut state, player, 3, &mut events), Ok(0));
+            assert_eq!(state.replacement_quantity_overflow, None);
+            state.record_replacement_quantity_overflow(source);
+            assert_eq!(apply_life_loss(&mut state, player, 3, &mut events), Ok(0));
+            assert_eq!(state.replacement_quantity_overflow, None);
+            state.ingress_life_window = None;
+
+            // An amount of 0 never runs the pipeline: the record is untouched.
+            state.record_replacement_quantity_overflow(source);
+            assert_eq!(apply_life_gain(&mut state, player, 0, &mut events), Ok(0));
+            assert_eq!(
+                state.replacement_quantity_overflow,
+                Some(crate::types::game_state::ReplacementQuantityOverflow { source })
+            );
+            assert_eq!(life_changed_count(&events), 0);
+        }
+
+        /// CR 119.3: an ordinary life loss applies in full when it is lethal
+        /// (effect and damage paths), since the edit authority never refuses a
+        /// life change.
+        #[test]
+        fn lethal_life_loss_still_applies_through_effect_and_damage_paths() {
+            // Sign in Blood: "Target player draws two cards and loses 2 life."
+            let mut scenario = scenario();
+            scenario.with_life(P1, 2);
+            scenario.with_library_top(P1, &["Filler One", "Filler Two", "Filler Three"]);
+            let sign = scenario.add_real_card(
+                P0,
+                "Sign in Blood",
+                Zone::Hand,
+                crate::test_support::shared_card_db(),
+            );
+            scenario.with_mana_pool(P0, vec![mana(ManaType::Black), mana(ManaType::Black)]);
+            let mut runner = scenario.build();
+            let outcome = runner.cast(sign).target_player(P1).resolve();
+            // CR 800.4a: the lethal loss eliminates P1 at the boundary and their
+            // hand leaves the game with them, so the draw is read from its events
+            // (the final hand size is 0 either way). Draw precedes the loss.
+            let drawn = outcome
+                .events()
+                .iter()
+                .filter(|event| {
+                    matches!(event, GameEvent::CardDrawn { player_id, .. } if *player_id == P1)
+                })
+                .count();
+            assert_eq!(
+                drawn, 2,
+                "reach guard: the draw half must run before the loss"
+            );
+            outcome.assert_life_delta(P1, -2);
+            assert_eq!(runner.life(P1), 0);
+            assert!(
+                matches!(runner.state().waiting_for, WaitingFor::GameOver { .. }),
+                "P1 at 0 life must lose to state-based actions, got {:?}",
+                runner.state().waiting_for
+            );
+
+            // Lightning Bolt: "Lightning Bolt deals 3 damage to any target."
+            let mut scenario = self::scenario();
+            scenario.with_life(P1, 3);
+            let bolt = scenario.add_real_card(
+                P0,
+                "Lightning Bolt",
+                Zone::Hand,
+                crate::test_support::shared_card_db(),
+            );
+            scenario.with_mana_pool(P0, vec![mana(ManaType::Red)]);
+            let mut runner = scenario.build();
+            let outcome = runner.cast(bolt).target_player(P1).resolve();
+            outcome.assert_zone(&[bolt], Zone::Graveyard);
+            outcome.assert_life_delta(P1, -3);
+            assert_eq!(runner.life(P1), 0);
+            assert!(matches!(
+                runner.state().waiting_for,
+                WaitingFor::GameOver { .. }
+            ));
+        }
+
+        /// CR 119.5 + CR 701.12c: the difference helper is exact across the
+        /// whole `i32` range of targets and any current total a sum of `i32`
+        /// life fields can hold.
+        #[test]
+        fn life_total_difference_is_exact_across_the_range() {
+            assert_eq!(life_total_difference(7, 20), -13);
+            assert_eq!(life_total_difference(20, 7), 13);
+            assert_eq!(life_total_difference(i32::MAX, -1), 1 << 31);
+            assert_eq!(life_total_difference(i32::MIN, 1), -(1 << 31) - 1);
+            assert_eq!(
+                life_total_difference(i32::MIN, i64::from(i32::MAX)),
+                -(i64::from(u32::MAX))
+            );
+            assert_eq!(
+                life_total_difference(i32::MAX, i64::from(i32::MIN)),
+                i64::from(u32::MAX)
+            );
+            // A Two-Headed Giant team's exact total may lie outside `i32`.
+            assert_eq!(life_total_difference(10, 4_294_967_294), -4_294_967_284);
+        }
     }
 }
