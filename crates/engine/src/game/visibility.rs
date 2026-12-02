@@ -1527,6 +1527,7 @@ pub(super) fn begin_foreign_library_look_boundary(
         | GameAction::ChoosePileOpponent { .. }
         | GameAction::ChooseAnnouncingOpponent { .. }
         | GameAction::ChooseGiftRecipient { .. }
+        | GameAction::ChooseAttachHostPlayer { .. }
         | GameAction::ChooseAssistPlayer { .. }
         | GameAction::CommitAssistPayment { .. }
         | GameAction::MulliganDecision { .. }
