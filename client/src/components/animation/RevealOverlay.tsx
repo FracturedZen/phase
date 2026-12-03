@@ -1,14 +1,17 @@
+import { CardFoilImage } from "./cardVfx/CardFoilOverlay.tsx";
 import { AnimatePresence, motion } from "framer-motion";
 import { useMemo } from "react";
 
+import type { CardPrinting } from "../../adapter/types.ts";
 import { useCardImage } from "../../hooks/useCardImage.ts";
 import { useGameStore } from "../../stores/gameStore.ts";
 
-function RevealCard({ card }: { card: { name: string; oracleId?: string; faceName?: string } }) {
-  const { src, advanceFailedSource } = useCardImage(card.name, {
+function RevealCard({ card }: { card: { id: number; name: string; oracleId?: string; faceName?: string; ownerPrinting?: CardPrinting | null } }) {
+  const { src, advanceFailedSource, ownerFace } = useCardImage(card.name, {
     size: "small",
     oracleId: card.oracleId,
     faceName: card.faceName,
+    ownerPrinting: card.ownerPrinting,
   });
 
   return (
@@ -18,11 +21,13 @@ function RevealCard({ card }: { card: { name: string; oracleId?: string; faceNam
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={{ opacity: 0, scale: 0.85 }}
       transition={{ type: "spring", stiffness: 320, damping: 26 }}
-      className="overflow-hidden rounded-lg shadow-xl ring-2 ring-amber-400/80"
+      className="relative overflow-hidden rounded-lg shadow-xl ring-2 ring-amber-400/80"
       style={{ width: 72, height: 100 }}
     >
       {src ? (
-        <img
+        <CardFoilImage
+          ownerFace={ownerFace}
+          foilObjectId={card.id}
           src={src}
           alt={card.name}
           className="h-full w-full object-cover"
@@ -70,7 +75,7 @@ export function RevealOverlay() {
       for (const id of player.library ?? []) libraryIds.add(id);
     }
 
-    const cards: { id: number; name: string; oracleId?: string; faceName?: string }[] = [];
+    const cards: { id: number; name: string; oracleId?: string; faceName?: string; ownerPrinting?: CardPrinting | null }[] = [];
     for (const id of ids) {
       if (!libraryIds.has(id)) continue;
       const obj = gameState.objects[id];
@@ -82,6 +87,7 @@ export function RevealOverlay() {
           name: obj.name,
           oracleId: obj.printed_ref?.oracle_id,
           faceName: obj.printed_ref?.face_name,
+          ownerPrinting: obj.printing,
         });
       }
     }

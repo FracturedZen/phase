@@ -866,7 +866,7 @@ fn unbound_triggers_on_an_x_mana_ability_and_copies_nothing() {
         matches!(
             &runner.state().waiting_for,
             WaitingFor::PayAmountChoice {
-                resource: PayableResource::ManaGeneric { .. },
+                resource: PayableResource::Mana { .. },
                 source_id,
                 pending_mana_ability: Some(_),
                 ..
@@ -1060,7 +1060,7 @@ fn an_ability_announcing_x_without_the_x_symbol_is_not_copied() {
                 if krav.iter().any(|cost| matches!(
                     cost,
                     AbilityCost::Sacrifice(sacrifice)
-                        if sacrifice.requirement == SacrificeRequirement::Count { count: u32::MAX }
+                        if sacrifice.requirement == SacrificeRequirement::Variable
                 ))
         ) && costs.get(1).is_some_and(is_x_mana),
         "fixture: Lazav is Krav with its own {{X}} ability second: {costs:?}"
