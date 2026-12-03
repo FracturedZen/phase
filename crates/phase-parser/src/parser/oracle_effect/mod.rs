@@ -1800,6 +1800,8 @@ fn classify_population_walk_step(
         multi_target,
         condition,
         optional,
+        // CR 608.2d: names who announces the may, not a population.
+        optional_player: _,
         unless_pay,
         unlowered_guard,
         // CR 607.2a: decided on the finished tree; names no population here.
