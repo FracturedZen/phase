@@ -316,6 +316,37 @@ describe("normalizeEvents", () => {
     expect(steps[0].effects.map(({ event }) => event)).toEqual(events);
   });
 
+  // A faced dilemma is one public action with two engine events: the
+  // choice-time `PlayerPerformedAction { FaceDilemma }` matcher and the
+  // placement-time `FaceDilemmaPlaced` narration. Neither is a board visual, so
+  // neither may queue a 200 ms step; the visible events beside them keep theirs.
+  it("a faced dilemma queues no step while its visible neighbors keep theirs", () => {
+    const choiceMatcher: GameEvent = {
+      type: "PlayerPerformedAction",
+      data: { player_id: 0, action: "FaceDilemma" },
+    };
+    const placementNarration: GameEvent = {
+      type: "FaceDilemmaPlaced",
+      data: { player_id: 0 },
+    };
+    const spellCast: GameEvent = {
+      type: "SpellCast",
+      data: { card_id: 1, controller: 0, object_id: 1 },
+    };
+    const shuffledLibrary: GameEvent = {
+      type: "PlayerPerformedAction",
+      data: { player_id: 0, action: "ShuffledLibrary" },
+    };
+
+    expect(normalizeEvents([choiceMatcher, placementNarration])).toEqual([]);
+
+    const steps = normalizeEvents([spellCast, choiceMatcher, placementNarration, shuffledLibrary]);
+    expect(steps.map((step) => step.effects.map(({ event }) => event))).toEqual([
+      [spellCast],
+      [shuffledLibrary],
+    ]);
+  });
+
   it("ZoneChanged groups with preceding cause (SpellCast)", () => {
     const events: GameEvent[] = [
       { type: "SpellCast", data: { card_id: 1, controller: 0, object_id: 1 } },
@@ -361,6 +392,18 @@ describe("normalizeEvents", () => {
 
     expect(normalizeEvents([creation])).toEqual([]);
     const steps = normalizeEvents([creation, turnStarted]);
+    expect(steps).toHaveLength(1);
+    expect(steps[0].effects[0].event.type).toBe("TurnStarted");
+  });
+
+  it.each<GameEvent>([
+    { type: "ShortcutRepetition", data: { controller: 0, repetition: 3 } },
+    { type: "ResolutionHalted", data: { involved: [4, 5] } },
+  ])("$type is non-visual while the events around it keep their steps", (marker) => {
+    const turnStarted: GameEvent = { type: "TurnStarted", data: { player_id: 1, turn_number: 2 } };
+
+    expect(normalizeEvents([marker, marker])).toEqual([]);
+    const steps = normalizeEvents([marker, turnStarted]);
     expect(steps).toHaveLength(1);
     expect(steps[0].effects[0].event.type).toBe("TurnStarted");
   });
