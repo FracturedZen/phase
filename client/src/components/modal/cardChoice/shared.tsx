@@ -1,9 +1,42 @@
-import type { TFunction } from "i18next";
+import type { ParseKeys, TFunction } from "i18next";
+import { useCallback, useState } from "react";
 
 import type { GameObject, ObjectId, WaitingFor } from "../../../adapter/types";
 import { CancelButton } from "../ChoiceOverlay";
 
 export const CHOICE_CARD_IMAGE_CLASS = "";
+
+function canReorder(
+  from: number,
+  to: number,
+  length: number,
+  allowMove?: (from: number, to: number) => boolean,
+) {
+  return Number.isInteger(from) && Number.isInteger(to) &&
+    from >= 0 && from < length && to >= 0 && to < length &&
+    (!allowMove || allowMove(from, to));
+}
+
+export function useReorderCards(
+  cards: ObjectId[],
+  allowMove?: (from: number, to: number) => boolean,
+) {
+  const [order, setOrder] = useState(cards);
+  const canMove = useCallback(
+    (from: number, to: number) => canReorder(from, to, order.length, allowMove),
+    [order.length, allowMove],
+  );
+  const move = useCallback((from: number, to: number) => {
+    setOrder((current) => {
+      if (from === to || !canReorder(from, to, current.length, allowMove)) return current;
+      const next = [...current];
+      const [card] = next.splice(from, 1);
+      next.splice(to, 0, card);
+      return next;
+    });
+  }, [allowMove]);
+  return { order, setOrder, canMove, move };
+}
 
 type SearchChoice = Extract<WaitingFor, { type: "SearchChoice" }>;
 
@@ -76,10 +109,21 @@ export function searchChoiceSubtitle(data: SearchChoice["data"], t: TFunction<"g
       ? t("cardChoice.search.subtitleMatchUpTo", opts)
       : t("cardChoice.search.subtitleMatchExact", opts);
   }
-  if (constraint?.type === "DistinctQualities") {
-    return allowsPartialFind
-      ? t("cardChoice.search.subtitleDistinctUpTo", opts)
-      : t("cardChoice.search.subtitleDistinctExact", opts);
+  if (constraint?.type === "SharesQualities") {
+    switch (constraint.relation) {
+      case "DoesNotShare":
+        return allowsPartialFind
+          ? t("cardChoice.search.subtitleDistinctUpTo", opts)
+          : t("cardChoice.search.subtitleDistinctExact", opts);
+      case "Shares":
+        return allowsPartialFind
+          ? t("cardChoice.search.subtitleUpTo", opts)
+          : t("cardChoice.search.subtitleExact", opts);
+      default: {
+        const _exhaustive: never = constraint.relation;
+        return _exhaustive;
+      }
+    }
   }
   if (constraint?.type === "TotalManaValue") {
     return allowsPartialFind
@@ -103,6 +147,7 @@ export function searchChoiceAllowsPartialFind(data: SearchChoice["data"]): boole
 export type EffectZoneMode =
   | "Sacrifice"
   | "Topdeck"
+  | "Bottomdeck"
   | "Hand"
   | "Exile"
   | "Battlefield"
@@ -121,6 +166,11 @@ export const EFFECT_ZONE_VISUAL_CLASSES: Record<
     badge: "bg-red-500/90",
   },
   Topdeck: {
+    ring: "ring-sky-300/80",
+    overlay: "bg-sky-500/20",
+    badge: "bg-sky-500/90",
+  },
+  Bottomdeck: {
     ring: "ring-sky-300/80",
     overlay: "bg-sky-500/20",
     badge: "bg-sky-500/90",
@@ -162,9 +212,10 @@ export const EFFECT_ZONE_VISUAL_CLASSES: Record<
   },
 };
 
-export const EFFECT_ZONE_ACTION_LABEL_KEYS: Record<EffectZoneMode, string> = {
+export const EFFECT_ZONE_ACTION_LABEL_KEYS = {
   Sacrifice: "cardChoice.effectZone.labelConfirm",
   Topdeck: "cardChoice.effectZone.labelTop",
+  Bottomdeck: "cardChoice.effectZone.labelBottom",
   Hand: "cardChoice.effectZone.labelReturn",
   Exile: "cardChoice.effectZone.labelExile",
   Battlefield: "cardChoice.effectZone.labelPut",
@@ -172,11 +223,12 @@ export const EFFECT_ZONE_ACTION_LABEL_KEYS: Record<EffectZoneMode, string> = {
   Tap: "cardChoice.effectZone.labelConfirm",
   Attach: "cardChoice.effectZone.labelAttach",
   Cast: "cardChoice.effectZone.labelCast",
-};
+} as const satisfies Record<EffectZoneMode, ParseKeys<"game">>;
 
-export const EFFECT_ZONE_BADGE_KEYS: Record<EffectZoneMode, string> = {
+export const EFFECT_ZONE_BADGE_KEYS = {
   Sacrifice: "cardChoice.badges.sacrifice",
   Topdeck: "cardChoice.badges.put",
+  Bottomdeck: "cardChoice.badges.put",
   Hand: "cardChoice.badges.return",
   Exile: "cardChoice.badges.exile",
   Battlefield: "cardChoice.badges.put",
@@ -184,4 +236,4 @@ export const EFFECT_ZONE_BADGE_KEYS: Record<EffectZoneMode, string> = {
   Tap: "cardChoice.badges.tap",
   Attach: "cardChoice.badges.attach",
   Cast: "cardChoice.badges.cast",
-};
+} as const satisfies Record<EffectZoneMode, ParseKeys<"game">>;
