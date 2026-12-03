@@ -58344,8 +58344,7 @@ fn parse_effect_chain_ir_body(
         // an optional SelfRef cost (remove counters from ~ / sacrifice ~) names
         // the trigger-event object, not the source — Magnanimous Magistrate
         // ("you may remove … counters from this creature. If you do, return that
-        // card"), Angelic Renewal ("you may sacrifice this enchantment. If you
-        // do, return that card"). The Ajani/Tamiyo SelfRef-continuation class
+        // card"). The Ajani/Tamiyo SelfRef-continuation class
         // uses "then" compound linkage (no OptionalEffectPerformed gate) and is
         // unaffected by excluding that gate here.
         if (typed_trigger_subject
