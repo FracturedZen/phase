@@ -128,6 +128,9 @@ export function MobileHeldHandCard({ gesture, object, stormCopyCount }: MobileHe
         size="normal"
         oracleId={object.printed_ref?.oracle_id}
         faceName={object.printed_ref?.face_name}
+        ownerPrinting={object.printing}
+        foilObjectId={object.id}
+        foilTilt={dynamicMotionEnabled ? { x: rotate, y: rotateX } : undefined}
         unimplementedMechanics={object.unimplemented_mechanics}
         className="!h-full !w-full"
       />
