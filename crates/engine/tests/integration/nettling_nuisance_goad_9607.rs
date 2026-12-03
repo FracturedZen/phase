@@ -16,10 +16,7 @@ fn nettling_nuisance_goads_created_token() {
         &["Creature".to_string()],
         &["Faerie".to_string()],
     );
-    let execute = parsed.triggers[0]
-        .execute
-        .as_deref()
-        .expect("trigger body");
+    let execute = parsed.triggers[0].execute.as_deref().expect("trigger body");
     assert!(
         matches!(*execute.effect, Effect::Token { .. }),
         "expected Token head, got {:?}",
