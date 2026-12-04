@@ -70,6 +70,7 @@ const {
     gameMode: null as unknown,
     waitingFor: null as unknown,
     activationBlockReasons: {} as Record<string, Array<{ ability_index: number; type: string }>>,
+    legalActionsByObject: {} as Record<string, unknown[]>,
   },
 }));
 
@@ -176,7 +177,7 @@ vi.mock("../../stores/gameStore", async () => {
     endContinuousEffectOffers: [],
     autoPassRecommended: false,
     spellCosts: {},
-    legalActionsByObject: {},
+    legalActionsByObject: storeOverrides.legalActionsByObject,
     // CR 118.3: the acting-player "can't pay this cost right now" read-out.
     // Mutable so a test can seed it; reset in `beforeEach` alongside the
     // other `storeOverrides` fields.
@@ -476,6 +477,7 @@ beforeEach(() => {
   storeOverrides.gameMode = null;
   storeOverrides.waitingFor = null;
   storeOverrides.activationBlockReasons = {};
+  storeOverrides.legalActionsByObject = {};
   useUiStore.setState({ pendingAbilityChoice: null });
   mockIsMobile.mockReturnValue(false);
   usePreferencesStore.setState({
@@ -700,6 +702,33 @@ describe("GamePage — cEDH bracket-violation blocking modal", () => {
   });
 });
 
+describe("GamePage — takeback rewind signal", () => {
+  const countRewinds = () =>
+    mockSetGameState.mock.calls.reduce((count: number, [update]) => {
+      if (typeof update !== "function") return count;
+      return (update({ rewindCount: count }) as { rewindCount?: number }).rewindCount ?? count;
+    }, 0);
+
+  it.each([
+    ["approved", 1],
+    ["declined", 0],
+  ] as const)("counts a %s takeback on either transport", (resolution, rewinds) => {
+    for (const mode of ["host", "p2p-host"] as const) {
+      cleanup();
+      renderGamePage(`/game/test-game-123?mode=${mode}`);
+      mockSetGameState.mockClear();
+      const event: TakebackEvent = { type: "takebackResolved", resolution, resolvedBy: 1 };
+
+      act(() => {
+        if (mode === "host") capturedOnWsEvent?.(event);
+        else capturedOnP2PEvent?.(event);
+      });
+
+      expect(countRewinds()).toBe(rewinds);
+    }
+  });
+});
+
 describe("GamePage — P2P pause resume control", () => {
   it("wires Resume to a P2P host adapter", async () => {
     const requestResume = vi.fn();
@@ -746,14 +775,14 @@ describe("GamePage — Room unlock labels", () => {
       });
     storeOverrides.gameState = gameState;
     storeOverrides.waitingFor = gameState.waiting_for;
+    const roomActions = [
+      { type: "UnlockRoomDoor", data: { object_id: roomCopy.id, door: "Left" } },
+      { type: "UnlockRoomDoor", data: { object_id: roomCopy.id, door: "Right" } },
+    ] as never;
+    // The chooser stays open only while the engine publishes actions for its object.
+    storeOverrides.legalActionsByObject = { [String(roomCopy.id)]: roomActions };
     useUiStore.setState({
-      pendingAbilityChoice: {
-        objectId: roomCopy.id,
-        actions: [
-          { type: "UnlockRoomDoor", data: { object_id: roomCopy.id, door: "Left" } },
-          { type: "UnlockRoomDoor", data: { object_id: roomCopy.id, door: "Right" } },
-        ],
-      },
+      pendingAbilityChoice: { objectId: roomCopy.id, actions: roomActions },
     });
 
     renderGamePage();
@@ -797,14 +826,12 @@ describe("GamePage — CR 118.3 unaffordable-ability rows in the ability picker"
     storeOverrides.gameState = gameState;
     storeOverrides.waitingFor = gameState.waiting_for;
     storeOverrides.activationBlockReasons = activationBlockReasons;
-    useUiStore.setState({
-      pendingAbilityChoice: {
-        objectId: ENGINE_ID,
-        actions: [
-          { type: "ActivateAbility", data: { source_id: ENGINE_ID, ability_index: 0 } },
-        ],
-      },
-    });
+    const actions = [
+      { type: "ActivateAbility", data: { source_id: ENGINE_ID, ability_index: 0 } },
+    ] as never;
+    // The chooser stays open only while the engine publishes actions for its object.
+    storeOverrides.legalActionsByObject = { [String(ENGINE_ID)]: actions };
+    useUiStore.setState({ pendingAbilityChoice: { objectId: ENGINE_ID, actions } });
     renderGamePage();
   }
 

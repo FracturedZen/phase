@@ -110,6 +110,7 @@ pub fn preview_draw_delivery(
         requested,
         HashSet::new(),
         DrawSequenceOrigin::Plain,
+        None,
         &mut events,
     ) {
         DrawSequenceOutcome::Completed { delivered, .. }
@@ -185,6 +186,25 @@ pub(crate) fn allowed_draw_count(
     }
 
     allowed
+}
+
+/// CR 121.2b + CR 121.3 + CR 121.3a + CR 608.2d: whether an effect that offers
+/// `player_id` the choice to draw `count` cards can be chosen right now.
+///
+/// CR 121.2b: "if an effect offers the player a choice to draw multiple cards,
+/// the affected player can't choose to do so" while a per-turn limit leaves
+/// fewer draws than the offer. The comparison is against the resolved `count`,
+/// not one card, so a three-card offer with one draw left is already prohibited.
+///
+/// CR 121.3 + CR 121.3a leave two cases outside that prohibition: an empty
+/// library, and a draw the replacement pipeline would remove. Only the draw
+/// allowance is consulted here, so both choices stay available.
+pub(crate) fn draw_choice_is_infeasible(
+    state: &GameState,
+    player_id: crate::types::player::PlayerId,
+    count: u32,
+) -> bool {
+    allowed_draw_count(state, player_id, count) < count
 }
 
 /// CR 121.1 + CR 613.11: True when an active `DrawFromBottom` static redirects
@@ -357,11 +377,17 @@ pub fn resolve(
     // (num_cards > 1) performs that many individual card draws, each offered
     // replacement independently, instead of the whole count being replaced or
     // drawn as one atomic batch.
+    // CR 608.2c: a draw directly followed by a "… this way" head naming an
+    // earlier instruction holds that instruction's ledger on its frame, so a
+    // replacement of one of its draws cannot leave its own result for the head.
+    let this_way_antecedent_ledger = super::keeps_this_way_ledger_for_following_head(ability)
+        .then(|| state.last_zone_changed_ids.clone());
     match start_draw_sequence_with_replacement_applied(
         state,
         drawing_player,
         num_cards,
         ability.replacement_applied.clone(),
+        this_way_antecedent_ledger,
         events,
     ) {
         ReplacementResult::Execute(_) | ReplacementResult::Prevented => {}
@@ -504,16 +530,19 @@ fn start_draw_sequence_with_replacement_applied(
     player: crate::types::player::PlayerId,
     count: u32,
     applied: HashSet<AppliedReplacementKey>,
+    this_way_antecedent_ledger: Option<Vec<ObjectId>>,
     events: &mut Vec<GameEvent>,
 ) -> replacement::ReplacementResult {
-    start_draw_sequence_with_origin(
+    start_draw_sequence_with_origin_outcome(
         state,
         player,
         count,
         applied,
         DrawSequenceOrigin::Plain,
+        this_way_antecedent_ledger,
         events,
     )
+    .into_replacement_result()
 }
 
 /// CR 121.2 + CR 121.6b: Begin a draw instruction with its completion origin.
@@ -527,7 +556,7 @@ pub(crate) fn start_draw_sequence_with_origin(
     origin: DrawSequenceOrigin,
     events: &mut Vec<GameEvent>,
 ) -> replacement::ReplacementResult {
-    start_draw_sequence_with_origin_outcome(state, player, count, applied, origin, events)
+    start_draw_sequence_with_origin_outcome(state, player, count, applied, origin, None, events)
         .into_replacement_result()
 }
 
@@ -537,6 +566,7 @@ fn start_draw_sequence_with_origin_outcome(
     count: u32,
     applied: HashSet<AppliedReplacementKey>,
     origin: DrawSequenceOrigin,
+    this_way_antecedent_ledger: Option<Vec<ObjectId>>,
     events: &mut Vec<GameEvent>,
 ) -> DrawSequenceOutcome {
     let Some(frame_id) =
@@ -544,6 +574,12 @@ fn start_draw_sequence_with_origin_outcome(
     else {
         return DrawSequenceOutcome::Parked(ReplacementResult::Prevented);
     };
+    if this_way_antecedent_ledger.is_some() {
+        state
+            .draw_sequence_frame_mut(frame_id)
+            .expect("a newly pushed draw instruction is live")
+            .this_way_antecedent_ledger = this_way_antecedent_ledger;
+    }
     if let ControlFlow::Break(parked) =
         consult_draw_instruction(state, frame_id, player, count, applied, events)
     {
@@ -799,6 +835,13 @@ fn resume_draw_sequence_outcome(
         debug_assert!(false, "draw frame {frame_id:?} vanished before completion");
         return DrawSequenceOutcome::Parked(ReplacementResult::Prevented);
     };
+    // CR 608.2c + CR 121.6b + CR 614.11a: every replacement of this
+    // instruction's draws has completed, including any action that ran as its
+    // own chain and published its own ledger; restore the earlier instruction's
+    // ledger for the "… this way" head that follows this draw.
+    if let Some(ledger) = frame.this_way_antecedent_ledger.take() {
+        state.last_zone_changed_ids = ledger;
+    }
     if !credit_completed_draw_child_result(state, &frame) {
         return DrawSequenceOutcome::Parked(ReplacementResult::Prevented);
     }
@@ -911,8 +954,19 @@ pub(crate) fn plan_simultaneous_draw(
     state: &GameState,
     seats: &[(crate::types::player::PlayerId, ResolvedAbility)],
 ) -> Option<Vec<DrawDealerSeat>> {
+    if state.format_config.format.shared_zones().library != ZoneScope::Shared {
+        return None;
+    }
+    plan_coordinated_draw(state, seats)
+}
+
+/// CR 121.2a + CR 608.2e: Settle all drawers' counts before the first card
+/// moves. The dealer reads the appropriate library for each scheduled draw.
+pub(super) fn plan_coordinated_draw(
+    state: &GameState,
+    seats: &[(crate::types::player::PlayerId, ResolvedAbility)],
+) -> Option<Vec<DrawDealerSeat>> {
     if seats.len() < 2
-        || state.format_config.format.shared_zones().library != ZoneScope::Shared
         || state
             .active_draw_sequence()
             .is_some_and(|frame| frame.capture_next_child_delivery)
@@ -1304,16 +1358,18 @@ fn enqueue_miracle_offer_for_first_draw(
     }
     // CR 702.94a: Static ability functions from hand — check the drawn object's
     // effective keywords (printed + continuous grants like Molecule Man's hand
-    // miracle). `effective_off_zone_keywords` is the object-scoped authority for
-    // non-battlefield zones; if layers remove miracle before draw resolution the
-    // offer simply never queues.
-    let miracle_cost =
-        crate::game::off_zone_characteristics::effective_off_zone_keywords(state, object_id)
-            .into_iter()
-            .find_map(|k| match k {
-                crate::types::keywords::Keyword::Miracle(cost) => Some(cost),
-                _ => None,
-            });
+    // miracle). `effective_off_zone_keyword` is the object-scoped single-instance
+    // authority for non-battlefield zones; if layers remove miracle before draw
+    // resolution the offer simply never queues.
+    let miracle_cost = crate::game::off_zone_characteristics::effective_off_zone_keyword(
+        state,
+        object_id,
+        crate::types::keywords::KeywordKind::Miracle,
+    )
+    .and_then(|k| match k {
+        crate::types::keywords::Keyword::Miracle(cost) => Some(cost),
+        _ => None,
+    });
     let Some(cost) = miracle_cost else {
         return;
     };
@@ -1336,8 +1392,8 @@ mod tests {
     use super::*;
     use crate::game::zones::create_object;
     use crate::types::ability::{
-        AbilityDefinition, AbilityKind, QuantityExpr, ReplacementDefinition, StaticDefinition,
-        SubAbilityLink, TargetFilter,
+        AbilityDefinition, AbilityKind, DrawReplacementScope, QuantityExpr, ReplacementDefinition,
+        StaticDefinition, SubAbilityLink, TargetFilter,
     };
     use crate::types::identifiers::{CardId, ObjectId};
     use crate::types::player::PlayerId;
@@ -1788,6 +1844,135 @@ mod tests {
 
         assert_eq!(state.players[0].hand.len(), 1);
         assert_eq!(state.players[0].cards_drawn_this_turn, 1);
+    }
+
+    /// CR 121.2b + CR 121.3a: the resolved count is what the allowance must
+    /// cover, so a three-card choice is prohibited with one draw left while a
+    /// one-card choice remains available.
+    /// Synthetic board: the fixture models no printed card — `Narset, Parter
+    /// of Veils` is a planeswalker, so the object name is only a source label.
+    #[test]
+    fn draw_choice_is_infeasible_compares_the_resolved_count_with_the_allowance() {
+        let mut state = GameState::new_two_player(42);
+        let source_id = create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(1),
+            "Synthetic draw-limit source (max 1, opponents)".to_string(),
+            Zone::Battlefield,
+        );
+        state
+            .objects
+            .get_mut(&source_id)
+            .unwrap()
+            .static_definitions
+            .push(StaticDefinition::new(StaticMode::PerTurnDrawLimit {
+                who: ProhibitionScope::Opponents,
+                max: 1,
+            }));
+
+        state.players[0].cards_drawn_this_turn = 1;
+        assert!(draw_choice_is_infeasible(&state, PlayerId(0), 1));
+        assert!(draw_choice_is_infeasible(&state, PlayerId(0), 3));
+
+        state.players[0].cards_drawn_this_turn = 0;
+        assert!(!draw_choice_is_infeasible(&state, PlayerId(0), 1));
+        assert!(draw_choice_is_infeasible(&state, PlayerId(0), 3));
+    }
+
+    /// CR 121.2b: an allowance that still covers the whole offer keeps the
+    /// choice available. The max-3 draw-limit source has no printed equivalent;
+    /// the printed-card rows are the Combustible Gearhulk (Narset) / Tell Me
+    /// What You See integration tests.
+    #[test]
+    fn draw_choice_is_feasible_when_the_allowance_covers_the_count() {
+        let mut state = GameState::new_two_player(42);
+        let source_id = create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(1),
+            "Synthetic draw-limit source (max 3)".to_string(),
+            Zone::Battlefield,
+        );
+        state
+            .objects
+            .get_mut(&source_id)
+            .unwrap()
+            .static_definitions
+            .push(StaticDefinition::new(StaticMode::PerTurnDrawLimit {
+                who: ProhibitionScope::Opponents,
+                max: 3,
+            }));
+
+        assert!(!draw_choice_is_infeasible(&state, PlayerId(0), 3));
+        state.players[0].cards_drawn_this_turn = 1;
+        assert!(!draw_choice_is_infeasible(&state, PlayerId(0), 2));
+        assert!(draw_choice_is_infeasible(&state, PlayerId(0), 3));
+    }
+
+    /// CR 121.3 + CR 121.3a: a `CantDraw` effect prohibits the choice, while an
+    /// empty library and a replaced draw leave it available. The CantDraw leg's
+    /// object is a synthetic source carrying only the static that Omen Machine's
+    /// and Maralen of the Mornsong's first line shares ("Players can't draw
+    /// cards."); it is not either card. The printed-card rows are the
+    /// Combustible Gearhulk (Narset) / Tell Me What You See integration tests.
+    #[test]
+    fn draw_choice_is_infeasible_only_for_a_draw_prohibition() {
+        let mut state = GameState::new_two_player(42);
+        let source_id = create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(1),
+            "Synthetic draw prohibition source".to_string(),
+            Zone::Battlefield,
+        );
+        state
+            .objects
+            .get_mut(&source_id)
+            .unwrap()
+            .static_definitions
+            .push(StaticDefinition::new(StaticMode::CantDraw {
+                who: ProhibitionScope::AllPlayers,
+            }));
+        assert!(draw_choice_is_infeasible(&state, PlayerId(0), 1));
+
+        let empty = GameState::new_two_player(42);
+        assert!(!can_draw_at_least_one(&empty, PlayerId(0)));
+        assert!(!draw_choice_is_infeasible(&empty, PlayerId(0), 1));
+
+        let mut replaced = GameState::new_two_player(42);
+        create_object(
+            &mut replaced,
+            CardId(1),
+            PlayerId(0),
+            "A".to_string(),
+            Zone::Library,
+        );
+        let source_id = create_object(
+            &mut replaced,
+            CardId(2),
+            PlayerId(0),
+            "Synthetic draw-replacement source".to_string(),
+            Zone::Battlefield,
+        );
+        replaced
+            .objects
+            .get_mut(&source_id)
+            .unwrap()
+            .replacement_definitions = vec![ReplacementDefinition::new(ReplacementEvent::Draw)
+            .draw_scope(DrawReplacementScope::IndividualDraw)
+            .execute(AbilityDefinition::new(
+                AbilityKind::Spell,
+                Effect::Mill {
+                    count: QuantityExpr::Fixed { value: 1 },
+                    target: TargetFilter::Controller,
+                    destination: Zone::Graveyard,
+                    position: crate::types::ability::LibraryPosition::Top,
+                },
+            ))]
+        .into();
+        assert!(!can_draw_at_least_one(&replaced, PlayerId(0)));
+        assert!(!draw_choice_is_infeasible(&replaced, PlayerId(0), 1));
     }
 
     /// CR 702.94a + CR 603.11: First card drawn per turn is recorded so the
