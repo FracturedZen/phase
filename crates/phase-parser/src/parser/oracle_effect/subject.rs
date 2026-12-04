@@ -180,7 +180,7 @@ fn subject_phrase_ast(application: Option<SubjectApplication>) -> SubjectPhraseA
 /// `ThisResolution` window for the player anaphors the subject grammar emits
 /// for a "may" modal. Controller-held "you may …" (`Controller`) and object
 /// filters return `None` — the ability controller announces those.
-pub(crate) fn subject_optional_player(subject: &SubjectPhraseAst) -> Option<TargetFilter> {
+pub(crate) fn subject_optional_player(subject: &SubjectPhraseAst) -> Option<Box<TargetFilter>> {
     subject_optional_player_parts(subject.is_optional, subject.affected.as_ref())
 }
 
@@ -189,7 +189,7 @@ pub(crate) fn subject_optional_player(subject: &SubjectPhraseAst) -> Option<Targ
 pub(crate) fn subject_optional_player_parts(
     is_optional: bool,
     affected: Option<&TargetFilter>,
-) -> Option<TargetFilter> {
+) -> Option<Box<TargetFilter>> {
     if !is_optional {
         return None;
     }
@@ -201,7 +201,7 @@ pub(crate) fn subject_optional_player_parts(
         | TargetFilter::TriggeringSourceController
         | TargetFilter::EventTargetController
         | TargetFilter::ScopedPlayer
-        | TargetFilter::DeclaredPlayer { .. } => affected.cloned(),
+        | TargetFilter::DeclaredPlayer { .. } => affected.cloned().map(Box::new),
         _ => None,
     }
 }

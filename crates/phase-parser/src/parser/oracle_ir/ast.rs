@@ -71,8 +71,11 @@ pub(crate) struct ParsedEffectClause {
     /// `AbilityDefinition.optional_player`. `None` means the ability controller
     /// announces ("you may …"). Distinct from the effect's patient slot — a
     /// `Sacrifice { target: ParentTarget }` names the object, not the actor.
+    /// Boxed: `TargetFilter` is large and `ParsedEffectClause` lives in the frames of
+    /// the recursive clause parser, so an inline slot would raise the parse stack
+    /// floor (see `distribute_cardinality_clause_parses_within_a_bounded_stack`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) optional_player: Option<TargetFilter>,
+    pub(crate) optional_player: Option<Box<TargetFilter>>,
     /// CR 118.12: When set, the parsed effect carries an "unless [player] pays
     /// [cost]" modifier (e.g., "Counter target spell unless its controller
     /// pays {2}"). Lowered into `AbilityDefinition.unless_pay` so the

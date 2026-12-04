@@ -4010,9 +4010,14 @@ pub(crate) fn assemble_effect_chain_with_provenance(
                 // as the patient, so `Effect::target_filter()` cannot recover the
                 // announcer. Fall back to the effect-slot walk for SearchLibrary /
                 // Draw / … shapes whose player slot already carries the anaphor.
-                def.optional_player = clause_ir.parsed.optional_player.clone().or_else(|| {
-                    subject_anchored_optional_actor(&def, ActorBindingWindow::ThisResolution)
-                });
+                def.optional_player = clause_ir
+                    .parsed
+                    .optional_player
+                    .as_deref()
+                    .cloned()
+                    .or_else(|| {
+                        subject_anchored_optional_actor(&def, ActorBindingWindow::ThisResolution)
+                    });
             }
         }
         if matches!(&clause_ir.parsed.effect, Effect::SearchOutsideGame { .. }) {

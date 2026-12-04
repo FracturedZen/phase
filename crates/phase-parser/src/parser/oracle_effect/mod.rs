@@ -11080,7 +11080,7 @@ fn ability_definition_from_clause(
     def.condition = condition;
     def.optional = optional;
     // CR 608.2d (issue #8841): carry the subject-anchored announcer with the may.
-    def.optional_player = optional_player;
+    def.optional_player = optional_player.map(|actor| *actor);
     def.multi_target = multi_target;
     // CR 115.6: thread the Attach host frame's declared zero-target authority —
     // dropping it here would make a modal/sequenced Attach head mandatory.
