@@ -4004,20 +4004,17 @@ pub(crate) fn assemble_effect_chain_with_provenance(
                     None => TargetFilter::Opponent,
                 });
             } else if def.optional_for.is_none() && def.optional_player.is_none() {
-                // CR 608.2d (issue #8841): prefer the actor the subject grammar
-                // already named on the clause (`ParsedEffectClause::optional_player`)
-                // — "its controller may sacrifice it" keeps `Sacrifice{ParentTarget}`
-                // as the patient, so `Effect::target_filter()` cannot recover the
-                // announcer. Fall back to the effect-slot walk for SearchLibrary /
-                // Draw / … shapes whose player slot already carries the anaphor.
-                def.optional_player = clause_ir
-                    .parsed
-                    .optional_player
-                    .as_deref()
-                    .cloned()
-                    .or_else(|| {
-                        subject_anchored_optional_actor(&def, ActorBindingWindow::ThisResolution)
-                    });
+                // CR 608.2d (issue #8841): the effect-slot walk reads the actor
+                // AFTER anaphor resolution (CR 608.2c), so a "they may discard …"
+                // after a declared player keeps its rebound `DeclaredPlayer`
+                // group. Only when the effect's player slot cannot name the
+                // announcer — "its controller may sacrifice it" keeps
+                // `Sacrifice{ParentTarget}` as the patient — fall back to the
+                // actor the subject grammar stamped on the clause
+                // (`ParsedEffectClause::optional_player`).
+                def.optional_player =
+                    subject_anchored_optional_actor(&def, ActorBindingWindow::ThisResolution)
+                        .or_else(|| clause_ir.parsed.optional_player.as_deref().cloned());
             }
         }
         if matches!(&clause_ir.parsed.effect, Effect::SearchOutsideGame { .. }) {
