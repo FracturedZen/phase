@@ -32986,6 +32986,21 @@ fn prior_clause_granter_referent(clauses: &[ClauseIr]) -> Option<ObjectScope> {
         .map(|_| ObjectScope::GrantingObject)
 }
 
+/// CR 707.10c (#9859): a "[you] may choose new targets for the copy/copies
+/// [they control]" grant absorbed onto the prior copy. It patches the copy's
+/// retarget permission and names no object, so referent walks look past it to
+/// the instruction that does (Tempt with Mayhem's "Choose target instant or
+/// sorcery spell"). Other absorbed continuations (a search's "Reveal them") stay
+/// visible, since they carry their own referent semantics.
+fn is_copy_retarget_grant(clause: &ClauseIr) -> bool {
+    matches!(
+        clause.disposition,
+        ClauseDisposition::Continue {
+            continuation: Some(ContinuationAst::CopyMayRetarget { .. })
+        }
+    )
+}
+
 /// CR 608.2c: Does an earlier clause establish a chosen object referent
 /// (a target or search result) that this anaphor binds to — looking PAST intermediate
 /// clauses that merely carry that referent forward via `ParentTarget`?
@@ -33065,7 +33080,7 @@ fn chain_has_prior_typed_referent(clauses: &[ClauseIr], skip_first_conditional: 
     // caller's unconditional carve-out.
     let mut skipped_conditional = false;
     for (index, prev) in clauses.iter().enumerate().rev() {
-        if matches!(prev.disposition, ClauseDisposition::Continue { .. }) {
+        if is_copy_retarget_grant(prev) {
             continue;
         }
         if let Some(cond) = prev.condition.as_ref() {
@@ -33200,12 +33215,9 @@ fn effect_is_parent_target_carrier(effect: &Effect) -> bool {
 /// a ParentTarget referent is active and carrying forward (e.g. Code of Constraint's
 /// "tap that creature and it doesn't untap...").
 fn chain_has_prior_parent_target_carrier(clauses: &[ClauseIr]) -> bool {
-    // CR 707.10c (#9859): skip `Continue` clauses (e.g. "copy it for each ...")
-    // so the carrier is found on the nearest clause that actually resolves.
-    let Some(end) = clauses
-        .iter()
-        .rposition(|c| !matches!(c.disposition, ClauseDisposition::Continue { .. }))
-    else {
+    // CR 707.10c (#9859): skip an absorbed copy-retarget grant so the carrier is
+    // found on the nearest clause that actually resolves.
+    let Some(end) = clauses.iter().rposition(|c| !is_copy_retarget_grant(c)) else {
         return false;
     };
     nearest_ungated_clause(&clauses[..=end])
@@ -33297,7 +33309,7 @@ fn rebind_reanimate_animation_until_leaves(def: &mut AbilityDefinition) {
 /// `.is_some()` of this result.
 fn chain_prior_chosen_target(clauses: &[ClauseIr]) -> Option<&TargetFilter> {
     for prev in clauses.iter().rev() {
-        if matches!(prev.disposition, ClauseDisposition::Continue { .. }) {
+        if is_copy_retarget_grant(prev) {
             continue;
         }
         if prev.condition.is_some() {
@@ -35238,7 +35250,7 @@ fn previous_clause_moves_to_battlefield(clauses: &[ClauseIr]) -> bool {
 /// preceding instruction (the comparative "that creature" gate).
 fn chain_declared_object_target_clause(clauses: &[ClauseIr]) -> Option<(usize, &TargetFilter)> {
     for (index, prev) in clauses.iter().enumerate().rev() {
-        if matches!(prev.disposition, ClauseDisposition::Continue { .. }) {
+        if is_copy_retarget_grant(prev) {
             continue;
         }
         // CR 608.2c + CR 118.12 / CR 603.12 / CR 207.2c: an affirmative "if you do" / "when you do" gate
