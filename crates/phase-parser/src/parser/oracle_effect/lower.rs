@@ -14266,6 +14266,11 @@ pub(super) fn apply_where_x_effect_expression(effect: &mut Effect, where_x: Wher
     let recipient_antecedents;
     let recipient = match &*effect {
         Effect::DealDamage { target, .. } => declared_player_controller_ref(target),
+        // CR 121.1 + CR 608.2c: "target player draws X cards and loses X life,
+        // where X is the number of creatures they control" (Pact of the
+        // Serpent): the drawing player is the same antecedent, so both sibling
+        // operands share one binding.
+        Effect::Draw { target, .. } => declared_player_controller_ref(target),
         Effect::LoseLife {
             target: Some(target),
             ..

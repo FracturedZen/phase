@@ -6428,9 +6428,40 @@ fn shared_where_x_binds_draws_and_loses_life_siblings() {
         Effect::LoseLife { amount, .. } => amount.clone(),
         other => panic!("expected Effect::LoseLife as second sibling, got {other:?}"),
     };
+    // CR 608.2c + CR 115.1 (#9600): "they" in the where-X definition is the
+    // targeted player, not the caster. The declaring Draw names that player as
+    // TargetPlayer; the elided LoseLife sibling names the same player through
+    // the chain's declared group (exactly as its own target does). Both
+    // operands therefore count the same player's creatures.
+    let counted_controller = |expr: &QuantityExpr| match expr {
+        QuantityExpr::Ref {
+            qty:
+                QuantityRef::ObjectCount {
+                    filter: TargetFilter::Typed(tf),
+                },
+        } => {
+            assert_eq!(tf.type_filters, vec![TypeFilter::Creature]);
+            assert_eq!(tf.properties, vec![FilterProp::IsChosenCreatureType]);
+            tf.controller.clone()
+        }
+        other => panic!("expected a chosen-type creature count, got {other:?}"),
+    };
     assert_eq!(
-        lose_amount, draw_count,
-        "draw count and lose-life amount must share the same where-X binding"
+        counted_controller(&draw_count),
+        Some(ControllerRef::TargetPlayer),
+        "draw count must count the target player's creatures"
+    );
+    let group = chain
+        .declares_chosen_group
+        .expect("the targeted player must declare a chosen group for its siblings");
+    assert_eq!(
+        sub.effect.target_filter().cloned(),
+        Some(TargetFilter::DeclaredPlayer { group }),
+    );
+    assert_eq!(
+        counted_controller(&lose_amount),
+        Some(ControllerRef::DeclaredPlayer { group }),
+        "lose-life amount must count the same declared player's creatures"
     );
 }
 
