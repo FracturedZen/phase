@@ -122,6 +122,7 @@ fn gandalf_parsed_static_doubles_legendary_reentry_triggers() {
             mana_value: 0,
             controller: P0,
             owner: P0,
+            library_pile_seat: Default::default(),
             arrival: engine::types::game_state::ArrivalIdentity {
                 owner: P0,
                 controller: P0,
@@ -134,14 +135,18 @@ fn gandalf_parsed_static_doubles_legendary_reentry_triggers() {
             linked_exile_snapshot: Vec::new(),
             is_token: false,
             combat_status: Default::default(),
+            block_pairs: Vec::new(),
             trigger_definitions: Vec::new(),
             co_departed: Vec::new(),
+            co_entered: Vec::new(),
+            instruction_lead: None,
             attached_to: None,
             entered_incarnation: None,
             turn_zone_change_index: 0,
             recorded_turn_number: 0,
             is_suspected: false,
             was_prepared: false,
+            departure: engine::types::game_state::ZoneDeparture::Moved,
         }),
     };
 

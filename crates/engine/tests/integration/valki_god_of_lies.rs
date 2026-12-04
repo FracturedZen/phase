@@ -22,6 +22,7 @@
 //! node below a non-ChangeZone parent survives the parent→child hand-off
 //! (Kitesail Freebooter's hand reveal, Shire Shirriff's reflexive trigger).
 
+use engine::game::game_object::ObjectIncarnationRefExt;
 use engine::game::scenario::{CastOutcome, GameRunner, GameScenario, P0, P1};
 use engine::types::ability::{Effect, EffectKind, TargetRef};
 use engine::types::actions::GameAction;
@@ -1064,6 +1065,7 @@ fn valki_x_ignores_mv_x_card_exiled_by_another_source() {
         exiled_id: foreign,
         source_id: other_source,
         kind: ExileLinkKind::TrackedBySource,
+        supplier: None,
     });
 
     let cards = activate_x(&mut runner, valki, 3).expect("X=3 must prompt");
@@ -2605,6 +2607,7 @@ fn stage_exiled_with_emblem(
         exiled_id: card,
         source_id: emblem,
         kind: ExileLinkKind::TrackedBySource,
+        supplier: None,
     });
     state.objects.get_mut(&card).unwrap().exiled_by = Some(exiler);
 }

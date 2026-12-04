@@ -29,8 +29,19 @@ function effectivePriorityPassingMode(): PriorityPassingMode {
 type LastSent = {
   adapter: EngineAdapter;
   generation: number;
+  /**
+   * The store's `rewindCount` when these values were sent. A restore (undo, a
+   * debug restore that keeps the game, an approved takeback) puts back an
+   * engine state from before some of them, without starting a new session, and
+   * may overtake one still in flight or queued. So what was sent before a
+   * rewind no longer counts as held, and the sync sends it again onto the
+   * restored game.
+   */
+  rewind: number;
   stops?: readonly PhaseStop[];
   mode?: PriorityPassingMode;
+  /** Un-card actions opt-in last sent; absent means the engine default (off). */
+  unCardActions?: boolean;
 };
 
 // Module-scoped so React StrictMode remounts cannot resend preferences for the
@@ -57,11 +68,11 @@ function isCurrentSession(adapter: EngineAdapter, generation: number): boolean {
   );
 }
 
-function successfulSendFor(adapter: EngineAdapter, generation: number): LastSent {
-  if (lastSent?.adapter === adapter && lastSent.generation === generation) {
+function successfulSendFor(adapter: EngineAdapter, generation: number, rewind: number): LastSent {
+  if (lastSent?.adapter === adapter && lastSent.generation === generation && lastSent.rewind === rewind) {
     return lastSent;
   }
-  return { adapter, generation };
+  return { adapter, generation, rewind };
 }
 
 async function drainGameplayPreferenceSync(): Promise<void> {
@@ -75,13 +86,20 @@ async function drainGameplayPreferenceSync(): Promise<void> {
       const {
         adapter,
         gameSessionGeneration: generation,
+        // Read before anything is sent: a send a restore overtakes is then
+        // recorded under the count from before that restore, and sent again.
+        rewindCount: rewind,
         gameState,
+        viewerInteraction,
       } = useGameStore.getState();
       if (!adapter || !gameState) continue;
+      // The engine refuses preference changes while a shortcut offer is open; the commit that
+      // closes it re-runs this sync.
+      if (viewerInteraction?.waitingForKind.preferencesFrozen) continue;
 
       const stops = usePreferencesStore.getState().phaseStops;
       const mode = effectivePriorityPassingMode();
-      const sent = successfulSendFor(adapter, generation);
+      const sent = successfulSendFor(adapter, generation, rewind);
 
       if (!sent.stops || !phaseStopsEqual(sent.stops, stops)) {
         try {
@@ -99,7 +117,7 @@ async function drainGameplayPreferenceSync(): Promise<void> {
         const currentStops = usePreferencesStore.getState().phaseStops;
         if (isCurrentSession(adapter, generation) && phaseStopsEqual(currentStops, stops)) {
           lastSent = {
-            ...successfulSendFor(adapter, generation),
+            ...successfulSendFor(adapter, generation, rewind),
             stops: stops.slice(),
           };
         } else {
@@ -119,7 +137,7 @@ async function drainGameplayPreferenceSync(): Promise<void> {
         continue;
       }
 
-      const modeSent = successfulSendFor(adapter, generation);
+      const modeSent = successfulSendFor(adapter, generation, rewind);
       if (modeSent.mode !== mode) {
         try {
           await dispatchActionForGameSession(
@@ -136,7 +154,35 @@ async function drainGameplayPreferenceSync(): Promise<void> {
           isCurrentSession(adapter, generation)
           && effectivePriorityPassingMode() === mode
         ) {
-          lastSent = { ...successfulSendFor(adapter, generation), mode };
+          lastSent = { ...successfulSendFor(adapter, generation, rewind), mode };
+        } else {
+          syncRequested = true;
+        }
+      }
+
+      // Un-card actions (silver-border sets): the engine prompts and offers
+      // nothing to a player who has not opted in, so the opt-in is engine state.
+      // Explicitly synchronize the preference whenever it has not yet been sent
+      // for this session, ensuring a resumed session with un-card actions enabled
+      // honors an off preference.
+      const unCardActions = usePreferencesStore.getState().unCardActionsEnabled;
+      if (unCardActions !== successfulSendFor(adapter, generation, rewind).unCardActions) {
+        try {
+          await dispatchActionForGameSession(
+            { type: "UnAction", data: { action: { type: "SetEnabled", data: { enabled: unCardActions } } } },
+            adapter,
+            generation,
+          );
+        } catch {
+          // As above, a rejected dispatch must remain retryable.
+          continue;
+        }
+
+        if (
+          isCurrentSession(adapter, generation)
+          && usePreferencesStore.getState().unCardActionsEnabled === unCardActions
+        ) {
+          lastSent = { ...successfulSendFor(adapter, generation, rewind), unCardActions };
         } else {
           syncRequested = true;
         }
@@ -165,6 +211,7 @@ export function useGameplayPreferencesSync(): void {
         state.gameSessionGeneration,
         state.gameState !== null,
         state.engineCommitEpoch,
+        state.rewindCount,
       ] as const,
       sendGameplayPreferences,
       { fireImmediately: true },
