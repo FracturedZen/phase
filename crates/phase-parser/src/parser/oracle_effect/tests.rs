@@ -117896,9 +117896,7 @@ fn teferi_temporal_pilgrim_opponent_chooses_permanent_bounce_9847() {
         "permanent is chosen at resolution by the targeted opponent"
     );
     let Effect::Bounce {
-        target,
-        selection,
-        ..
+        target, selection, ..
     } = sub.effect.as_ref()
     else {
         panic!("expected Bounce in sub-ability, got {:?}", sub.effect);

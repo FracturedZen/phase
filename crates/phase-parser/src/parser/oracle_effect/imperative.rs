@@ -6022,10 +6022,9 @@ fn try_parse_choose_and_verb_it_edict(
                 (value("sacrifice", tag("sacrifices")), tag(" it")),
                 |(v, _)| (v, None),
             ),
-            map(
-                (value("destroy", tag("destroys")), tag(" it")),
-                |(v, _)| (v, None),
-            ),
+            map((value("destroy", tag("destroys")), tag(" it")), |(v, _)| {
+                (v, None)
+            }),
             // CR 701.17 + CR 608.2c (issue #9847): bounce edict sibling —
             // "returns it to its owner's hand" (Teferi, Temporal Pilgrim −12).
             map(
