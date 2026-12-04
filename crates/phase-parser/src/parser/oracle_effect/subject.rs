@@ -200,8 +200,13 @@ pub(crate) fn subject_optional_player_parts(
         | TargetFilter::DefendingPlayer { .. }
         | TargetFilter::TriggeringSourceController
         | TargetFilter::EventTargetController
-        | TargetFilter::ScopedPlayer
         | TargetFilter::DeclaredPlayer { .. } => affected.cloned().map(Box::new),
+        // CR 608.2c: a bare "they" the subject grammar left as `ScopedPlayer`
+        // is not yet bound to anyone here; the enclosing iteration or trigger
+        // resolves it (e.g. `lower_trigger_ir`'s "they may" stamp, which also
+        // rebinds the `PayCost` payer — Jace, Multiverse Architect's "they may
+        // pay {2}", CR 118.12). Stamping it here would pre-empt that binding.
+        TargetFilter::ScopedPlayer => None,
         _ => None,
     }
 }
