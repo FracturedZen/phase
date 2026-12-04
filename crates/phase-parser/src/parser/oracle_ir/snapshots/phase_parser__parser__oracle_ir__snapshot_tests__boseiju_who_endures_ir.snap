@@ -286,6 +286,9 @@ expression: "&ir"
                   "multi_target": null,
                   "condition": null,
                   "optional": true,
+                  "optional_player": {
+                    "type": "ParentTargetController"
+                  },
                   "unless_pay": null
                 },
                 "boundary": "Comma",

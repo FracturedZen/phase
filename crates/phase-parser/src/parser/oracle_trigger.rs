@@ -3188,7 +3188,17 @@ pub(crate) fn lower_trigger_ir_with_provenance(
     // invariant, not for a live card.
     if let Some(optional_player) = &modifiers.optional_player {
         if let Some(ability) = execute.as_deref_mut() {
-            if ability.optional_player.is_none() && ability.optional_for.is_none() {
+            // CR 608.2d + CR 118.12 (issue #8841): the clause-level subject stamp
+            // (`ParsedEffectClause::optional_player`) may already have named this
+            // SAME announcer ("they may pay {2}" — Jace, Multiverse Architect).
+            // Agreement is not a conflict: still run the payer rewrite below so the
+            // announcer also pays. Only a DIFFERENT anaphor is left untouched.
+            if ability.optional_for.is_none()
+                && ability
+                    .optional_player
+                    .as_ref()
+                    .is_none_or(|stamped| stamped == optional_player)
+            {
                 ability.optional_player = Some(optional_player.clone());
                 // CR 608.2d + CR 118.12: the stamped announcer is also the payer
                 // when the head is a still-default-payer `PayCost` — the "they
