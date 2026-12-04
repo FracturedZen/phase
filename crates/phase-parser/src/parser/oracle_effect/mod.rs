@@ -36827,6 +36827,23 @@ fn lower_subject_predicate_ast_body(
                             }
                             _ => {}
                         }
+                        // CR 608.2d + CR 115.10a (issue #9847): the choose-and-verb-it
+                        // edict ("chooses a permanent they control and returns it …")
+                        // is re-lowered from its standalone imperative form, where the
+                        // printed "they control" has no antecedent and reads the
+                        // default `You`. In this predicate "they" is the declared
+                        // subject player, so bind that default to the scoped chooser
+                        // as well — the targeted opponent picks among its own
+                        // permanents, never the caster's.
+                        if let Effect::Bounce { target, .. } = &mut clause.effect {
+                            if imperative::is_choose_and_verb_it_edict_predicate(&pred_lower) {
+                                rebind_controller_scope(
+                                    target,
+                                    ControllerRef::You,
+                                    ControllerRef::ScopedPlayer,
+                                );
+                            }
+                        }
                     } else if !moved_object_is_resolution_pick {
                         match &mut clause.effect {
                             Effect::ChangeZone { target, .. }

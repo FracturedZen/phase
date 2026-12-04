@@ -53109,13 +53109,14 @@ fn reveal_library_possessor_survives_the_owner_anchor() {
     }
 }
 
-/// CR 115.1c + CR 608.2d: Teferi, Temporal Pilgrim's −12 "target opponent
-/// chooses a permanent they control and returns it" needs a resolution-time
-/// choice by the announced opponent. Until that lowering lands, both the choice
-/// and the following quantified shuffle must be explicit gaps, with no
-/// announced permanent target or battlefield-wide ChangeZoneAll.
+/// CR 115.1c + CR 115.10a + CR 608.2d (issue #9847): Teferi, Temporal
+/// Pilgrim's −12 "target opponent chooses a permanent they control and returns
+/// it" announces ONLY the opponent; the permanent is that opponent's
+/// resolution-time pick among their own permanents. No caster-announced
+/// permanent target may remain, and the following quantified shuffle stays an
+/// explicit gap with no battlefield-wide ChangeZoneAll.
 #[test]
-fn teferi_minus_twelve_resolution_choice_is_explicitly_unsupported() {
+fn teferi_minus_twelve_resolution_choice_is_the_targeted_opponents_pick() {
     let parsed = crate::parser::parse_oracle_text(
         "Whenever you draw a card, put a loyalty counter on Teferi.\n0: Draw a card.\n−2: Create a 2/2 blue Spirit creature token with vigilance and \"Whenever you draw a card, put a +1/+1 counter on this token.\"\n−12: Target opponent chooses a permanent they control and returns it to its owner's hand. Then they shuffle each nonland permanent they control into its owner's library.",
         "Teferi, Temporal Pilgrim",
@@ -53134,70 +53135,102 @@ fn teferi_minus_twelve_resolution_choice_is_explicitly_unsupported() {
         })
         .expect("the −12 ability parsed");
     assert!(
-        matches!(&*minus_twelve.effect, Effect::Unimplemented { .. }),
-        "the choice clause must be an explicit gap: {:?}",
+        matches!(
+            &*minus_twelve.effect,
+            Effect::TargetOnly {
+                target: TargetFilter::Typed(TypedFilter {
+                    controller: Some(ControllerRef::Opponent),
+                    ..
+                }),
+            }
+        ),
+        "the −12 announces only the opponent: {:?}",
         minus_twelve.effect
     );
-    let mut node = Some(minus_twelve);
+    let mut node = minus_twelve.sub_ability.as_deref();
+    let mut saw_bounce = false;
     let mut gaps: Vec<(&str, &str)> = Vec::new();
     while let Some(ability) = node {
-        if let Effect::Unimplemented { name, description } = &*ability.effect {
-            gaps.push((name.as_str(), description.as_deref().unwrap_or("")));
-        }
-        assert!(
-            !matches!(
-                &*ability.effect,
-                Effect::TargetOnly { .. } | Effect::ChangeZoneAll { .. } | Effect::Bounce { .. }
+        match &*ability.effect {
+            Effect::Bounce {
+                target: TargetFilter::Typed(typed),
+                selection,
+                ..
+            } => {
+                assert_eq!(typed.controller, Some(ControllerRef::ScopedPlayer));
+                assert!(matches!(selection, BounceSelection::AtResolution));
+                assert_eq!(ability.target_choice_timing, TargetChoiceTiming::Resolution);
+                saw_bounce = true;
+            }
+            Effect::Unimplemented { name, description } => {
+                gaps.push((name.as_str(), description.as_deref().unwrap_or("")));
+            }
+            other => assert!(
+                !matches!(
+                    other,
+                    Effect::TargetOnly { .. } | Effect::ChangeZoneAll { .. }
+                ),
+                "no announced permanent target or mass shuffle may remain: {other:?}"
             ),
-            "no announced permanent target, executable return, or mass shuffle may remain: {:?}",
-            ability.effect
-        );
+        }
         node = ability.sub_ability.as_deref();
     }
-    assert_eq!(gaps.len(), 2, "two clause-specific gaps: {gaps:?}");
-    assert_eq!(gaps[0].0, "target-opponent permanent choice");
+    assert!(saw_bounce, "the opponent's return is executable");
+    assert_eq!(
+        gaps.len(),
+        1,
+        "only the quantified shuffle is a gap: {gaps:?}"
+    );
+    assert_eq!(gaps[0].0, "shuffle");
     assert!(
         gaps[0]
             .1
-            .contains("chooses a permanent they control and returns it"),
-        "first gap names the choice-and-return: {gaps:?}"
-    );
-    assert_eq!(gaps[1].0, "shuffle");
-    assert!(
-        gaps[1]
-            .1
             .contains("shuffle each nonland permanent they control"),
-        "second gap names the quantified shuffle: {gaps:?}"
+        "the gap names the quantified shuffle: {gaps:?}"
     );
 }
 
-/// CR 608.2c: the refusal drops only the unsupported choice-and-return
-/// instruction; a later independent instruction remains in the chain.
+/// CR 608.2c: a later independent instruction stays in the chain after the
+/// opponent's choose-and-return (issue #9847).
 #[test]
-fn teferi_refusal_retains_a_later_independent_instruction() {
+fn teferi_choice_and_return_retains_a_later_independent_instruction() {
     let def = parse_effect_chain(
         "Target opponent chooses a permanent they control and returns it to its owner's hand. Draw a card.",
         AbilityKind::Spell,
     );
     assert!(
-        matches!(&*def.effect, Effect::Unimplemented { .. }),
-        "the choice-and-return is a gap: {:?}",
+        matches!(&*def.effect, Effect::TargetOnly { .. }),
+        "the opponent is the only announced target: {:?}",
         def.effect
     );
-    let later = def.sub_ability.as_deref().expect("later sibling retained");
+    let bounce = def.sub_ability.as_deref().expect("the return is nested");
     assert!(
-        matches!(&*later.effect, Effect::Draw { .. }),
-        "the later independent Draw survives the refusal: {:?}",
-        later.effect
+        matches!(
+            &*bounce.effect,
+            Effect::Bounce {
+                target: TargetFilter::Typed(TypedFilter {
+                    controller: Some(ControllerRef::ScopedPlayer),
+                    ..
+                }),
+                ..
+            }
+        ),
+        "the targeted opponent returns their own permanent: {:?}",
+        bounce.effect
     );
-    let mut node = Some(later);
+    let mut node = bounce.sub_ability.as_deref();
+    let mut saw_draw = false;
     while let Some(ability) = node {
-        assert!(
-            !matches!(&*ability.effect, Effect::Bounce { .. }),
-            "the executable return must be removed"
-        );
+        saw_draw |= matches!(&*ability.effect, Effect::Draw { .. });
         node = ability.sub_ability.as_deref();
     }
+    if !saw_draw {
+        saw_draw = matches!(
+            def.sub_ability.as_deref().and_then(|b| b.sub_ability.as_deref()),
+            Some(a) if matches!(&*a.effect, Effect::Draw { .. })
+        );
+    }
+    assert!(saw_draw, "the later independent Draw survives: {def:?}");
 }
 
 /// CR 701.24c + CR 400.6: "each card not put onto the battlefield this way" is

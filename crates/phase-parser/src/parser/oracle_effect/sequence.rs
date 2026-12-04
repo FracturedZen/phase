@@ -2287,6 +2287,15 @@ pub(super) fn split_clause_sequence(text: &str) -> Vec<ClauseChunk> {
                                 remainder_lower_for_loses.as_str(),
                             )
                             .is_err();
+                        // CR 701.13a + CR 109.5 + CR 608.2c (issue #9847): the per-actor
+                        // "<player> chooses a <type> they control and <verb>s it" edict
+                        // (Teferi, Temporal Pilgrim −12; Sothera, the Supervoid) is ONE
+                        // instruction: the chooser both selects and acts on the chosen
+                        // permanent. Keep it in one chunk so the choose-and-verb-it edict
+                        // recognizer sees both halves; splitting would degrade the choice
+                        // into a caster-announced permanent target plus a ParentTarget verb.
+                        let choose_and_verb_it_edict =
+                            is_choose_and_verb_it_edict_conjunct(&before_lower, remainder_trimmed);
                         let suppress = (nom_primitives::scan_contains(&before_lower, "from among")
                         && !sacrifice_rest_remainder)
                         || is_inside_temporal_prefix(&before_lower)
@@ -2311,7 +2320,8 @@ pub(super) fn split_clause_sequence(text: &str) -> Vec<ClauseChunk> {
                         || shared_equal_to_quantity_conjunct
                         || inside_prefix_comma_and_continuation
                         || coin_flip_outcome_body
-                        || spellbook_draft_continuation;
+                        || spellbook_draft_continuation
+                        || choose_and_verb_it_edict;
                         if !suppress
                             && (starts_bare_and_clause(remainder_trimmed)
                                 || reveal_hand_continues_with_conjugated_verb(
@@ -3793,6 +3803,32 @@ fn current_ends_with_bare_and(current: &str) -> bool {
 /// a "target <player>" subject followed by a player-action predicate opens its
 /// own announced target (CR 601.2c) and is never a noun-phrase continuation — see
 /// `starts_targeted_opponent_predicate_clause_lower`.
+/// CR 701.13a + CR 109.5 + CR 608.2c (issue #9847): does a bare " and " join the
+/// two halves of a per-actor choose-and-verb-it edict ("… chooses a permanent
+/// they control and returns it to its owner's hand")? Mirrors the verb axis of
+/// `imperative::try_parse_choose_and_verb_it_edict`, which owns the whole clause.
+fn is_choose_and_verb_it_edict_conjunct(before_lower: &str, remainder: &str) -> bool {
+    let chooses_own_permanent = nom_primitives::scan_at_word_boundaries(before_lower, |i| {
+        alt((
+            tag::<_, _, OracleError<'_>>("chooses a "),
+            tag("chooses an "),
+        ))
+        .parse(i)
+    })
+    .is_some()
+        && before_lower.trim_end().ends_with(" they control");
+    let remainder_lower = remainder.to_ascii_lowercase();
+    chooses_own_permanent
+        && alt((
+            tag::<_, _, OracleError<'_>>("exiles it"),
+            tag("sacrifices it"),
+            tag("destroys it"),
+            tag("returns it to its owner's hand"),
+        ))
+        .parse(remainder_lower.as_str())
+        .is_ok()
+}
+
 pub(crate) fn starts_bare_and_clause(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     starts_bare_and_clause_lower(&lower)

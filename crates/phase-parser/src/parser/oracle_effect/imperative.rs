@@ -5969,6 +5969,21 @@ fn parse_choose_discard_rest_of_hand(text: &str, lower: &str) -> Option<Targeted
     })
 }
 
+/// CR 608.2d + CR 115.10a (issue #9847): is a declared-player predicate
+/// ("chooses a permanent they control and returns it to its owner's hand") the
+/// per-actor choose-and-verb-it edict? The subject-predicate lowering uses this
+/// to bind the edict's "they control" to the declared subject player.
+pub(super) fn is_choose_and_verb_it_edict_predicate(pred_lower: &str) -> bool {
+    let Ok((rest, _)) =
+        alt((tag::<_, _, OracleError<'_>>("chooses "), tag("choose "))).parse(pred_lower.trim())
+    else {
+        return false;
+    };
+    let mut declared = ParseContext::default();
+    declared.prior_player_declaration = true;
+    try_parse_choose_and_verb_it_edict(rest, &declared).is_some()
+}
+
 /// CR 701.13a + CR 109.5 + CR 608.2c: "choose a[n] <type> they control and
 /// [verb]s it" — the per-actor edict where the chooser both selects and acts on
 /// one of their own permanents (Sothera, the Supervoid: "each opponent chooses a
