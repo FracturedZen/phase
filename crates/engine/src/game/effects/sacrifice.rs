@@ -1235,7 +1235,15 @@ pub fn resolve(
             filter,
             TargetFilter::ParentTarget | TargetFilter::ParentTargetSlot { .. }
         ) {
-            if let Some(scoped_player) = ability.scoped_player {
+            // CR 608.2d + CR 701.21a: an optional instruction whose subject names
+            // the deciding player (Star Athlete's "Its controller may sacrifice it")
+            // is performed by the player who made that choice, not by a trigger's
+            // event-scoped player (#8841).
+            if let Some(chooser) = ability.optional_player.as_ref().and_then(|player| {
+                crate::game::targeting::resolve_effect_player_ref(state, ability, player)
+            }) {
+                vec![chooser]
+            } else if let Some(scoped_player) = ability.scoped_player {
                 vec![scoped_player]
             } else {
                 vec![obj.controller]
