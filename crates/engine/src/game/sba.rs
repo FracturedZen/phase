@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::game::functioning_abilities::static_kind_present;
 use crate::game::layers;
@@ -10,14 +10,18 @@ use crate::game::zone_pipeline::{
 use crate::types::ability::{ControllerRef, FilterProp, TargetFilter, TypedFilter};
 use crate::types::card_type::{CoreType, Supertype};
 use crate::types::counter::CounterType;
-use crate::types::events::GameEvent;
-use crate::types::game_state::{GameState, WaitingFor};
+use crate::types::events::{GameEvent, LossReason};
+use crate::types::game_state::{
+    GameState, ReplacementDestructionConsult, WaitingFor, ZoneChangeAnnouncement,
+};
 use crate::types::identifiers::ObjectId;
+use crate::types::match_config::MatchPhase;
 use crate::types::player::PlayerId;
 use crate::types::proposed_event::ProposedEvent;
 use crate::types::statics::{StaticMode, StaticModeKind};
 use crate::types::zones::Zone;
 
+use super::elimination::{DepartureResume, DepartureTriggers, LookedBackDeparture};
 use super::filter::{matches_target_filter, FilterContext};
 use super::speed::{controls_start_your_engines_in, set_speed};
 use super::zones;
@@ -91,13 +95,52 @@ fn mid_resolution_entry_pauses_sba(state: &GameState) -> bool {
         && !matches!(state.waiting_for, WaitingFor::Priority { .. });
     paused_on_prompt
         || state.pending_replacement.is_some()
+        // CR 704.3 + CR 704.4: an unfinished retained event owns this check.
+        || state.resolution_stack.staged_batch_owners().next().is_some()
         || matches!(state.waiting_for, WaitingFor::ReturnAsAuraTarget { .. })
 }
 
 /// CR 704.3: Run state-based actions in a fixpoint loop until no more actions are performed,
 /// capped at MAX_SBA_ITERATIONS.
 pub fn check_state_based_actions(state: &mut GameState, events: &mut Vec<GameEvent>) {
-    check_state_based_actions_with_waiting_triggers(state, events, &[]);
+    let _ = run_state_based_actions(state, events, &[], DepartureTriggers::ScannedByCaller);
+}
+
+/// CR 704.3 + CR 117.2e: [`check_state_based_actions`] for the player-loss
+/// safety net, which can run while a resolution is paused on a player's
+/// replacement choice. Reports a departure that canceled that pause, so the
+/// caller finishes the resolution before any player receives priority. The
+/// count is the tail of deferred triggers collected by this call's departures.
+pub(crate) fn check_state_based_actions_reporting_departure(
+    state: &mut GameState,
+    events: &mut Vec<GameEvent>,
+) -> (DepartureResume, usize) {
+    let (resume, queued, _) =
+        run_state_based_actions(state, events, &[], DepartureTriggers::ScannedByCaller);
+    (resume, queued)
+}
+
+/// CR 704.3 + CR 117.5: [`check_state_based_actions`] inside a post-action pass, which places
+/// what is waiting to be put on the stack at its own settle.
+///
+/// Returns how many triggered abilities a player's departure in it queued: the last that
+/// many contexts of `deferred_triggers`.
+pub(crate) fn check_state_based_actions_in_pass(
+    state: &mut GameState,
+    events: &mut Vec<GameEvent>,
+) -> usize {
+    run_state_based_actions(state, events, &[], DepartureTriggers::PlacedByPass).1
+}
+
+/// CR 514.3a: even an eventless state-based action opens cleanup priority.
+/// Also retain the departure-queued tail count for the caller's trigger-batch ownership.
+pub(super) fn perform_cleanup_sbas(
+    state: &mut GameState,
+    events: &mut Vec<GameEvent>,
+) -> (usize, bool) {
+    let (_, queued, performed) =
+        run_state_based_actions(state, events, &[], DepartureTriggers::PlacedByPass);
+    (queued, performed)
 }
 
 /// CR 704.3 + CR 704.5v + CR 510.3a: run state-based actions in a fixpoint loop
@@ -110,7 +153,85 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
     state: &mut GameState,
     events: &mut Vec<GameEvent>,
     waiting: &[crate::game::triggers::PendingTriggerContext],
-) {
+) -> usize {
+    run_state_based_actions(state, events, waiting, DepartureTriggers::ScannedByCaller).1
+}
+
+fn run_state_based_actions(
+    state: &mut GameState,
+    events: &mut Vec<GameEvent>,
+    waiting: &[crate::game::triggers::PendingTriggerContext],
+    departures: DepartureTriggers,
+) -> (DepartureResume, usize, bool) {
+    // CR 104.1 + CR 704.3: a game that has already ended is terminal, and no
+    // player will receive priority again — so no state-based actions are
+    // performed. Without this guard the player-loss collectors below would run
+    // after the winning effect recorded `GameOver` and eliminate the player the
+    // effect just named the winner when the same resolution also set a loss
+    // condition (an empty-library draw resolving into "you win the game" —
+    // Fblthp, Impossibly Lost; issue #10451). `game_end` is the CR 104.1
+    // terminal record, written only by `elimination::end_game`; the
+    // `WaitingFor::GameOver` arm also covers a restored/terminal wait whose
+    // record predates the field. `match_phase` covers the persisted Bo3
+    // between-games boundary: `game_end` is `#[serde(skip)]`, so a restored
+    // state keeps the prior winner's serialized empty-library flag but loses
+    // the record, and the next `SubmitSideboard` would otherwise run this net
+    // against that earlier game's winner. This is the same InGame predicate
+    // `elimination::check_game_over` uses.
+    if state.game_end.is_some()
+        || state.match_phase != MatchPhase::InGame
+        || matches!(state.waiting_for, WaitingFor::GameOver { .. })
+    {
+        return (DepartureResume::Settled, 0, false);
+    }
+    let mut departed = Vec::new();
+    let mut iteration_starts = Vec::new();
+    let mut held_by_earlier_checks = Vec::new();
+    let (resume, performed) = run_state_based_action_iterations(
+        state,
+        events,
+        waiting,
+        departures,
+        &mut departed,
+        &mut iteration_starts,
+        &mut held_by_earlier_checks,
+    );
+    // CR 603.3b: what the earlier checks' departures triggered joins the queue
+    // now, ahead of the last check's, as one batch with the caller's own.
+    // CR 800.4d: an ability whose controller left in a later check is removed.
+    let held_by_earlier_checks =
+        crate::game::triggers::retire_departed_controller_contexts(state, held_by_earlier_checks);
+    let queued_by_earlier_iterations = held_by_earlier_checks.len();
+    state.deferred_triggers.extend(held_by_earlier_checks);
+    // CR 704.3 + CR 603.10a: the state-based-action event is complete and stamped
+    // as one simultaneous event, so the abilities a player's departure in it
+    // triggered are collected now, once, against the observers latched before
+    // that departure. A game that ended triggers nothing (`collect`, CR 104.1).
+    // CR 704.3: a departure's simultaneous event ends where the next iteration
+    // of the check began, or with the check.
+    let queued: usize = departed
+        .into_iter()
+        .map(|departure| {
+            let batch_end = iteration_starts
+                .iter()
+                .copied()
+                .find(|start| *start >= departure.departure_end())
+                .unwrap_or(events.len());
+            departure.collect(state, events, batch_end)
+        })
+        .sum();
+    (resume, queued + queued_by_earlier_iterations, performed)
+}
+
+fn run_state_based_action_iterations(
+    state: &mut GameState,
+    events: &mut Vec<GameEvent>,
+    waiting: &[crate::game::triggers::PendingTriggerContext],
+    departures: DepartureTriggers,
+    departed: &mut Vec<LookedBackDeparture>,
+    iteration_starts: &mut Vec<usize>,
+    held_by_earlier_checks: &mut Vec<crate::game::triggers::PendingTriggerContext>,
+) -> (DepartureResume, bool) {
     // CR 604.2: Re-evaluate layers so computed P/T reflects current static abilities.
     if state.layers_dirty.is_dirty() {
         // Snapshot P/T before layer re-evaluation for delta logging.
@@ -130,13 +251,13 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
             if let Some(obj) = state.objects.get(id) {
                 if let (Some(new_p), Some(new_t)) = (obj.power, obj.toughness) {
                     if new_p != *old_p || new_t != *old_t {
-                        events.push(GameEvent::PowerToughnessChanged {
-                            object_id: *id,
-                            power: new_p,
-                            toughness: new_t,
-                            power_delta: new_p - old_p,
-                            toughness_delta: new_t - old_t,
-                        });
+                        events.push(GameEvent::power_toughness_change(
+                            *id,
+                            obj.incarnation,
+                            crate::types::events::PowerToughnessChangeKind::LayerReevaluation,
+                            (*old_p, *old_t),
+                            (new_p, new_t),
+                        ));
                     }
                 }
                 // If P/T became None (lost creature type), skip — not meaningful for log.
@@ -144,9 +265,32 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
         }
     }
 
+    // CR 117.5 + CR 704.3 + CR 603.2: inside a post-action pass, control changes
+    // derived before this check (an SBA earlier in the loop put an Aura into a
+    // graveyard, CR 704.5m) are published into the batch the pass collects
+    // before priority. Other callers do not scan this buffer, so their changes
+    // stay queued for the next scanned drain or the action-return drain.
+    if departures == DepartureTriggers::PlacedByPass {
+        layers::publish_layer_control_changes(state, events);
+    }
+
+    let mut performed = false;
     for _ in 0..MAX_SBA_ITERATIONS {
         let mut any_performed = false;
         let iteration_events_start = events.len();
+        // CR 704.3 + CR 603.10: each check is its own event, and what a
+        // departure in an earlier check triggered is read in the game
+        // immediately after that check, before this one changes it (a player
+        // this check removes takes their permanents with them).
+        // The collected abilities are held out of the queue until the checks
+        // are over: a later check's elimination drains the queue, and these
+        // belong to the batch of the caller that runs the checks.
+        let first_collected = state.deferred_triggers.len();
+        for departure in std::mem::take(departed) {
+            departure.collect(state, events, iteration_events_start);
+        }
+        held_by_earlier_checks.extend(state.deferred_triggers.split_off(first_collected));
+        iteration_starts.push(iteration_events_start);
 
         // CR 704.3 + CR 104.4a + CR 704.5a-c + CR 704.6c: Every player-loss
         // condition met in this single SBA check forms ONE simultaneous event.
@@ -154,27 +298,33 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
         // so the game-over check sees the true post-event living set — a draw
         // (winner: None) when all remaining players lose at once, instead of
         // crowning whichever player happened to be eliminated first.
+        // Turtle Team-Up: a Boss stage clearing (life hit zero on a non-final
+        // stage) exiles the deployed Bosses, resets Boss life, and deploys
+        // the next stage — BEFORE life losers are collected, so the reset
+        // seat is not a loser this pass. On the final stage this returns
+        // false and the normal CR 704.5a loss below proceeds (the heroes
+        // win). A clear performs game actions, so it counts as SBA progress.
+        if super::boss::maybe_clear_boss_stage(state, events) {
+            any_performed = true;
+        }
         // CR 704.5a-c + CR 704.6c: collect every player-loss SBA from this
         // check before applying any of them.
-        let mut losers: Vec<PlayerId> = collect_life_losers(state);
-        losers.extend(collect_draw_from_empty_losers(state));
-        losers.extend(collect_poison_losers(state));
-        losers.extend(collect_commander_damage_losers(state));
-
-        // A player can meet several loss conditions at once — dedup so each is
-        // eliminated (and emits PlayerLost) exactly once.
-        losers.sort_unstable();
-        losers.dedup();
-        if !losers.is_empty() {
+        let losses = player_losses(state);
+        if !losses.is_empty() {
             any_performed = true;
-            for &loser in &losers {
-                events.push(GameEvent::PlayerLost { player_id: loser });
-            }
-            super::elimination::eliminate_players_simultaneously(state, &losers, events);
+            let outcome = super::elimination::eliminate_players(state, &losses, departures, events);
+            let resume = outcome.resume;
+            departed.extend(outcome.looked_back);
 
             // If the game ended (a sole winner or a CR 104.4a draw), stop now.
             if matches!(state.waiting_for, WaitingFor::GameOver { .. }) {
-                return;
+                return (DepartureResume::Settled, true);
+            }
+            // CR 704.4 + CR 117.2e: the departure canceled the current pause of a
+            // resolution that is still under way. Its remaining state-based
+            // actions wait for that resolution to finish; the caller resumes it.
+            if resume == DepartureResume::ResolutionTail {
+                return (resume, true);
             }
         }
 
@@ -197,7 +347,7 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
         // `pending_replacement` guard (after lethal-damage) still handles
         // regeneration replacements created *within* this loop.
         if mid_resolution_entry_pauses_sba(state) {
-            return;
+            return (DepartureResume::Settled, performed || any_performed);
         }
 
         // CR 903.9a: A commander in graveyard or exile (since last SBA check) may
@@ -205,7 +355,7 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
         // ask the player, similar to the legend rule.
         check_commander_zone_return(state);
         if matches!(state.waiting_for, WaitingFor::CommanderZoneChoice { .. }) {
-            return;
+            return (DepartureResume::Settled, performed || any_performed);
         }
 
         let battlefield_snapshot = state.battlefield_phased_in_ids();
@@ -223,7 +373,7 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
 
         // CR 614.3 / CR 701.19b: If a regeneration replacement choice is pending, pause SBA evaluation.
         if mid_resolution_entry_pauses_sba(state) {
-            return;
+            return (DepartureResume::Settled, performed || any_performed);
         }
 
         if has_battlefield_sbas {
@@ -240,14 +390,14 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
             if check_legend_rule(state, events, &mut any_performed, &battlefield_snapshot)
                 == SbaPassControl::Stop
             {
-                return;
+                return (DepartureResume::Settled, performed || any_performed);
             }
 
             // CR 704.5m: If an Aura is attached to an illegal object or player, it is put into
             // its owner's graveyard.
             check_unattached_auras(state, events, &mut any_performed, &battlefield_snapshot);
             if mid_resolution_entry_pauses_sba(state) {
-                return;
+                return (DepartureResume::Settled, performed || any_performed);
             }
 
             // CR 704.5n: If an Equipment or Fortification is attached to an illegal
@@ -260,7 +410,7 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
             // gone — only attached Roles compete for the per-(host, controller) slot.
             check_role_uniqueness(state, events, &mut any_performed, &battlefield_snapshot);
             if mid_resolution_entry_pauses_sba(state) {
-                return;
+                return (DepartureResume::Settled, performed || any_performed);
             }
 
             // CR 704.5k: If two or more permanents have the world supertype, all but the one
@@ -269,13 +419,13 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
             // choiceless — modeled on check_role_uniqueness.
             check_world_rule(state, events, &mut any_performed, &battlefield_snapshot);
             if mid_resolution_entry_pauses_sba(state) {
-                return;
+                return (DepartureResume::Settled, performed || any_performed);
             }
 
             // CR 704.5i + CR 306.9: If a planeswalker has loyalty 0, it is put into its owner's graveyard.
             check_zero_loyalty(state, events, &mut any_performed, &battlefield_snapshot);
             if mid_resolution_entry_pauses_sba(state) {
-                return;
+                return (DepartureResume::Settled, performed || any_performed);
             }
 
             // CR 704.5v + CR 310.7: a Siege with defense 0 that isn't the source of an
@@ -290,7 +440,7 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
                 waiting,
             );
             if mid_resolution_entry_pauses_sba(state) {
-                return;
+                return (DepartureResume::Settled, performed || any_performed);
             }
 
             // CR 704.5p: If a battle or creature is attached to an object or player — or
@@ -309,18 +459,24 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
             // controller chooses an appropriate protector; graveyard if none can be chosen.
             check_battle_protector(state, events, &mut any_performed, &battlefield_snapshot);
             if mid_resolution_entry_pauses_sba(state) {
-                return;
+                return (DepartureResume::Settled, performed || any_performed);
             }
 
             // CR 704.5s + CR 714.4: If a Saga has lore counters >= its final chapter number,
             // and no chapter ability has triggered but not yet left the stack, sacrifice it.
-            check_saga_sacrifice(state, events, &mut any_performed, &battlefield_snapshot);
+            check_saga_sacrifice(
+                state,
+                events,
+                &mut any_performed,
+                &battlefield_snapshot,
+                waiting,
+            );
             if mid_resolution_entry_pauses_sba(state) {
-                return;
+                return (DepartureResume::Settled, performed || any_performed);
             }
 
             // CR 704.5q: +1/+1 and -1/-1 counters on the same permanent cancel in pairs.
-            check_counter_cancellation(state, &mut any_performed, &battlefield_snapshot);
+            check_counter_cancellation(state, events, &mut any_performed, &battlefield_snapshot);
         }
 
         // CR 704.5d: Tokens in zones other than the battlefield cease to exist.
@@ -336,7 +492,7 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
                 &battlefield_snapshot,
             );
             if mid_resolution_entry_pauses_sba(state) {
-                return;
+                return (DepartureResume::Settled, performed || any_performed);
             }
 
             // CR 704.5z: A player controlling Start your engines! gets speed 1 if they had none.
@@ -363,11 +519,12 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
                     state,
                     events,
                     &mut any_performed,
+                    waiting,
                 ),
                 Some(crate::game::planechase::PlaneswalkResolution::Deferred)
             )
         {
-            return;
+            return (DepartureResume::Settled, performed || any_performed);
         }
 
         // CR 904.10 / CR 314.6: A face-up non-ongoing scheme with no scheme
@@ -375,7 +532,12 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
         // abandoned (turned face down, put on the bottom of the scheme deck).
         // Gated on an Archenemy game.
         if state.archenemy.is_some() {
-            crate::game::archenemy::check_scheme_abandon_sba(state, events, &mut any_performed);
+            crate::game::archenemy::check_scheme_abandon_sba(
+                state,
+                events,
+                &mut any_performed,
+                waiting,
+            );
         }
 
         // CR 603.10a + CR 704.3: every SBA performed in this iteration is one
@@ -386,12 +548,18 @@ pub(crate) fn check_state_based_actions_with_waiting_triggers(
         // observers (Rot Wolf, Blood Artist) still trigger for each other.
         if any_performed && events.len() > iteration_events_start {
             zones::stamp_simultaneous_from_slice(state, &mut events[iteration_events_start..]);
+            crate::game::triggers::restamp_collected_occurrence_copies(
+                state,
+                &events[iteration_events_start..],
+            );
         }
 
         if !any_performed {
             break;
         }
+        performed = true;
     }
+    (DepartureResume::Settled, performed)
 }
 
 /// CR 704.5z + CR 702.179a: If a player controls a permanent with start your engines!
@@ -580,12 +748,12 @@ fn ascend_status_in(
 /// mirrors the `player_has_cant_gain_life` / `player_has_cant_lose_life`
 /// teammate fold in `static_abilities.rs` (CR 810.9g/810.9h siblings).
 ///
-/// `pub(crate)` so the live loop-shortcut firewall
-/// (`analysis::loop_check::live_mandatory_loop_winner`, CR 101.2) can reuse the same
+/// Public so the live loop-shortcut firewall
+/// (`analysis::loop_check::live_mandatory_loop_winner`, CR 101.2) and the AI can reuse the same
 /// SBA-layer predicate rather than re-deriving the can't-lose check.
-pub(crate) fn player_has_cant_lose(state: &GameState, player_id: PlayerId) -> bool {
+pub fn player_has_cant_lose(state: &GameState, player_id: PlayerId) -> bool {
     cant_lose_active_for(state, player_id)
-        || (super::topology::has_two_headed_giant_shared_resources(state)
+        || (super::topology::has_shared_life(state, player_id)
             && super::players::teammates(state, player_id)
                 .into_iter()
                 .any(|teammate| cant_lose_active_for(state, teammate)))
@@ -622,59 +790,18 @@ fn cant_lose_active_for(state: &GameState, player_id: PlayerId) -> bool {
 }
 
 /// CR 704.5a/704.5b/704.5c/704.6c: Whether a player-loss SBA would currently
-/// eliminate at least one non-eliminated player. This is intentionally narrower
-/// than running the full SBA loop: callers that are only trying to avoid waiting
-/// on a dead player during a non-priority continuation should not trigger
-/// unrelated SBA choice prompts such as commander-zone or legend-rule choices.
-pub(crate) fn has_pending_player_loss_sba(state: &GameState) -> bool {
-    let life_loss = state.players.iter().any(|player| {
-        // CR 704.5a + CR 810.8c: A player (or team) with 0 or less life loses.
-        !player.is_eliminated
-            && !player.is_phased_out()
-            && super::players::team_life_total(state, player.id) <= 0
-            && !player_has_cant_lose(state, player.id)
-    });
-    if life_loss {
-        return true;
+/// eliminate a living player, or one of the named actors when an actor slice
+/// is present. The check shares the loss reasons and CR 810.8a departure
+/// membership with the SBA loop without applying unrelated SBAs.
+pub(crate) fn has_pending_player_loss_sba(state: &GameState, actors: Option<&[PlayerId]>) -> bool {
+    let losses = player_losses(state);
+    match actors {
+        None => !losses.is_empty(),
+        Some(actors) => losses
+            .into_keys()
+            .flat_map(|root| super::elimination::living_loss_departure_seats(state, root))
+            .any(|seat| actors.contains(&seat)),
     }
-
-    let drew_from_empty = state.players.iter().any(|player| {
-        // CR 704.5b: A player who attempted to draw from an empty library loses
-        // the game the next time state-based actions are checked.
-        !player.is_eliminated
-            && player.drew_from_empty_library
-            && !player_has_cant_lose(state, player.id)
-    });
-    if drew_from_empty {
-        return true;
-    }
-
-    let poison_loss = state.players.iter().any(|player| {
-        // CR 704.5c + CR 810.8d: 10+ individually, or 15+ shared by the team.
-        !player.is_eliminated
-            && if super::topology::has_two_headed_giant_shared_resources(state) {
-                super::players::team_poison_total(state, player.id) >= 15
-            } else {
-                player.poison_counters >= 10
-            }
-            && !player_has_cant_lose(state, player.id)
-    });
-    if poison_loss {
-        return true;
-    }
-
-    let threshold = match state.format_config.commander_damage_threshold {
-        Some(threshold) => threshold as u32,
-        None => return false,
-    };
-
-    state.commander_damage.iter().any(|entry| {
-        // CR 704.6c: In Commander, a player dealt 21+ combat damage by the same
-        // commander over the course of the game loses.
-        entry.damage >= threshold
-            && !state.eliminated_players.contains(&entry.player)
-            && !player_has_cant_lose(state, entry.player)
-    })
 }
 
 /// Check if a static ability from `source_controller` with the given `affected` filter
@@ -703,7 +830,7 @@ fn static_affects_player(
             // Fail closed, mirroring the parent-target refs above.
             Some(ControllerRef::EventTargetController) => false,
             Some(ControllerRef::ParentTargetOwner) => false,
-            Some(ControllerRef::DefendingPlayer) => false,
+            Some(ControllerRef::DefendingPlayer { .. }) => false,
             // CR 613.1: chosen-player scope has no meaning here. Fail closed.
             Some(ControllerRef::SourceChosenPlayer) => false,
             // CR 109.4: Chosen-player scope has no resolution context here.
@@ -728,6 +855,29 @@ fn static_affects_player(
     }
 }
 
+/// CR 704.3 + CR 704.5a-c + CR 704.6c: every player a player-loss SBA of this
+/// check removes, with every condition it meets.
+fn player_losses(state: &GameState) -> BTreeMap<PlayerId, BTreeSet<LossReason>> {
+    let mut losses: BTreeMap<PlayerId, BTreeSet<LossReason>> = BTreeMap::new();
+    for (losers, reason) in [
+        (collect_life_losers(state), LossReason::LifeTotal),
+        (
+            collect_draw_from_empty_losers(state),
+            LossReason::DrewFromEmptyLibrary,
+        ),
+        (collect_poison_losers(state), LossReason::Poison),
+        (
+            collect_commander_damage_losers(state),
+            LossReason::CommanderDamage,
+        ),
+    ] {
+        for loser in losers {
+            losses.entry(loser).or_default().insert(reason);
+        }
+    }
+    losses
+}
+
 /// CR 704.5a + CR 810.8c: A player (or, in a team-based format, a team) with 0
 /// or less life loses the game. Pure collector — the SBA driver batches all
 /// loss conditions into a single simultaneous event (CR 704.3) so simultaneous
@@ -748,7 +898,11 @@ fn collect_life_losers(state: &GameState) -> Vec<PlayerId> {
         .players
         .iter()
         .filter(|p| !p.is_eliminated && !p.is_phased_out())
-        .filter(|p| super::players::team_life_total(state, p.id) <= 0)
+        // Horde Magic (casual variant): the Horde seat has no life total, so it
+        // is never a CR 704.5a "0 or less life" loser. Belt-and-suspenders with
+        // the life-loss→mill redirect (its life never drops), but this makes
+        // "no life total" a hard guarantee independent of the redirect.
+        .filter(|p| super::players::LossPool::life(state, p.id).is_some_and(|pool| pool.reached()))
         .filter(|p| !player_has_cant_lose(state, p.id))
         .map(|p| p.id)
         .collect()
@@ -766,8 +920,9 @@ fn collect_draw_from_empty_losers(state: &GameState) -> Vec<PlayerId> {
         .collect()
 }
 
-/// CR 704.5c + CR 810.8d: A player with ten or more poison counters loses the
-/// game; in a team-based format, a team with fifteen or more shared poison
+/// CR 704.5c + CR 704.6b / CR 810.8d + CR 904.13c: A player with the format's
+/// individual threshold (ten by default) or more poison counters loses the
+/// game; where poison is shared, a team with fifteen or more shared poison
 /// counters loses instead (CR 810.10/810.10a: poison counters are shared by
 /// the team and checked via `team_poison_total`). Pure collector (see
 /// `collect_life_losers`).
@@ -777,11 +932,7 @@ fn collect_poison_losers(state: &GameState) -> Vec<PlayerId> {
         .iter()
         .filter(|p| !p.is_eliminated)
         .filter(|p| {
-            if super::topology::has_two_headed_giant_shared_resources(state) {
-                super::players::team_poison_total(state, p.id) >= 15
-            } else {
-                p.poison_counters >= 10
-            }
+            super::players::LossPool::poison(state, p.id).is_some_and(|pool| pool.reached())
         })
         .filter(|p| !player_has_cant_lose(state, p.id))
         .map(|p| p.id)
@@ -870,13 +1021,13 @@ pub(crate) fn move_to_graveyard_via_pipeline(
 /// CR 704.5f-h: Creature-death SBAs share a batch, while preserving whether
 /// each creature is put into a graveyard or destroyed.
 #[derive(Clone, Copy)]
-enum CreatureDeathSba {
+pub(crate) enum CreatureDeathSba {
     ZeroToughness(ObjectId),
     Destroy(ObjectId),
 }
 
 impl CreatureDeathSba {
-    fn object_id(self) -> ObjectId {
+    pub(crate) fn object_id(self) -> ObjectId {
         match self {
             Self::ZeroToughness(id) | Self::Destroy(id) => id,
         }
@@ -904,11 +1055,27 @@ fn check_creature_deaths(
         })
         .map(CreatureDeathSba::ZeroToughness)
         .collect();
-    to_die.extend(
-        lethal_damage_candidates(state, battlefield_snapshot)
-            .into_iter()
-            .map(CreatureDeathSba::Destroy),
-    );
+    let lethal = lethal_damage_candidates(state, battlefield_snapshot);
+    // CR 704.5h: this check consumes every deathtouch record but a lethal candidate's, which its
+    // destruction ends, so a check paused on a replacement choice resumes with the candidates it
+    // had not reached.
+    for id in battlefield_snapshot
+        .iter()
+        .filter(|id| !lethal.contains(id))
+    {
+        if state
+            .objects
+            .get(id)
+            .is_some_and(|obj| obj.dealt_deathtouch_damage)
+        {
+            state
+                .objects
+                .get_mut(id)
+                .expect("the deathtouch record was just read")
+                .dealt_deathtouch_damage = false;
+        }
+    }
+    to_die.extend(lethal.into_iter().map(CreatureDeathSba::Destroy));
 
     perform_creature_deaths(state, events, any_performed, &to_die);
 }
@@ -922,17 +1089,17 @@ fn lethal_damage_candidates(state: &GameState, battlefield_snapshot: &[ObjectId]
         .filter(|id| {
             live_battlefield_object(state, id).is_some_and(|obj| {
                 obj.card_types.core_types.contains(&CoreType::Creature)
-                    && obj.toughness.is_some_and(|t| {
-                        t > 0
-                            && (
-                                // CR 704.5g: Normal lethal damage requires positive toughness and damage >= toughness.
-                                obj.damage_marked >= t as u32
-                                // CR 704.5h + CR 702.2b: Deathtouch lethal also requires positive toughness.
-                                || (obj.dealt_deathtouch_damage && obj.damage_marked > 0)
-                            )
-                    })
-                    // CR 702.12b: Indestructible creatures are not destroyed by lethal damage.
-                    && !obj.has_keyword(&crate::types::keywords::Keyword::Indestructible)
+                    // CR 704.5g + CR 704.5h + CR 702.12b: the lethal-damage authority, on the
+                    // live battlefield. Lethal damage may be measured against power (CR 613.11);
+                    // the toughness > 0 precondition stays toughness-based. Deathtouch damage was
+                    // dealt marked (CR 120.3e) or as -1/-1 counters (CR 120.3d).
+                    && crate::game::lethal_damage::is_destroyed_by_lethal_damage(
+                        state,
+                        obj,
+                        obj.damage_marked,
+                        obj.dealt_deathtouch_damage,
+                        &[],
+                    )
             })
         })
         .collect()
@@ -949,7 +1116,21 @@ fn check_lethal_damage(
         .into_iter()
         .map(CreatureDeathSba::Destroy)
         .collect();
+    if to_die.is_empty() {
+        return;
+    }
     perform_creature_deaths(state, events, any_performed, &to_die);
+}
+
+/// CR 704.3 + CR 704.5f-h + CR 616.1: destruction includes outer and inner
+/// pause sources, while zero toughness is only a zone move.
+fn sba_death_may_pause(state: &GameState, death: CreatureDeathSba) -> bool {
+    match death {
+        CreatureDeathSba::Destroy(id) => replacement::destruction_may_pause(state, id, None, false),
+        CreatureDeathSba::ZeroToughness(id) => {
+            replacement::zone_move_may_pause(state, id, Zone::Graveyard)
+        }
+    }
 }
 
 fn perform_creature_deaths(
@@ -958,6 +1139,9 @@ fn perform_creature_deaths(
     any_performed: &mut bool,
     to_die: &[CreatureDeathSba],
 ) {
+    if to_die.is_empty() {
+        return;
+    }
     // CR 704.3 + CR 614.6: zero-toughness and lethal-damage SBAs are
     // simultaneous. Consult every graveyard move (and, for lethal damage, its
     // destruction) while the complete co-dying set is still present, then
@@ -967,24 +1151,39 @@ fn perform_creature_deaths(
     //
     // A replacement consult is not pure: applying an earlier one-shot can mark
     // it consumed before a later object surfaces a CR 616.1 ordering choice.
-    // Keep a transaction snapshot for this multi-object path and, on a pause,
-    // restore both state and emitted events before falling back to the safe
-    // sequential path below. There, every consumed replacement is delivered
-    // before the later prompt is parked; no approved move can be dropped.
+    // Retain a transaction snapshot; a pause rolls back state AND events
+    // before staging the complete population, including consumed one-shots.
     let co_dying_replacement_source = to_die.iter().any(|death| {
         state
             .objects
             .get(&death.object_id())
             .is_some_and(|obj| !obj.replacement_definitions.is_empty())
     });
-    if to_die.len() > 1 && co_dying_replacement_source {
+    let mut requires_staging = false;
+    if to_die.len() > 1
+        && co_dying_replacement_source
+        && !state.has_post_replacement_drain()
+        && to_die.iter().all(|death| {
+            state
+                .objects
+                .get(&death.object_id())
+                .is_some_and(|object| object.merged_components.is_empty())
+        })
+    {
         let snapshot = state.clone();
         let events_start = events.len();
         let mut deliveries: Vec<(ObjectId, Option<ObjectId>, Option<ApprovedZoneChange>, bool)> =
             Vec::with_capacity(to_die.len());
         let mut paused = false;
+        let outer_destructions = state
+            .replacement_destructions
+            .replace(ReplacementDestructionConsult::default());
 
         for &death in to_die {
+            if state.pending_replacement.is_some() {
+                paused = true;
+                break;
+            }
             let id = death.object_id();
             if !death.is_destroy() {
                 let proposed =
@@ -1014,14 +1213,19 @@ fn perform_creature_deaths(
 
             match replacement::replace_event(state, proposed, events) {
                 ReplacementResult::Execute(ProposedEvent::Destroy {
-                    object_id, source, ..
+                    object_id,
+                    source,
+                    applied,
+                    ..
                 }) => {
-                    let zone_proposed = ProposedEvent::zone_change(
+                    let mut zone_proposed = ProposedEvent::zone_change(
                         object_id,
                         Zone::Battlefield,
                         Zone::Graveyard,
                         source,
                     );
+                    // CR 614.5: the modified move inherits spent outer keys.
+                    zone_proposed.applied_set_mut().extend(applied);
                     match replacement::replace_event(state, zone_proposed, events) {
                         ReplacementResult::Execute(zone_event) => {
                             let approved =
@@ -1047,6 +1251,13 @@ fn perform_creature_deaths(
                 }
             }
         }
+        let destructions =
+            std::mem::replace(&mut state.replacement_destructions, outer_destructions)
+                .expect("co-dying consult owns output");
+        requires_staging = !destructions.pending.is_empty();
+        paused |= state.has_post_replacement_drain()
+            || state.pending_replacement.is_some()
+            || requires_staging;
 
         if !paused {
             let mut performed_ids = Vec::with_capacity(deliveries.len());
@@ -1056,7 +1267,6 @@ fn perform_creature_deaths(
                         source_id: source,
                         exile_links: ExileLinkSpec::default(),
                         drain: crate::types::game_state::PostReplacementDrainOwner::DeliveryTail,
-                        library_placement: None,
                     };
                     if let ZoneDeliveryResult::NeedsChoice(_) =
                         zone_pipeline::deliver(state, approved, ctx, events)
@@ -1079,10 +1289,7 @@ fn perform_creature_deaths(
                 }
                 performed_ids.push(object_id);
             }
-            zones::mark_simultaneous_departures(
-                events,
-                &zones::departed_subset(state, &performed_ids),
-            );
+            stamp_sba_departures(state, events, &performed_ids);
             return;
         }
 
@@ -1090,10 +1297,23 @@ fn perform_creature_deaths(
         events.truncate(events_start);
     }
 
-    // CR 701.19b: Route a single death (or a rolled-back, choice-bearing batch)
-    // through the replacement pipeline so regeneration shields can intercept
-    // destruction. The synchronous multi-object path above keeps co-dying
-    // replacement sources alive through all consultations.
+    // CR 704.3 + CR 616.1: retain the entire mixed population before a pause.
+    if requires_staging
+        || to_die
+            .iter()
+            .copied()
+            .any(|death| sba_death_may_pause(state, death))
+    {
+        let ids: Vec<_> = to_die.iter().map(|death| death.object_id()).collect();
+        let group = crate::game::triggers::allocate_logical_zone_change_group(
+            state,
+            &ZoneChangeAnnouncement::all(&ids, Zone::Graveyard),
+        );
+        zone_pipeline::admit_staged_state_based_deaths(state, to_die, group, events);
+        *any_performed = true;
+        return;
+    }
+    // Scalar path: a death no replacement can pause needs no retained batch owner.
     let mut performed_ids = Vec::new();
     for &death in to_die {
         let id = death.object_id();
@@ -1118,15 +1338,20 @@ fn perform_creature_deaths(
         match replacement::replace_event(state, proposed, events) {
             ReplacementResult::Execute(event) => {
                 if let ProposedEvent::Destroy {
-                    object_id, source, ..
+                    object_id,
+                    source,
+                    applied,
+                    ..
                 } = event
                 {
-                    let zone_proposed = ProposedEvent::zone_change(
+                    let mut zone_proposed = ProposedEvent::zone_change(
                         object_id,
                         Zone::Battlefield,
                         Zone::Graveyard,
                         source,
                     );
+                    // CR 614.5: the modified move inherits spent outer keys.
+                    zone_proposed.applied_set_mut().extend(applied);
                     match replacement::replace_event(state, zone_proposed, events) {
                         ReplacementResult::Execute(zone_event) => {
                             // CR 704.5g + CR 614.6: the inner ZoneChange already
@@ -1143,9 +1368,6 @@ fn perform_creature_deaths(
                                     source_id: source,
                                     exile_links: ExileLinkSpec::default(),
                                     drain: crate::types::game_state::PostReplacementDrainOwner::DeliveryTail,
-                                    // SBA destroy/sacrifice deliveries target the
-                                    // graveyard — never a library placement.
-                                    library_placement: None,
                                 };
                                 // CR 704.3: completing all SBAs may require a
                                 // replacement choice surfaced by the delivery tail
@@ -1229,15 +1451,38 @@ fn perform_creature_deaths(
     // co-departing dies/LTB observers (Blood Artist) observe each other.
     // CR 701.19a/b: a creature whose destruction was Prevented (regeneration)
     // stays on the battlefield, so `departed_subset` excludes it from the group.
-    zones::mark_simultaneous_departures(events, &zones::departed_subset(state, &performed_ids));
+    stamp_sba_departures(state, events, &performed_ids);
 }
 
-/// CR 704.5j: A legendary permanent is exempt from the legend rule while an
-/// active `LegendRuleDoesntApply` static has an `affected` filter that matches
-/// it (Mirror Gallery's global exemption, Sakashima of a Thousand Faces /
-/// Mirror Box's "permanents you control", Cadric / Sliver Gravemother's
-/// type-scoped variants). The candidate is passed as the target object so
-/// type-scoped exemptions are evaluated per-permanent, not per-player.
+/// CR 603.2c + CR 704.3: the simultaneous-departure stamp changes the
+/// event's payload without creating a second occurrence. Stamp exact claims
+/// from the deliveries along with their events.
+pub(crate) fn stamp_sba_departures(
+    state: &mut GameState,
+    events: &mut [GameEvent],
+    performed: &[ObjectId],
+) {
+    let departed = zones::departed_subset(state, performed);
+    if departed.len() < 2 {
+        return;
+    }
+    for claim in &mut state.consumed_before_priority_trigger_events {
+        if events
+            .iter()
+            .filter(|event| **event == claim.event)
+            .nth(claim.occurrence)
+            .is_some()
+        {
+            zones::mark_simultaneous_departures(std::slice::from_mut(&mut claim.event), &departed);
+        }
+    }
+    zones::mark_simultaneous_departures(events, &departed);
+    crate::game::triggers::restamp_collected_occurrence_copies(state, events);
+}
+
+/// CR 704.5j: A legendary permanent is exempt from the legend rule while a
+/// functioning static (Mirror Box, Cadric, Soul Kindler) or a live rule effect
+/// (Hall of Echoes) exempts it. The affected filter is evaluated per permanent.
 ///
 /// This is the single authority the legend-rule SBA consults; it is public so
 /// rules-aware consumers (e.g. the AI's anti-self-harm policy) can ask the same
@@ -1248,24 +1493,29 @@ pub fn legend_rule_exempt(
     state: &GameState,
     permanent_id: crate::types::identifiers::ObjectId,
 ) -> bool {
-    let has_legend_rule_exemption_static = legend_rule_exemption_static_present(state);
-    legend_rule_exempt_with_gate(state, permanent_id, has_legend_rule_exemption_static)
+    let has_legend_rule_exemption = legend_rule_exemption_present(state);
+    legend_rule_exempt_with_gate(state, permanent_id, has_legend_rule_exemption)
 }
 
-fn legend_rule_exemption_static_present(state: &GameState) -> bool {
+fn legend_rule_exemption_present(state: &GameState) -> bool {
     crate::game::perf_counters::record_legend_rule_mode_gate_scan();
-    // Read the discriminant from the O(1) `StaticModePresence` index (Unit 1) instead of
-    // sweeping `game_functioning_statics`. A post-flush-precise superset: a spurious `true`
-    // falls through to the exact per-permanent exemption check.
+    // Read the static discriminant from the O(1) `StaticModePresence` index.
+    // A stored transient is also enough to reach the per-permanent liveness check.
     static_kind_present(state, StaticModeKind::LegendRuleDoesntApply)
+        || super::static_abilities::transient_object_rule_effects(
+            state,
+            &StaticMode::LegendRuleDoesntApply,
+        )
+        .next()
+        .is_some()
 }
 
 fn legend_rule_exempt_with_gate(
     state: &GameState,
     permanent_id: crate::types::identifiers::ObjectId,
-    has_legend_rule_exemption_static: bool,
+    has_legend_rule_exemption: bool,
 ) -> bool {
-    if !has_legend_rule_exemption_static {
+    if !has_legend_rule_exemption {
         return false;
     }
 
@@ -1276,6 +1526,10 @@ fn legend_rule_exempt_with_gate(
             target_id: Some(permanent_id),
             ..Default::default()
         },
+    ) || super::static_abilities::transient_object_rule_applies(
+        state,
+        permanent_id,
+        &StaticMode::LegendRuleDoesntApply,
     )
 }
 
@@ -1303,7 +1557,7 @@ fn check_legend_rule(
     any_performed: &mut bool,
     battlefield_snapshot: &[ObjectId],
 ) -> SbaPassControl {
-    let has_legend_rule_exemption_static = legend_rule_exemption_static_present(state);
+    let has_legend_rule_exemption = legend_rule_exemption_present(state);
 
     // A format may declare the pre-M14 scope, which is a different rule rather
     // than a variation on this one — global and choiceless. See
@@ -1314,7 +1568,7 @@ fn check_legend_rule(
             events,
             any_performed,
             battlefield_snapshot,
-            has_legend_rule_exemption_static,
+            has_legend_rule_exemption,
         );
     }
 
@@ -1333,12 +1587,8 @@ fn check_legend_rule(
                     })
                     .unwrap_or(false)
                     // CR 704.5j: a permanent exempted by a "legend rule doesn't
-                    // apply" static is excluded from the same-name grouping.
-                    && !legend_rule_exempt_with_gate(
-                        state,
-                        *id,
-                        has_legend_rule_exemption_static,
-                    )
+                    // apply" effect is excluded from the same-name grouping.
+                    && !legend_rule_exempt_with_gate(state, *id, has_legend_rule_exemption)
             })
             .collect();
 
@@ -1391,7 +1641,7 @@ fn check_legend_rule_pre_m14(
     events: &mut Vec<GameEvent>,
     any_performed: &mut bool,
     battlefield_snapshot: &[ObjectId],
-    has_legend_rule_exemption_static: bool,
+    has_legend_rule_exemption: bool,
 ) -> SbaPassControl {
     // BTreeMap (not HashMap) so the grouping is name-sorted and deterministic
     // across processes — issue #4878, same reason as the modern path.
@@ -1405,11 +1655,8 @@ fn check_legend_rule_pre_m14(
             continue;
         }
         let name = obj.name.clone();
-        // The exemption is scope-independent: a permanent a "legend rule
-        // doesn't apply" static exempts (Mirror Gallery, Sakashima, Mirror Box)
-        // is outside the grouping under either rule, so the shared filter is
-        // reused unchanged rather than re-derived.
-        if legend_rule_exempt_with_gate(state, id, has_legend_rule_exemption_static) {
+        // The same per-permanent exemption applies under either grouping rule.
+        if legend_rule_exempt_with_gate(state, id, has_legend_rule_exemption) {
             continue;
         }
         by_name.entry(name).or_default().push(id);
@@ -1445,7 +1692,7 @@ fn check_legend_rule_pre_m14(
     // CR 603.10a + CR 704.3: state-based actions are performed simultaneously,
     // so these permanents left the battlefield together — record the group so
     // co-departing leaves-the-battlefield/dies observers observe each other.
-    zones::mark_simultaneous_departures(events, &zones::departed_subset(state, &performed_ids));
+    stamp_sba_departures(state, events, &performed_ids);
     SbaPassControl::Continue
 }
 
@@ -1901,7 +2148,7 @@ fn check_world_rule(
     // CR 603.10a + CR 704.3: state-based actions are performed simultaneously, so
     // these permanents left the battlefield together — record the group so
     // co-departing leaves-the-battlefield/dies observers observe each other.
-    zones::mark_simultaneous_departures(events, &zones::departed_subset(state, &performed_ids));
+    stamp_sba_departures(state, events, &performed_ids);
 }
 
 /// CR 704.5i + CR 306.9: A planeswalker with loyalty 0 is put into its owner's graveyard.
@@ -1937,16 +2184,16 @@ fn check_zero_loyalty(
     // CR 603.10a + CR 704.3: state-based actions are performed simultaneously, so
     // these permanents left the battlefield together — record the group so
     // co-departing leaves-the-battlefield/dies observers observe each other.
-    zones::mark_simultaneous_departures(events, &zones::departed_subset(state, &performed_ids));
+    stamp_sba_departures(state, events, &performed_ids);
 }
 
-/// CR 704.5v + CR 603.3 + CR 704.3: is `source` the source of an ability that
-/// has triggered but not yet left the stack (on the stack or in the caller's
-/// waiting batch)? SBAs are performed before waiting triggered abilities are
-/// put on the stack, so an ability that has triggered may still be waiting in
-/// the batch the caller is about to place (CR 510.3a combat damage). Only the
-/// stack and that batch are consulted.
-fn is_source_of_ability_not_yet_left_stack(
+/// CR 704.5s + CR 704.5v + CR 704.6f + CR 603.3 + CR 704.3: is `source` the
+/// source of an ability that has triggered but not yet left the stack? SBAs are
+/// performed before waiting triggered abilities are put on the stack, so an
+/// ability that has triggered may still be waiting in the batch the caller is
+/// about to place (CR 510.3a combat damage) or parked in the deferred queue.
+/// The stack, that batch and the queue are consulted.
+pub(crate) fn is_source_of_ability_not_yet_left_stack(
     state: &GameState,
     waiting: &[crate::game::triggers::PendingTriggerContext],
     source: ObjectId,
@@ -1959,7 +2206,11 @@ fn is_source_of_ability_not_yet_left_stack(
             StackEntryKind::TriggeredAbility { source_id, .. } if *source_id == source
         )
     });
-    ability_on_stack || waiting.iter().any(|ctx| ctx.pending.source_id == source)
+    ability_on_stack
+        || waiting
+            .iter()
+            .chain(state.deferred_triggers.iter())
+            .any(|ctx| ctx.pending.source_id == source)
 }
 
 /// CR 704.5v + CR 704.5w: a battle with defense 0 is put into its owner's
@@ -2030,7 +2281,7 @@ fn check_zero_defense(
     // CR 603.10a + CR 704.3: state-based actions are performed simultaneously, so
     // these permanents left the battlefield together — record the group so
     // co-departing leaves-the-battlefield/dies observers observe each other.
-    zones::mark_simultaneous_departures(events, &zones::departed_subset(state, &performed_ids));
+    stamp_sba_departures(state, events, &performed_ids);
 }
 
 /// CR 704.5p (+ CR 310.10 for the battle half): the full "this permanent may not
@@ -2139,8 +2390,8 @@ fn check_illegal_attachment_unattach(
         // Deliberately hand-mutates rather than routing through
         // `effects::attach::unattach`: that helper flushes layers per object and
         // records a CR 733 journal command, and neither existing SBA unattach
-        // path journals or flushes. SBAs are deterministic sweeps that replay
-        // re-executes, so journaling here would double-record.
+        // path journals or flushes. (The counter and cease SBAs, by contrast, do
+        // journal through their own removal paths.)
         if let Some(old_target) = old_target
             .as_ref()
             .filter(|target| should_emit_sba_unattached_event(state, target))
@@ -2290,16 +2541,15 @@ fn check_battle_protector(
 }
 
 /// CR 704.5s + CR 714.4: Sacrifice Sagas that have reached their final chapter,
-/// unless a chapter ability from that Saga is still on the stack or a lore counter
-/// was just added (meaning process_triggers hasn't placed the chapter trigger yet).
+/// unless an ability of this Saga has triggered but not yet left the stack, or a
+/// lore counter was just added (its chapter trigger is not collected yet).
 fn check_saga_sacrifice(
     state: &mut GameState,
     events: &mut Vec<GameEvent>,
     any_performed: &mut bool,
     battlefield_snapshot: &[ObjectId],
+    waiting: &[crate::game::triggers::PendingTriggerContext],
 ) {
-    use crate::types::game_state::StackEntryKind;
-
     let to_sacrifice: Vec<_> = battlefield_snapshot
         .iter()
         .copied()
@@ -2317,14 +2567,9 @@ fn check_saga_sacrifice(
                 return false;
             }
 
-            // CR 714.4: Don't sacrifice while a chapter trigger from this Saga is on the stack.
-            let chapter_on_stack = state.stack.iter().any(|entry| {
-                matches!(
-                    &entry.kind,
-                    StackEntryKind::TriggeredAbility { source_id, .. } if *source_id == *id
-                )
-            });
-            if chapter_on_stack {
+            // CR 714.4: not while an ability of this Saga has triggered but not
+            // yet left the stack.
+            if is_source_of_ability_not_yet_left_stack(state, waiting, *id) {
                 return false;
             }
 
@@ -2340,11 +2585,7 @@ fn check_saga_sacrifice(
                     } if *object_id == *id
                 )
             });
-            if pending_lore_event {
-                return false;
-            }
-
-            true
+            !pending_lore_event
         })
         .collect();
 
@@ -2380,13 +2621,20 @@ fn check_saga_sacrifice(
 /// only one type remains.
 /// CR 702.26b: Phased-out permanents are treated as though they don't exist;
 /// their counters aren't touched by this SBA.
+///
+/// The removal goes through `apply_counter_removal`, the single counter-removal
+/// authority: it journals the edit, prunes zero entries, marks the layers dirty
+/// (P/T counters, CR 613.4c), retires "for as long as it has a +1/+1 counter"
+/// durations (CR 611.2b), and emits one `CounterRemoved` event per kind so
+/// counter-removal triggers see the annihilation (Protean Hydra ruling).
 fn check_counter_cancellation(
     state: &mut GameState,
+    events: &mut Vec<GameEvent>,
     any_performed: &mut bool,
     battlefield_snapshot: &[ObjectId],
 ) {
     for &obj_id in battlefield_snapshot {
-        let Some(obj) = live_battlefield_object_mut(state, &obj_id) else {
+        let Some(obj) = live_battlefield_object(state, &obj_id) else {
             continue;
         };
         let p1p1 = obj
@@ -2402,12 +2650,23 @@ fn check_counter_cancellation(
         let cancel = p1p1.min(m1m1);
         if cancel > 0 {
             // CR 704.5q: Remove N of each where N = min(+1/+1, -1/-1)
-            obj.counters.insert(CounterType::Plus1Plus1, p1p1 - cancel);
-            obj.counters
-                .insert(CounterType::Minus1Minus1, m1m1 - cancel);
-            obj.counters.retain(|_, v| *v > 0);
-            state.layers_dirty.mark_full(); // P/T affected via Layer 7d
-            *any_performed = true;
+            let removed_p1p1 = crate::game::effects::counters::apply_counter_removal(
+                state,
+                obj_id,
+                CounterType::Plus1Plus1,
+                cancel,
+                events,
+            );
+            let removed_m1m1 = crate::game::effects::counters::apply_counter_removal(
+                state,
+                obj_id,
+                CounterType::Minus1Minus1,
+                cancel,
+                events,
+            );
+            if removed_p1p1 > 0 || removed_m1m1 > 0 {
+                *any_performed = true;
+            }
         }
     }
 }
@@ -2430,8 +2689,17 @@ fn check_token_cease_to_exist(state: &mut GameState, any_performed: &mut bool) {
         .objects
         .iter()
         .filter(|(_, obj)| {
-            zones::token_is_outside_battlefield_and_stack(state, obj)
-                || zones::copy_of_card_outside_battlefield_and_stack(state, obj)
+            // Horde-deck-token exemption (casual Horde Magic variant): a token
+            // that IS a Horde deck card lives outside the battlefield by
+            // design (library placeholders, the Boss pile, the command zone,
+            // boss-deck graveyard instances), so it is NOT swept here. The
+            // same flag carves these tokens out of the CR 111.8 movement
+            // freeze (`zones::token_cannot_change_zones`) — boss-deck loops
+            // move them by design, while classic decks never move theirs.
+            // Not a CR-sanctioned rule; Horde Magic is casual.
+            !obj.is_horde_deck_token
+                && (zones::token_is_outside_battlefield_and_stack(state, obj)
+                    || zones::copy_of_card_outside_battlefield_and_stack(state, obj))
         })
         .map(|(id, obj)| (*id, obj.zone, obj.owner))
         .collect();
@@ -2649,6 +2917,16 @@ mod tests {
         GameState::new_two_player(42)
     }
 
+    fn player_losses_in(events: &[GameEvent]) -> Vec<(PlayerId, BTreeSet<LossReason>)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                GameEvent::PlayerLost { player_id, reasons } => Some((*player_id, reasons.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Convert a fresh battlefield object into a zero-defense battle for the
     /// CR 704.5v/w waiting-batch tests below. `siege` selects whether it gets
     /// the Siege battle type.
@@ -2789,6 +3067,37 @@ mod tests {
         );
     }
 
+    /// CR 704.5v: a Siege whose own trigger is parked in the deferred queue
+    /// has triggered but not yet left the stack.
+    #[test]
+    fn zero_defense_siege_survives_its_own_queued_trigger() {
+        for queued in [true, false] {
+            let mut state = setup();
+            let controller = PlayerId(0);
+            let id = create_object(
+                &mut state,
+                CardId(9005),
+                controller,
+                "Test Siege".to_string(),
+                Zone::Battlefield,
+            );
+            make_zero_defense_battle(&mut state, id, PlayerId(1), true);
+            if queued {
+                state.deferred_triggers = waiting_batch_for(id, controller);
+            }
+
+            let mut events = Vec::new();
+            check_state_based_actions(&mut state, &mut events);
+
+            let expected = if queued {
+                Zone::Battlefield
+            } else {
+                Zone::Graveyard
+            };
+            assert_eq!(state.objects[&id].zone, expected, "queued={queued}");
+        }
+    }
+
     /// CR 704.4 + CR 903.9a: the player-loss safety net runs SBAs while a
     /// resolution is paused on an opponent's prompt (Fandaniel, Telophoroi
     /// Ascian's "each opponent may sacrifice a nontoken creature" fan-out with
@@ -2836,11 +3145,13 @@ mod tests {
         )
         .expect("the fixture begins with no carrier installed");
         state.push_optional_effect_frame(OptionalEffectFrame {
+            parked_poll: None,
             ability: Box::new(ability),
             trigger_event: None,
             trigger_events: Vec::new(),
             trigger_match_count: None,
             return_result_occurrence: None,
+            replacement_action: None,
         });
         let paused_prompt = WaitingFor::OptionalEffectChoice {
             player: PlayerId(2),
@@ -2853,7 +3164,7 @@ mod tests {
         state.waiting_for = paused_prompt.clone();
 
         let mut events = Vec::new();
-        assert!(has_pending_player_loss_sba(&state));
+        assert!(has_pending_player_loss_sba(&state, None));
         check_state_based_actions(&mut state, &mut events);
 
         assert!(state.players[1].is_eliminated, "CR 704.5a still fires");
@@ -2951,12 +3262,30 @@ mod tests {
                 winner: Some(PlayerId(1))
             }
         ));
-        assert!(events.iter().any(|e| matches!(
-            e,
-            GameEvent::PlayerLost {
-                player_id: PlayerId(0)
-            }
-        )));
+        assert_eq!(
+            player_losses_in(&events),
+            [(PlayerId(0), BTreeSet::from([LossReason::LifeTotal]))]
+        );
+    }
+
+    /// CR 704.3: one check finding a player at 0 life with ten poison counters
+    /// records both reasons on one `PlayerLost`.
+    #[test]
+    fn sba_zero_life_and_ten_poison_records_both_reasons() {
+        let mut state = setup();
+        state.players[0].life = 0;
+        state.players[0].poison_counters = 10;
+        let mut events = Vec::new();
+
+        check_state_based_actions(&mut state, &mut events);
+
+        assert_eq!(
+            player_losses_in(&events),
+            [(
+                PlayerId(0),
+                BTreeSet::from([LossReason::LifeTotal, LossReason::Poison])
+            )]
+        );
     }
 
     #[test]
@@ -3015,6 +3344,8 @@ mod tests {
             .execute(AbilityDefinition::new(
                 AbilityKind::Spell,
                 Effect::ChangeZone {
+                    actor: crate::types::ability::LibraryInstructionActor::Controller,
+                    library_shuffle: Default::default(),
                     destination: Zone::Exile,
                     origin: None,
                     target: TargetFilter::SelfRef,
@@ -3145,6 +3476,8 @@ mod tests {
             .execute(AbilityDefinition::new(
                 AbilityKind::Spell,
                 Effect::ChangeZone {
+                    actor: crate::types::ability::LibraryInstructionActor::Controller,
+                    library_shuffle: Default::default(),
                     destination: Zone::Exile,
                     origin: None,
                     target: TargetFilter::SelfRef,
@@ -3768,12 +4101,10 @@ mod tests {
                 winner: Some(PlayerId(1))
             }
         ));
-        assert!(events.iter().any(|e| matches!(
-            e,
-            GameEvent::PlayerLost {
-                player_id: PlayerId(0)
-            }
-        )));
+        assert_eq!(
+            player_losses_in(&events),
+            [(PlayerId(0), BTreeSet::from([LossReason::Poison]))]
+        );
     }
 
     #[test]
@@ -4613,24 +4944,29 @@ mod tests {
         // A replacement choice is pending: resolution is paused mid-event. The
         // proposed event's contents are irrelevant here — only `is_some()` matters.
         state.pending_replacement = Some(crate::types::game_state::PendingReplacement {
+            damage_delivery_owner: None,
+            settled_damage_guards: Vec::new(),
             proposed: ProposedEvent::Draw {
                 player_id: PlayerId(0),
                 count: 1,
                 stage: DrawEventStage::Individual,
                 applied: HashSet::new(),
             },
+            token_substitute: None,
             sacrifice_provenance: None,
+            destroy_provenance: None,
             candidates: Vec::new(),
             search_found_candidates: Vec::new(),
+            ordering_peers: Vec::new(),
             depth: 0,
             is_optional: false,
             choice_player: None,
-            library_placement: None,
             exile_controller: None,
             exile_duration: None,
             exile_tracking: crate::types::game_state::ZoneDeliveryExileTracking::None,
             excess_recipient: None,
             lifelink_bonus: 0,
+            source_incarnation: None,
             may_cost_paid: false,
             may_cost_remaining: None,
             delivery_boundary: None,
@@ -4711,6 +5047,8 @@ mod tests {
             .execute(AbilityDefinition::new(
                 AbilityKind::Spell,
                 Effect::ChangeZone {
+                    actor: crate::types::ability::LibraryInstructionActor::Controller,
+                    library_shuffle: Default::default(),
                     origin: None,
                     destination: Zone::Library,
                     target: TargetFilter::SelfRef,
@@ -4791,24 +5129,29 @@ mod tests {
             remember_identity: None,
         };
         state.pending_replacement = Some(crate::types::game_state::PendingReplacement {
+            damage_delivery_owner: None,
+            settled_damage_guards: Vec::new(),
             proposed: ProposedEvent::Draw {
                 player_id: PlayerId(2),
                 count: 1,
                 stage: DrawEventStage::Individual,
                 applied: HashSet::new(),
             },
+            token_substitute: None,
             sacrifice_provenance: None,
+            destroy_provenance: None,
             candidates: Vec::new(),
             search_found_candidates: Vec::new(),
+            ordering_peers: Vec::new(),
             depth: 0,
             is_optional: false,
             choice_player: None,
-            library_placement: None,
             exile_controller: None,
             exile_duration: None,
             exile_tracking: crate::types::game_state::ZoneDeliveryExileTracking::None,
             excess_recipient: None,
             lifelink_bonus: 0,
+            source_incarnation: None,
             may_cost_paid: false,
             may_cost_remaining: None,
             delivery_boundary: None,
@@ -4863,17 +5206,16 @@ mod tests {
         state.players[1].is_eliminated = true;
         state.eliminated_players.push(PlayerId(1));
         state.players[1].life = 0;
+        state.players[2].life = 0;
         let mut events = Vec::new();
 
         check_state_based_actions(&mut state, &mut events);
 
-        // No new events for already-eliminated player
-        assert!(!events.iter().any(|e| matches!(
-            e,
-            GameEvent::PlayerLost {
-                player_id: PlayerId(1)
-            }
-        )));
+        // No new events for already-eliminated player; P2's loss is the reach guard.
+        assert_eq!(
+            player_losses_in(&events),
+            [(PlayerId(2), BTreeSet::from([LossReason::LifeTotal]))]
+        );
     }
 
     #[test]
@@ -4954,10 +5296,362 @@ mod tests {
         // Both team A members eliminated
         assert!(state.players[0].is_eliminated);
         assert!(state.players[1].is_eliminated);
+        assert_eq!(
+            player_losses_in(&events),
+            [
+                (PlayerId(0), BTreeSet::from([LossReason::LifeTotal])),
+                (PlayerId(1), BTreeSet::from([LossReason::LifeTotal])),
+            ]
+        );
         // Team B wins
         assert!(matches!(
             state.waiting_for,
             WaitingFor::GameOver { winner: Some(_) }
+        ));
+    }
+
+    #[test]
+    fn sba_2hg_commander_team_dies_together_at_zero_shared_life() {
+        // CR 810.8c: the 60-life shared total at 0 or less loses the team
+        // the game, even though each head individually still has life.
+        let mut state = GameState::new(FormatConfig::two_headed_giant_commander(), 4, 42);
+        state.players[0].life = -10;
+        state.players[1].life = 10;
+        let mut events = Vec::new();
+
+        check_state_based_actions(&mut state, &mut events);
+
+        assert!(state.players[0].is_eliminated);
+        assert!(state.players[1].is_eliminated);
+        assert!(!state.players[2].is_eliminated);
+        assert!(!state.players[3].is_eliminated);
+        assert!(matches!(
+            state.waiting_for,
+            WaitingFor::GameOver { winner: Some(_) }
+        ));
+    }
+
+    #[test]
+    fn sba_2hg_commander_team_loses_at_fifteen_shared_poison() {
+        // CR 810.8d: 15+ poison shared by the team loses the game. Ten on
+        // one head alone is not enough — the 2HG threshold, not CR 704.5c's.
+        let mut state = GameState::new(FormatConfig::two_headed_giant_commander(), 4, 42);
+        state.players[0].poison_counters = 10;
+        state.players[1].poison_counters = 5;
+        let mut events = Vec::new();
+
+        check_state_based_actions(&mut state, &mut events);
+
+        assert!(state.players[0].is_eliminated);
+        assert!(state.players[1].is_eliminated);
+        assert_eq!(
+            player_losses_in(&events),
+            [
+                (PlayerId(0), BTreeSet::from([LossReason::Poison])),
+                (PlayerId(1), BTreeSet::from([LossReason::Poison])),
+            ]
+        );
+        assert!(matches!(
+            state.waiting_for,
+            WaitingFor::GameOver { winner: Some(_) }
+        ));
+    }
+
+    /// CR 704.5a: the pending-loss check reads the collectors, so the Horde seat, which has no
+    /// life total, is no pending loser at 0 life.
+    #[test]
+    fn pending_player_loss_reads_the_collectors() {
+        let mut state = GameState::new(
+            FormatConfig::horde(
+                crate::types::format::ChallengeDeck::CybermanHorde.default_ruleset(),
+            ),
+            3,
+            42,
+        );
+        assert!(crate::game::horde::player_has_no_life_total(
+            &state,
+            PlayerId(0)
+        ));
+        state.players[0].life = 0;
+        assert!(player_losses(&state).is_empty());
+        assert!(!has_pending_player_loss_sba(&state, None));
+
+        state.players[0].life = 20;
+        state.players[1].life = 0;
+        state.players[2].life = 0;
+        assert_eq!(
+            player_losses(&state),
+            BTreeMap::from([
+                (PlayerId(1), BTreeSet::from([LossReason::LifeTotal])),
+                (PlayerId(2), BTreeSet::from([LossReason::LifeTotal])),
+            ])
+        );
+        assert!(has_pending_player_loss_sba(&state, None));
+    }
+
+    #[test]
+    fn sba_2hg_commander_fourteen_shared_poison_does_not_eliminate() {
+        let mut state = GameState::new(FormatConfig::two_headed_giant_commander(), 4, 42);
+        state.players[0].poison_counters = 10;
+        state.players[1].poison_counters = 4;
+        let mut events = Vec::new();
+
+        check_state_based_actions(&mut state, &mut events);
+
+        assert!(!state.players[0].is_eliminated);
+        assert!(!state.players[1].is_eliminated);
+        assert!(!matches!(state.waiting_for, WaitingFor::GameOver { .. }));
+    }
+
+    #[test]
+    fn sba_2hg_commander_damage_21_to_one_head_eliminates_the_team() {
+        use crate::types::game_state::CommanderDamageEntry;
+
+        // CR 903.10a + CR 810.8a: the dealt head loses at 21 from one
+        // commander, and the team loses with it.
+        let mut state = GameState::new(FormatConfig::two_headed_giant_commander(), 4, 42);
+        state.commander_damage.push(CommanderDamageEntry {
+            player: PlayerId(1),
+            commander: ObjectId(999),
+            damage: 21,
+        });
+        let mut events = Vec::new();
+
+        check_state_based_actions(&mut state, &mut events);
+
+        assert!(state.players[0].is_eliminated);
+        assert!(state.players[1].is_eliminated);
+        assert!(!state.players[2].is_eliminated);
+        // CR 704.6c for P1; CR 810.8a folds its teammate P0 in.
+        assert_eq!(
+            player_losses_in(&events),
+            [
+                (PlayerId(1), BTreeSet::from([LossReason::CommanderDamage])),
+                (PlayerId(0), BTreeSet::from([LossReason::CommanderDamage])),
+            ]
+        );
+        assert!(matches!(
+            state.waiting_for,
+            WaitingFor::GameOver { winner: Some(_) }
+        ));
+    }
+
+    #[test]
+    fn sba_2hg_commander_damage_tracks_per_head_not_pooled_per_team() {
+        use crate::types::game_state::CommanderDamageEntry;
+
+        // CR-compositional reading (no CR rule defines the combination):
+        // 10 on one head plus 11 on the other from the same commander is
+        // not lethal — CR 903.10a counts per player. Some groups pool
+        // per-team instead; this pins the engine's reading.
+        let mut state = GameState::new(FormatConfig::two_headed_giant_commander(), 4, 42);
+        let cmd_id = ObjectId(999);
+        state.commander_damage.push(CommanderDamageEntry {
+            player: PlayerId(0),
+            commander: cmd_id,
+            damage: 10,
+        });
+        state.commander_damage.push(CommanderDamageEntry {
+            player: PlayerId(1),
+            commander: cmd_id,
+            damage: 11,
+        });
+        let mut events = Vec::new();
+
+        check_state_based_actions(&mut state, &mut events);
+
+        assert!(!state.players[0].is_eliminated);
+        assert!(!state.players[1].is_eliminated);
+        assert!(!matches!(state.waiting_for, WaitingFor::GameOver { .. }));
+    }
+
+    #[test]
+    fn sba_archenemy_commander_heroes_lose_together_at_zero_shared_life() {
+        use crate::types::format::FormatConfig;
+
+        // CR 810.8c-via-904.13b: the heroes' shared 60 at 0 or less loses
+        // every hero the game, and the archenemy wins.
+        let mut state = GameState::new(FormatConfig::archenemy_commander(), 4, 42);
+        state.players[1].life = -10;
+        state.players[2].life = 10;
+        state.players[3].life = 0;
+        let mut events = Vec::new();
+
+        check_state_based_actions(&mut state, &mut events);
+
+        assert!(!state.players[0].is_eliminated);
+        assert!(state.players[1].is_eliminated);
+        assert!(state.players[2].is_eliminated);
+        assert!(state.players[3].is_eliminated);
+        assert!(matches!(
+            state.waiting_for,
+            WaitingFor::GameOver {
+                winner: Some(PlayerId(0))
+            }
+        ));
+    }
+
+    #[test]
+    fn sba_archenemy_commander_archenemy_loss_lets_heroes_win() {
+        use crate::types::format::FormatConfig;
+
+        let mut state = GameState::new(FormatConfig::archenemy_commander(), 4, 42);
+        state.players[0].life = 0;
+        let mut events = Vec::new();
+
+        check_state_based_actions(&mut state, &mut events);
+
+        assert!(state.players[0].is_eliminated);
+        assert!(!state.players[1].is_eliminated);
+        assert!(matches!(
+            state.waiting_for,
+            WaitingFor::GameOver {
+                winner: Some(PlayerId(1))
+            }
+        ));
+    }
+
+    #[test]
+    fn sba_archenemy_commander_ten_poison_eliminates_one_hero_and_team() {
+        use crate::types::format::FormatConfig;
+
+        // CR 904.13c + CR 810.8a-via-904.13b: one hero at 10 poison loses,
+        // and the team loses with them.
+        let mut state = GameState::new(FormatConfig::archenemy_commander(), 4, 42);
+        state.players[2].poison_counters = 10;
+        let mut events = Vec::new();
+
+        check_state_based_actions(&mut state, &mut events);
+
+        assert!(!state.players[0].is_eliminated);
+        assert!(state.players[1].is_eliminated);
+        assert!(state.players[2].is_eliminated);
+        assert!(state.players[3].is_eliminated);
+        assert!(matches!(
+            state.waiting_for,
+            WaitingFor::GameOver {
+                winner: Some(PlayerId(0))
+            }
+        ));
+    }
+
+    #[test]
+    fn sba_archenemy_commander_split_poison_is_not_lethal() {
+        use crate::types::format::FormatConfig;
+
+        // CR 904.13c pins the life/poison split: 9 + 9 across two heroes
+        // would kill a 2HG team (15 shared) but nobody here — poison is
+        // individual even though life is shared.
+        let mut state = GameState::new(FormatConfig::archenemy_commander(), 4, 42);
+        state.players[1].poison_counters = 9;
+        state.players[2].poison_counters = 9;
+        let mut events = Vec::new();
+
+        check_state_based_actions(&mut state, &mut events);
+
+        assert!(!state.players[0].is_eliminated);
+        assert!(!state.players[1].is_eliminated);
+        assert!(!state.players[2].is_eliminated);
+        assert!(!state.players[3].is_eliminated);
+        assert!(!matches!(state.waiting_for, WaitingFor::GameOver { .. }));
+    }
+
+    #[test]
+    fn sba_archenemy_commander_ten_poison_eliminates_archenemy() {
+        use crate::types::format::FormatConfig;
+
+        // CR 904.13c: the archenemy loses individually at 10 poison.
+        let mut state = GameState::new(FormatConfig::archenemy_commander(), 4, 42);
+        state.players[0].poison_counters = 10;
+        let mut events = Vec::new();
+
+        check_state_based_actions(&mut state, &mut events);
+
+        assert!(state.players[0].is_eliminated);
+        assert!(!state.players[1].is_eliminated);
+        assert!(matches!(
+            state.waiting_for,
+            WaitingFor::GameOver {
+                winner: Some(PlayerId(1))
+            }
+        ));
+    }
+
+    #[test]
+    fn sba_archenemy_commander_damage_21_to_hero_eliminates_team() {
+        use crate::types::format::FormatConfig;
+        use crate::types::game_state::CommanderDamageEntry;
+
+        // CR 903.10a + CR 810.8a-via-904.13b: the dealt hero loses at 21
+        // from one commander, and the team loses with them.
+        let mut state = GameState::new(FormatConfig::archenemy_commander(), 4, 42);
+        state.commander_damage.push(CommanderDamageEntry {
+            player: PlayerId(1),
+            commander: ObjectId(999),
+            damage: 21,
+        });
+        let mut events = Vec::new();
+
+        check_state_based_actions(&mut state, &mut events);
+
+        assert!(!state.players[0].is_eliminated);
+        assert!(state.players[1].is_eliminated);
+        assert!(state.players[2].is_eliminated);
+        assert!(state.players[3].is_eliminated);
+        assert!(matches!(
+            state.waiting_for,
+            WaitingFor::GameOver {
+                winner: Some(PlayerId(0))
+            }
+        ));
+    }
+
+    #[test]
+    fn sba_archenemy_commander_damage_21_to_archenemy_ends_it() {
+        use crate::types::format::FormatConfig;
+        use crate::types::game_state::CommanderDamageEntry;
+
+        let mut state = GameState::new(FormatConfig::archenemy_commander(), 4, 42);
+        state.commander_damage.push(CommanderDamageEntry {
+            player: PlayerId(0),
+            commander: ObjectId(999),
+            damage: 21,
+        });
+        let mut events = Vec::new();
+
+        check_state_based_actions(&mut state, &mut events);
+
+        assert!(state.players[0].is_eliminated);
+        assert!(!state.players[1].is_eliminated);
+        assert!(matches!(
+            state.waiting_for,
+            WaitingFor::GameOver {
+                winner: Some(PlayerId(1))
+            }
+        ));
+    }
+
+    #[test]
+    fn sba_archenemy_commander_empty_draw_eliminates_hero_team() {
+        use crate::types::format::FormatConfig;
+
+        // CR 704.5b + CR 810.8a-via-904.13b: a hero drawing from empty
+        // loses, and the cascade takes the team.
+        let mut state = GameState::new(FormatConfig::archenemy_commander(), 4, 42);
+        state.players[3].drew_from_empty_library = true;
+        let mut events = Vec::new();
+
+        check_state_based_actions(&mut state, &mut events);
+
+        assert!(!state.players[0].is_eliminated);
+        assert!(state.players[1].is_eliminated);
+        assert!(state.players[2].is_eliminated);
+        assert!(state.players[3].is_eliminated);
+        assert!(matches!(
+            state.waiting_for,
+            WaitingFor::GameOver {
+                winner: Some(PlayerId(0))
+            }
         ));
     }
 
@@ -5113,12 +5807,37 @@ mod tests {
             counter_type: CounterType::Lore,
             count: 1,
             actor: PlayerId(0),
+            instruction_lead: None,
         }];
 
         check_state_based_actions(&mut state, &mut events);
 
         // CR 714.4 deferral: triggers haven't been placed yet
         assert!(state.battlefield.contains(&id));
+    }
+
+    /// CR 704.5s + CR 714.4: a chapter ability parked in the deferred queue has
+    /// triggered but not yet left the stack, so its Saga is not sacrificed.
+    #[test]
+    fn saga_not_sacrificed_with_queued_chapter_trigger() {
+        for queued in [true, false] {
+            let mut state = setup();
+            let id = create_saga(&mut state, CardId(1), PlayerId(0), "Saga", 3);
+            state
+                .objects
+                .get_mut(&id)
+                .unwrap()
+                .counters
+                .insert(CounterType::Lore, 3);
+            if queued {
+                state.deferred_triggers = waiting_batch_for(id, PlayerId(0));
+            }
+
+            let mut events = Vec::new();
+            check_state_based_actions(&mut state, &mut events);
+
+            assert_eq!(state.battlefield.contains(&id), queued, "queued={queued}");
+        }
     }
 
     #[test]
@@ -5185,12 +5904,13 @@ mod tests {
                 winner: Some(PlayerId(1))
             }
         ));
-        assert!(events.iter().any(|e| matches!(
-            e,
-            GameEvent::PlayerLost {
-                player_id: PlayerId(0)
-            }
-        )));
+        assert_eq!(
+            player_losses_in(&events),
+            [(
+                PlayerId(0),
+                BTreeSet::from([LossReason::DrewFromEmptyLibrary])
+            )]
+        );
     }
 
     #[test]
@@ -5203,6 +5923,56 @@ mod tests {
         check_state_based_actions(&mut state, &mut events);
 
         assert!(!matches!(state.waiting_for, WaitingFor::GameOver { .. }));
+    }
+
+    /// CR 104.1 + CR 704.3: a game that has already ended never runs state-based
+    /// actions. Regression for #10451: the winning resolution draws from an empty
+    /// library (setting the CR 704.5b flag) and then wins the game; the terminal
+    /// player-loss safety net must not turn that flag into a `PlayerLost` for the
+    /// winner after `GameOver` is recorded.
+    #[test]
+    fn sba_terminal_player_loss_does_not_run_after_the_game_ended() {
+        let mut state = setup();
+        state.players[0].drew_from_empty_library = true;
+        let mut events = Vec::new();
+
+        // The win resolves while the draw flag is set: the opponent leaves and
+        // the CR 104.1 result is recorded.
+        crate::game::elimination::eliminate_players_simultaneously(
+            &mut state,
+            &[PlayerId(1)],
+            LossReason::OpponentWon,
+            &mut events,
+        );
+        assert!(
+            matches!(
+                state.waiting_for,
+                WaitingFor::GameOver {
+                    winner: Some(PlayerId(0))
+                }
+            ),
+            "the winner is recorded before the terminal SBA net runs, got {:?}",
+            state.waiting_for
+        );
+        assert!(state.game_end.is_some());
+        let game_over_at = events
+            .iter()
+            .position(|event| matches!(event, GameEvent::GameOver { .. }))
+            .expect("the win emitted GameOver");
+
+        // The terminal player-loss safety net runs after the winning action.
+        check_state_based_actions(&mut state, &mut events);
+
+        assert!(
+            !state.players[0].is_eliminated,
+            "the winner must not be eliminated by the empty-library flag its own win left behind"
+        );
+        assert!(
+            !events[game_over_at..].iter().any(
+                |event| matches!(event, GameEvent::PlayerLost { player_id, reasons: _ } if *player_id == PlayerId(0))
+            ),
+            "no PlayerLost for the winner after GameOver"
+        );
     }
 
     // --- CR 704.5j: Legend rule choice tests ---
@@ -5521,6 +6291,53 @@ mod tests {
             0,
             "Should have 0 -1/-1 counters remaining"
         );
+    }
+
+    /// CR 704.5q: the annihilation goes through the counter-removal authority,
+    /// so it emits exactly one `CounterRemoved` per kind, each carrying the
+    /// cancelled amount N = min(+1/+1, -1/-1). Discriminator: before the SBA
+    /// routed through `apply_counter_removal` it emitted no event.
+    #[test]
+    fn counter_cancellation_emits_one_removal_event_per_kind() {
+        let mut state = setup();
+        let id = create_object(
+            &mut state,
+            CardId(1),
+            PlayerId(0),
+            "Bear".to_string(),
+            Zone::Battlefield,
+        );
+        let obj = state.objects.get_mut(&id).unwrap();
+        obj.card_types.core_types.push(CoreType::Creature);
+        obj.power = Some(2);
+        obj.toughness = Some(2);
+        obj.counters.insert(CounterType::Plus1Plus1, 3);
+        obj.counters.insert(CounterType::Minus1Minus1, 2);
+
+        let mut events = Vec::new();
+        check_state_based_actions(&mut state, &mut events);
+
+        // Reach guard: the SBA annihilated the pairs.
+        let obj = state.objects.get(&id).unwrap();
+        assert_eq!(obj.counters.get(&CounterType::Plus1Plus1).copied(), Some(1));
+        assert!(!obj.counters.contains_key(&CounterType::Minus1Minus1));
+
+        let removals_of = |kind: CounterType| -> Vec<u32> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    GameEvent::CounterRemoved {
+                        object_id,
+                        counter_type,
+                        count,
+                        ..
+                    } if *object_id == id && *counter_type == kind => Some(*count),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(removals_of(CounterType::Plus1Plus1), vec![2]);
+        assert_eq!(removals_of(CounterType::Minus1Minus1), vec![2]);
     }
 
     #[test]
@@ -7334,6 +8151,8 @@ mod tests {
                 .execute(AbilityDefinition::new(
                     AbilityKind::Spell,
                     Effect::ChangeZone {
+                        actor: crate::types::ability::LibraryInstructionActor::Controller,
+                        library_shuffle: Default::default(),
                         destination: Zone::Battlefield,
                         origin: None,
                         target: TargetFilter::SelfRef,
@@ -7407,5 +8226,107 @@ mod tests {
             "a lethal-damage death redirected to the battlefield must receive the CR 614.1c \
              enters-with-additional-counter via the full delivery tail"
         );
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod pt_report_arithmetic_tests {
+    #[test]
+    fn sba_deathtouch_record_clear_preserves_sharing() {
+        use crate::game::{
+            scenario::{GameScenario, P0},
+            scenario_db::GameScenarioDbExt,
+        };
+        use crate::types::zones::Zone;
+        // Darksteel Myr: "Indestructible (Damage and effects that say \"destroy\" don't destroy this creature. If its toughness is 0 or less, it still dies.)"
+        // Grizzly Bears is textless. The deathtouch-damage record is staged by hand on the Myr (no deathtouch
+        // source is on the board), which isolates the SBA checkpoint; the assertions read the post-SBA state.
+        let db = crate::database::card_db::CardDatabase::from_integration_fixture().unwrap();
+        let mut scenario = GameScenario::new();
+        let myr = scenario.add_real_card(P0, "Darksteel Myr", Zone::Battlefield, &db);
+        let bear = scenario.add_real_card(P0, "Grizzly Bears", Zone::Battlefield, &db);
+        let mut state = scenario.build().state().clone();
+        crate::game::layers::flush_layers(&mut state);
+        let mut events = Vec::new();
+        let false_records = state.clone();
+        super::check_state_based_actions(&mut state, &mut events);
+        assert!(state.objects.ptr_eq(&false_records.objects));
+        assert!(state
+            .objects
+            .unshared_ids(&false_records.objects)
+            .is_empty());
+        assert!(state
+            .objects
+            .shares_object_with(&false_records.objects, myr));
+        assert!(state
+            .objects
+            .shares_object_with(&false_records.objects, bear));
+
+        let object = state.objects.get_mut(&myr).unwrap();
+        object.damage_marked = 1;
+        object.dealt_deathtouch_damage = true;
+        let true_record = state.clone();
+        // CR 702.12b: indestructibility excludes Myr from destruction despite the damage record.
+        assert!(
+            super::lethal_damage_candidates(&state, &state.battlefield_phased_in_ids()).is_empty()
+        );
+        assert!(true_record.objects[&myr].dealt_deathtouch_damage);
+        // CR 704.5h: the next check consumes damage-since-last-check, even when Myr survives.
+        super::check_state_based_actions(&mut state, &mut events);
+        assert!(!state.objects[&myr].dealt_deathtouch_damage);
+        assert_eq!(state.objects[&myr].zone, Zone::Battlefield);
+        assert_eq!(state.objects[&myr].damage_marked, 1);
+        assert_eq!(
+            state.objects.unshared_ids(&true_record.objects),
+            std::collections::BTreeSet::from([myr])
+        );
+        assert!(!state.objects.shares_object_with(&true_record.objects, myr));
+        assert!(state.objects.shares_object_with(&true_record.objects, bear));
+        let consumed = state.clone();
+        super::check_state_based_actions(&mut state, &mut events);
+        assert!(state.objects.ptr_eq(&consumed.objects));
+    }
+
+    #[test]
+    fn power_toughness_layer_reports_widen_before_subtracting() {
+        use crate::game::{
+            scenario::{GameScenario, P0},
+            scenario_db::GameScenarioDbExt,
+        };
+        use crate::types::zones::Zone;
+        // Grizzly Bears is textless. Extreme cached power/base readings test representation,
+        // not a claim that its printed characteristics contain these numbers.
+        let db = crate::database::card_db::CardDatabase::from_integration_fixture().unwrap();
+        for (old, new) in [
+            (-1, i32::MAX),
+            (i32::MAX, -2),
+            (i32::MIN, i32::MAX),
+            (i32::MAX, i32::MIN),
+            (i32::MAX, -1),
+        ] {
+            let mut s = GameScenario::new();
+            let bear = s.add_real_card(P0, "Grizzly Bears", Zone::Battlefield, &db);
+            let mut state = s.build().state().clone();
+            crate::game::layers::flush_layers(&mut state);
+            let object = state.objects.get_mut(&bear).unwrap();
+            object.power = Some(old);
+            object.base_power = Some(new);
+            state.layers_dirty.mark_full();
+            let mut events = Vec::new();
+            super::check_state_based_actions(&mut state, &mut events);
+            let report = events
+                .iter()
+                .map(|event| serde_json::to_value(event).unwrap())
+                .find(|event| event["type"] == "PowerToughnessChanged")
+                .expect("the real layer producer reports its change");
+            let delta = i64::from(new) - i64::from(old);
+            assert_eq!(report["data"]["power"], new);
+            assert_eq!(report["data"]["power_delta"], delta);
+            assert_eq!(report["data"]["toughness_delta"], 0);
+            assert_eq!(report["data"]["toughness"], 2);
+            assert_eq!(state.objects[&bear].power, Some(new));
+            assert_eq!(state.objects[&bear].toughness, Some(2));
+            assert_eq!(state.objects[&bear].zone, Zone::Battlefield);
+        }
     }
 }
