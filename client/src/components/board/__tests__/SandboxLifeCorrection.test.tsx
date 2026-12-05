@@ -9,7 +9,7 @@ import { useMultiplayerStore } from "../../../stores/multiplayerStore.ts";
 import { usePreferencesStore } from "../../../stores/preferencesStore.ts";
 import { useUiStore } from "../../../stores/uiStore.ts";
 import { useKeyboardShortcuts } from "../../../hooks/useKeyboardShortcuts.ts";
-import { buildEngineAdapterMock } from "../../../test/factories/engineAdapterFactory.ts";
+import { buildEngineAdapterMock, mockLocalPosition } from "../../../test/factories/engineAdapterFactory.ts";
 import {
   buildManaPaymentWaitingFor,
   buildFormatConfig,
@@ -704,9 +704,11 @@ describe("SandboxLifeCorrection", () => {
 
   it("does not run Z undo inside the boundary and preserves the global shortcut outside", async () => {
     const harness = makeHarness();
-    const undo = vi.fn().mockResolvedValue(undefined);
-    const history = [harness.initialState];
-    act(() => useGameStore.setState({ stateHistory: history, undo }));
+    // The undo's restore is how the shortcut is seen to run.
+    const undo = vi.mocked(harness.adapter.restoreState);
+    const context = mockLocalPosition(harness.initialState);
+    const history = [{ state: harness.initialState, scope: context.scope!, logSeq: 0 }];
+    act(() => useGameStore.setState({ stateHistory: history, localPosition: context }));
     const user = userEvent.setup();
     render(
       <>
