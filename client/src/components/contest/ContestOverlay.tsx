@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FocusEvent, KeyboardEvent, MouseEvent, PointerEvent, Ref } from "react";
 import { useTranslation } from "react-i18next";
 
 import type {
-  ContestKind,
   ContestResult,
   ContestState,
   GameEvent,
@@ -13,26 +12,18 @@ import type {
 import { playContestCue } from "../../game/contestAudio.ts";
 import { usePlayerId } from "../../hooks/usePlayerId.ts";
 import { CONTEST_RESULT_BANNER_MS, useContestStore } from "../../stores/contestStore.ts";
+import { currentEngineClaim, isEngineRecovering } from "../../stores/engineRecoveryGate.ts";
 import { useGameStore } from "../../stores/gameStore.ts";
-import type { GameMode } from "../../stores/gameStore.ts";
 import { getOpponentDisplayName } from "../../stores/multiplayerStore.ts";
+import { StaringStage } from "./StaringStage.tsx";
+import { localContestSeats } from "./staring.ts";
 
 /** Wall-clock cadence of the local countdown redraw. Cosmetic only. */
 const COUNTDOWN_REDRAW_MS = 100;
 
-function ContestGlyph({ kind }: { kind: ContestKind }) {
+function BreathGlyph() {
   // Decorative: the contest is always named in text as well.
-  return kind === "Staring" ? (
-    <svg viewBox="0 0 64 40" className="h-10 w-16" aria-hidden="true" focusable="false">
-      <path
-        d="M4 20C14 6 26 2 32 2s18 4 28 18C50 34 38 38 32 38S14 34 4 20Z"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="3"
-      />
-      <circle cx="32" cy="20" r="9" fill="currentColor" />
-    </svg>
-  ) : (
+  return (
     <svg viewBox="0 0 64 40" className="h-10 w-16" aria-hidden="true" focusable="false">
       <path
         d="M4 18C16 8 24 10 32 14c8-4 16-6 28 4-8 14-18 20-28 20S12 32 4 18Z"
@@ -55,23 +46,6 @@ function countedClicks(
   const confirmed = contest.contestants.find((c) => c.player === player)?.clicks ?? 0;
   const live = progress.contest === contest.id ? (progress.clicks[player] ?? 0) : 0;
   return Math.max(confirmed, live);
-}
-
-/**
- * The contestants this client plays: its own seat, or — in human hotseat, where one
- * client seats every non-AI player — each of them. The established seating
- * configuration (`aiSeatIds`, `gameMode`) decides; nothing is guessed from who is
- * "not me".
- */
-function localContestSeats(
-  contest: ContestState,
-  gameMode: GameMode | null,
-  me: PlayerId,
-  aiSeatIds: readonly PlayerId[],
-): PlayerId[] {
-  const seats = contest.contestants.map((c) => c.player);
-  if (gameMode === "local") return seats.filter((seat) => !aiSeatIds.includes(seat));
-  return seats.filter((seat) => seat === me);
 }
 
 /** Display-only: the localized sentence for a settled contest. */
@@ -169,9 +143,17 @@ function ContestPanel({ contest }: { contest: ContestState }) {
   const gameMode = useGameStore((s) => s.gameMode);
   const aiSeatIds = useGameStore((s) => s.aiSeatIds);
   const progress = useContestStore((s) => s.progress);
-  const localSeats = localContestSeats(contest, gameMode, me, aiSeatIds);
+  const localSeats = localContestSeats(
+    contest.contestants.map((c) => c.player),
+    gameMode,
+    me,
+    aiSeatIds,
+  );
   const isParticipant = localSeats.length > 0;
   const paused = contest.paused_since_ms != null;
+  // A staring contest plays out under the stage's eye, which replaces the glyph and
+  // backdrop; the panel moves clear of it.
+  const isStaring = contest.kind === "Staring";
   const isActive = contest.phase === "Active";
   const isPreparing = contest.phase === "Pending" || contest.phase === "Preparing";
 
@@ -284,15 +266,18 @@ function ContestPanel({ contest }: { contest: ContestState }) {
       ref={dialogRef}
       tabIndex={-1}
       onBlur={keepFocusInside}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 outline-none"
+      className={[
+        "fixed inset-0 z-50 flex justify-center p-4 outline-none",
+        isStaring ? "stare-dialog" : "items-center bg-black/75",
+      ].join(" ")}
       role="dialog"
       aria-modal="true"
       aria-labelledby="contest-title"
     >
-      <div className="flex w-full max-w-md flex-col items-center gap-4 rounded-2xl border border-white/20 bg-slate-900 p-5 text-center text-white shadow-2xl">
-        <ContestGlyph kind={contest.kind} />
+      <div className="flex max-h-full w-full max-w-md flex-col items-center gap-4 overflow-y-auto rounded-2xl border border-white/20 bg-slate-900 p-5 text-center text-white shadow-2xl">
+        {!isStaring && <BreathGlyph />}
         <h2 id="contest-title" className="text-xl font-semibold">
-          {contest.kind === "Staring"
+          {isStaring
             ? t("physicalContest.title.staring")
             : t("physicalContest.title.breathHolding")}
         </h2>
@@ -381,7 +366,11 @@ function ResultBannerBody({
     <div
       role="status"
       aria-live="polite"
-      className="pointer-events-none fixed inset-x-0 top-24 z-50 flex justify-center px-4"
+      // Below the eye of a staring contest, whose closing beat plays under this.
+      className={[
+        "pointer-events-none fixed inset-x-0 z-50 flex justify-center px-4",
+        announcement.kind === "Staring" ? "bottom-24" : "top-24",
+      ].join(" ")}
     >
       <p className="rounded-xl border border-white/30 bg-slate-900/95 px-5 py-3 text-lg font-bold text-white shadow-xl">
         {text}
@@ -411,17 +400,25 @@ function useLocalContestHost(active: boolean) {
     // next drive reports NotInContest), so nothing can recreate their events: they are
     // kept until a commit lands, in order and exactly once, and delivered before the
     // engine is driven any further.
-    let owed: { generation: number; events: GameEvent[]; logEntries: GameLogEntry[] } | null = null;
+    let owed: { generation: number; claim: number; events: GameEvent[]; logEntries: GameLogEntry[] } | null = null;
     const commitOwed = async (): Promise<boolean> => {
       if (!owed) return true;
       const snapshot = await adapter.getSnapshot();
       const current = useGameStore.getState();
-      if (stopped || current.adapter !== adapter || current.gameSessionGeneration !== owed.generation) {
-        // A reset or new game replaced this session: the transition belongs to a game
-        // that is gone, and committing it would overwrite the new one.
+      if (
+        stopped
+        || current.adapter !== adapter
+        || current.gameSessionGeneration !== owed.generation
+        || currentEngineClaim() !== owed.claim
+      ) {
+        // A reset, new game, restore or import replaced this session: the transition
+        // belongs to a game that is gone, and committing it would overwrite the new one.
         owed = null;
         return false;
       }
+      // A recovery is replacing the board: keep the transition until its commit
+      // settles which game it belongs to.
+      if (isEngineRecovering(current)) return false;
       current.commitEngineSnapshot(snapshot, { events: owed.events, logEntries: owed.logEntries });
       owed = null;
       return true;
@@ -432,8 +429,12 @@ function useLocalContestHost(active: boolean) {
       try {
         // The session this tick belongs to: a reset or new game while the engine call
         // is in flight must not have this tick's snapshot committed over it.
-        const { gameSessionGeneration: generation, aiSeatIds } = useGameStore.getState();
-        if (owed && owed.generation !== generation) owed = null;
+        const tickStore = useGameStore.getState();
+        const { gameSessionGeneration: generation, aiSeatIds } = tickStore;
+        // The engine is being refilled from a save: drive nothing until it ends.
+        if (isEngineRecovering(tickStore)) return;
+        const claim = currentEngineClaim();
+        if (owed && (owed.generation !== generation || owed.claim !== claim)) owed = null;
         if (owed && !(await commitOwed())) return;
         const clicks = useContestStore.getState().drainClicks();
         // The seats the engine clicks for are the established AI seat bindings
@@ -457,6 +458,7 @@ function useLocalContestHost(active: boolean) {
         }
         owed = {
           generation,
+          claim,
           events: [...(owed?.events ?? []), ...result.events],
           logEntries: [...(owed?.logEntries ?? []), ...result.log_entries],
         };
@@ -489,7 +491,9 @@ export function ContestOverlay() {
   const announce = useContestStore((s) => s.announce);
   useLocalContestHost(waitingFor?.type === "PhysicalContest");
 
-  useEffect(() => {
+  // Before paint: the same commit that settles the contest unmounts its panel, and
+  // the stage's closing beat has to take over without a frame of empty board.
+  useLayoutEffect(() => {
     for (const event of events) {
       if (event.type === "PhysicalContestResolved") {
         announce(event.data.kind, event.data.participants, event.data.result);
@@ -497,11 +501,21 @@ export function ContestOverlay() {
     }
   }, [events, announce]);
 
+  // A result belongs to the game it was announced in; leaving that game must not
+  // leave it in the store to play over the next one.
+  useEffect(
+    () => () => {
+      const { announcement, dismissAnnouncement } = useContestStore.getState();
+      if (announcement) dismissAnnouncement(announcement.id);
+    },
+    [],
+  );
+
+  const contest = waitingFor?.type === "PhysicalContest" ? waitingFor.data.contest : null;
   return (
     <>
-      {waitingFor?.type === "PhysicalContest" && (
-        <ContestPanel contest={waitingFor.data.contest} />
-      )}
+      <StaringStage contest={contest} />
+      {contest && <ContestPanel contest={contest} />}
       <ContestResultBanner />
     </>
   );

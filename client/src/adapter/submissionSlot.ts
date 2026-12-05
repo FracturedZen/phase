@@ -21,12 +21,12 @@ export interface UnmatchedCompletion {
 }
 
 /**
- * Single in-flight game-command slot shared by the WebSocket-backed adapters.
+ * Single in-flight game-command slot shared by the remote adapters.
  *
  * The slot owns the resolve/reject pair and the stamped command id as one
  * value, so they cannot drift, and it is the only place that decides whether a
  * completion frame (`StateUpdate`, `ActionRejected`, `ActionFailed`,
- * `ActionNoOp`) answers the pending command:
+ * `ActionNoOp`, `StateWithheld`) answers the pending command:
  *
  * - a stamped submission settles only on a frame echoing its `command_id`;
  * - an unstamped submission (server without `CommandIdV1`) settles on the
@@ -36,6 +36,9 @@ export interface UnmatchedCompletion {
  * server info, so a command always follows the rules it was sent under.
  * Command ids are monotonic per slot and never reused, so a late echo from a
  * previous socket cannot match a later command.
+ * P2P carries the same slot id as `requestId`, rather than `command_id`.
+ * Its host must bind the echo to the submitting session as well as the id:
+ * a reloaded guest starts a new slot with its own id sequence.
  */
 export class SubmissionSlot {
   private pending: PendingSubmission | null = null;

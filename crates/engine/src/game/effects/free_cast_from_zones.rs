@@ -64,6 +64,11 @@ pub(in crate::game) fn free_cast_window_resolution_request(
                 member_pool,
             },
         delayed_trigger_receipts: Vec::new(),
+        // CR 603.2h: a free-cast window is never a CR 603.2h indicated instruction:
+        // the lowering guard admits only a single-card `DuringResolution`
+        // `CastFromZone`, so a `ResolutionWindow` driver and a `FreeCastFromZones`
+        // node strict-fail.
+        indicated_action: None,
     };
     crate::game::casting::ResolutionCastRequest {
         face_policy,
@@ -180,8 +185,9 @@ pub(crate) fn resolve_with_face_policy(
     // concrete member pool confines the offer to the current resolution's
     // batch: `ExiledBySource` alone reads the source's complete live
     // linked-exile ledger, which would wrongly re-offer a linked nonland card
-    // left in exile by a PREVIOUS resolution. Empty (Invoke Calamity's
-    // graveyard/hand window — no choose head) means no batch restriction.
+    // left in exile by a PREVIOUS resolution. Empty with no producer
+    // (Invoke Calamity's graveyard/hand window — no choose head) means no batch
+    // restriction; an emptied batch is told apart below.
     let member_pool: Vec<ObjectId> = ability
         .targets
         .iter()
@@ -190,6 +196,28 @@ pub(crate) fn resolve_with_face_policy(
             _ => None,
         })
         .collect();
+
+    // CR 608.2c + CR 609.3: an empty pool is THIS resolution's batch with
+    // nothing in it, not the absence of a batch, when the choice that produces
+    // the batch ran: either it found no card to choose from
+    // (`ParentTargetMissingReason::ChooseFromZone`, Plargg and Nassari exiling
+    // no nonland card) or it completed with no objects
+    // (`SpellContext::forwarded_result_context` is `Some([])`, every card
+    // exiled this way having left the game with a departed player before the
+    // choice was made). Nothing can be cast from it, so the window offers
+    // nothing rather than scanning the source's whole linked exile.
+    if member_pool.is_empty()
+        && (super::bound_result_is_empty(ability)
+            || ability.parent_target_missing_reason
+                == Some(crate::types::ability::ParentTargetMissingReason::ChooseFromZone))
+    {
+        events.push(GameEvent::EffectResolved {
+            kind: EffectKind::FreeCastFromZones,
+            source_id: ability.source_id,
+            subject: None,
+        });
+        return Ok(());
+    }
 
     // A member pool has already consumed any player-target leg from its parent
     // resolution.  Freeze that residual form into the one policy carried by
@@ -204,6 +232,9 @@ pub(crate) fn resolve_with_face_policy(
             face_policy.controller,
             face_policy.constraint,
         )
+        // CR 701.18b: residualizing the filter must not narrow a Play
+        // instruction back to Cast.
+        .with_play_mode(face_policy.play_mode)
     };
 
     let cast_request = free_cast_window_resolution_request(
@@ -325,10 +356,25 @@ pub(in crate::game) fn eligible_candidates(
         // spell face through the exact request that will be announced. A
         // policy-only front check would admit a spell with no legal targets or
         // erase a legal back-only spell before it could be elected.
-        if projection
-            .spell_face_legality(face_policy.controller, id, request)
-            .count()
-            == 0
+        //
+        // CR 701.18b: under a Play policy the window also offers a land — a
+        // spell//land modal card's land face (`face_legality`, which equals the
+        // spell-face legality under a Cast policy) or a land card played as a
+        // land now (`resolution_land_front_admission`). A Cast policy admits
+        // neither.
+        let playable_land = projection.with_flushed_baseline(|baseline| {
+            crate::game::casting::resolution_land_front_admission(
+                baseline,
+                face_policy.controller,
+                id,
+                face_policy,
+            )
+        });
+        if !playable_land
+            && projection
+                .face_legality(face_policy.controller, id, request)
+                .count()
+                == 0
         {
             continue;
         }
@@ -422,12 +468,14 @@ fn member_pool_filter(filter: &TargetFilter) -> TargetFilter {
         | TargetFilter::AmassedArmy
         | TargetFilter::ChosenCard
         | TargetFilter::TrackedSet { .. }
+        | TargetFilter::ChoiceAssignment { .. }
         | TargetFilter::ExiledBySource
         | TargetFilter::ExiledCardByIndex { .. }
         | TargetFilter::TriggeringSpellController
         | TargetFilter::TriggeringSpellOwner
         | TargetFilter::TriggeringPlayer
         | TargetFilter::TriggeringSource
+        | TargetFilter::CastingSpell
         | TargetFilter::EventTarget
         | TargetFilter::TriggeringSourceController
         | TargetFilter::EventTargetController
@@ -436,6 +484,9 @@ fn member_pool_filter(filter: &TargetFilter) -> TargetFilter {
         | TargetFilter::DeclaredPlayer { .. }
         | TargetFilter::ParentTargetController
         | TargetFilter::ParentTargetOwner
+        // CR 108.3 + CR 508.1d: per-member owner anchor — nothing to rewrite,
+        // identity like the neighboring anchors.
+        | TargetFilter::AffectedObjectOwner
         | TargetFilter::SourceChosenPlayer
         | TargetFilter::OriginalController
         | TargetFilter::OriginalSource
@@ -443,7 +494,7 @@ fn member_pool_filter(filter: &TargetFilter) -> TargetFilter {
         | TargetFilter::PostReplacementDamageSource
         | TargetFilter::PostReplacementDamageTarget
         | TargetFilter::PostReplacementDamageTargetOwner
-        | TargetFilter::DefendingPlayer
+        | TargetFilter::DefendingPlayer { .. }
         | TargetFilter::AttackedPlayerOrPlaneswalker
         | TargetFilter::HasChosenName
         | TargetFilter::Named { .. }
@@ -1117,6 +1168,7 @@ mod tests {
                 keyword: Keyword::Haste,
             }],
             cast_filter: None,
+            duration: None,
         };
         let mut events = Vec::new();
         resolve_with_face_policy(
