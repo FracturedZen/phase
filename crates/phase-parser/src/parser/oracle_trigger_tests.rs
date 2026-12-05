@@ -39707,6 +39707,7 @@ fn stormbreath_dragon_each_opponent_that_players_hand_is_scoped_8119() {
         Effect::DamageEachPlayer {
             amount,
             player_filter,
+            ..
         } => {
             assert_eq!(player_filter, &PlayerFilter::Opponent);
             assert_eq!(
