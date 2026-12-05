@@ -1,5 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { LocalGamePosition } from "../types";
+
 // The worker module's top level only assigns `self.onmessage` and declares
 // `cardDbLoaded`; `canonicalCardNames` and `get_card_face_data` are stubbed
 // here. `default` stands in for the wasm-bindgen `init` the worker's own
@@ -10,10 +12,13 @@ const wasm = vi.hoisted(() => ({
   get_game_state: vi.fn(),
   get_legal_actions_js: vi.fn(),
   get_legal_actions_for_viewer_js: vi.fn(),
+  local_game_position: vi.fn(),
   resume_restored_game_state: vi.fn(),
   resume_multiplayer_host_state: vi.fn(),
   load_card_database: vi.fn(),
   classify_deck_js: vi.fn(),
+  commanderCandidates: vi.fn(),
+  inferCommander: vi.fn(),
   deckSupplyForFormat: vi.fn(),
   submit_action: vi.fn(),
   request_takeback_js: vi.fn(),
@@ -22,6 +27,8 @@ const wasm = vi.hoisted(() => ({
   pending_takeback_js: vi.fn(),
   // The decoder binding the worker's real `StateCodecRuntime` wraps.
   state_codec_decode: vi.fn(),
+  buildLlmDecisionRequest: vi.fn(),
+  getAiActionProposalFromLlmResponse: vi.fn(),
 }));
 vi.mock("@wasm/engine", () => ({ default: vi.fn(), ...wasm }));
 
@@ -57,14 +64,20 @@ describe("engine worker — requests", () => {
   describe("local-seat legal actions come from the viewer-scoped entry", () => {
     const send = async (data: Record<string, unknown>) =>
       (fakeSelf.onmessage as (e: unknown) => unknown)({ data });
-    const resultOf = (id: number) =>
-      fakeSelf.postMessage.mock.calls.map(([m]) => m).find((m) => m.id === id && m.type === "result");
+    const state = { turn: 1 };
+    const localPosition: LocalGamePosition = {
+      installation: "installation-1", position: "position-5", scope: "scope-1",
+      resumable: true, gameNumber: 1, turnNumber: 1,
+    };
+    const presentation = { restored: true };
+    const legalResult = { viewer: 3 };
 
     beforeEach(() => {
-      wasm.get_game_state.mockReturnValue({ turn: 1 });
+      wasm.get_game_state.mockReturnValue(state);
       wasm.get_legal_actions_for_viewer_js.mockImplementation((viewer: number) => ({ viewer }));
-      wasm.resume_restored_game_state.mockReturnValue({ restored: true });
-      wasm.resume_multiplayer_host_state.mockReturnValue({ restored: true });
+      wasm.local_game_position.mockReturnValue(localPosition);
+      wasm.resume_restored_game_state.mockReturnValue(presentation);
+      wasm.resume_multiplayer_host_state.mockReturnValue(presentation);
     });
 
     afterEach(() => {
@@ -72,21 +85,21 @@ describe("engine worker — requests", () => {
     });
 
     it.each([
-      [901, "getLegalActions", {}, (r: unknown) => r],
-      [902, "getSnapshot", {}, (r: { legalResult: unknown }) => r.legalResult],
-      [903, "resumeRestoredGameState", {}, (r: { snapshot: { legalResult: unknown } }) => r.snapshot.legalResult],
+      [901, "getLegalActions", {}, legalResult],
+      [902, "getSnapshot", {}, { state, legalResult, localPosition }],
+      [903, "resumeRestoredGameState", {}, { presentation, snapshot: { state, legalResult, localPosition } }],
       [
         904,
         "resumeMultiplayerHostState",
         { stateJson: "{}" },
-        (r: { snapshot: { legalResult: unknown } }) => r.snapshot.legalResult,
+        { presentation, snapshot: { state, legalResult } },
       ],
-    ])("%#: %s answers with the list for the requested viewer", async (id, type, extra, pick) => {
+    ])("%#: %s answers with the list for the requested viewer", async (id, type, extra, expected) => {
       await send({ type, id, viewerId: 3, ...extra });
 
       expect(wasm.get_legal_actions_for_viewer_js).toHaveBeenCalledWith(3);
       expect(wasm.get_legal_actions_js).not.toHaveBeenCalled();
-      expect(pick(resultOf(id)!.data)).toEqual({ viewer: 3 });
+      expect(fakeSelf.postMessage).toHaveBeenCalledWith({ type: "result", id, data: expected });
     });
   });
 
@@ -155,6 +168,46 @@ describe("engine worker — requests", () => {
     });
   });
 
+  describe("LLM decisions", () => {
+    const send = async (data: Record<string, unknown>) =>
+      (fakeSelf.onmessage as (e: unknown) => unknown)({ data });
+    const clock = { wallMs: 1_700_000_000_000, monotonicMs: 4_321 };
+
+    it("hands the engine the settings revision and each clock in order", async () => {
+      wasm.buildLlmDecisionRequest.mockReturnValue({ fingerprint: "fp" });
+      wasm.getAiActionProposalFromLlmResponse.mockReturnValue({ proposal: null });
+
+      await send({
+        type: "buildLlmDecisionRequest",
+        id: 971,
+        difficulty: "Medium",
+        playerId: 1,
+        endpointJson: "{}",
+        historyJson: "[]",
+        settingsRevision: 3,
+        clock,
+      });
+      await send({
+        type: "getAiActionProposalFromLlmResponse",
+        id: 972,
+        playerId: 1,
+        fingerprint: "fp",
+        threadTurn: 7,
+        provider: "Anthropic",
+        status: 200,
+        responseBody: "{}",
+        clock,
+      });
+
+      expect(wasm.buildLlmDecisionRequest).toHaveBeenCalledExactlyOnceWith(
+        "Medium", 1, "{}", "[]", 3, clock.wallMs, clock.monotonicMs,
+      );
+      expect(wasm.getAiActionProposalFromLlmResponse).toHaveBeenCalledExactlyOnceWith(
+        1, "fp", 7, "Anthropic", 200, "{}", clock.wallMs, clock.monotonicMs,
+      );
+    });
+  });
+
   // Runs last: a successful load leaves the module-level database flag set.
   describe("stateless queries", () => {
     const send = async (data: Record<string, unknown>) =>
@@ -179,11 +232,30 @@ describe("engine worker — requests", () => {
       vi.stubGlobal("fetch", vi.fn(async () => new Response("{}")));
       const classify = { type: "query", name: "classifyDeck", args: [["Forest"]] };
 
+      const request = {
+        main_deck: ["Rograkh, Son of Rohgahh", "Rograkh, Son of Rohgahh", "Isamaru, Hound of Konda"],
+        commander: ["Rograkh, Son of Rohgahh"],
+        sideboard: [],
+        selected_format: "CommanderDraft",
+        draft_set_codes: ["CMM"],
+      };
+      const candidates = { type: "query", name: "commanderCandidates", args: [request, "commanders-inside"] };
+      const name = "Isamaru, Hound of Konda";
+      const rows = [{ name, count: 1 }, { name: "Plains", count: 99 }];
+      const inference = { type: "query", name: "inferCommander", args: [rows] };
+      await send({ ...inference, id: 1015 });
+      expect(responseTo(1015)).toMatchObject({ type: "error", message: expect.stringMatching(/card database/i) });
+      expect(wasm.inferCommander).not.toHaveBeenCalled();
+      await send({ ...candidates, id: 1010 });
       await send({ ...classify, id: 1002 });
       wasm.load_card_database.mockReturnValueOnce(0);
       await send({ type: "loadCardDbFromUrl", id: 1003 });
       await send({ ...classify, id: 1004 });
 
+      await send({ ...candidates, id: 1011 });
+      expect(responseTo(1010)?.type).toBe("error");
+      expect(responseTo(1011)?.type).toBe("error");
+      expect(wasm.commanderCandidates).not.toHaveBeenCalled();
       expect(responseTo(1002)?.type).toBe("error");
       expect(responseTo(1003)).toMatchObject({ type: "error", message: expect.stringContaining("no cards loaded") });
       expect(responseTo(1004)?.type).toBe("error");
@@ -193,6 +265,39 @@ describe("engine worker — requests", () => {
       wasm.classify_deck_js.mockReturnValue({ archetype: "Ramp" });
       await send({ type: "loadCardDbFromUrl", id: 1005 });
       await send({ ...classify, id: 1006 });
+
+      const ordered = ["Rograkh, Son of Rohgahh", "Isamaru, Hound of Konda"];
+      wasm.commanderCandidates.mockReturnValueOnce(ordered).mockReturnValueOnce([])
+        .mockImplementationOnce(() => { throw new Error("invalid composition"); });
+      await send({ ...candidates, id: 1012 });
+      await send({ ...candidates, id: 1013 });
+      await send({ ...candidates, id: 1014 });
+      expect(wasm.commanderCandidates).toHaveBeenCalledTimes(3);
+      expect(wasm.commanderCandidates).toHaveBeenNthCalledWith(1, request, "commanders-inside");
+      expect(responseTo(1012)).toEqual({ type: "result", id: 1012, data: ordered });
+      expect(responseTo(1013)).toEqual({ type: "result", id: 1013, data: [] });
+      expect(responseTo(1014)).toMatchObject({ type: "error", message: "invalid composition" });
+
+      wasm.inferCommander.mockReturnValueOnce(null).mockReturnValueOnce(name)
+        .mockImplementationOnce(() => { throw new Error("invalid inference request"); });
+      await send({ ...inference, id: 1016 });
+      await send({ ...inference, id: 1017 });
+      await send({ ...inference, id: 1018 });
+      expect(wasm.inferCommander.mock.calls).toEqual([[rows], [rows], [rows]]);
+      expect(responseTo(1016)).toEqual({ type: "result", id: 1016, data: null });
+      expect(responseTo(1017)).toEqual({ type: "result", id: 1017, data: name });
+      expect(responseTo(1018)).toMatchObject({ type: "error", message: "invalid inference request" });
+
+      const pauperRows = [
+        { name: "Gollum, Silent Slinker", count: 1 },
+        { name: "Sengir Vampire", count: 1 },
+        { name: "Relentless Rats", count: 58 },
+        { name: "Swamp", count: 40 },
+      ];
+      wasm.inferCommander.mockReturnValueOnce("Sengir Vampire");
+      await send({ ...inference, id: 1019, args: [pauperRows, "PauperCommander"] });
+      expect(wasm.inferCommander).toHaveBeenNthCalledWith(4, pauperRows, "PauperCommander");
+      expect(responseTo(1019)).toEqual({ type: "result", id: 1019, data: "Sengir Vampire" });
 
       expect(responseTo(1005)).toEqual({ type: "result", id: 1005, data: 5 });
       expect(wasm.classify_deck_js).toHaveBeenCalledWith(["Forest"]);
