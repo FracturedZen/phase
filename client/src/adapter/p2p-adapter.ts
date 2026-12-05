@@ -4,6 +4,7 @@ import type {
   AiProposalSubmission,
   ContestClickInput,
   ContestDriveResult,
+  DecisionBinding,
   EngineAdapter,
   EngineSnapshot,
   FormatConfig,
@@ -11,13 +12,18 @@ import type {
   GameEvent,
   GameLogEntry,
   GameState,
+  HordeSeating,
   LegalActionsResult,
   MatchConfig,
   ObjectId,
   PlayerId,
   PersistedGameState,
   RestoredGameStateResult,
+  StateWithheldNotice,
   SubmitResult,
+  TakebackEvent,
+  TakebackNotice,
+  TakebackReply,
   ViewerSnapshot,
   WaitingFor,
 } from "./types";
@@ -26,7 +32,6 @@ import type {
   InteractionPreviewRequest,
   InteractionSubmission,
 } from "./generated/interaction";
-import type { BracketDeckRequest, BracketEstimate, CommanderBracketTier } from "../types/bracketEstimate";
 
 import {
   AdapterError,
@@ -36,6 +41,7 @@ import {
   isActionRejection,
   nextSnapshotSeq,
 } from "./types";
+import { boundedSleeveInput } from "./sleeve-input";
 import {
   createHostSessionOwner,
   getHostAdapter,
@@ -52,9 +58,17 @@ import { dialPeer, RECONNECT_DIAL_TIMEOUT_MS } from "../network/connection";
 import { ContestClickBuffer, isContestSequence } from "../network/contestClickBuffer";
 import { createPeerSession, type PeerSession } from "../network/peer";
 import type { TransportConnection, TransportPeer } from "../network/transport";
+import { SubmissionSlot, type PendingSubmission } from "./submissionSlot";
 import type { P2PMessage } from "../network/protocol";
-import { WIRE_PROTOCOL_VERSION, legalActionsFromWire, legalActionsToWire } from "../network/protocol";
+import {
+  WIRE_PROTOCOL_VERSION,
+  legalActionsFromWire,
+  legalActionsToWire,
+  takebackEventFromWire,
+  takebackEventToWire,
+} from "../network/protocol";
 import type {
+  DeckListData,
   PlayerSlot,
   SeatKind,
   SeatMutation,
@@ -100,6 +114,8 @@ import {
   type P2PTerminalResult,
 } from "../services/p2pTerminalResult";
 import { NativeEngineSocket } from "../services/nativeEngineSocket";
+import { minimumDeckSizeOf } from "../services/draftFormatConfig";
+import { isArchenemyFamilyFormat } from "../data/formatRegistry";
 import i18n from "i18next";
 
 /**
@@ -141,6 +157,8 @@ export type P2PAdapterEvent =
       events: GameEvent[];
       logEntries?: GameLogEntry[];
     }
+  /** The latest state was applied but withheld (`null`: a delivered state ended that). */
+  | { type: "stateDelivery"; withheld: StateWithheldNotice | null }
   // 3-4p multiplayer additions:
   | {
       type: "opponentDisconnectedWithChoice";
@@ -157,7 +175,10 @@ export type P2PAdapterEvent =
   | { type: "roomFull" }
   | { type: "deckRejected"; reason: string; format?: string }
   | { type: "reconnecting"; attempt: number }
-  | { type: "reconnectFailed"; reason: string };
+  | { type: "reconnectFailed"; reason: string }
+  /** The authority sent this seat a fresh bootstrap; it replays a still-open takeback vote after this event. */
+  | { type: "bootstrapDelivered" }
+  | TakebackEvent;
 
 type P2PAdapterEventListener = (event: P2PAdapterEvent) => void;
 
@@ -183,16 +204,7 @@ function reconnectRejectionReason(
   }
 }
 
-interface DeckSeatPayload {
-  main_deck: string[];
-  sideboard: string[];
-  commander: string[];
-  companion?: string[];
-  signature_spell?: string[];
-  planar_deck?: string[];
-  scheme_deck?: string[];
-  bracket_tier?: CommanderBracketTier;
-}
+type DeckSeatPayload = DeckListData;
 
 interface DeckListPayload {
   player: DeckSeatPayload;
@@ -234,8 +246,28 @@ type NativeViewerUpdate = {
   revision: number;
 };
 
+/** One seat's server outcome for a revision: its view, or the notice that replaced an oversized one. */
+type NativeSeatReport =
+  | { kind: "view"; update: NativeViewerUpdate }
+  | { kind: "withheld"; notice: StateWithheldNotice };
+
+function seatReportRevision(report: NativeSeatReport): number {
+  return report.kind === "view" ? report.update.revision : report.notice.revision;
+}
+
 /** The view a reattached seat is sent, with the engine revision it belongs to. */
 type NativeResumedView = { revision: number; snapshot: EngineSnapshot };
+
+/** A guest command belongs to its exact submitting transport, not just its seat. */
+interface SettlementIngress {
+  readonly pid: PlayerId;
+  readonly requestId: number;
+  readonly session: PeerSession;
+}
+
+interface SettlementEcho extends SettlementIngress {
+  readonly revision: number;
+}
 
 /** How long a reattached native seat may take to receive its first view. */
 const NATIVE_RESUME_VIEW_TIMEOUT_MS = 10_000;
@@ -259,7 +291,10 @@ class NativeP2PBridge {
   private readonly playerTokens = new Map<PlayerId, string>();
   private readonly latestViews = new Map<PlayerId, NativeViewerUpdate>();
   private readonly terminalDeliveries = new Map<PlayerId, FullTerminalDelivery>();
-  private readonly pendingViews = new Map<number, Map<PlayerId, NativeViewerUpdate>>();
+  private readonly pendingViews = new Map<number, Map<PlayerId, NativeSeatReport>>();
+  /** Each seat's latest withheld notice; `latestViews` cannot reach its revision. */
+  private readonly withheldNotices = new Map<PlayerId, StateWithheldNotice>();
+  private readonly settledCommandRevisions = new Map<PlayerId, number>();
   private readonly startWaiters: Array<(update: NativeViewerUpdate) => void> = [];
   /** Suspended seats being reattached, each waiting for its first view of the game. */
   private readonly resumeWaiters = new Map<
@@ -272,6 +307,16 @@ class NativeP2PBridge {
   private deliveredRevision = -1;
   private deliveredFaultIds = new Set<number>();
   private readonly pendingFaults = new Map<number, { id: number; revision: number; message: string }>();
+  /** Terminal revision of the host's Full delivery, released after that revision's fan-out. */
+  private pendingHostTerminalRevision: number | null = null;
+  /** Each seat's takeback notices in arrival order, each held until the revision
+   * that seat had been sent when it arrived has been fanned out. */
+  private pendingSeatNotices: Array<{
+    playerId: PlayerId;
+    session: object | undefined;
+    revision: number;
+    event: TakebackEvent;
+  }> = [];
   private gameCode: string | null = null;
   private fullKey: FullSessionKey | null = null;
   /** Clients still in their pregame handshake; `dispose()` releases them. */
@@ -285,8 +330,13 @@ class NativeP2PBridge {
     private readonly formatConfig: FormatConfig | undefined,
     private readonly matchConfig: MatchConfig | undefined,
     private readonly options: NativeP2PHostOptions,
-    private readonly onRevision: (revision: number, views: Map<PlayerId, NativeViewerUpdate>) => Promise<void>,
+    private readonly onRevision: (revision: number, reports: Map<PlayerId, NativeSeatReport>) => Promise<void>,
     private readonly onFault: (fault: { id: number; revision: number; message: string }) => Promise<void>,
+    private readonly onHostTerminalDelivery: (revision: number) => Promise<void>,
+    private readonly onSeatNotice: (playerId: PlayerId, event: TakebackEvent) => Promise<void>,
+    /** The guest session a seat's notice is addressed to; `undefined` for the host seat. */
+    private readonly seatSession: (playerId: PlayerId) => object | undefined,
+    private readonly onCommandSettled: (playerId: PlayerId, revision: number) => void,
     private readonly resumeSession?: NativeP2PServerSession,
   ) {}
 
@@ -418,7 +468,11 @@ class NativeP2PBridge {
 
   async submitAction(action: GameAction, playerId: PlayerId): Promise<SubmitResult> {
     await this.ensureAttached(playerId);
-    return this.clientFor(playerId).submitAction(action, playerId);
+    const client = this.clientFor(playerId);
+    this.settledCommandRevisions.delete(playerId);
+    const result = await client.submitAction(action, playerId);
+    this.rememberSettledRevision(playerId, client);
+    return result;
   }
 
   async submitInteraction(
@@ -426,7 +480,27 @@ class NativeP2PBridge {
     playerId: PlayerId,
   ): Promise<SubmitResult> {
     await this.ensureAttached(playerId);
-    return this.clientFor(playerId).submitInteraction(submission, playerId);
+    const client = this.clientFor(playerId);
+    this.settledCommandRevisions.delete(playerId);
+    const result = await client.submitInteraction(submission, playerId);
+    this.rememberSettledRevision(playerId, client);
+    return result;
+  }
+
+  private rememberSettledRevision(playerId: PlayerId, client: WebSocketAdapter): void {
+    const revision = client.lastSettledRevision;
+    // A stale correlated reply settles the loopback command without emitting a
+    // seat report. Do not wait for an echo on a revision that cannot fan out:
+    // leave it absent so the host sends the submitting session an action_noop.
+    if (revision !== null && revision >= this.seatRevision(playerId)) {
+      this.settledCommandRevisions.set(playerId, revision);
+    }
+  }
+
+  takeSettledCommandRevision(playerId: PlayerId): number | undefined {
+    const revision = this.settledCommandRevisions.get(playerId);
+    this.settledCommandRevisions.delete(playerId);
+    return revision;
   }
 
   /** A suspended seat that must act (the host conceding for it, say) reattaches first:
@@ -565,8 +639,13 @@ class NativeP2PBridge {
    */
   retainSuspendedTerminalViews(finalViews: ReadonlyMap<PlayerId, GameState>, revision: number): void {
     for (const [playerId, finalView] of finalViews) {
-      if (playerId !== 0 && !this.clients.has(playerId)) this.seedTerminalView(playerId, finalView, revision);
+      if (this.finalViewIsSeatAuthority(playerId, revision)) this.seedTerminalView(playerId, finalView, revision);
     }
+  }
+
+  /** No loopback view of `revision` exists to cross-check for a suspended guest or a seat withheld at it. */
+  private finalViewIsSeatAuthority(playerId: PlayerId, revision: number): boolean {
+    return (playerId !== 0 && !this.clients.has(playerId)) || this.withheldNotices.get(playerId)?.revision === revision;
   }
 
   /**
@@ -614,6 +693,8 @@ class NativeP2PBridge {
     this.clients.delete(playerId);
     this.playerTokens.delete(playerId);
     this.latestViews.delete(playerId);
+    this.withheldNotices.delete(playerId);
+    this.settledCommandRevisions.delete(playerId);
   }
 
   dispose(): void {
@@ -623,8 +704,11 @@ class NativeP2PBridge {
     this.clients.clear();
     this.playerTokens.clear();
     this.latestViews.clear();
+    this.withheldNotices.clear();
+    this.settledCommandRevisions.clear();
     this.pendingViews.clear();
     this.resumeWaiters.clear();
+    this.pendingSeatNotices = [];
   }
 
   private async attachClient(client: WebSocketAdapter): Promise<NativeSessionAttachment> {
@@ -652,6 +736,10 @@ class NativeP2PBridge {
           && event.delivery.key.generation === this.fullKey.generation
         ) {
           this.terminalDeliveries.set(playerId, event.delivery);
+          if (playerId === 0) {
+            this.pendingHostTerminalRevision = event.delivery.terminalRevision;
+            this.enqueueHostTerminalBarrier();
+          }
         }
         return;
       }
@@ -661,10 +749,38 @@ class NativeP2PBridge {
         this.enqueueFaultBarrier();
         return;
       }
+      if (
+        event.type === "takebackRequested"
+        || event.type === "takebackResolved"
+        || event.type === "requestRejected"
+      ) {
+        const playerId = client.playerId;
+        if (this.disposed || playerId === null) return;
+        this.pendingSeatNotices.push({
+          playerId,
+          session: this.seatSession(playerId),
+          revision: this.seatRevision(playerId),
+          event,
+        });
+        this.enqueueSeatNoticeBarrier();
+        return;
+      }
+      if (event.type === "stateDelivery") {
+        // The clear arrives as the seat's next delivered view, which already crosses the barrier.
+        const playerId = client.playerId;
+        if (!event.withheld || playerId === null || event.withheld.revision <= this.deliveredRevision) return;
+        if (client.lastSettledRevision === event.withheld.revision) {
+          this.onCommandSettled(playerId, event.withheld.revision);
+        }
+        this.withheldNotices.set(playerId, event.withheld);
+        this.recordSeatReport(playerId, event.withheld.revision, { kind: "withheld", notice: event.withheld });
+        return;
+      }
       if (event.type !== "stateChanged" || event.serverRevision === undefined) return;
       const revision = event.serverRevision;
       const playerId = client.playerId;
       if (playerId === null) return;
+      if (client.lastSettledRevision === revision) this.onCommandSettled(playerId, revision);
       const update: NativeViewerUpdate = {
         snapshot: event.snapshot,
         events: event.events,
@@ -672,6 +788,7 @@ class NativeP2PBridge {
         revision,
       };
       this.latestViews.set(playerId, update);
+      this.withheldNotices.delete(playerId);
       const resume = this.resumeWaiters.get(playerId);
       if (resume) {
         this.resumeWaiters.delete(playerId);
@@ -680,10 +797,7 @@ class NativeP2PBridge {
         // seats are about to report: it must not wait for them.
         if (revision <= this.deliveredRevision) return;
       }
-      const views = this.pendingViews.get(revision) ?? new Map<PlayerId, NativeViewerUpdate>();
-      views.set(playerId, update);
-      this.pendingViews.set(revision, views);
-      this.flushCompletedRevisions();
+      this.recordSeatReport(playerId, revision, { kind: "view", update });
     });
     this.pending.add(client);
     const attachment = await client.initializePregame().finally(() => this.pending.delete(client));
@@ -695,26 +809,35 @@ class NativeP2PBridge {
     return attachment;
   }
 
+  private recordSeatReport(playerId: PlayerId, revision: number, report: NativeSeatReport): void {
+    const reports = this.pendingViews.get(revision) ?? new Map<PlayerId, NativeSeatReport>();
+    reports.set(playerId, report);
+    this.pendingViews.set(revision, reports);
+    this.flushCompletedRevisions();
+  }
+
   /** Hand every revision that each currently attached seat has now reported to the
    * fan-out, oldest first. A seat that detached no longer holds a revision back. */
   private flushCompletedRevisions(): void {
     const complete = [...this.pendingViews.entries()]
-      .filter(([, views]) => [...this.clients.keys()].every((seat) => views.has(seat)))
+      .filter(([, reports]) => [...this.clients.keys()].every((seat) => reports.has(seat)))
       .sort(([a], [b]) => a - b);
-    for (const [revision, views] of complete) {
+    for (const [revision, reports] of complete) {
       this.pendingViews.delete(revision);
       this.revisionQueue = this.revisionQueue
         .then(async () => {
-          await this.onRevision(revision, views);
+          await this.onRevision(revision, reports);
           this.deliveredRevision = Math.max(this.deliveredRevision, revision);
           await this.releaseFaultsThroughDeliveredRevision();
+          await this.releaseSeatNoticesThroughDeliveredRevision();
+          await this.releaseHostTerminalThroughDeliveredRevision();
         })
         .catch((error) => {
           console.error("[NativeP2PBridge] revision fan-out failed:", error);
         });
-      const hostUpdate = views.get(0);
-      if (hostUpdate) {
-        for (const resolve of this.startWaiters.splice(0)) resolve(hostUpdate);
+      const hostReport = reports.get(0);
+      if (hostReport?.kind === "view") {
+        for (const resolve of this.startWaiters.splice(0)) resolve(hostReport.update);
       }
     }
   }
@@ -734,6 +857,53 @@ class NativeP2PBridge {
     }
   }
 
+  /** The latest revision the server has sent this seat, as a view or a withheld notice. */
+  private seatRevision(playerId: PlayerId): number {
+    return Math.max(
+      this.latestViews.get(playerId)?.revision ?? -1,
+      this.withheldNotices.get(playerId)?.revision ?? -1,
+    );
+  }
+
+  private enqueueSeatNoticeBarrier(): void {
+    this.revisionQueue = this.revisionQueue
+      .then(() => this.releaseSeatNoticesThroughDeliveredRevision())
+      .catch((error) => console.error("[NativeP2PBridge] takeback notice fan-out failed:", error));
+  }
+
+  /** A seat's notice follows the state it was sent before it, as on that seat's socket.
+   * A notice dies with its guest session. */
+  private async releaseSeatNoticesThroughDeliveredRevision(): Promise<void> {
+    const released = this.pendingSeatNotices.filter((notice) => notice.revision <= this.deliveredRevision);
+    if (released.length === 0) return;
+    this.pendingSeatNotices = this.pendingSeatNotices.filter((notice) => notice.revision > this.deliveredRevision);
+    for (const notice of released) {
+      if (this.seatSession(notice.playerId) !== notice.session) continue;
+      await this.onSeatNotice(notice.playerId, notice.event);
+    }
+  }
+
+  private enqueueHostTerminalBarrier(): void {
+    this.revisionQueue = this.revisionQueue
+      .then(() => this.releaseHostTerminalThroughDeliveredRevision())
+      .catch((error) => console.error("[NativeP2PBridge] host terminal release failed:", error));
+  }
+
+  /** The host's terminal signal follows its revision's fan-out, whichever arrives first. */
+  private async releaseHostTerminalThroughDeliveredRevision(): Promise<void> {
+    const revision = this.pendingHostTerminalRevision;
+    if (revision === null || this.deliveredRevision < revision) return;
+    this.pendingHostTerminalRevision = null;
+    // A host withheld at its terminal is handed its Full final view here, whatever the later commit's outcome.
+    const finalView = this.terminalDeliveries.get(0)?.finalView;
+    if (finalView && this.withheldNotices.get(0)?.revision === revision) this.seedTerminalView(0, finalView, revision);
+    await this.onHostTerminalDelivery(revision);
+  }
+
+  hostTerminalDelivery(): FullTerminalDelivery | null {
+    return this.terminalDeliveries.get(0) ?? null;
+  }
+
   persistence(): NativeP2PServerSession | null {
     if (!this.gameCode || !this.fullKey) return null;
     return {
@@ -743,8 +913,16 @@ class NativeP2PBridge {
     };
   }
 
-  viewerUpdates(): Map<PlayerId, NativeViewerUpdate> {
-    return new Map(this.latestViews);
+  /** Each seat's latest outcome: its notice when that is newer than its last view, else the view. */
+  seatReports(): Map<PlayerId, NativeSeatReport> {
+    const reports = new Map<PlayerId, NativeSeatReport>();
+    for (const [playerId, update] of this.latestViews) reports.set(playerId, { kind: "view", update });
+    for (const [playerId, notice] of this.withheldNotices) {
+      if (notice.revision > (this.latestViews.get(playerId)?.revision ?? -1)) {
+        reports.set(playerId, { kind: "withheld", notice });
+      }
+    }
+    return reports;
   }
 
   playerIds(): PlayerId[] {
@@ -829,17 +1007,15 @@ class NativeP2PBridge {
     if (!deliveries) throw new AdapterError("P2P_ERROR", "Full terminal authority is unavailable", true);
     const states = new Map<PlayerId, GameState>();
     for (const [playerId, delivery] of deliveries) {
-      // A guest seat suspended while the game was live (`suspendGuest`) has no
-      // loopback client to report the terminal revision, so its cached view is
-      // older by construction and cannot be cross-checked. Its recipient-bound
+      // A guest seat suspended while the game was live (`suspendGuest`), or any
+      // seat whose state frame at this revision was withheld, has no loopback
+      // view of the terminal revision to cross-check. Its recipient-bound
       // Full final view is the only authority for it: `readTerminalDeliveries`
-      // already bound it to this terminal revision, display and Full key. The
-      // view is retained (`retainSuspendedTerminalViews`) only once the caller's
-      // commit succeeds. The host seat and every attached seat keep the strict
-      // check below.
+      // already bound it to this terminal revision, display and Full key. A
+      // guest's view is retained (`retainSuspendedTerminalViews`) only once the
+      // caller's commit succeeds. Every other seat keeps the strict check below.
       if (
-        playerId !== 0
-        && !this.clients.has(playerId)
+        this.finalViewIsSeatAuthority(playerId, revision)
         && delivery.terminalRevision === revision
         && delivery.finalView?.waiting_for.type === "GameOver"
       ) {
@@ -1019,6 +1195,19 @@ class NativeP2PBridge {
     this.clients.get(playerId)?.submitContestClick(contest, seq);
   }
 
+  /** No target: the server rolls back the last action. */
+  requestTakeback(playerId: PlayerId): void {
+    this.clients.get(playerId)?.sendRequestTakeback();
+  }
+
+  respondTakeback(playerId: PlayerId, approve: boolean): void {
+    this.clients.get(playerId)?.sendRespondTakeback(approve);
+  }
+
+  cancelTakeback(playerId: PlayerId): void {
+    this.clients.get(playerId)?.sendCancelTakeback();
+  }
+
   private clientFor(playerId: PlayerId): WebSocketAdapter {
     const client = this.clients.get(playerId);
     if (!client) {
@@ -1134,7 +1323,7 @@ const RECONNECT_STEADY_STATE_MS = 60_000;
  * `ENGINE_REQUEST_TIMEOUT_MS = 60_000` with `RequestTimeoutBehavior` defaulting
  * to `"notify"` for gameplay, `"reject"` reserved for init, after
  * reject-on-timer for gameplay was walked back. P2P differs in the one way that
- * matters: after this rejection `pendingResolve` is null, so a late
+ * matters: after this rejection the submission slot is empty, so a late
  * `state_update` still lands — the handler emits `stateChanged`, which
  * `GameProvider` routes into `processRemoteUpdate`. The late reply is NOT lost.
  * At the worker boundary it would have been, which is exactly why "notify" won
@@ -1153,17 +1342,10 @@ const RECONNECT_STEADY_STATE_MS = 60_000;
  * stale-state watchdog cannot help: for a guest, the adapter cache and the
  * screen go stale together, so the fingerprints match and its check returns.
  *
- * A SECOND residual is new here, and it belongs to the single unkeyed pending
- * slot. Once this timer has rejected submission A, a retry B parks in that same
- * slot, and A's late `state_update` settles B: its revision is NEWER than the
- * guest's cached one, so the stale-revision guard above does not drop it. B's
- * own frame then arrives, finds nothing pending, and emits `stateChanged`, so
- * the board still converges — the cost is one early resolve carrying another
- * action's events. Routing replies correctly needs a wire request id echoed on
- * every settlement frame, i.e. a `WIRE_PROTOCOL_VERSION` bump, and is deferred.
- * Do NOT instead widen the revision guard to drop such frames: dropping the
- * frame that reports application is the deadlock the acceptance ledger exists
- * to end.
+ * Every game submission carries a `requestId`. Only its echoed completion
+ * takes the slot; ambient publications and late replies still update the
+ * snapshot without answering a different command. The timeout remains needed
+ * for failures that have no redelivery and for a superseded host lease.
  */
 const SUBMISSION_TIMEOUT_MS = 30_000;
 // A stale proposal leaves the prompt unchanged, so cap retries to prevent a
@@ -1175,13 +1357,17 @@ const MAX_AI_PROPOSAL_STALE_RETRIES = 3;
  * other failures are transport/operational faults and must not masquerade as
  * gameplay diagnostics on the guest.
  */
-function actionFailureFrame(error: unknown): Extract<P2PMessage, { type: "action_rejected" | "action_failed" }> {
+function actionFailureFrame(
+  error: unknown,
+  requestId?: number,
+): Extract<P2PMessage, { type: "action_rejected" | "action_failed" }> {
   if (error instanceof AdapterError && isActionRejection(error.rejection)) {
-    return { type: "action_rejected", rejection: error.rejection };
+    return { type: "action_rejected", rejection: error.rejection, requestId };
   }
   return {
     type: "action_failed",
     message: error instanceof Error ? error.message : String(error),
+    requestId,
   };
 }
 
@@ -1215,6 +1401,7 @@ function defaultSeatState(playerCount: number, formatConfig?: FormatConfig): Sea
       singleton: false,
       command_zone: false,
       commander_damage_threshold: null,
+      poison_counter_threshold: 10,
       range_of_influence: null,
       team_based: false,
       sideboard_policy: { type: "Limited", data: 15 },
@@ -1235,6 +1422,13 @@ function seatStateToView(state: SeatState): SeatView {
   };
 }
 
+// Match the native lobby's recipient view: AI deck choices belong to the host.
+function guestSeatKind(kind: SeatKind): SeatKind {
+  return kind.type === "Ai"
+    ? { type: "Ai", data: { difficulty: kind.data.difficulty, deck: { type: "Random" } } }
+    : kind;
+}
+
 function occupiedSeatCount(state: SeatState): number {
   return state.seats.filter((seat) => seat.type !== "WaitingHuman").length;
 }
@@ -1243,6 +1437,7 @@ export function aiActorFromWaitingFor(
   waitingFor: WaitingFor,
   seats: SeatState["seats"],
   authorizedSubmitter: PlayerId,
+  decisionBindings?: DecisionBinding[],
 ): PlayerId | null {
   if (
     waitingFor.type === "MulliganDecision" ||
@@ -1265,6 +1460,19 @@ export function aiActorFromWaitingFor(
   // multiplayer. This mirrors the `aiController.ts` fix for #2012. With no
   // turn-control effect, `priority_player === data.player` for every
   // single-acting state, so this is a no-op.
+  // CR 805.5a + CR 723.5: on a shared-team priority window the parked
+  // representative is not the only seat that may act. Drive the first AI
+  // AUTHORIZED ACTOR among the engine-authored pending decision bindings so
+  // an AI teammate stays eligible while the window sits on its
+  // representative, an AI controller of humans is scheduled, and a human
+  // controller of AI stays manual. Falls back to the authorized submitter
+  // when derived views are absent.
+  if (waitingFor.type === "Priority" && decisionBindings?.length) {
+    return (
+      decisionBindings.find((b) => seats[b.authorized_actor]?.type === "Ai")
+        ?.authorized_actor ?? null
+    );
+  }
   // CR 732.2a: LoopShortcut's data field is `proposer`, not `player`; route to
   // the engine-derived authorized submitter (priority_player) exactly like the
   // `player in` states so an AI-owned controller seat drives the declare.
@@ -1291,8 +1499,36 @@ export function playerSlotsFromSeatView(view: SeatView): PlayerSlot[] {
   }));
 }
 
+/**
+ * Archenemy: remap the host-picked lobby archenemy seat onto the compacted
+ * engine seat order, or -1 when the picked seat has no player. A partial
+ * start (`startNow` with waiting seats) drops unfilled seats from the engine
+ * order, so lobby seat N is engine seat (N minus unfilled seats below N) —
+ * passing the lobby seat through would designate the wrong player. Seat 0
+ * (the host) always maps to engine seat 0. The filled-seat predicate here
+ * must stay identical to the opponent-collection loop in
+ * `startPregameGameInner` (JoinedHuman + Ai); anything else never reaches
+ * the engine. The caller rejects a -1 rather than designating a seat with
+ * no player.
+ */
+export function remapArchenemySeat(seats: SeatKind[], lobbySeat: number): number {
+  if (!Number.isInteger(lobbySeat) || lobbySeat < 0 || lobbySeat >= seats.length) return -1;
+  const kind = seats[lobbySeat]?.type;
+  if (kind === "WaitingHuman") return -1;
+  if (lobbySeat === 0) return 0;
+  let filledBelow = 0;
+  for (let s = 1; s < lobbySeat; s++) {
+    if (seats[s]?.type === "JoinedHuman" || seats[s]?.type === "Ai") filledBelow++;
+  }
+  return filledBelow + 1;
+}
+
 function traceAdapter(side: "Host" | "Guest", event: string, data?: Record<string, unknown>): void {
   console.debug(`[P2P ${side} Adapter]`, performance.now().toFixed(1), event, data ?? {});
+}
+
+function resolvedTakebackEvent(notice: TakebackNotice): TakebackEvent {
+  return { type: "takebackResolved", resolution: notice.resolution, resolvedBy: notice.resolvedBy };
 }
 
 function isZeroCountDebugCreate(action: GameAction): boolean {
@@ -1334,6 +1570,12 @@ let sharedEngineHost: symbol | null = null;
  */
 const STATE_REDELIVERY_TICK_MS = 5_000;
 
+/** Navigation never waits on a peer. Retain terminal delivery ownership only
+ * for this bounded grace period after the UI releases the adapter. */
+const TERMINAL_DISPOSAL_GRACE_MS = 3_000;
+/** Final farewell encoding must not make an explicit release unbounded. */
+const TERMINAL_FAREWELL_GRACE_MS = 250;
+
 /**
  * Cadence of the host's own publication retry. A host snapshot read that failed after
  * the engine accepted a transition leaves that transition owed to the host's store;
@@ -1363,7 +1605,7 @@ function hostDisposedError(): AdapterError {
  *
  * The host does NOT destroy the parent `Peer` on per-session disconnects —
  * that lifetime is owned by `dispose()`. Per-session cleanup releases only
- * the `DataConnection` (see `peer.ts` `onSessionEnd` contract).
+ * the `DataConnection` (see `peer.ts` lifecycle callback contracts).
  */
 export class P2PHostAdapter implements EngineAdapter {
   private wasm = getHostAdapter();
@@ -1393,6 +1635,13 @@ export class P2PHostAdapter implements EngineAdapter {
    * the lease says nothing about *this* adapter having been torn down.
    */
   private disposed = false;
+  /** UI ownership has ended, but the committed browser result still owes
+   * receipts. Keep its sessions/lease, not its UI listeners, until drained. */
+  private terminalDisposal: {
+    timer: ReturnType<typeof setTimeout>;
+    recipients: ReadonlySet<PlayerId>;
+  } | null = null;
+  private roomReleased = false;
   /** This session's identity in `sharedEngineHost`. */
   private readonly engineClaim = Symbol("p2p-host-engine-claim");
 
@@ -1442,6 +1691,8 @@ export class P2PHostAdapter implements EngineAdapter {
   /** Native snapshots become reconnectable only after their matching server
    * revision has completed the PeerJS fan-out. */
   private nativeDeliveredViews = new Map<PlayerId, { revision: number; snapshot: EngineSnapshot }>();
+  /** The notice a seat was handed instead of its latest native revision; cleared by its next delivered view. */
+  private nativeWithheldSeats = new Map<PlayerId, StateWithheldNotice>();
   /** Serializes every state-bearing delivery with reconnect promotion. A
    * reconnect cannot acknowledge an older view while a state fan-out is in
    * flight and would otherwise miss that update after becoming active. */
@@ -1478,6 +1729,15 @@ export class P2PHostAdapter implements EngineAdapter {
   private authoritativeRevision = 0;
   /** Browser-only fence for pairing an accepted transition with its projection. */
   private browserMutationGeneration = 0;
+  /** The engine's finishing transition owns terminal delivery until its
+   * correlated fan-out starts; later preferences cannot steal that close. */
+  private pendingBrowserTerminalTransition: BrowserTransition | null = null;
+  /** Latest browser views bound to their published revision. Terminal delivery
+   * and recovery must not reread preferences accepted during persistence. */
+  private browserPublishedViews = new Map<PlayerId, { revision: number; snapshot: EngineSnapshot }>();
+  /** Missing final handoffs posted before worker release, independent of the
+   * delivery FIFO. Drain paths may await these reads, never start engine work. */
+  private browserTerminalHandoffs = new Map<PlayerId, Promise<{ revision: number; snapshot: EngineSnapshot }>>();
   /**
    * How far along each guest seat is, on two different signals — because the
    * two failure directions are not symmetric:
@@ -1504,6 +1764,11 @@ export class P2PHostAdapter implements EngineAdapter {
    * substitute for the setup handshake.
    */
   private guestAckedRevisions = new Map<PlayerId, number>();
+  /** Registered before submitting: native reports can arrive before the await returns. */
+  private settlementIngress = new Map<PlayerId, SettlementIngress>();
+  /** Retained until the submitting session acknowledges the completion id.
+   * State acknowledgement alone does not prove receipt of that completion. */
+  private settlementEchoes = new Map<PlayerId, SettlementEcho>();
   /** Exact recipient statements issued so a receipt can be checked even if it
    * arrives while the host's send promise is still settling. */
   private issuedTerminalResults = new Map<PlayerId, P2PTerminalResult>();
@@ -1531,6 +1796,7 @@ export class P2PHostAdapter implements EngineAdapter {
    * fault itself: rehydration sets the latter before the bridge replays it. */
   private deliveredNativeAiDriverFault: NativeAiDriverFault | null = null;
   readonly supportsMatchConcede: true | undefined;
+  readonly supportsTakeback = true;
   private matchConcedeSent = false;
 
   private gameStarted = false;
@@ -1573,7 +1839,7 @@ export class P2PHostAdapter implements EngineAdapter {
   private resumedAutomation: RestoredGameStateResult | null = null;
 
   constructor(
-    private readonly hostDeckData: unknown,
+    private hostDeckData: unknown,
     private readonly hostPeer: TransportPeer,
     /**
      * Subscribe to inbound guest `DataConnection`s via `hostRoom()`'s
@@ -1687,10 +1953,15 @@ export class P2PHostAdapter implements EngineAdapter {
         formatConfig,
         matchConfig,
         native,
-        (revision, views) => this.enqueueDelivery(
-          () => this.handleNativeRevision(revision, views),
+        (revision, reports) => this.enqueueDelivery(
+          () => this.handleNativeRevision(revision, reports),
         ),
         (fault) => this.enqueueDelivery(() => this.handleNativeAiDriverFault(fault)),
+        (revision) => this.enqueueDelivery(() => this.commitWithheldHostTerminal(revision)),
+        (pid, event) => this.enqueueDelivery(() => this.handleNativeSeatNotice(pid, event)),
+        // A returning guest's replay arrives over its new loopback before its session is promoted.
+        (pid) => this.guestSessions.get(pid) ?? this.pendingReconnectSessions.get(pid),
+        (pid, revision) => this.claimSettlementEchoFromReport(pid, revision),
         nativeResume,
       );
     }
@@ -1939,7 +2210,7 @@ export class P2PHostAdapter implements EngineAdapter {
 
   /** Persist the host authority as the engine's opaque trusted envelope. */
   private async persistAuthoritativeState(): Promise<void> {
-    if (!this.ownsAuthority()) return;
+    if (this.disposed || !this.ownsAuthority()) return;
     if (this.nativeBridge) return;
     if (!this.gameId) return;
     try {
@@ -2053,6 +2324,18 @@ export class P2PHostAdapter implements EngineAdapter {
     return result;
   }
 
+  /** Engine validation still runs for no-ops, but an action with no publication
+   * must not supersede the transition that owes the final board and terminal. */
+  private async applyBrowserAction(action: GameAction, actor: PlayerId): Promise<BrowserTransition> {
+    const operation = () => this.nativeBridge
+      ? this.nativeBridge.submitAction(action, actor)
+      : this.wasm.submitAction(action, actor);
+    if (isZeroCountDebugCreate(action)) {
+      return { result: await operation(), generation: this.browserMutationGeneration };
+    }
+    return this.applyBrowserMutation(operation);
+  }
+
   /**
    * Single authority for stamping ordinary browser-host gameplay mutations.
    * The operation is awaited first, so rejected/stale/error calls never move
@@ -2062,7 +2345,14 @@ export class P2PHostAdapter implements EngineAdapter {
     operation: () => Promise<SubmitResult>,
   ): Promise<BrowserTransition> {
     const browserMutation = this.nativeBridge === null;
-    return this.stampBrowserMutation(await operation(), browserMutation);
+    const transition = this.stampBrowserMutation(await operation(), browserMutation);
+    // A concession that ended the vote unapproved is heard before its state;
+    // an approval follows its state (`broadcastStateUpdateInner`).
+    const takeback = transition.result.takeback;
+    if (takeback && takeback.resolution !== "approved") {
+      await this.enqueueDelivery(async () => this.announceTakeback(resolvedTakebackEvent(takeback)));
+    }
+    return transition;
   }
 
   /** Stamp a successful browser-WASM gameplay mutation after the engine accepts it. */
@@ -2071,7 +2361,11 @@ export class P2PHostAdapter implements EngineAdapter {
     browserMutation = this.nativeBridge === null,
   ): BrowserTransition {
     if (browserMutation) this.browserMutationGeneration += 1;
-    return { result, generation: this.browserMutationGeneration };
+    const transition = { result, generation: this.browserMutationGeneration };
+    if (browserMutation && result.events.some((event) => event.type === "GameOver")) {
+      this.pendingBrowserTerminalTransition = transition;
+    }
+    return transition;
   }
 
   /**
@@ -2150,8 +2444,9 @@ export class P2PHostAdapter implements EngineAdapter {
 
   private broadcastSeatSnapshot(): void {
     if (!this.ownsAuthority()) return;
+    const view = { ...this.pregameSeatView, seats: this.pregameSeatView.seats.map(guestSeatKind) };
     for (const session of this.guestSessions.values()) {
-      void this.send(session, { type: "seat_snapshot", view: this.pregameSeatView });
+      void this.send(session, { type: "seat_snapshot", view });
     }
     this.emit({ type: "playerSlotsUpdated", slots: this.getPlayerSlots() });
   }
@@ -2251,8 +2546,18 @@ export class P2PHostAdapter implements EngineAdapter {
       }
       await this.refreshPregameSeatView();
       this.saveSession();
+      const guestMutation: SeatMutation = mutation.type === "SetKind"
+        ? {
+            type: "SetKind",
+            data: {
+              ...mutation.data,
+              kind: guestSeatKind(mutation.data.kind),
+              expectedKind: mutation.data.expectedKind && guestSeatKind(mutation.data.expectedKind),
+            },
+          }
+        : mutation;
       for (const session of this.guestSessions.values()) {
-        void this.send(session, { type: "seat_mutate", mutation });
+        void this.send(session, { type: "seat_mutate", mutation: guestMutation });
       }
       this.broadcastSeatSnapshot();
       this.syncLobbyMetadata();
@@ -2292,6 +2597,7 @@ export class P2PHostAdapter implements EngineAdapter {
         waitingFor as WaitingFor,
         this.pregameSeatState.seats,
         state.priority_player,
+        state.derived?.priority_decision_bindings,
       );
       if (actor == null) {
         return;
@@ -2395,9 +2701,10 @@ export class P2PHostAdapter implements EngineAdapter {
           if (this.isResume && this.gameStarted) {
             const snapshot = await this.nativeBridge.getSnapshot();
             this.reconcileEliminatedSeats(snapshot);
-            for (const [playerId, update] of this.nativeBridge.viewerUpdates()) {
-              this.nativeDeliveredViews.set(playerId, { revision: update.revision, snapshot: update.snapshot });
-              this.authoritativeRevision = Math.max(this.authoritativeRevision, update.revision);
+            for (const [playerId, report] of this.nativeBridge.seatReports()) {
+              const revision = seatReportRevision(report);
+              this.recordNativeSeatOutcome(playerId, revision, report);
+              this.authoritativeRevision = Math.max(this.authoritativeRevision, revision);
             }
             this.resumeGameState = null;
           } else {
@@ -2582,8 +2889,10 @@ export class P2PHostAdapter implements EngineAdapter {
         this.sessionLatencies.set(session, latencyMs);
         this.publishPlayerLatencies();
       },
-      onSessionEnd: () => {
+      onTransportClosed: () => {
         this.closedPregameSessions.add(session);
+        // Admission/liveness must not wait for this session's game handler.
+        // A late drained session end must never remove its replacement.
         // Find which seat this session belonged to (if any) and route to the
         // appropriate disconnect handler.
         for (const [pid, s] of this.guestSessions.entries()) {
@@ -2611,7 +2920,7 @@ export class P2PHostAdapter implements EngineAdapter {
       },
     });
 
-    const unsub = session.onMessage((msg) => {
+    const unsub = session.onMessage(async (msg) => {
       if (identified) return;
       identified = true;
       unsub();
@@ -2653,6 +2962,21 @@ export class P2PHostAdapter implements EngineAdapter {
         return;
       }
 
+      // Both first-contact paths wait for the published host authority. Bytes
+      // accepted before transport close may finish decoding after its callback:
+      // never admit that closed channel or recreate its cleared reservation.
+      try {
+        await this.pregameReady;
+      } catch {
+        session.close("Host initialization failed");
+        return;
+      }
+      if (this.closedPregameSessions.has(session)) return;
+      if (!this.ownsAuthority()) {
+        this.rejectSuperseded(session);
+        return;
+      }
+
       if (msg.type === "reconnect") {
         traceAdapter("Host", "first-message", { type: msg.type });
         if (msg.authority !== undefined && !isP2PAuthorityStamp(msg.authority)) {
@@ -2664,7 +2988,7 @@ export class P2PHostAdapter implements EngineAdapter {
           session.close("Malformed P2P authority");
           return;
         }
-        void this.handleReconnect(session, msg.playerToken, msg.sessionKey, msg.authority);
+        this.handleReconnect(session, msg.playerToken, msg.sessionKey, msg.authority);
       } else if (msg.type === "guest_deck") {
         traceAdapter("Host", "first-message", { type: msg.type });
         void this.handleNewGuest(
@@ -2721,11 +3045,41 @@ export class P2PHostAdapter implements EngineAdapter {
         deckData !== null && typeof deckData === "object" && "player" in deckData
           ? (deckData as { player: unknown }).player
           : undefined;
-      const guestDeck: DeckListPayload["player"] = isDeckListPlayerShape(
+      let guestDeck: DeckListPayload["player"] = isDeckListPlayerShape(
         guestDeckRaw,
       )
         ? guestDeckRaw
         : { main_deck: [], sideboard: [], commander: [], planar_deck: [], scheme_deck: [] };
+
+      // The engine shares the printing bounds and sleeve decoder with server ingress.
+      // A refusal kicks before the deck is stored, persisted, or forwarded to native
+      // authority, so native attachment cannot fall back to an unchecked admission.
+      let refusal: string | null = null;
+      try {
+        const printings = await this.wasm.admitDeckPrintings(guestDeck.printings);
+        guestDeck = { ...guestDeck, printings };
+        if (guestDeck.sleeve !== undefined) {
+          const { sleeve, ...deck } = guestDeck;
+          const bounded = boundedSleeveInput(sleeve);
+          const admitted = bounded && await this.wasm.decodeDeckSleeve(bounded);
+          guestDeck = admitted ? { ...deck, sleeve: admitted } : deck;
+        }
+      } catch (err) {
+        refusal = err instanceof Error ? err.message : String(err);
+      }
+      // The await yields: a same-session resume may have claimed the host lease, or the
+      // guest may have disconnected. Re-check both before acting on the verdict or
+      // attaching natively, exactly as after the native attach below.
+      if (!this.ownsAuthority()) {
+        this.rejectSuperseded(session);
+        return;
+      }
+      if (this.closedPregameSessions.has(session)) return;
+      if (refusal !== null) {
+        void this.send(session, { type: "kick", reason: `Deck rejected: ${refusal}` });
+        session.close("Deck rejected");
+        return;
+      }
 
       if (this.nativeBridge) {
         try {
@@ -2808,6 +3162,9 @@ export class P2PHostAdapter implements EngineAdapter {
         // page, doubling host footprint past iOS Safari's per-tab memory
         // ceiling and silently OOM-reloading the host tab.
         const result = await this.wasm.evaluateDeckFormatGate({
+          attraction_deck: deck.attraction_deck ?? [],
+          contraption_deck: deck.contraption_deck ?? [],
+          sticker_sheets: deck.sticker_sheets ?? [],
           main_deck: deck.main_deck,
           sideboard: deck.sideboard,
           commander: deck.commander ?? [],
@@ -2822,6 +3179,10 @@ export class P2PHostAdapter implements EngineAdapter {
           // and `[]` identically, so this is a contract-vocabulary choice, not
           // a rules one.)
           draft_set_codes: (this.hostDeckData as DeckListPayload).draft_set_codes,
+          // CR 100.2b + CR 702.139b: the room's own minimum deck size (a draft
+          // match carries its Cube's), which a "minimum deck size" companion
+          // condition reads. Absent for a fixed-size rule.
+          min_deck_size: minimumDeckSizeOf(this.formatConfig),
           selected_format: this.formatConfig!.format,
         }) as { compatible: boolean; reasons: string[] };
 
@@ -2916,9 +3277,17 @@ export class P2PHostAdapter implements EngineAdapter {
           continue;
         }
         if (kind.type === "Ai") {
-          const deck = this.aiDecks.get(seat);
+          let deck = this.aiDecks.get(seat);
           if (!deck) {
-            throw new AdapterError("P2P_ERROR", `AI seat ${seat} is missing a resolved deck`, false);
+            // Horde: the AI seat is the self-piloting Horde, whose library is the
+            // engine-supplied challenge deck (injected — and any submitted deck
+            // cleared — at game load). It needs no user-provided deck, so use the
+            // host deck as a well-formed placeholder that the engine discards.
+            if (this.formatConfig?.format === "Horde") {
+              deck = { ...hostDeck.player, sleeve: undefined };
+            } else {
+              throw new AdapterError("P2P_ERROR", `AI seat ${seat} is missing a resolved deck`, false);
+            }
           }
           orderedOpponents.push(deck);
           orderedDifficulties.push(kind.data.difficulty);
@@ -2961,6 +3330,58 @@ export class P2PHostAdapter implements EngineAdapter {
       const playerCount = allowPartialStart
         ? orderedOpponents.length + 1
         : this.pregameSeatState.seats.length;
+      // Horde Magic: the Horde is the self-piloting deck, played by AI seats —
+      // not the host (seat 0), who is a survivor. Point `archenemy_player`
+      // (the Horde anchor) at the lowest seat starting one contiguous run of
+      // AI seats covering the whole Horde roster, so the engine designates
+      // those seats as the Horde: it loads the challenge-deck libraries
+      // there, seats the humans as the survivor team, and gives the
+      // survivors the first turn. The engine resolves the anchor
+      // (`FormatConfig::horde_anchor`, the same rule server-core's
+      // `start_game` gate runs on the WS path): a layout with no such run
+      // (e.g. Two Towers at [human, AI, human]) is rejected here rather than
+      // reassigning a human seat.
+      let formatConfigForInit = this.formatConfig;
+      if (formatConfigForInit?.format === "Horde") {
+        const seating = (await this.wasm.query(
+          "hordeSeatingForFormat",
+          formatConfigForInit,
+          this.pregameSeatState.seats.map((seat) => seat.type === "Ai"),
+        )) as HordeSeating | null;
+        const rosterSize = seating?.roster_size ?? 1;
+        const hordeSeat = seating?.anchor ?? null;
+        if (hordeSeat === null || hordeSeat <= 0) {
+          // Actionable, mirroring the WS path's `HordeSeatsNotAi`: a
+          // full-human room cannot gain seats, so the message names both
+          // outs — convert seats or re-host. Pluralized per locale via
+          // `count` (a four-form family: Polish resolves `_few`/`_many`).
+          throw new AdapterError(
+            "P2P_ERROR",
+            i18n.t("multiplayer:p2pHordeNoAiRun", { count: rosterSize }),
+            false,
+          );
+        }
+        formatConfigForInit = { ...formatConfigForInit, archenemy_player: hordeSeat };
+      }
+      // Archenemy: the host picks the archenemy seat at setup. A partial
+      // start compacts unfilled seats out of the engine order, so remap the
+      // lobby seat onto the engine order (identity when the room is full);
+      // a picked seat with no player rejects here rather than designating
+      // the wrong player (or tripping the engine's past-the-edge gate with
+      // a seat number from the wrong numbering).
+      if (formatConfigForInit && isArchenemyFamilyFormat(formatConfigForInit.format)) {
+        const picked = formatConfigForInit.archenemy_player ?? 0;
+        const remapped = remapArchenemySeat(this.pregameSeatState.seats, picked);
+        if (remapped < 0) {
+          throw new AdapterError(
+            "P2P_ERROR",
+            `Cannot start Archenemy game: seat ${picked + 1} (the picked archenemy) has no player`,
+            false,
+          );
+        }
+        formatConfigForInit = { ...formatConfigForInit, archenemy_player: remapped };
+      }
+
       if (this.disposed) await this.bailDisposed(false, "start");
       // The occupancy test, the install, and the multiplayer claim are one
       // engine call. `initializeMultiplayerHostGame` refuses an engine that
@@ -2976,7 +3397,7 @@ export class P2PHostAdapter implements EngineAdapter {
       try {
         transition = await this.applyBrowserMutation(() => this.wasm.initializeMultiplayerHostGame(
           deckPayload,
-          this.formatConfig,
+          formatConfigForInit,
           playerCount,
           this.matchConfig,
           undefined,
@@ -3108,9 +3529,7 @@ export class P2PHostAdapter implements EngineAdapter {
     if (!this.ownsAuthority() || this.nativeBridge || !contestRunnable) {
       return idle;
     }
-    const aiPlayers = this.pregameSeatState.seats.flatMap((seat, index) =>
-      seat.type === "Ai" ? [index] : [],
-    );
+    const aiPlayers = this.aiSeats();
     // A settled contest whose resolution never reached the host screen is delivered
     // (and its AI follow-up run) before the engine is driven any further: the
     // engine reports NotInContest from here on and cannot recreate its events.
@@ -3176,9 +3595,7 @@ export class P2PHostAdapter implements EngineAdapter {
         true,
       );
     }
-    const transition = await this.applyBrowserMutation(() => this.nativeBridge
-      ? this.nativeBridge.submitAction(action, actor)
-      : this.wasm.submitAction(action, actor));
+    const transition = await this.applyBrowserAction(action, actor);
     if (isZeroCountDebugCreate(action)) return transition.result;
     await this.broadcastStateUpdate(transition);
     await this.runAiLoop();
@@ -3254,19 +3671,26 @@ export class P2PHostAdapter implements EngineAdapter {
    * correlation rather than inventing another clock. */
   private async handleNativeRevision(
     revision: number,
-    views: Map<PlayerId, NativeViewerUpdate>,
+    reports: Map<PlayerId, NativeSeatReport>,
     terminalReason?: string,
   ): Promise<void> {
     if (!this.ownsAuthority()) return;
-    const hostUpdate = views.get(0);
-    if (!hostUpdate) return;
+    const hostReport = reports.get(0);
+    if (!hostReport) return;
     if (revision < this.authoritativeRevision) return;
     this.authoritativeRevision = revision;
     const allNames = this.playerNamesForSeats();
     const sends: Array<Promise<boolean>> = [];
     for (const [pid, session] of this.guestSessions) {
-      const update = views.get(pid);
-      if (!update || this.disconnectedSeats.has(pid)) continue;
+      const report = reports.get(pid);
+      if (!report || this.disconnectedSeats.has(pid)) continue;
+      if (report.kind === "withheld") {
+        // A seat client without a snapshot fails a withheld GameStarted instead of reporting it.
+        if (this.nativeInitialSetupPending) continue;
+        sends.push(this.sendStatePublication(pid, session, { type: "state_withheld", revision }));
+        continue;
+      }
+      const { update } = report;
       if (this.nativeInitialSetupPending) {
         const token = this.playerTokens.get(pid);
         if (!token) continue;
@@ -3285,7 +3709,7 @@ export class P2PHostAdapter implements EngineAdapter {
           return accepted;
         }));
       } else {
-        sends.push(this.send(session, {
+        sends.push(this.sendStatePublication(pid, session, {
           type: "state_update",
           revision,
           state: update.snapshot.state,
@@ -3297,9 +3721,20 @@ export class P2PHostAdapter implements EngineAdapter {
     }
     await Promise.all(sends);
     this.nativeInitialSetupPending = false;
-    for (const [playerId, update] of views) {
-      this.nativeDeliveredViews.set(playerId, { revision, snapshot: update.snapshot });
+    const hostWasWithheld = this.nativeWithheldSeats.has(0);
+    for (const [playerId, report] of reports) {
+      this.recordNativeSeatOutcome(playerId, revision, report);
     }
+    if (hostReport.kind === "withheld") {
+      // `commitWithheldHostTerminal` commits a terminal from the host's Full delivery.
+      this.emit({
+        type: "stateDelivery",
+        withheld: { revision: hostReport.notice.revision, reason: i18n.t("multiplayer:p2pStateWithheld") },
+      });
+      return;
+    }
+    const hostUpdate = hostReport.update;
+    if (hostWasWithheld) this.emit({ type: "stateDelivery", withheld: null });
     this.emit({
       type: "stateChanged",
       snapshot: hostUpdate.snapshot,
@@ -3307,6 +3742,37 @@ export class P2PHostAdapter implements EngineAdapter {
       logEntries: hostUpdate.logEntries,
     });
     await this.commitTerminalIfComplete(hostUpdate.snapshot, revision, terminalReason);
+  }
+
+  /** The single writer of what each native seat was last handed: a view, or a withheld notice. */
+  private recordNativeSeatOutcome(playerId: PlayerId, revision: number, report: NativeSeatReport): void {
+    if (report.kind === "view") {
+      this.nativeDeliveredViews.set(playerId, { revision, snapshot: report.update.snapshot });
+      this.nativeWithheldSeats.delete(playerId);
+    } else {
+      // The last real view stays the seat's reconnect handoff.
+      this.nativeWithheldSeats.set(playerId, report.notice);
+    }
+  }
+
+  /** The host's state was withheld at `revision`, so its recipient-bound Full delivery supplies the view the terminal commits from. */
+  private async commitWithheldHostTerminal(revision: number): Promise<void> {
+    if (!this.ownsAuthority() || this.nativeWithheldSeats.get(0)?.revision !== revision) return;
+    const delivery = this.nativeBridge?.hostTerminalDelivery();
+    if (!delivery || delivery.terminalRevision !== revision) return;
+    if (!delivery.finalView) {
+      this.emit({ type: "terminalUnavailable", message: "Full terminal authority is invalid for seat 0" });
+      return;
+    }
+    const snapshot: EngineSnapshot = {
+      state: delivery.finalView,
+      legalResult: EMPTY_LEGAL_ACTIONS,
+      seq: nextSnapshotSeq(),
+    };
+    this.recordNativeSeatOutcome(0, revision, { kind: "view", update: { snapshot, events: [], revision } });
+    this.emit({ type: "stateDelivery", withheld: null });
+    this.emit({ type: "stateChanged", snapshot, events: [] });
+    await this.commitTerminalIfComplete(snapshot, revision);
   }
 
   /** The native server publishes the fault after its final state snapshot.
@@ -3352,13 +3818,11 @@ export class P2PHostAdapter implements EngineAdapter {
    * the state commitment lets a guest reject a plausible-looking terminal
    * result that belongs to another final position or host incarnation.
    *
-   * Per recipient this reads a viewer snapshot of its own, so it carries the
-   * same rejection source as the state fan-out and is isolated the same way.
-   * Unisolated, one rejected read cost the seat its statement, with no way
-   * back — this function returns early once `this.terminalResult` is set; it
-   * cost that seat its sweep nomination too, whenever the seat had ACKED the
-   * state fan-out's frame at this revision, which leaves the lag clause false
-   * and missing a durable receipt the only thing that can nominate it; and it cost
+   * Browser recipients use the exact view published at the closing revision;
+   * native recipients use their retained Full final view. A missing browser
+   * view is captured once by the handoff path. Per-seat failures remain isolated
+   * and retryable by the sweep even when the seat already ACKED the final board
+   * but has not durably retained its terminal statement. A failed delivery must not cost
    * the host its own `terminalResult` emit, which clears the prompt overlay,
    * drops the resumable save and supplies the closing reason (the board
    * already reads GameOver from the published snapshot). A failed seat never
@@ -3447,8 +3911,21 @@ export class P2PHostAdapter implements EngineAdapter {
       try {
         const terminalState = this.nativeBridge
           ? finalViews?.get(playerId)
-          : (await this.wasm.getViewerSnapshot(playerId)).state;
+          : (await this.reconnectHandoff(playerId)).snapshot.state;
         if (!terminalState) throw new Error(`Full terminal view is missing for seat ${playerId}`);
+        if (this.nativeWithheldSeats.get(playerId)?.revision === revision) {
+          // The seat was handed a notice at this revision: its final view must precede the statement.
+          const snapshot: EngineSnapshot = { state: terminalState, legalResult: EMPTY_LEGAL_ACTIONS, seq: nextSnapshotSeq() };
+          this.recordNativeSeatOutcome(playerId, revision, { kind: "view", update: { snapshot, events: [], revision } });
+          const delivered = await this.sendStatePublication(playerId, session, {
+            type: "state_update",
+            revision,
+            state: terminalState,
+            events: [],
+            ...legalActionsToWire(EMPTY_LEGAL_ACTIONS),
+          });
+          if (!delivered) return;
+        }
         const recipientResult = await this.terminalResultForRecipient(playerId, terminalState, revision);
         await this.sendTerminalResult(playerId, session, recipientResult);
       } catch (err) {
@@ -3582,12 +4059,42 @@ export class P2PHostAdapter implements EngineAdapter {
     session: PeerSession,
     result: P2PTerminalResult,
   ): Promise<boolean> {
+    // A browser command can still owe its queued publication OR its completion
+    // ACK. Channel acceptance cannot prove the guest decoded the reply; keep
+    // the session alive until recordGuestAck retires its echo and queues delivery.
+    if (!this.nativeBridge && (
+      this.settlementIngress.get(recipient)?.session === session
+      || this.settlementEchoes.get(recipient)?.session === session
+    )) return false;
     this.terminalReceiptSessions.set(session, recipient);
     const accepted = await this.send(session, { type: "terminal_result", result });
     if (!accepted && !this.terminalResultReceipts.has(recipient)) {
       this.terminalReceiptSessions.delete(session);
     }
     return accepted;
+  }
+
+  /** Resume a browser terminal when the last session-bound completion retires.
+   * Reuse the delivery FIFO and frozen recipient handoff; the sweep is only
+   * recovery for lost replies/statements, not progress after a healthy ACK. */
+  private scheduleTerminalDelivery(pid: PlayerId, session: PeerSession): void {
+    if (
+      this.nativeBridge
+      || this.terminalResult === null
+      || this.terminalResultReceipts.has(pid)
+      || this.guestSessions.get(pid) !== session
+      || this.settlementIngress.get(pid)?.session === session
+      || this.settlementEchoes.get(pid)?.session === session
+    ) return;
+    void this.enqueueDelivery(async () => {
+      // An ACK can race the initial fan-out before its terminal check. If that
+      // send already proceeded, leave receipt/loss recovery to the sweep.
+      if (
+        this.guestSessions.get(pid) !== session
+        || this.terminalReceiptSessions.get(session) === pid
+      ) return;
+      await this.redeliverGuestState(pid);
+    });
   }
 
   private recordTerminalReceipt(recipient: PlayerId, sourceSession: PeerSession, result: P2PTerminalResult): void {
@@ -3598,6 +4105,10 @@ export class P2PHostAdapter implements EngineAdapter {
     const pending = this.pendingTerminalReconnectAcks.get(recipient);
     if (pending?.session === sourceSession) this.finishTerminalReconnectAfterReceipt(recipient);
     if (isNewReceipt) this.requestNativeTerminalAcknowledgement();
+    const disposal = this.terminalDisposal;
+    if (disposal && [...disposal.recipients].every((pid) => this.terminalResultReceipts.has(pid))) {
+      this.disposeResources();
+    }
   }
 
   private requestNativeTerminalAcknowledgement(): void {
@@ -3626,6 +4137,55 @@ export class P2PHostAdapter implements EngineAdapter {
     this.disconnectedSeats.delete(recipient);
   }
 
+  private beginSettlementEcho(
+    pid: PlayerId,
+    requestId: number | undefined,
+    session: PeerSession,
+  ): SettlementIngress | null {
+    if (requestId === undefined) return null;
+    const ingress: SettlementIngress = { pid, requestId, session };
+    this.settlementIngress.set(pid, ingress);
+    return ingress;
+  }
+
+  private abandonSettlementEcho(ingress: SettlementIngress | null): void {
+    if (ingress && this.settlementIngress.get(ingress.pid) === ingress) {
+      this.settlementIngress.delete(ingress.pid);
+      this.scheduleTerminalDelivery(ingress.pid, ingress.session);
+    }
+  }
+
+  private claimSettlementEchoFromReport(pid: PlayerId, revision: number): void {
+    const ingress = this.settlementIngress.get(pid);
+    if (!ingress) return;
+    this.claimSettlementEcho(ingress, revision);
+  }
+
+  private claimSettlementEcho(ingress: SettlementIngress | null, revision: number): void {
+    if (!ingress || this.settlementIngress.get(ingress.pid) !== ingress) return;
+    this.settlementIngress.delete(ingress.pid);
+    if (this.guestSessions.get(ingress.pid) !== ingress.session) return;
+    this.settlementEchoes.set(ingress.pid, { ...ingress, revision });
+  }
+
+  /** Keep completion receipt atomic with the state ACK that can retire it.
+   * Only the answering transition owns an event-bearing completion. */
+  private sendStatePublication(
+    pid: PlayerId,
+    session: PeerSession,
+    message: Extract<P2PMessage, { type: "state_update" | "state_withheld" }> & { revision: number },
+  ): Promise<boolean> {
+    const echo = this.settlementEchoes.get(pid);
+    if (!echo || echo.session !== session || message.revision < echo.revision) {
+      return this.send(session, message);
+    }
+    return this.send(session, {
+      ...message,
+      ...(message.revision === echo.revision
+        ? { requestId: echo.requestId }
+        : { completedRequestId: echo.requestId }),
+    });
+  }
   /**
    * Fan out a state update to every connected guest. Each guest gets its own
    * `ViewerTransitionSnapshot` via the engine's combined filter+legal-actions
@@ -3642,20 +4202,45 @@ export class P2PHostAdapter implements EngineAdapter {
    * entry and is resynchronized by the redelivery sweep below. One seat's
    * failure aborts neither the other seats nor the terminal close.
    */
+
   private async broadcastStateUpdate(
     transition: BrowserTransition,
     terminalReason?: string,
+    answered: SettlementIngress | null = null,
   ): Promise<void> {
-    return this.enqueueDelivery(() => this.broadcastStateUpdateInner(transition, terminalReason));
+    return this.enqueueDelivery(() => this.broadcastStateUpdateInner(transition, terminalReason, answered));
   }
 
   private async broadcastStateUpdateInner(
     transition: BrowserTransition,
     terminalReason?: string,
+    answered: SettlementIngress | null = null,
   ): Promise<void> {
     if (!this.ownsAuthority()) return;
     if (this.nativeBridge) return;
+    // Check inside the delivery FIFO: an action admitted before the terminal
+    // committed may already be queued behind its finishing publication.
+    // Advancing here would orphan the issued terminal at its final revision;
+    // reconnect and redelivery must keep replaying that same authority.
+    if (this.terminalResult !== null) {
+      // The action applied before commitment, but its publication was queued
+      // behind the finisher. Complete it against the frozen final authority,
+      // through the same session-bound receipt path used by ordinary recovery.
+      if (answered && this.guestSessions.get(answered.pid) === answered.session) {
+        this.claimSettlementEcho(answered, this.terminalResult.revision);
+        await this.redeliverGuestState(answered.pid);
+      }
+      return;
+    }
+    const finishing = this.pendingBrowserTerminalTransition === transition;
+    // Consume ownership inside the delivery FIFO, after any earlier ambient
+    // publication and before claiming/sending the finishing command's answer.
+    // A later preference may already have changed the projection generation.
+    // Still require coherence across THIS publication's async reads.
+    const terminalGeneration = finishing ? this.browserMutationGeneration : transition.generation;
+    if (finishing) this.pendingBrowserTerminalTransition = null;
     const revision = ++this.authoritativeRevision;
+    this.claimSettlementEcho(answered, revision);
     const sends: Array<Promise<boolean>> = [];
     for (const [pid, session] of this.guestSessions) {
       if (this.disconnectedSeats.has(pid)) continue;
@@ -3665,7 +4250,15 @@ export class P2PHostAdapter implements EngineAdapter {
           transition.result.events,
           transition.generation,
         );
-        sends.push(this.send(session, {
+        this.browserPublishedViews.set(pid, {
+          revision,
+          snapshot: {
+            state: projected.snapshot.state,
+            legalResult: projected.snapshot,
+            seq: nextSnapshotSeq(),
+          },
+        });
+        sends.push(this.sendStatePublication(pid, session, {
           type: "state_update",
           revision,
           state: projected.snapshot.state,
@@ -3678,6 +4271,7 @@ export class P2PHostAdapter implements EngineAdapter {
       }
     }
     await Promise.all(sends);
+    const takeback = transition.result.takeback;
     // This read decides whether the game closes AT ALL, and the guest-path
     // `try` around this call would swallow a rejection: `terminalResult` would
     // stay null with nothing to retry it, because a finished game produces no
@@ -3692,9 +4286,25 @@ export class P2PHostAdapter implements EngineAdapter {
         type: "terminalUnavailable",
         message: "Failed to read the authoritative state; a game that just ended stays open until something drives another close",
       });
+      // Only the seat restore needs the snapshot; the announce does not.
+      if (takeback?.resolution === "approved") this.announceTakeback(resolvedTakebackEvent(takeback));
       return;
     }
-    await this.commitTerminalIfComplete(closingSnapshot, revision, terminalReason);
+    if (takeback?.resolution === "approved") {
+      this.restoreRewoundSeats(closingSnapshot);
+      this.announceTakeback(resolvedTakebackEvent(takeback));
+    }
+    // A live final board is not terminal ownership: a finishing command can
+    // still be awaiting its host snapshot and have no completion echo yet.
+    // Earlier AND later ambient publications must wait for its fan-out.
+    // Re-check coherence after the async closing read, including for an owner
+    // whose projection was already overtaken when its fan-out started.
+    if (
+      this.pendingBrowserTerminalTransition === null
+      && terminalGeneration === this.browserMutationGeneration
+    ) {
+      await this.commitTerminalIfComplete(closingSnapshot, revision, terminalReason);
+    }
   }
 
   /**
@@ -3740,8 +4350,7 @@ export class P2PHostAdapter implements EngineAdapter {
    * seed always lands first.
    *
    * `revision` arrives from a remote peer, so it is validated HERE, at the
-   * trust boundary: `validateMessage` checks only type membership, and no
-   * field on any frame is validated anywhere on the decode path. An
+   * trust boundary. The decoder validates completion IDs, not revisions. An
    * unvalidated `1e9` would make the lag clause false forever and strand the
    * seat permanently — this bug's own symptom from a single frame.
    *
@@ -3758,13 +4367,23 @@ export class P2PHostAdapter implements EngineAdapter {
    * an incarnation, and `Math.min` can only LOWER a recorded ack — costing at
    * most an extra redelivery, never a suppressed one.
    */
-  private recordGuestAck(pid: PlayerId, revision: number): void {
+  private recordGuestAck(pid: PlayerId, revision: number, completedRequestId?: number): void {
     if (!Number.isInteger(revision)) return;
     const capped = Math.min(revision, this.authoritativeRevision);
     const prior = this.guestAckedRevisions.get(pid);
     if (prior === undefined) return;
     if (capped > prior) {
       this.guestAckedRevisions.set(pid, capped);
+    }
+    const echo = this.settlementEchoes.get(pid);
+    if (
+      echo
+      && echo.session === this.guestSessions.get(pid)
+      && capped >= echo.revision
+      && completedRequestId === echo.requestId
+    ) {
+      this.settlementEchoes.delete(pid);
+      this.scheduleTerminalDelivery(pid, echo.session);
     }
   }
 
@@ -3847,6 +4466,8 @@ export class P2PHostAdapter implements EngineAdapter {
   private shouldRedeliver(pid: PlayerId): boolean {
     const acked = this.guestAckedRevisions.get(pid);
     if (acked === undefined) return false;
+    const echo = this.settlementEchoes.get(pid);
+    if (echo && echo.session === this.guestSessions.get(pid)) return true;
     if (acked < this.authoritativeRevision) return true;
     return this.terminalResult !== null && !this.terminalResultReceipts.has(pid);
   }
@@ -3927,13 +4548,22 @@ export class P2PHostAdapter implements EngineAdapter {
    * seat stays connected.
    */
   private async redeliverGuestState(pid: PlayerId): Promise<void> {
-    if (this.disposed || !this.ownsAuthority()) return;
+    if ((this.disposed && this.terminalDisposal === null) || !this.ownsAuthority()) return;
     const session = this.guestSessions.get(pid);
     if (!session || this.disconnectedSeats.has(pid)) return;
     if (!this.shouldRedeliver(pid)) return;
     try {
+      const withheld = this.nativeWithheldSeats.get(pid);
+      if (withheld) {
+        // A lost notice heals into the notice, never into the seat's older board.
+        await this.sendStatePublication(pid, session, {
+          type: "state_withheld",
+          revision: withheld.revision,
+        });
+        return;
+      }
       const handoff = await this.reconnectHandoff(pid);
-      const accepted = await this.send(session, {
+      const accepted = await this.sendStatePublication(pid, session, {
         type: "state_update",
         revision: handoff.revision,
         state: handoff.snapshot.state,
@@ -4011,6 +4641,7 @@ export class P2PHostAdapter implements EngineAdapter {
   }
 
   private async publishHostSnapshotInner(result: SubmitResult): Promise<boolean> {
+    if (this.disposed) return false;
     // Anything an earlier failed publication left behind goes out first and in the
     // same frame, so the host's store sees every accepted transition's events once.
     const transitions = [...this.unpublishedHostTransitions, result];
@@ -4192,14 +4823,6 @@ export class P2PHostAdapter implements EngineAdapter {
     throw new AdapterError("P2P_ERROR", "Undo not supported in P2P games", false);
   }
 
-  estimateBracket(_deck: BracketDeckRequest): Promise<BracketEstimate | null> {
-    throw new AdapterError(
-      AdapterErrorCode.BRACKET_ESTIMATION_UNSUPPORTED,
-      "Bracket estimation is a local feature; not available in P2P sessions.",
-      false,
-    );
-  }
-
   async sendConcede(): Promise<void> {
     if (!this.ownsAuthority()) return;
     const outcome = await this.concedePlayer(0, "Host conceded", "conceded");
@@ -4215,6 +4838,130 @@ export class P2PHostAdapter implements EngineAdapter {
    */
   sendMatchConcede(): void {
     this.requestBoundMatchConcede(0);
+  }
+
+  sendRequestTakeback(): void {
+    if (!this.ownsAuthority()) return;
+    void this.requestTakeback(0);
+  }
+
+  sendRespondTakeback(approve: boolean): void {
+    if (!this.ownsAuthority()) return;
+    void this.respondTakeback(0, approve);
+  }
+
+  sendCancelTakeback(): void {
+    if (!this.ownsAuthority()) return;
+    void this.cancelTakeback(0);
+  }
+
+  private aiSeats(): PlayerId[] {
+    return this.pregameSeatState.seats.flatMap((seat, index) => (seat.type === "Ai" ? [index] : []));
+  }
+
+  private async requestTakeback(pid: PlayerId): Promise<void> {
+    if (this.nativeBridge) {
+      this.nativeBridge.requestTakeback(pid);
+      return;
+    }
+    await this.answerTakeback(pid, () => this.wasm.requestTakeback(pid, this.aiSeats()));
+  }
+
+  private async respondTakeback(pid: PlayerId, approve: boolean): Promise<void> {
+    if (this.nativeBridge) {
+      this.nativeBridge.respondTakeback(pid, approve);
+      return;
+    }
+    await this.answerTakeback(pid, () => this.wasm.respondTakeback(pid, approve, this.aiSeats()));
+  }
+
+  private async cancelTakeback(pid: PlayerId): Promise<void> {
+    if (this.nativeBridge) {
+      this.nativeBridge.cancelTakeback(pid);
+      return;
+    }
+    await this.answerTakeback(pid, () => this.wasm.cancelTakeback(pid));
+  }
+
+  /** Run one browser takeback call for `pid` and publish what the engine replied. */
+  private async answerTakeback(pid: PlayerId, call: () => Promise<TakebackReply>): Promise<void> {
+    let reply: TakebackReply;
+    try {
+      reply = await call();
+    } catch (err) {
+      console.error(`[P2PHost] takeback call for seat ${pid} failed:`, err);
+      const reason = err instanceof Error ? err.message : String(err);
+      await this.enqueueDelivery(async () => this.deliverTakebackEvent(pid, { type: "requestRejected", reason }));
+      return;
+    }
+    try {
+      await this.publishTakebackReply(pid, reply);
+    } catch (err) {
+      console.error("[P2PHost] delivery after a takeback reply failed:", err);
+    }
+  }
+
+  /** The server transport's arms for the same replies, one for one. */
+  private async publishTakebackReply(pid: PlayerId, reply: TakebackReply): Promise<void> {
+    switch (reply.status) {
+      case "requested": {
+        const event: TakebackEvent = {
+          type: "takebackRequested",
+          requester: reply.requester,
+          requesterName: this.playerNamesForSeats()[reply.requester] ?? "",
+          voters: reply.voters,
+        };
+        await this.enqueueDelivery(async () => this.announceTakeback(event));
+        return;
+      }
+      case "recorded":
+        return;
+      case "rejected": {
+        const event: TakebackEvent = { type: "requestRejected", reason: reply.reason };
+        await this.enqueueDelivery(async () => this.deliverTakebackEvent(pid, event));
+        return;
+      }
+      case "resolved": {
+        const notice: TakebackNotice = { resolution: reply.resolution, resolvedBy: reply.resolvedBy };
+        if (notice.resolution === "approved") {
+          const transition = this.stampBrowserMutation({ events: [], log_entries: [], takeback: notice }, true);
+          await this.publishHostSnapshot(transition.result);
+          await this.broadcastStateUpdate(transition);
+          void this.persistAuthoritativeState();
+        } else {
+          await this.enqueueDelivery(async () => this.announceTakeback(resolvedTakebackEvent(notice)));
+        }
+        // The AI loop stops while a vote is open; every resolution restarts it.
+        await this.runAiLoop();
+        return;
+      }
+    }
+  }
+
+  /** Called only inside `enqueueDelivery`, so a notice cannot land between a reconnect's replay and its promotion. */
+  private deliverTakebackEvent(pid: PlayerId, event: TakebackEvent): void {
+    if (pid === 0) {
+      this.emit(event);
+      return;
+    }
+    const session = this.guestSessions.get(pid);
+    if (!session || this.disconnectedSeats.has(pid)) return;
+    void this.send(session, takebackEventToWire(event));
+  }
+
+  private announceTakeback(event: TakebackEvent): void {
+    this.deliverTakebackEvent(0, event);
+    for (const pid of this.guestSessions.keys()) this.deliverTakebackEvent(pid, event);
+  }
+
+  /** A native seat's takeback notice, relayed to that seat as the server sent it. */
+  private async handleNativeSeatNotice(pid: PlayerId, event: TakebackEvent): Promise<void> {
+    if (!this.ownsAuthority() || !this.nativeBridge) return;
+    // Seat 0 is the table's single trigger: the server sends every vote notice to every seat.
+    if (pid === 0 && event.type === "takebackResolved" && event.resolution === "approved") {
+      this.restoreRewoundSeats(await this.nativeBridge.getSnapshot());
+    }
+    this.deliverTakebackEvent(pid, event);
   }
 
   /**
@@ -4237,12 +4984,88 @@ export class P2PHostAdapter implements EngineAdapter {
    *
    * Explicit user quit goes through `terminateGame()` instead, which
    * clears the persistence before disposing.
+   * A committed browser terminal keeps transport/authority alive for a bounded
+   * receipt drain. Engine entry points are fenced immediately; navigation and
+   * repeated provider/store cleanup do not wait for the peer.
    */
   dispose(): void {
-    // Set first and synchronously: every in-flight init/start re-checks this
-    // after each await, and callers that kept a reference must fail loud.
+    if (this.terminalDisposal !== null) return;
+    // Fence public engine calls immediately, including during the receipt drain.
     this.disposed = true;
     this.unsubscribeHostConnections();
+    this.listeners = [];
+    this.disarmHostPublicationRetry();
+    if (!this.nativeBridge && this.terminalResult !== null && this.ownsAuthority()) {
+      const revision = this.terminalResult.revision;
+      // Cover attached, disconnected and pending-reconnect recipients, not just
+      // the seat currently holding the delivery FIFO. Each call posts its read
+      // synchronously, ahead of releaseHostSession's flag-clear/reset posts.
+      for (const pid of new Set([
+        ...this.playerTokens.keys(), ...this.guestSessions.keys(), ...this.pendingReconnectSessions.keys(),
+      ])) {
+        if (pid === 0 || this.browserPublishedViews.get(pid)?.revision === revision) continue;
+        const handoff = this.wasm.getViewerSnapshot(pid).then((viewer) => ({
+          revision,
+          snapshot: { state: viewer.state, legalResult: viewer, seq: nextSnapshotSeq() },
+        }));
+        this.browserTerminalHandoffs.set(pid, handoff);
+        void handoff.catch((error: unknown) => {
+          console.warn(`[P2PHost] final handoff capture for seat ${pid} failed:`, error);
+        });
+      }
+    }
+    // Delivery below uses frozen views/results only. Release the worker and
+    // engine claim now, before another page can restore a local game.
+    const owner = this.wasmHostOwner;
+    this.wasmHostOwner = null;
+    if (sharedEngineHost === this.engineClaim) {
+      sharedEngineHost = null;
+      if (owner) void this.wasm.releaseHostSession(true, owner);
+    } else {
+      if (owner) void this.wasm.releaseHostSession(false, owner);
+      else void this.wasm.releaseHostSession(false);
+    }
+    if (!this.nativeBridge && this.terminalResult !== null && this.ownsAuthority()) {
+      const recipients = new Set(
+        [...this.guestSessions.keys(), ...this.pendingReconnectSessions.keys(), ...this.pendingTerminalReconnectAcks.keys()]
+          .filter((pid) => !this.terminalResultReceipts.has(pid)),
+      );
+      if (recipients.size > 0) {
+        this.terminalDisposal = {
+          recipients,
+          timer: setTimeout(() => this.expireTerminalDisposal(), TERMINAL_DISPOSAL_GRACE_MS),
+        };
+        return;
+      }
+    }
+    this.disposeResources();
+  }
+
+  private expireTerminalDisposal(): void {
+    const disposal = this.terminalDisposal;
+    if (!disposal) return;
+    if (!this.roomReleased) {
+      this.disposeResources();
+      return;
+    }
+    // Receipt delivery had its full grace period. On explicit release a live
+    // guest must learn this is permanent before the peer is destroyed. Use
+    // the existing session FIFO, not the delivery FIFO a state send may hold.
+    disposal.timer = setTimeout(() => this.disposeResources(), TERMINAL_FAREWELL_GRACE_MS);
+    const sessions = new Set([...this.guestSessions.values(), ...this.pendingReconnectSessions.values()]);
+    void Promise.all([...sessions].map((session) =>
+      this.send(session, { type: "host_left", reason: "Host left the game" }),
+    )).finally(() => {
+      if (this.terminalDisposal === disposal) this.disposeResources();
+    });
+  }
+
+  /** Physical teardown follows exact receipts or the bounded disposal deadline. */
+  private disposeResources(): void {
+    if (this.terminalDisposal !== null) {
+      clearTimeout(this.terminalDisposal.timer);
+      this.terminalDisposal = null;
+    }
     for (const { timer } of this.disconnectedSeats.values()) {
       if (timer !== null) clearTimeout(timer);
     }
@@ -4262,7 +5085,13 @@ export class P2PHostAdapter implements EngineAdapter {
     this.guestDecks.clear();
     this.aiDecks.clear();
     this.nativeDeliveredViews.clear();
+    this.nativeWithheldSeats.clear();
     this.guestAckedRevisions.clear();
+    this.settlementIngress.clear();
+    this.settlementEchoes.clear();
+    this.pendingBrowserTerminalTransition = null;
+    this.browserPublishedViews.clear();
+    this.browserTerminalHandoffs.clear();
     this.pendingRedeliveries.clear();
     this.issuedTerminalResults.clear();
     this.terminalResultReceipts.clear();
@@ -4284,23 +5113,6 @@ export class P2PHostAdapter implements EngineAdapter {
     // intentionally not an abandonment: a remount/reload reconnects with the
     // stored local tokens. Explicit termination below sends AbandonGame.
     this.nativeBridge?.dispose();
-    // Release only what this session owns. A private engine is disposed as
-    // before; a shared one keeps its worker and card DB and has its state
-    // cleared only when this adapter is the recorded claimant — so a stale or
-    // never-started host cannot wipe a live claimant's game (or a local game
-    // that was never a host's to begin with). Idempotent: `dispose()` really is
-    // called twice on the same instance (GameProvider disposes directly, then
-    // `gameStore.reset()` disposes it again), and the second pass takes the
-    // unclaimed branch. Fire-and-forget from a synchronous `dispose()`.
-    const owner = this.wasmHostOwner;
-    this.wasmHostOwner = null;
-    if (sharedEngineHost === this.engineClaim) {
-      sharedEngineHost = null;
-      if (owner) void this.wasm.releaseHostSession(true, owner);
-    } else {
-      if (owner) void this.wasm.releaseHostSession(false, owner);
-      else void this.wasm.releaseHostSession(false);
-    }
     releaseP2PHostLease(this.authority);
     // Close the broker only when the adapter owns it. When the multiplayer
     // store owns the broker (externally managed), it survives adapter disposal
@@ -4323,6 +5135,14 @@ export class P2PHostAdapter implements EngineAdapter {
    */
   async terminateGame(): Promise<void> {
     if (!this.ownsAuthority()) {
+      this.dispose();
+      return;
+    }
+    // Prefer the committed result and its receipt. Only an explicit release
+    // that exhausts the drain deadline falls back to the permanent farewell.
+    if (!this.nativeBridge && this.terminalResult !== null) {
+      this.roomReleased = true;
+      if (this.gameId) void clearP2PHostSession(this.gameId);
       this.dispose();
       return;
     }
@@ -4409,7 +5229,7 @@ export class P2PHostAdapter implements EngineAdapter {
   private handleGuestStateAck(sourceSession: PeerSession, msg: Extract<P2PMessage, { type: "state_ack" }>): void {
     if (this.handlePendingTerminalReconnectFrame(sourceSession, msg)) return;
     const pid = this.authenticatedGuestPlayerId(sourceSession, msg);
-    if (pid !== null) this.recordGuestAck(pid, msg.revision);
+    if (pid !== null) this.recordGuestAck(pid, msg.revision, msg.completedRequestId);
   }
 
   private async handleGuestMessage(
@@ -4428,24 +5248,26 @@ export class P2PHostAdapter implements EngineAdapter {
       this.recordTerminalReceipt(pid, sourceSession, msg.result);
       return;
     }
+    // During a receipt drain only ACKs/receipts may drive delivery; no guest
+    // request (including takebacks) may touch the engine released to local play.
+    if (this.disposed) return;
     const pid = this.authenticatedGuestPlayerId(sourceSession, msg);
     if (pid === null) return;
     const session = sourceSession;
+    const requestId = msg.type === "action" || msg.type === "interaction" ? msg.requestId : undefined;
     if (this.concedingSeats.has(pid) && (msg.type === "action" || msg.type === "interaction")) {
-      void this.send(sourceSession, { type: "action_failed", message: "Player departure is in progress" });
+      void this.send(session, { type: "action_failed", message: "Player departure is in progress", requestId });
       return;
     }
     switch (msg.type) {
       case "action": {
         // Verify sender identity to prevent guest 2 spoofing as guest 3.
         if (msg.senderPlayerId !== pid) {
-          const session = this.guestSessions.get(pid);
-          if (session) {
-            void this.send(session, {
-              type: "action_failed",
-              message: `senderPlayerId mismatch (declared ${msg.senderPlayerId}, session owns ${pid})`,
-            });
-          }
+          void this.send(session, {
+            type: "action_failed",
+            message: `senderPlayerId mismatch (declared ${msg.senderPlayerId}, session owns ${pid})`,
+            requestId,
+          });
           console.warn(
             `[P2PHost] rejected action from seat ${pid} with declared sender ${msg.senderPlayerId}`,
           );
@@ -4455,26 +5277,23 @@ export class P2PHostAdapter implements EngineAdapter {
         // actions in the engine. Reject at the adapter so the wire log is
         // clear and the WASM round-trip is skipped.
         if (this.eliminatedSeats.has(pid)) {
-          const session = this.guestSessions.get(pid);
-          if (session) {
-            void this.send(session, {
-              type: "action_failed",
-              message: "Player has conceded and can no longer act",
-            });
-          }
+          void this.send(session, {
+            type: "action_failed",
+            message: "Player has conceded and can no longer act",
+            requestId,
+          });
           return;
         }
         if (this.gameRunState !== "running") {
-          const session = this.guestSessions.get(pid);
-          if (session) {
-            void this.send(session, {
-              type: "action_failed",
-              message: `Game ${this.gameRunState}`,
-            });
-          }
+          void this.send(session, {
+            type: "action_failed",
+            message: `Game ${this.gameRunState}`,
+            requestId,
+          });
           return;
         }
         let transition: BrowserTransition;
+        const ingress = this.beginSettlementEcho(pid, requestId, session);
         try {
           // CRITICAL: pass `pid` (the session-bound PlayerId), NEVER
           // `msg.senderPlayerId`. The envelope check above already guarantees
@@ -4482,15 +5301,24 @@ export class P2PHostAdapter implements EngineAdapter {
           // tag with the authenticated session identity — the wire payload
           // is untrusted. This is the defense-in-depth that makes the engine
           // guard meaningful for P2P.
-          transition = await this.applyBrowserMutation(() => this.nativeBridge
-            ? this.nativeBridge.submitAction(msg.action, pid)
-            : this.wasm.submitAction(msg.action, pid));
+          transition = await this.applyBrowserAction(msg.action, pid);
         } catch (err) {
           // The engine refused the action: nothing applied, so this — and only
           // this — is an action failure the guest must hear about.
-          const session = this.guestSessions.get(pid);
-          if (session) void this.send(session, actionFailureFrame(err));
+          // Reply to the submitting session even if the seat has reconnected.
+          await this.send(session, actionFailureFrame(err, requestId));
+          this.abandonSettlementEcho(ingress);
           break;
+        }
+        if (this.nativeBridge) {
+          const revision = this.nativeBridge.takeSettledCommandRevision(pid);
+          if (revision !== undefined) {
+            this.claimSettlementEcho(ingress, revision);
+          } else {
+            await this.send(session, { type: "action_noop", requestId });
+            this.abandonSettlementEcho(ingress);
+            break;
+          }
         }
         // Past here the action HAS applied. Everything left is delivery and
         // bookkeeping, so a throw must not reach the guest as an action
@@ -4498,13 +5326,13 @@ export class P2PHostAdapter implements EngineAdapter {
         // screen then disagrees with the authoritative engine (#7924).
         try {
           if (isZeroCountDebugCreate(msg.action)) {
-            const session = this.guestSessions.get(pid);
-            if (session) await this.send(session, { type: "action_noop" });
+            await this.send(session, { type: "action_noop", requestId });
+            this.abandonSettlementEcho(ingress);
             break;
           }
           // Host screen first, then the guests (see `publishHostSnapshot`).
           await this.publishHostSnapshot(transition.result);
-          await this.broadcastStateUpdate(transition);
+          await this.broadcastStateUpdate(transition, undefined, ingress);
           // Wake the AI loop. After a guest's action lands, priority may have
           // shifted to an AI seat — without this, the AI never gets a turn
           // and the game stalls (same pattern as concedePlayer/host submit).
@@ -4516,9 +5344,8 @@ export class P2PHostAdapter implements EngineAdapter {
         break;
       }
       case "interaction": {
-        const session = this.guestSessions.get(pid);
-        if (!session || msg.senderPlayerId !== pid) {
-          if (session) void this.send(session, { type: "action_failed", message: "senderPlayerId mismatch" });
+        if (msg.senderPlayerId !== pid) {
+          void this.send(session, { type: "action_failed", message: "senderPlayerId mismatch", requestId });
           return;
         }
         if (this.eliminatedSeats.has(pid) || this.gameRunState !== "running") {
@@ -4527,22 +5354,35 @@ export class P2PHostAdapter implements EngineAdapter {
             message: this.eliminatedSeats.has(pid)
               ? "Player has conceded and can no longer act"
               : `Game ${this.gameRunState}`,
+            requestId,
           });
           return;
         }
         let transition: BrowserTransition;
+        const ingress = this.beginSettlementEcho(pid, requestId, session);
         try {
           transition = await this.applyBrowserMutation(() => this.nativeBridge
             ? this.nativeBridge.submitInteraction(msg.submission, pid)
             : this.wasm.submitInteraction(msg.submission, pid));
         } catch (err) {
-          void this.send(session, actionFailureFrame(err));
+          await this.send(session, actionFailureFrame(err, requestId));
+          this.abandonSettlementEcho(ingress);
           break;
+        }
+        if (this.nativeBridge) {
+          const revision = this.nativeBridge.takeSettledCommandRevision(pid);
+          if (revision !== undefined) {
+            this.claimSettlementEcho(ingress, revision);
+          } else {
+            await this.send(session, { type: "action_noop", requestId });
+            this.abandonSettlementEcho(ingress);
+            break;
+          }
         }
         // Applied — same delivery contract as the "action" case above (#7924).
         try {
           await this.publishHostSnapshot(transition.result);
-          await this.broadcastStateUpdate(transition);
+          await this.broadcastStateUpdate(transition, undefined, ingress);
           await this.runAiLoop();
           void this.persistAuthoritativeState();
         } catch (err) {
@@ -4672,6 +5512,20 @@ export class P2PHostAdapter implements EngineAdapter {
         this.requestBoundMatchConcede(pid);
         break;
       }
+      // No elimination or run-state gate: the takeback authority decides.
+      case "request_takeback": {
+        await this.requestTakeback(pid);
+        break;
+      }
+      case "respond_takeback": {
+        if (typeof msg.approve !== "boolean") return;
+        await this.respondTakeback(pid, msg.approve);
+        break;
+      }
+      case "cancel_takeback": {
+        await this.cancelTakeback(pid);
+        break;
+      }
       default:
         break;
     }
@@ -4681,6 +5535,8 @@ export class P2PHostAdapter implements EngineAdapter {
     if (!this.ownsAuthority()) return;
     if (!this.guestSessions.has(pid)) return;
     if (this.disconnectedSeats.has(pid)) return;
+    this.settlementIngress.delete(pid);
+    this.settlementEchoes.delete(pid);
 
     this.guestSessions.delete(pid);
     this.publishPlayerLatencies();
@@ -4736,7 +5592,11 @@ export class P2PHostAdapter implements EngineAdapter {
     // ordinary inactivity timeout instead of pausing for the reconnect grace.
     // A concession already in flight owns the seat's socket until it settles.
     if (!this.concedingSeats.has(pid)) this.nativeBridge?.suspendGuest(pid);
+    this.announceSeatAway(pid);
+  }
 
+  /** Tell every other seat and the host that `pid` is away mid-game, offering the host its choice. */
+  private announceSeatAway(pid: PlayerId): void {
     // Notify remaining guests.
     for (const [otherPid, session] of this.guestSessions) {
       if (otherPid === pid) continue;
@@ -4752,28 +5612,35 @@ export class P2PHostAdapter implements EngineAdapter {
     this.emit({ type: "gamePaused", reason: "Player disconnected" });
   }
 
-  private async handleReconnect(
+  private restoreRewoundSeats(snapshot: EngineSnapshot): void {
+    // The resume reconcile assumes a cold start; an approval rewinds a live table, so only seats the restored state brings back change.
+    const authoritative = new Set(snapshot.state.eliminated_players ?? []);
+    let restored = false;
+    for (const pid of [...this.eliminatedSeats]) {
+      if (authoritative.has(pid)) continue;
+      this.eliminatedSeats.delete(pid);
+      restored = true;
+      if (
+        pid === 0
+        || !this.playerTokens.has(pid)
+        || this.guestSessions.has(pid)
+        || this.disconnectedSeats.has(pid)
+      ) continue;
+      this.armResumeGrace(pid);
+      if (this.gameRunState === "running") this.gameRunState = "paused-disconnect";
+      this.nativeBridge?.suspendGuest(pid);
+      this.announceSeatAway(pid);
+    }
+    // A resumed host loads the persisted cache as-is.
+    if (restored) this.saveSession();
+  }
+
+  private handleReconnect(
     session: PeerSession,
     playerToken: string,
     sessionKey?: P2PSessionKey,
     authority?: P2PAuthorityStamp,
-  ): Promise<void> {
-    // A resumed host may not publish its state until initialization has
-    // persisted the post-resume authority. `pregameReady` resolves only after
-    // that barrier; on a failed resume it rejects and the lease is released,
-    // so the subsequent authority check closes this unpublishable channel.
-    try {
-      await this.pregameReady;
-    } catch {
-      // `abortUnpublishedResume` has already fenced this host. This channel
-      // was never admitted, so close it without publishing a resume failure.
-      session.close("Host initialization failed");
-      return;
-    }
-    if (!this.ownsAuthority()) {
-      this.rejectSuperseded(session);
-      return;
-    }
+  ): void {
     if (
       (sessionKey !== undefined && sessionKey !== this.sessionKey)
       || (authority !== undefined && authority.sessionKey !== this.sessionKey)
@@ -4911,6 +5778,22 @@ export class P2PHostAdapter implements EngineAdapter {
           return;
         }
       }
+      if (!this.nativeBridge) {
+        // The open vote lives in the engine; the native server replays its own.
+        const vote = await this.wasm.pendingTakeback();
+        if (vote !== null) {
+          const replayed = await this.send(session, takebackEventToWire({
+            type: "takebackRequested",
+            requester: vote.requester,
+            requesterName: this.playerNamesForSeats()[vote.requester] ?? "",
+            voters: vote.voters,
+          }));
+          if (!replayed) {
+            this.failPendingReconnect(pid, session, "Reconnect takeback request could not be delivered");
+            return;
+          }
+        }
+      }
       if (this.pendingReconnectSessions.get(pid) !== session || !this.ownsAuthority()) return;
 
       const grace = this.disconnectedSeats.get(pid);
@@ -4949,17 +5832,31 @@ export class P2PHostAdapter implements EngineAdapter {
       // handoff is the recipient-bound terminal view the bridge holds or, when
       // the reattachment is refused for a retired session, restores.
       if (!this.nativeBridge.isGuestAttached(pid)) {
-        this.nativeDeliveredViews.set(pid, await this.nativeBridge.returningSeatView(pid));
+        const view = await this.nativeBridge.returningSeatView(pid);
+        this.recordNativeSeatOutcome(pid, view.revision, { kind: "view", update: { ...view, events: [] } });
       }
       const delivered = this.nativeDeliveredViews.get(pid);
       if (!delivered) throw new AdapterError("P2P_ERROR", `No delivered native snapshot for seat ${pid}`, true);
       return delivered;
     }
+    if (this.terminalResult !== null) {
+      const retained = this.browserPublishedViews.get(pid);
+      if (retained?.revision === this.terminalResult.revision) return retained;
+      const captured = this.browserTerminalHandoffs.get(pid);
+      if (captured) return captured;
+      if (this.disposed) {
+        throw hostDisposedError();
+      }
+    }
     while (this.ownsAuthority()) {
       const revision = this.authoritativeRevision;
       const viewer = await this.wasm.getViewerSnapshot(pid);
       if (revision === this.authoritativeRevision) {
-        return { revision, snapshot: { state: viewer.state, legalResult: viewer, seq: nextSnapshotSeq() } };
+        const handoff = { revision, snapshot: { state: viewer.state, legalResult: viewer, seq: nextSnapshotSeq() } };
+        // A seat whose final projection failed (or which was disconnected) has
+        // no published view to bind. Capture its first terminal handoff once.
+        if (this.terminalResult !== null) this.browserPublishedViews.set(pid, handoff);
+        return handoff;
       }
     }
     throw new AdapterError("P2P_ERROR", "Host session superseded", true);
@@ -5066,19 +5963,22 @@ export class P2PHostAdapter implements EngineAdapter {
         };
         return {
           authoritative,
-          views: new Map<PlayerId, NativeViewerUpdate>([[0, authoritative]]),
+          views: new Map<PlayerId, NativeSeatReport>([[0, { kind: "view", update: authoritative }]]),
           fanoutAlreadyCompleted: false,
         };
       }
       const authoritative = await bridge.reconcileConcede(pid);
       if (this.disposed || !this.ownsAuthority()) throw new Error("Host authority was superseded");
-      const views = bridge.viewerUpdates();
-      const fanoutAlreadyCompleted = views.size > 0 && [...views].every(([playerId, update]) =>
-        this.nativeDeliveredViews.get(playerId)?.revision === update.revision,
+      const views = bridge.seatReports();
+      const fanoutAlreadyCompleted = views.size > 0 && [...views].every(([playerId, report]) =>
+        (report.kind === "view"
+          ? this.nativeDeliveredViews.get(playerId)?.revision
+          : this.nativeWithheldSeats.get(playerId)?.revision) === seatReportRevision(report),
       );
-      for (const [playerId, update] of views) {
-        this.nativeDeliveredViews.set(playerId, { revision: update.revision, snapshot: update.snapshot });
-        this.authoritativeRevision = Math.max(this.authoritativeRevision, update.revision);
+      for (const [playerId, report] of views) {
+        const revision = seatReportRevision(report);
+        this.recordNativeSeatOutcome(playerId, revision, report);
+        this.authoritativeRevision = Math.max(this.authoritativeRevision, revision);
       }
       return { authoritative, views, fanoutAlreadyCompleted };
     };
@@ -5116,15 +6016,17 @@ export class P2PHostAdapter implements EngineAdapter {
         await this.runAiLoop();
       } else if (terminal) {
         try {
-          const hostUpdate = views.get(0);
-          if (!hostUpdate) throw new Error("Full terminal host view is unavailable");
-          if (fanoutAlreadyCompleted) {
-            await this.commitTerminalIfComplete(hostUpdate.snapshot, authoritative.revision, reason);
-          } else {
+          const hostReport = views.get(0);
+          if (!hostReport) throw new Error("Full terminal host view is unavailable");
+          if (!fanoutAlreadyCompleted) {
             // A2 restored the complete recipient views outside the ordinary
             // revision barrier. Run them through the same state fan-out so
             // each P2P seat receives final state before its terminal statement.
             await this.handleNativeRevision(authoritative.revision, views, reason);
+          } else if (hostReport.kind === "view") {
+            await this.commitTerminalIfComplete(hostReport.update.snapshot, authoritative.revision, reason);
+          } else {
+            await this.commitWithheldHostTerminal(authoritative.revision);
           }
         } catch {
           this.emit({
@@ -5364,8 +6266,7 @@ export class P2PGuestAdapter implements EngineAdapter {
    */
   private snapshot: EngineSnapshot | null = null;
   private listeners: P2PAdapterEventListener[] = [];
-  private pendingResolve: ((result: SubmitResult) => void) | null = null;
-  private pendingReject: ((error: Error) => void) | null = null;
+  private readonly submissions = new SubmissionSlot();
   /** Armed with the slot in `parkPendingSubmission`, cleared only by
    *  `settlePendingSubmission` — see `SUBMISSION_TIMEOUT_MS`. */
   private pendingSubmissionTimer: ReturnType<typeof setTimeout> | null = null;
@@ -5396,10 +6297,12 @@ export class P2PGuestAdapter implements EngineAdapter {
   /** Current host lease accepted from game_setup/reconnect_ack. */
   private authority: P2PAuthorityStamp | null = null;
   readonly supportsMatchConcede: true | undefined;
+  readonly supportsTakeback = true;
   private matchConcedeSent = false;
   /** Revision of the cached state frame. A terminal result is bound to this
    * exact final state, not merely to the room code. */
   private cachedRevision: number | null = null;
+  private withheldState: StateWithheldNotice | null = null;
   private readonly acceptedAiDriverFaultIds = new Set<number>();
   /**
    * Once true, the adapter is in a terminal state (kicked, reconnect rejected,
@@ -5493,6 +6396,7 @@ export class P2PGuestAdapter implements EngineAdapter {
         this.hostLatencies = Object.fromEntries(Object.keys(this.hostLatencies).map((pid) => [pid, null]));
         this.emit({ type: "playerLatencies", latencies: this.hostLatencies });
       },
+      // Dispatch an already-received host_left before deciding whether to redial.
       onSessionEnd: () => {
         this.handleHostDisconnect(session);
       },
@@ -5558,11 +6462,12 @@ export class P2PGuestAdapter implements EngineAdapter {
     // action before touching the engine.
     this.requireAuthenticatedSession();
     return new Promise<SubmitResult>((resolve, reject) => {
-      this.parkPendingSubmission(resolve, reject);
+      const pending = this.parkPendingSubmission(resolve, reject);
       this.send({
         type: "action",
         senderPlayerId: this.assignedPlayerId!,
         action,
+        requestId: pending.commandId ?? undefined,
       });
     });
   }
@@ -5573,11 +6478,12 @@ export class P2PGuestAdapter implements EngineAdapter {
   ): Promise<SubmitResult> {
     this.requireAuthenticatedSession();
     return new Promise<SubmitResult>((resolve, reject) => {
-      this.parkPendingSubmission(resolve, reject);
+      const pending = this.parkPendingSubmission(resolve, reject);
       this.send({
         type: "interaction",
         senderPlayerId: this.assignedPlayerId!,
         submission,
+        requestId: pending.commandId ?? undefined,
       });
     });
   }
@@ -5640,17 +6546,10 @@ export class P2PGuestAdapter implements EngineAdapter {
    *  is still the NEWER revision the guest already holds, not the stale one it
    *  just discarded, so the ack additionally reports being ahead of a resend.
    *
-   *  Placement is NOT uniform and rests on no single criterion. `emit` does
-   *  not wrap its listeners in try/catch (unlike `peer.ts`, which wraps each
-   *  handler), so an ack sitting after an `emit` is suppressed by a throwing
-   *  subscriber — and whether that suppression is WANTED differs by arm.
-   *   - `state_update`: ack right after `cacheSnapshot`, before the emit. The
-   *     guest holds the state and serves `getState()` from there, so the ack
-   *     reports what the guest HAS, not what its UI has rendered. Acking after
-   *     the emit would be worse than merely late: a resent EQUAL revision is
-   *     not `<` the cached one, so it re-enters this same arm and throws
-   *     again, and since the host drives redelivery off these acks that is a
-   *     resend loop rather than a heal.
+   *  Settle any matching completion AFTER caching state and BEFORE acknowledging
+   *  it. The ACK identifies the completion received on this frame; a bare state
+   *  revision cannot retire an unseen completion. Both precede subscriber emits,
+   *  which can throw without undoing application or leaving the command parked.
    *   - `game_setup` / `reconnect_ack`: ack AFTER `settleGameSetup`. Until
    *     that promise settles `initializeGame()` has not resolved and the guest
    *     cannot act at all, so here suppression is the wanted outcome: an
@@ -5686,9 +6585,20 @@ export class P2PGuestAdapter implements EngineAdapter {
    *  — conditionally, but the host stamps every outbound frame — so this is
    *  not believed reachable.
    */
-  private sendStateAck(): void {
+  private sendStateAck(completedRequestId?: number): void {
     if (this.cachedRevision === null) return;
-    this.send({ type: "state_ack", revision: this.cachedRevision });
+    this.send({
+      type: "state_ack",
+      revision: this.cachedRevision,
+      ...(completedRequestId !== undefined ? { completedRequestId } : {}),
+    });
+  }
+
+  /** A delivered state ends the withheld condition. */
+  private settleWithheld(): void {
+    if (!this.withheldState) return;
+    this.withheldState = null;
+    this.emit({ type: "stateDelivery", withheld: null });
   }
 
   private async acceptTerminalResult(
@@ -5744,17 +6654,24 @@ export class P2PGuestAdapter implements EngineAdapter {
     throw new AdapterError("P2P_ERROR", "Undo not supported in P2P games", false);
   }
 
-  estimateBracket(_deck: BracketDeckRequest): Promise<BracketEstimate | null> {
-    throw new AdapterError(
-      AdapterErrorCode.BRACKET_ESTIMATION_UNSUPPORTED,
-      "Bracket estimation is a local feature; not available in P2P sessions.",
-      false,
-    );
-  }
-
   sendConcede(): void {
     if (!this.currentAuthenticatedSession()) return;
     this.send({ type: "concede" });
+  }
+
+  sendRequestTakeback(): void {
+    if (!this.currentAuthenticatedSession()) return;
+    this.send({ type: "request_takeback" });
+  }
+
+  sendRespondTakeback(approve: boolean): void {
+    if (!this.currentAuthenticatedSession()) return;
+    this.send({ type: "respond_takeback", approve });
+  }
+
+  sendCancelTakeback(): void {
+    if (!this.currentAuthenticatedSession()) return;
+    this.send({ type: "cancel_takeback" });
   }
 
   /** Requests settlement from the authenticated host-side match authority. */
@@ -5869,6 +6786,7 @@ export class P2PGuestAdapter implements EngineAdapter {
         }
         this.cachedRevision = msg.revision ?? null;
         this.cacheSnapshot(msg.state, legalActionsFromWire(msg));
+        this.settleWithheld();
         this.emit({ type: "playerIdentity", playerId: msg.assignedPlayerId, playerNames: msg.playerNames });
         this.settleGameSetup({ events: msg.events });
         this.sendStateAck();
@@ -5887,6 +6805,8 @@ export class P2PGuestAdapter implements EngineAdapter {
         }
         this.cachedRevision = msg.revision ?? null;
         const reconnectSnapshot = this.cacheSnapshot(msg.state, legalActionsFromWire(msg));
+        this.settleWithheld();
+        this.emit({ type: "bootstrapDelivered" });
         this.emit({ type: "playerIdentity", playerId: msg.assignedPlayerId, playerNames: msg.playerNames });
         this.emit({
           type: "stateChanged",
@@ -5932,6 +6852,12 @@ export class P2PGuestAdapter implements EngineAdapter {
         void this.acceptTerminalResult(session, msg);
         break;
       }
+      case "takeback_requested":
+      case "takeback_resolved":
+      case "request_rejected": {
+        this.emit(takebackEventFromWire(msg));
+        break;
+      }
       case "ai_driver_fault": {
         if (this.acceptedAiDriverFaultIds.has(msg.id)) break;
         if (this.cachedRevision === null || this.cachedRevision < msg.revision) {
@@ -5946,38 +6872,36 @@ export class P2PGuestAdapter implements EngineAdapter {
       }
       case "state_update": {
         if (this.authenticatedSession !== session) return;
-        // PeerJS normally preserves message order, but state resync after a
-        // reconnect can race a previously queued delivery. Never let that old
-        // view overwrite a newer authority revision: it can leave two peers
-        // each waiting for the other to act.
-        //
-        // The STRICT `<` is load-bearing, not stylistic: the host's redelivery
-        // sweep resends at its OWN `authoritativeRevision`, which equals this
-        // guest's cached revision whenever the terminal clause alone nominated
-        // the seat (a seat current on state but still owing a statement), and
-        // is strictly higher in the lag case. That equal-revision frame must
-        // fall through to settle `pendingResolve` below and produce a fresh
-        // ack. Widening this to `<=` would drop exactly the frame that breaks
-        // a stalled submission — silently reintroducing the deadlock the
-        // acceptance ledger exists to end.
+        const completedRequestId = msg.completedRequestId ?? msg.requestId;
+        // Duplicate/stale views still carry completion receipts, but must not
+        // replay events or logs. A Full replacement for a withheld revision is
+        // not a duplicate: the guest has never received that revision's board.
         if (
           msg.revision !== undefined
           && this.cachedRevision !== null
-          && msg.revision < this.cachedRevision
+          && (msg.revision < this.cachedRevision
+            || (msg.revision === this.cachedRevision && this.withheldState === null))
         ) {
-          // Ack the revision the guest HOLDS, not the one it just dropped, so
-          // the host learns this seat is ahead of what it resent.
-          this.sendStateAck();
+          this.settlePendingSubmission({
+            kind: "resolve",
+            result: { events: [], log_entries: [] },
+          }, completedRequestId);
+          // Report the newer revision held, with only this frame's completion.
+          this.sendStateAck(completedRequestId);
           return;
         }
         this.cachedRevision = msg.revision ?? null;
         const updateSnapshot = this.cacheSnapshot(msg.state, legalActionsFromWire(msg));
-        this.sendStateAck();
         const settled = this.settlePendingSubmission({
           kind: "resolve",
-          result: { events: msg.events, log_entries: msg.logEntries },
-        });
-        if (!settled) {
+          result: msg.completedRequestId !== undefined
+            ? { events: [], log_entries: [] }
+            : { events: msg.events, log_entries: msg.logEntries },
+        }, completedRequestId);
+        this.sendStateAck(completedRequestId);
+        this.settleWithheld();
+        // Recovery settles the old command, not this transition's payload.
+        if (!settled || msg.completedRequestId !== undefined) {
           this.emit({
             type: "stateChanged",
             snapshot: updateSnapshot,
@@ -5985,6 +6909,21 @@ export class P2PGuestAdapter implements EngineAdapter {
             logEntries: msg.logEntries,
           });
         }
+        break;
+      }
+      case "state_withheld": {
+        const completedRequestId = msg.completedRequestId ?? msg.requestId;
+        if (this.cachedRevision !== null && msg.revision <= this.cachedRevision) {
+          this.settlePendingSubmission({ kind: "resolve", result: { events: [], log_entries: [] } }, completedRequestId);
+          this.sendStateAck(completedRequestId);
+          return;
+        }
+        this.cachedRevision = msg.revision;
+        this.withheldState = { revision: msg.revision, reason: i18n.t("multiplayer:p2pStateWithheld") };
+        // Withheld means applied: settle before ACK or any subscriber emit.
+        this.settlePendingSubmission({ kind: "resolve", result: { events: [], log_entries: [] } }, completedRequestId);
+        this.sendStateAck(completedRequestId);
+        this.emit({ type: "stateDelivery", withheld: this.withheldState });
         break;
       }
       case "action_rejected": {
@@ -5995,14 +6934,16 @@ export class P2PGuestAdapter implements EngineAdapter {
             "Host sent an invalid action rejection",
             true,
           );
-        if (!this.settlePendingSubmission({ kind: "reject", error })) {
+        if (!this.settlePendingSubmission({ kind: "reject", error }, msg.requestId)
+          && this.submissions.unmatched(msg.requestId).surfaces) {
           this.emit({ type: "operationFailed", message: error.message });
         }
         break;
       }
       case "action_failed": {
         const failure = new AdapterError("P2P_ERROR", msg.message, true);
-        if (!this.settlePendingSubmission({ kind: "reject", error: failure })) {
+        if (!this.settlePendingSubmission({ kind: "reject", error: failure }, msg.requestId)
+          && this.submissions.unmatched(msg.requestId).surfaces) {
           this.emit({ type: "operationFailed", message: msg.message });
         }
         break;
@@ -6011,7 +6952,7 @@ export class P2PGuestAdapter implements EngineAdapter {
         this.settlePendingSubmission({
           kind: "resolve",
           result: { events: [], log_entries: [] },
-        });
+        }, msg.requestId);
         break;
       }
       case "mana_payment_preview": {
@@ -6153,38 +7094,16 @@ export class P2PGuestAdapter implements EngineAdapter {
     this.pendingInteractionPreviews.clear();
   }
 
-  /**
-   * The SINGLE settlement path for the parked submission slot. Every site that
-   * finishes a guest submission routes through here — the four inbound reply
-   * frames (`state_update`, `action_rejected`, `action_failed`, `action_noop`),
-   * `rejectPendingSubmission` (attach/disconnect/terminate), the submission
-   * timeout, and a displacement — so the two slot handles and the timeout are
-   * cleared together, in one place.
-   *
-   * A settlement path that bypassed this would be a NEW bug, not a missing
-   * tidy-up: the timer would survive a SUCCESSFUL submit and, because the slot
-   * is unkeyed, fire `SUBMISSION_TIMEOUT_MS` later against whatever unrelated
-   * submission happened to be parked by then.
-   *
-   * Returns whether a submission was actually parked, so callers can fall back
-   * to their unsolicited-frame behaviour (`stateChanged` / `error`).
-   */
-  private settlePendingSubmission(outcome: PendingSubmissionOutcome): boolean {
+  /** Only a completion echoing the parked request may take its slot and timer. */
+  private settlePendingSubmission(outcome: PendingSubmissionOutcome, requestId: unknown): boolean {
+    const pending = this.submissions.take(requestId);
+    if (!pending) return false;
     if (this.pendingSubmissionTimer !== null) {
       clearTimeout(this.pendingSubmissionTimer);
       this.pendingSubmissionTimer = null;
     }
-    const resolve = this.pendingResolve;
-    const reject = this.pendingReject;
-    this.pendingResolve = null;
-    this.pendingReject = null;
-    if (outcome.kind === "resolve") {
-      if (!resolve) return false;
-      resolve(outcome.result);
-      return true;
-    }
-    if (!reject) return false;
-    reject(outcome.error);
+    if (outcome.kind === "resolve") pending.resolve(outcome.result);
+    else pending.reject(outcome.error);
     return true;
   }
 
@@ -6199,45 +7118,38 @@ export class P2PGuestAdapter implements EngineAdapter {
    * an action submit, and two concurrent `dispatchInteraction` calls can
    * displace each other.
    *
-   * The slot deliberately stays single and unkeyed, and it still MIS-ROUTES
-   * after a displacement: whichever reply arrives first settles the SECOND
-   * submission, because no reply frame carries anything to correlate against.
-   * That is pre-existing and is NOT fixed here — a correct fix needs a
-   * wire-level correlation id, which means a `WIRE_PROTOCOL_VERSION` bump
-   * (currently 44) and is deferred. Nothing here makes the slot correct; it
-   * only stops the displaced caller from waiting on a promise that can never
-   * settle. A keyed map would not help: it cannot route replies that carry no
-   * id.
+   * A late reply to the displaced submission cannot take its successor's slot:
+   * the host echoes the request id on each completion, on the same session.
    */
   private parkPendingSubmission(
     resolve: (result: SubmitResult) => void,
     reject: (error: Error) => void,
-  ): void {
-    this.settlePendingSubmission({
-      kind: "reject",
-      error: new AdapterError(
-        "P2P_ERROR",
-        "Superseded by a later submission before the host replied",
-        true,
-      ),
-    });
-    this.pendingResolve = resolve;
-    this.pendingReject = reject;
+  ): PendingSubmission {
+    this.rejectPendingSubmission(new AdapterError(
+      "P2P_ERROR",
+      "Superseded by a later submission before the host replied",
+      true,
+    ));
+    const pending = this.submissions.claim(resolve, reject, true);
     this.pendingSubmissionTimer = setTimeout(() => {
+      if (!this.submissions.release(pending)) return;
       this.pendingSubmissionTimer = null;
-      this.settlePendingSubmission({
-        kind: "reject",
-        error: new AdapterError(
-          "P2P_ERROR",
-          "The host did not answer this action in time",
-          true,
-        ),
-      });
+      pending.reject(new AdapterError(
+        "P2P_ERROR",
+        "The host did not answer this action in time",
+        true,
+      ));
     }, SUBMISSION_TIMEOUT_MS);
+    return pending;
   }
 
   private rejectPendingSubmission(error: Error): void {
-    this.settlePendingSubmission({ kind: "reject", error });
+    const pending = this.submissions.drop();
+    if (this.pendingSubmissionTimer !== null) {
+      clearTimeout(this.pendingSubmissionTimer);
+      this.pendingSubmissionTimer = null;
+    }
+    pending?.reject(error);
   }
 
   private acceptsHostAuthority(msg: P2PMessage): boolean {
