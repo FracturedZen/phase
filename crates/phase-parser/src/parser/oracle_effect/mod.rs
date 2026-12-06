@@ -59215,7 +59215,11 @@ fn parse_effect_chain_ir_body(
                 })
             )
             && builder.clauses().last().is_some_and(|prev| {
+                // CR 707.2: "becomes a copy of this creature" only reads ~'s
+                // copiable values; the object that changes is the earlier
+                // "it", so ~ is not the antecedent (The Flood of Mars).
                 parsed_clause_targets_self_ref(&prev.parsed)
+                    && !matches!(prev.parsed.effect, Effect::BecomeCopy { .. })
                     && !parsed_clause_introduces_typed_object(&prev.parsed)
             });
         if (typed_trigger_subject
