@@ -24,9 +24,60 @@ Each entry MUST include:
 
 ## Active shims
 
-_(none)_
+Fixed Blight counts retain their canonical numeric representation in card data
+and checkpoints. An announced Blight X uses a tagged count with an explicit
+maximum expression. A checkpoint containing a numeric Blight count resumes
+with that fixed amount. Fresh Oracle parsing supplies bounded X to newly
+created card definitions.
+
+### `LEGACY_CONSPIRE_PAYMENT_ORIGIN_2026Q4`
+
+- **Covers** saved Conspire offers and tap selections recorded under the generic `Other` payment origin. Restore recognizes the exact Conspire cost and gives it a separate payment record before the cast resumes.
+- **Added in** 0.134.0.
+- **Removal trigger** the compile-time tripwire fires after 0.148.x.
+- **Source** `crates/engine/src/game/casting_costs.rs:2812`.
+
+### `LEGACY_TAP_COUNT_X_2026Q4`
+
+- **Covers:** numeric and tagged tap counts of `u32::MAX` in activated
+  ability definitions and resolution `PayCost` effects. The owning field
+  determines whether the checkpoint or card definition reads an announced X
+  or a resolution selection. Existing numeric fixed counts still decode as
+  fixed counts through the `count` alias.
+- **Added in:** 0.135.0.
+- **Removal trigger:** the compile-time check fails after 0.149.x.
+- **Source:** `crates/phase-ast/src/types/ability.rs:22096`
+  (`_LEGACY_TAP_COUNT_X_2026Q4`). The checkpoint decoder checks the phase
+  and continuation before accepting a parked variable tap selection.
 
 ## Removed shims
+
+### `LEGACY_DESER_TRIGGER_CAUSE_CONTROLLED_CREATURE_2026Q4` — REMOVED after v0.141.0
+
+- **Covers:** the unit `TriggerCause::ControlledCreatureDealtDamage`, read as
+  `ControlledCreature { event: DealtDamage }`.
+- **Added in:** 0.130.0 (first released in v0.131.0).
+- **Removed after:** 0.141.0, whose release tripped the tripwire. The
+  `TriggerCauseWire` deserialize mirror, its `#[serde(from)]`, and the tripwire
+  were deleted. Committed fixtures were rewritten in place:
+  `"cause":"ControlledCreatureDealtDamage"` →
+  `"cause":{"ControlledCreature":{"event":"DealtDamage"}}`.
+
+### `LEGACY_SPELLS_CAST_LAST_TURN_2026Q4` — REMOVED after v0.141.0
+
+- **Covers:** the unit tag `SpellsCastLastTurn` and the `SpellsCastThisTurn` /
+  `LifeLostThisTurn` tags.
+- **Added in:** 0.128.0 (first released in v0.129.0).
+- **Removed after:** 0.141.0. The `SpellsCastLastTurn` arm of
+  `quantity_ref_from_value`, the two serde aliases on `QuantityRef`, and the
+  tripwire were deleted. Committed fixtures were rewritten in place:
+  `"type":"SpellsCastThisTurn"` → `"type":"SpellsCast"`,
+  `"type":"LifeLostThisTurn"` → `"type":"LifeLost"` (no committed fixture
+  carried `SpellsCastLastTurn`). A `scripts/migrate-dump-fixture.sh --control`
+  run on a fixture it produced now differs by these tags.
+- **Kept:** the `GameStateDecode` refusal of a nonzero table-wide
+  `spells_cast_last_turn` (`LEGACY_SPELLS_CAST_LAST_TURN_ERROR`). It refuses a
+  shape rather than accepting one, so no deadline applies.
 
 ### `LEGACY_DESER_ETB_CONTROLLER_2026Q2` — REMOVED in v0.1.54
 
