@@ -1,3 +1,10 @@
+import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useLongPress } from "../../hooks/useLongPress";
+import { usePrintingsLoaded } from "../../hooks/usePrintingsLoaded";
+import { hasAutomaticBasicLandArt, selectSubmissionPrinting } from "../../services/artSelection";
+import { getCardPrintings, getCanonicalFinishPrinting, loadScryfallData, resolveOracleIdSync, type FinishPrintingEntry, type PrintingEntry } from "../../services/scryfall";
+import { usePreferencesStore } from "../../stores/preferencesStore";
+import type { DeckEntry, FinishIntent } from "../../services/deckParser";
 import type { ScryfallCard } from "../../services/scryfall";
 
 /** How the main deck is sub-grouped: by card type or by color. Lands stay
@@ -27,7 +34,12 @@ export const COLOR_GROUP_ORDER = [
   "Lands",
 ] as const;
 
-const COLOR_NAMES: Record<string, string> = {
+export type TypeGroup = (typeof TYPE_GROUP_ORDER)[number];
+export type ColorGroup = (typeof COLOR_GROUP_ORDER)[number];
+/** A main-deck section, spelled as its i18n sub-path under `deckList.` / `stack.`. */
+export type DeckGroup = `group.${TypeGroup}` | `colorGroup.${ColorGroup}`;
+
+const COLOR_NAMES: Record<string, ColorGroup> = {
   W: "White",
   U: "Blue",
   B: "Black",
@@ -38,7 +50,7 @@ const COLOR_NAMES: Record<string, string> = {
 /** First-match precedence: land-before-creature preserves the prior
  *  getTypeRank precedence, and MDFC `"//"` type lines classify by the first
  *  matching face (pre-existing behavior, intentional). */
-export function classifyByType(card: ScryfallCard | undefined): string {
+export function classifyByType(card: ScryfallCard | undefined): TypeGroup {
   const typeLine = card?.type_line.toLowerCase() ?? "";
   if (typeLine.includes("land")) return "Lands";
   if (typeLine.includes("creature")) return "Creatures";
@@ -51,7 +63,7 @@ export function classifyByType(card: ScryfallCard | undefined): string {
   return "Other";
 }
 
-export function classifyByColor(card: ScryfallCard | undefined): string {
+export function classifyByColor(card: ScryfallCard | undefined): ColorGroup {
   if (!card) return "Colorless";
   if (card.type_line.toLowerCase().includes("land")) return "Lands";
   const ci = card.color_identity;
@@ -60,22 +72,21 @@ export function classifyByColor(card: ScryfallCard | undefined): string {
   return COLOR_NAMES[ci[0]] ?? "Colorless";
 }
 
-export function groupKey(mode: GroupMode, card: ScryfallCard | undefined): string {
-  return mode === "type" ? classifyByType(card) : classifyByColor(card);
+export function groupKey(mode: GroupMode, card: ScryfallCard | undefined): DeckGroup {
+  return mode === "type" ? `group.${classifyByType(card)}` : `colorGroup.${classifyByColor(card)}`;
 }
 
-export function groupOrder(mode: GroupMode): readonly string[] {
-  return mode === "type" ? TYPE_GROUP_ORDER : COLOR_GROUP_ORDER;
+const TYPE_GROUPS = TYPE_GROUP_ORDER.map((group): DeckGroup => `group.${group}`);
+const COLOR_GROUPS = COLOR_GROUP_ORDER.map((group): DeckGroup => `colorGroup.${group}`);
+
+export function groupOrder(mode: GroupMode): readonly DeckGroup[] {
+  return mode === "type" ? TYPE_GROUPS : COLOR_GROUPS;
 }
 
 export function groupRank(mode: GroupMode, card: ScryfallCard | undefined): number {
   const order = groupOrder(mode);
   const index = order.indexOf(groupKey(mode, card));
   return index === -1 ? order.length : index;
-}
-
-export function groupTitleKey(mode: GroupMode, key: string): string {
-  return (mode === "type" ? "group." : "colorGroup.") + key;
 }
 
 /** A section-header accent: a small leading bar color and a matching title
@@ -115,10 +126,193 @@ const GROUP_ACCENTS: Record<string, GroupAccent> = {
  *  in the stack view) or any unrecognized key. */
 const NEUTRAL_ACCENT: GroupAccent = { bar: "bg-white/15", text: "text-slate-400" };
 
-/** Resolve a header accent. Accepts either a raw group key (`"White"`, as the
- *  list view holds) or a title sub-path (`"colorGroup.White"` / `"group.Lands"`
- *  / `"sideboardGroup"`, as the stack view stores on each group). */
+/** Resolve a header accent from a title sub-path (`"colorGroup.White"` /
+ *  `"group.Lands"` / `"sideboardGroup"`), as the list and stack views hold. */
 export function groupAccent(key: string): GroupAccent {
   const raw = key.includes(".") ? key.slice(key.lastIndexOf(".") + 1) : key;
   return GROUP_ACCENTS[raw] ?? NEUTRAL_ACCENT;
+}
+
+export function repeatedEntryNames(entries: DeckEntry[]): Set<string> {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const { name } of entries) {
+    if (seen.has(name)) repeated.add(name);
+    seen.add(name);
+  }
+  return repeated;
+}
+
+export function printingLabel(
+  entry: DeckEntry,
+  repeatedNames: ReadonlySet<string>,
+  translate: (key: "card.finishFoil" | "card.finishEtched" | "card.finishSurge") => string,
+  showPrinting = false,
+): string | undefined {
+  const printing = entry.sourcePrinting && (showPrinting || entry.finishIntent || repeatedNames.has(entry.name))
+    ? `${entry.sourcePrinting.setCode.toUpperCase()} ${entry.sourcePrinting.collectorNumber}`
+    : undefined;
+  const finish = entry.finishIntent === "foil" ? translate("card.finishFoil")
+    : entry.finishIntent === "etched" ? translate("card.finishEtched")
+    : entry.finishIntent === "surge" ? translate("card.finishSurge")
+    : undefined;
+  return printing && finish ? `${printing} · ${finish}` : printing ?? finish;
+}
+
+
+export interface CommanderTarget {
+  entry: DeckEntry;
+  section: "commander";
+  editor: number;
+  revision: number;
+  id: number;
+  index: number;
+  expectedKey: string;
+}
+
+export type DeckCardTarget = CommanderTarget | {
+  entry: DeckEntry;
+  section: "main" | "sideboard";
+};
+
+export function commanderRowKey(target: CommanderTarget): string {
+  return `${target.editor}:${target.id}`;
+}
+
+export function isCurrentDeckCardTarget(
+  target: DeckCardTarget | undefined,
+  commanders: readonly CommanderTarget[],
+): boolean {
+  if (target?.section !== "commander") return true;
+  const current = commanders[target.index];
+  return current !== undefined && current.editor === target.editor
+    && current.revision === target.revision && current.id === target.id
+    && current.expectedKey === target.expectedKey;
+}
+
+export type ChangeDeckCardPrinting = (
+  target: DeckCardTarget, finish: FinishIntent | undefined, source?: DeckEntry["sourcePrinting"],
+) => void;
+
+const finishLabels = {
+  nonfoil: "finish.normal",
+  foil: "card.finishFoil",
+  etched: "card.finishEtched",
+} as const;
+
+type FinishChoice = keyof typeof finishLabels;
+const knownFinishChoices: FinishChoice[] = ["nonfoil", "foil", "etched"];
+
+export function printingFinishChoices(printing?: FinishPrintingEntry | null) {
+  if (!printing?.games?.includes("paper")) return [];
+  return knownFinishChoices
+    .filter((finish) => printing.finishes?.includes(finish))
+    .map((finish) => ({
+      finish,
+      label: finish === "foil" && printing.promo_types?.includes("surgefoil")
+        ? "card.finishSurge" as const
+        : finishLabels[finish],
+    }));
+}
+
+export function printingSource(printing: FinishPrintingEntry): NonNullable<DeckEntry["sourcePrinting"]> {
+  return { setCode: printing.set, collectorNumber: printing.collector_number };
+}
+
+export function useFinishPrinting(
+  entry: DeckEntry | undefined,
+  oracleId: string | null,
+  pickerPrintings?: PrintingEntry[] | null,
+) {
+  const [result, setResult] = useState<{ oracleId: string; printings: Awaited<ReturnType<typeof getCardPrintings>> }>();
+  const [canonical, setCanonical] = useState<{ oracleId: string; printings: PrintingEntry[]; printing?: PrintingEntry }>();
+  const artChain = usePreferencesStore((s) => s.artChain);
+  const artOverrides = usePreferencesStore((s) => s.artOverrides);
+  const needsPrinting = entry !== undefined && oracleId !== null;
+  const loadsPrintings = needsPrinting && pickerPrintings === undefined;
+  useEffect(() => {
+    if (!loadsPrintings || !oracleId) return;
+    let active = true;
+    const settle = (printings: Awaited<ReturnType<typeof getCardPrintings>>) => {
+      if (active) setResult({ oracleId, printings });
+    };
+    void getCardPrintings(oracleId).then(settle, () => settle([]));
+    return () => { active = false; };
+  }, [loadsPrintings, oracleId]);
+
+  const printings = pickerPrintings === undefined
+    ? (result?.oracleId === oracleId ? result.printings : undefined)
+    : pickerPrintings;
+  const art = entry && oracleId && printings
+    ? selectSubmissionPrinting(oracleId, printings, artChain, artOverrides, entry.sourcePrinting)
+    : undefined;
+  const automaticArt = art === null && oracleId !== null && hasAutomaticBasicLandArt(oracleId);
+  const canonicalPrintings = art === null && !automaticArt ? printings : undefined;
+  useEffect(() => {
+    if (!oracleId || !canonicalPrintings) return;
+    let active = true;
+    const settle = (printing?: PrintingEntry) => {
+      if (active) setCanonical({ oracleId, printings: canonicalPrintings, printing });
+    };
+    void getCanonicalFinishPrinting(oracleId, canonicalPrintings).then(settle, () => settle());
+    return () => { active = false; };
+  }, [canonicalPrintings, oracleId]);
+
+  const resolvedCanonical = canonical?.oracleId === oracleId && canonical?.printings === printings
+    ? canonical : undefined;
+  return {
+    art,
+    ready: !needsPrinting || art != null || automaticArt || (art === null && resolvedCanonical !== undefined),
+    printing: art ?? (canonicalPrintings ? resolvedCanonical?.printing : undefined),
+  };
+}
+
+export function useDeckEntryPrinting(entry: DeckEntry) {
+  const printingsLoaded = usePrintingsLoaded();
+  const oracleId = printingsLoaded ? resolveOracleIdSync(entry.name) : null;
+  const explicitEntry = entry.sourcePrinting?.selection === "explicit" ? entry : undefined;
+  const resolveExplicitOracle = explicitEntry !== undefined && oracleId === null;
+  const [loadedIdentity, setLoadedIdentity] = useState<{ name: string; oracleId: string | null }>();
+  useEffect(() => {
+    if (!resolveExplicitOracle) return;
+    let active = true;
+    void loadScryfallData().then(() => {
+      if (active) setLoadedIdentity({ name: entry.name, oracleId: resolveOracleIdSync(entry.name) });
+    });
+    return () => { active = false; };
+  }, [entry.name, resolveExplicitOracle]);
+  const explicitOracleId = oracleId ?? (loadedIdentity?.name === entry.name ? loadedIdentity.oracleId : null);
+  const { art } = useFinishPrinting(explicitEntry, explicitOracleId);
+  return { oracleId, scryfallId: art?.id };
+}
+
+export function useDeckCardMenuTrigger(open?: (x: number, y: number) => void) {
+  const point = useRef({ x: 0, y: 0 });
+  const { handlers, firedRef } = useLongPress(() => open?.(point.current.x, point.current.y));
+  return {
+    firedRef,
+    handlers: open ? {
+      ...handlers,
+      tabIndex: 0,
+      "aria-haspopup": "menu" as const,
+      onPointerDown: (event: PointerEvent<HTMLDivElement>) => {
+        firedRef.current = false;
+        if (event.pointerType !== "touch" || (event.target instanceof Element && event.target.closest("button"))) return;
+        point.current = { x: event.clientX, y: event.clientY };
+        handlers.onPointerDown(event);
+      },
+      onContextMenu: (event: React.MouseEvent<HTMLDivElement>) => {
+        event.preventDefault();
+        if ("pointerType" in event.nativeEvent && event.nativeEvent.pointerType === "touch") return;
+        open(event.clientX, event.clientY);
+      },
+      onKeyDown: (event: React.KeyboardEvent<HTMLDivElement>) => {
+        if (event.target !== event.currentTarget) return;
+        if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+        event.preventDefault();
+        const { left, bottom } = event.currentTarget.getBoundingClientRect();
+        open(left, bottom);
+      },
+    } : {},
+  };
 }

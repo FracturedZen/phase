@@ -75,6 +75,7 @@ export default defineConfig({
     __SCRYFALL_DATA_URL__: JSON.stringify("/scryfall-data.json"),
     __SCRYFALL_TOKEN_IMAGES_URL__: JSON.stringify("/scryfall-token-images.json"),
     __SCRYFALL_PRINTINGS_URL__: JSON.stringify("/scryfall-printings.json"),
+    __SCRYFALL_PRINTINGS_SINGLETONS_URL__: JSON.stringify("/scryfall-printings-singletons.json"),
     __SCRYFALL_SETS_URL__: JSON.stringify("/scryfall-sets.json"),
     __DRAFT_POOLS_URL__: JSON.stringify("/draft-pools.json"),
     __DECKS_URL__: JSON.stringify("/decks.json"),
@@ -98,6 +99,7 @@ export default defineConfig({
     __PREVIEW_SITE_URL__: JSON.stringify("https://preview.phase-rs.dev"),
     __RELEASE_SITE_URL__: JSON.stringify("https://phase-rs.dev"),
     __IS_RELEASE_BUILD__: JSON.stringify(false),
+    __IS_PREVIEW_BUILD__: "globalThis.__IS_PREVIEW_BUILD__",
     // Empty ⇒ telemetry is build-disabled in tests (no network egress).
     __TELEMETRY_URL__: JSON.stringify(""),
   },

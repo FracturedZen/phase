@@ -93,9 +93,14 @@ pub fn start_mulligan(state: &mut GameState, events: &mut Vec<GameEvent>) -> Wai
         crate::util::im_ext::shuffle_vector(&mut player.library, rng.draw(RandomDraw::Placement));
     }
 
+    // Draw the opening hand for each player in seat order. The Horde seat is
+    // skipped: it has no hand and plays off the top of its library, so an
+    // opening hand would strand threats it can never cast and shorten the
+    // library it must deck out to lose.
     let deals: Vec<(PlayerId, usize)> = state
         .seat_order
         .iter()
+        .filter(|&&player| !crate::game::horde::player_skips_opening_hand(state, player))
         .map(|&player| (player, STARTING_HAND_SIZE))
         .collect();
     deal_hands(state, &deals, events);
@@ -115,6 +120,12 @@ fn normal_mulligan_decision(state: &GameState) -> WaitingFor {
     let pending = state
         .seat_order
         .iter()
+        .filter(|&&player| super::players::is_alive(state, player))
+        // A seat with no opening hand has nothing to keep or mulligan; leaving
+        // the Horde in `pending` would stall the game waiting on a decision it
+        // can never meaningfully make (and its "Keep" would bottom cards from a
+        // hand it never drew).
+        .filter(|&&player| !crate::game::horde::player_skips_opening_hand(state, player))
         .map(|&player| MulliganDecisionEntry {
             free_reveals_taken: 0,
             player,
@@ -449,6 +460,7 @@ fn reveal_hand(state: &GameState, player: PlayerId, events: &mut Vec<GameEvent>)
         .collect();
     events.push(GameEvent::CardsRevealed {
         player,
+        occurrences: Vec::new(),
         card_ids: Vec::new(),
         card_names,
     });
@@ -963,6 +975,26 @@ pub(crate) fn enter_normal_mulligan_public(state: &GameState) -> WaitingFor {
     normal_mulligan_decision(state)
 }
 
+/// CR 103.5 + CR 103.6 + CR 103.8 (+ CR 103.2b and CR 702.139a companions, CR 702.106a
+/// and CR 905.4 hidden agendas):
+/// true from the moment the starting player is determined until the pregame
+/// procedure ends and the first turn begins. The engine sets `turn_number = 1`
+/// when it assigns the starter, before any of the following prompts, so the turn
+/// counter alone cannot say whether the first turn has begun. The pregame prompts
+/// are the companion reveal, the secret agenda choice, the mulligan declarations,
+/// the opening-hand bottoming, and every beginning-of-game ability while
+/// `resolving_begin_game_abilities` is set (CR 103.6).
+pub(crate) fn pregame_in_progress(state: &GameState) -> bool {
+    state.resolving_begin_game_abilities
+        || matches!(
+            state.waiting_for,
+            WaitingFor::CompanionReveal { .. }
+                | WaitingFor::SecretAgendaChoice { .. }
+                | WaitingFor::MulliganDecision { .. }
+                | WaitingFor::OpeningHandBottomCards { .. }
+        )
+}
+
 /// All players have kept. Start the game properly.
 fn finish_mulligans(state: &mut GameState, events: &mut Vec<GameEvent>) -> WaitingFor {
     queue_begin_game_abilities(state);
@@ -1095,8 +1127,9 @@ fn draw_one(state: &mut GameState, player: PlayerId, events: &mut Vec<GameEvent>
     };
     // CR 103.5: pregame draw — route through the pipeline under the
     // `PregameProcedure` exempt cause.
-    let req = crate::game::zone_pipeline::ZoneMoveRequest::pregame(top_card, Zone::Hand)
-        .performed_by(player);
+    let req = crate::game::zone_pipeline::ZoneMoveRequest::pregame(top_card, Zone::Hand).actors(
+        crate::game::zone_pipeline::MoveActors::performer_and_owner(player),
+    );
     crate::game::zone_pipeline::move_object(state, req, events);
     true
 }
@@ -1116,6 +1149,26 @@ mod tests {
     use crate::types::format::FormatConfig;
     use crate::types::game_state::PlayerDeckPool;
     use crate::types::identifiers::CardId;
+
+    #[test]
+    fn archenemy_commander_duel_grants_free_first_mulligan() {
+        // Commander-style duel grant: a two-seat Archenemy Commander game
+        // is fought with Commander decks, so the free first mulligan
+        // reaches it even though CR 103.5c's seat rule does not.
+        let state = GameState::new(FormatConfig::archenemy_commander(), 2, 42);
+        assert!(free_first_mulligan(&state));
+        assert!(state.format_config.format.grants_free_first_mulligan());
+    }
+
+    #[test]
+    fn two_hg_commander_grants_free_first_mulligan_via_multiplayer_seats() {
+        // CR 103.5c: four seats always grant the free first mulligan, even
+        // though the format answers `false` to the duel-only override (it
+        // never seats a duel — CR 810.1 fixes four seats).
+        let state = GameState::new(FormatConfig::two_headed_giant_commander(), 4, 42);
+        assert!(free_first_mulligan(&state));
+        assert!(!state.format_config.format.grants_free_first_mulligan());
+    }
 
     /// Test helper: decide for `player`, advancing `state.waiting_for` in place.
     /// Mirrors the engine dispatch contract: callers must update `state.waiting_for`
@@ -1304,7 +1357,7 @@ mod tests {
         assert!(
             matches!(
                 events.first(),
-                Some(GameEvent::CardsRevealed { player, card_ids, card_names })
+                Some(GameEvent::CardsRevealed { player, card_ids, card_names, .. })
                     if *player == PlayerId(0) && card_ids.is_empty() && *card_names == old_names
             ),
             "the reveal comes first, by name only: {events:?}"
@@ -1708,6 +1761,8 @@ mod tests {
         let mut begin_game = AbilityDefinition::new(
             AbilityKind::BeginGame,
             Effect::ChangeZone {
+                actor: crate::types::ability::LibraryInstructionActor::Controller,
+                library_shuffle: Default::default(),
                 destination: Zone::Battlefield,
                 target: TargetFilter::SelfRef,
                 origin: Some(Zone::Hand),
@@ -1720,7 +1775,8 @@ mod tests {
                 enter_with_counters: vec![],
                 conditional_enter_with_counters: vec![],
                 face_down_profile: None,
-             enters_modified_if: None },
+             enters_modified_if: None
+            },
         )
         .description("If this card is in your opening hand, you may begin the game with it on the battlefield.".to_string());
         begin_game.optional = true;
@@ -1744,6 +1800,16 @@ mod tests {
         ));
         assert_eq!(state.objects[&leyline_id].zone, Zone::Hand);
 
+        // CR 103.6: the first turn has not begun while a beginning-of-game ability
+        // is offered, so no viewer is told whose turn it is. The viewer filter
+        // clears `resolving_begin_game_abilities`; the projection must still hold.
+        state.turn_number = 1;
+        for viewer in [Some(PlayerId(0)), Some(PlayerId(1)), None] {
+            let wire = crate::game::derived_views::ClientGameStateRef::wrap(&state, viewer);
+            let json = serde_json::to_value(&wire).unwrap();
+            assert!(json["derived"].get("turn").is_none(), "viewer {viewer:?}");
+        }
+
         let result = crate::game::engine::apply(
             &mut state,
             PlayerId(0),
@@ -1754,6 +1820,9 @@ mod tests {
         assert_eq!(state.objects[&leyline_id].zone, Zone::Battlefield);
         assert!(matches!(result.waiting_for, WaitingFor::Priority { .. }));
         assert!(!state.resolving_begin_game_abilities);
+        assert!(crate::game::derived_views::derive_views(&state, None)
+            .turn
+            .is_some());
     }
 
     /// CR 103.5c: In multiplayer, the first mulligan is free (doesn't count
