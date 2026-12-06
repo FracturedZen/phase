@@ -431,7 +431,7 @@ pub fn root_may_yield_adverse_exchange(state: &GameState, action: &GameAction) -
 /// the ability's first object target rather than to its source, which is the
 /// wording class `is_target_sourced_self_damage` gates. `DamageAll` shares that
 /// one axis with `DealDamage` (see
-/// `ability_utils::one_sided_fight_source_supplies_quantity_creature`), so it is
+/// `types::ability::one_sided_fight_source_supplies_quantity_creature`), so it is
 /// admitted here to keep the guard no tighter than the class.
 fn effect_may_yield_adverse_exchange(effect: &Effect) -> bool {
     matches!(
@@ -1724,7 +1724,7 @@ mod tests {
             AbilityDefinition::new(
                 AbilityKind::Spell,
                 Effect::CreateDrawReplacement {
-                    replacement_effect: Box::new(fight_effect()),
+                    replacement_effect: Box::new(fight_def()),
                 },
             ),
         ));
@@ -1754,6 +1754,7 @@ mod tests {
             AbilityDefinition::new(
                 AbilityKind::Spell,
                 Effect::Token {
+                    enters_blocking: None,
                     name: "T".to_string(),
                     power: PtValue::Fixed(1),
                     toughness: PtValue::Fixed(1),
@@ -1770,6 +1771,7 @@ mod tests {
                     supertypes: vec![],
                     static_abilities: vec![grant_fight_static()],
                     enter_with_counters: vec![],
+                    additional_members: Vec::new(),
                 },
             ),
         ));

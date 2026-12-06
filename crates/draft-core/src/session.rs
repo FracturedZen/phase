@@ -5,13 +5,17 @@ use rand::Rng;
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 
+use engine::types::card_printing::{DeckPrinting, DeckSection};
 use engine::types::player::PlayerId;
 
 use crate::pack_source::PackSource;
 use crate::pick_pass;
 use crate::shared_stack;
 use crate::types::*;
-use crate::validation::{validate_limited_deck, LimitedDeckError};
+use crate::validation::{
+    companion_has_drafted_copy_outside_deck, validate_companion_eligibility,
+    validate_limited_deck_with_companion_ownership, LimitedDeckError,
+};
 // Deep-path import by design: `engine::game::mod` re-exports `deck_validation`'s
 // public surface, but this phase must not edit that file.
 use engine::game::deck_validation::{draft_set_concessions_for, DraftSetConcessions};
@@ -35,6 +39,28 @@ impl DraftSession {
     /// re-deriving it; callers outside this crate must never recompute it.
     pub(crate) fn next_pairing_round(&self) -> u8 {
         self.current_round + 1
+    }
+
+    /// Whether this session accepts a `SubmitDeck` now: always while
+    /// deckbuilding; between rounds only where the pod policy permits deck
+    /// changes between matches (MTR 7.3). Single authority for the reducer and
+    /// for `DraftPlayerView::deck_submission_open`.
+    pub(crate) fn deck_submission_open(&self) -> bool {
+        match self.status {
+            DraftStatus::Deckbuilding => true,
+            DraftStatus::RoundComplete => self
+                .config
+                .pod_policy
+                .permits_deck_changes_between_matches(),
+            DraftStatus::Lobby
+            | DraftStatus::Drafting
+            | DraftStatus::Review
+            | DraftStatus::Paused
+            | DraftStatus::Pairing
+            | DraftStatus::MatchInProgress
+            | DraftStatus::Complete
+            | DraftStatus::Abandoned => false,
+        }
     }
 
     /// The shared-stack state, or the error a session that should have one but
@@ -450,7 +476,18 @@ fn apply_existing(
             seat,
             main_deck,
             commanders,
-        } => apply_submit_deck(session, seat, main_deck, commanders),
+            companion,
+            printings,
+            copy_selection,
+        } => apply_submit_deck(
+            session,
+            seat,
+            main_deck,
+            commanders,
+            companion,
+            printings,
+            copy_selection,
+        ),
         DraftAction::GeneratePairings => apply_generate_pairings(session),
         DraftAction::ReportMatchResult {
             match_id,
@@ -581,7 +618,7 @@ impl DraftSession {
             .ok_or_else(|| snapshot_error("missing FIFO state"))
     }
 
-    /// The sole pack reader; FIFO tails are never actionable.
+    /// The sole pack reader; no FIFO tail card is actionable or shown (CR 905.1c / CR 903.13d).
     pub fn head_pack(&self, seat: u8) -> Option<&DraftPack> {
         match self.config.flow {
             DraftFlow::LegacyBarrier => self.current_pack.get(usize::from(seat))?.as_ref(),
@@ -1209,6 +1246,7 @@ pub(crate) fn open_fifo_round(
     now_ms: u64,
 ) -> Result<(), DraftError> {
     session.current_pack_number = round;
+    // CR 905.1b / CR 903.13c: the first and third rounds pass left, the second passes right.
     session.pass_direction = PassDirection::for_pack(round);
     session.status = DraftStatus::Drafting;
     session.fifo_mut()?.review = None;
@@ -1251,7 +1289,7 @@ pub(crate) fn finish_fifo_round(
         .any(|seat| !seat.queue.is_empty())
     {
         crate::clock::reconcile_prompts(session, now_ms)?;
-        return Ok(vec![DraftDelta::PackPassed]);
+        return Ok(Vec::new());
     }
     crate::clock::reconcile_prompts(session, now_ms)?;
     let exhausted_round = session.current_pack_number;
@@ -2617,13 +2655,118 @@ pub(crate) fn concession_set_codes(session: &DraftSession) -> Vec<&str> {
     }
 }
 
+/// CR 702.139a/b: the companion half of deck-submission validation, which needs
+/// the card database `apply` does not carry. A submission path that holds one
+/// (draft-wasm's host/local/recovered submits) MUST call this before `apply` so
+/// an ineligible designation is refused before the reducer mutates and before
+/// the draft acknowledges or advances; it reads the session's own
+/// `min_deck_size`, the same minimum match admission measures Yorion against.
+/// A submission without a companion has nothing to check. The submitted
+/// `commanders` are the Commander-deck context (CR 903.11a).
+pub fn check_submission_companion(
+    session: &DraftSession,
+    db: Option<&engine::database::CardDatabase>,
+    main_deck: &[String],
+    commanders: &[String],
+    companion: Option<&str>,
+) -> Result<(), DraftError> {
+    let Some(companion) = companion else {
+        return Ok(());
+    };
+    // CR 903.3: a kind whose decks require commanders builds Commander decks,
+    // so admission measures the companion with the commanders in context.
+    let uses_commander = session.kind.procedure().commanders_required > 0;
+    validate_companion_eligibility(
+        db,
+        main_deck,
+        commanders,
+        uses_commander,
+        companion,
+        session.config.min_deck_size,
+    )
+    .map_err(|error| DraftError::ValidationFailed {
+        errors: vec![error],
+    })
+}
+
+/// Project physical copies in selection order, coalescing only adjacent equal
+/// annotations within each name's stream.
+pub fn project_main_printings<'a>(
+    copies: impl IntoIterator<Item = &'a DraftCardInstance>,
+) -> Vec<DeckPrinting> {
+    let mut rows: Vec<DeckPrinting> = Vec::new();
+    let mut last_by_name = HashMap::new();
+    for card in copies {
+        let name = card.name.as_str();
+        let Some(printing) = &card.printing else {
+            last_by_name.remove(name);
+            continue;
+        };
+        if let Some(&index) = last_by_name.get(name) {
+            let row: &mut DeckPrinting = &mut rows[index];
+            if row.printing == *printing {
+                row.count += 1;
+                continue;
+            }
+        }
+        last_by_name.insert(name, rows.len());
+        rows.push(DeckPrinting {
+            section: DeckSection::MainDeck,
+            name: name.to_owned(),
+            count: 1,
+            printing: printing.clone(),
+        });
+    }
+    rows
+}
+
+fn bind_main_deck_copies<'a>(
+    pool: &'a [DraftCardInstance],
+    addable_cards: &DeckAddableCards,
+    main_deck: &[String],
+    selection: &[Option<String>],
+) -> Result<Vec<&'a DraftCardInstance>, DraftError> {
+    let invalid = |reason: &str| DraftError::InvalidConfiguration {
+        reason: reason.to_owned(),
+    };
+    validate_copy_selection_bounds(selection, MAX_LOCAL_DECK_COPY_SELECTION).map_err(invalid)?;
+    if selection.len() != main_deck.len() {
+        return Err(invalid("copy selection must cover every main-deck slot"));
+    }
+
+    let mut available: HashMap<_, _> = pool
+        .iter()
+        .map(|card| (card.instance_id.as_str(), card))
+        .collect();
+    let mut copies = Vec::new();
+    for (name, slot) in main_deck.iter().zip(selection) {
+        match slot {
+            Some(id) => {
+                let card = available.remove(id.as_str()).ok_or_else(|| {
+                    invalid("selected copy is missing from the seat's pool or was already used")
+                })?;
+                if card.name != *name {
+                    return Err(invalid("selected copy does not match its main-deck name"));
+                }
+                copies.push(card);
+            }
+            None if addable_cards.is_addable(name) => {}
+            None => return Err(invalid("virtual copy is not an addable card")),
+        }
+    }
+    Ok(copies)
+}
+
 fn apply_submit_deck(
     session: &mut DraftSession,
     seat: u8,
     main_deck: Vec<String>,
     commanders: Vec<String>,
+    companion: Option<String>,
+    mut printings: Vec<DeckPrinting>,
+    copy_selection: Option<Vec<Option<String>>>,
 ) -> Result<Vec<DraftDelta>, DraftError> {
-    if session.status != DraftStatus::Deckbuilding {
+    if !session.deck_submission_open() {
         return Err(DraftError::InvalidTransition {
             from: session.status,
             action: "SubmitDeck".to_string(),
@@ -2650,17 +2793,39 @@ fn apply_submit_deck(
         });
     }
 
-    // Collect pool card names for validation
-    let pool_names: Vec<String> = session.pools[seat as usize]
-        .iter()
-        .map(|c| c.name.clone())
-        .collect();
+    let pool = &session.pools[seat as usize];
+    let pool_names: Vec<_> = pool.iter().map(|card| card.name.clone()).collect();
+    let copies = copy_selection
+        .as_deref()
+        .map(|selection| {
+            if session.kind.procedure().commanders_required > 0 {
+                return Err(DraftError::InvalidConfiguration {
+                    reason: "explicit copy selection is unavailable in Commander Draft".into(),
+                });
+            }
+            bind_main_deck_copies(pool, &session.config.addable_cards, &main_deck, selection)
+        })
+        .transpose()?;
+
+    // CR 100.4b + CR 702.139a: an explicitly bound main deck leaves the
+    // remaining physical pool copies available for companion designation.
+    let unowned_companion = companion.as_deref().filter(|&name| !match &copies {
+        Some(copies) => {
+            let used: HashSet<_> = copies
+                .iter()
+                .map(|card| card.instance_id.as_str())
+                .collect();
+            pool.iter()
+                .any(|card| card.name == name && !used.contains(card.instance_id.as_str()))
+        }
+        None => companion_has_drafted_copy_outside_deck(&pool_names, &main_deck, name),
+    });
 
     // CR 903.13e: the grant is latched from what the draft contained, never
     // re-derived from what the pool happens to hold.
     let concessions = session_concessions(session);
 
-    if let Err(errors) = validate_limited_deck(
+    if let Err(errors) = validate_limited_deck_with_companion_ownership(
         &main_deck,
         &pool_names,
         &session.config.addable_cards,
@@ -2672,6 +2837,7 @@ fn apply_submit_deck(
         // assumed -- `0` for every kind whose decks are not Commander decks
         // (the four CR 905.1a kinds and `Winston`), `1` for CommanderDraft.
         usize::from(session.kind.procedure().commanders_required),
+        unowned_companion,
     ) {
         return Err(DraftError::ValidationFailed { errors });
     }
@@ -2682,6 +2848,33 @@ fn apply_submit_deck(
         DraftSeat::Bot { .. } => PlayerId(seat),
     };
 
+    // Fresh draft submissions carry owner art only.
+    for row in &mut printings {
+        row.printing.finish = None;
+    }
+
+    let main_printings = copies.map(project_main_printings);
+    if let Some(canonical) = &main_printings {
+        let mut remaining = HashMap::<&str, u32>::new();
+        for name in &main_deck {
+            *remaining.entry(name).or_default() += 1;
+        }
+        for row in canonical {
+            *remaining.entry(&row.name).or_default() -= row.count;
+        }
+        printings.retain_mut(|row| {
+            if row.section == DeckSection::MainDeck {
+                let count = remaining.get_mut(row.name.as_str());
+                let Some(count) = count else {
+                    return false;
+                };
+                row.count = row.count.min(*count);
+                *count -= row.count;
+            }
+            row.count > 0
+        });
+    }
+
     session.submitted_decks.insert(
         player_id,
         DraftDeckSubmission {
@@ -2690,10 +2883,21 @@ fn apply_submit_deck(
             // CR 903.3: snapshotted, not re-derived. A later pool change
             // must never silently re-designate this seat's commander(s).
             commanders,
+            companion,
+            // Replace names and owner choices together, including empty clearing.
+            printings,
+            main_printings,
         },
     );
 
     let mut deltas = vec![DraftDelta::DeckSubmitted { seat }];
+
+    // `deck_submission_open` admits exactly two statuses, and only deckbuilding
+    // completes on the last submission. A between-rounds revision (MTR 7.3)
+    // never moves the pod; the host still advances the round.
+    if session.status != DraftStatus::Deckbuilding {
+        return Ok(deltas);
+    }
 
     // Check if all human seats have submitted
     let human_count = session
@@ -2747,6 +2951,111 @@ mod tests {
     // UNION (`draft_set_concessions_for`); these rows assert the union against
     // its parts, so they need the per-set answer too.
     use engine::game::deck_validation::draft_set_concessions;
+
+    #[test]
+    fn submit_deck_keeps_printing_art_and_strips_finish() {
+        use engine::types::card_printing::{CardPrinting, DeckSection};
+
+        let (mut session, _) = test_session(2);
+        session.status = DraftStatus::Deckbuilding;
+        let art = CardPrinting::owner("m21", "260");
+        let mut printing = art.clone();
+        printing.finish = Some(serde_json::json!("etched"));
+
+        let deltas = apply(
+            &mut session,
+            DraftAction::SubmitDeck {
+                seat: 0,
+                main_deck: vec!["Plains".into(); 40],
+                commanders: Vec::new(),
+                companion: None,
+                copy_selection: None,
+                printings: vec![DeckPrinting {
+                    section: DeckSection::MainDeck,
+                    name: "Plains".into(),
+                    count: 2,
+                    printing,
+                }],
+            },
+            None,
+        )
+        .unwrap();
+
+        assert!(deltas.contains(&DraftDelta::DeckSubmitted { seat: 0 }));
+        let rows = &session.submitted_decks[&PlayerId(0)].printings;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].printing.set_code, art.set_code);
+        assert_eq!(rows[0].printing.collector_number, art.collector_number);
+        assert_eq!(rows[0].printing.finish, None);
+    }
+
+    #[test]
+    fn submitted_printings_replace_atomically_and_clear_on_empty_resubmission() {
+        use engine::types::card_printing::{CardPrinting, DeckSection};
+        let (mut session, _) = test_session(2);
+        session.status = DraftStatus::Deckbuilding;
+        let submission = |name: &str, set: Option<&str>| DraftAction::SubmitDeck {
+            seat: 0,
+            main_deck: vec![name.into(); 40],
+            commanders: Vec::new(),
+            companion: None,
+            copy_selection: None,
+            printings: set
+                .into_iter()
+                .map(|set| DeckPrinting {
+                    section: DeckSection::MainDeck,
+                    name: name.into(),
+                    count: 2,
+                    printing: CardPrinting::owner(set, "001"),
+                })
+                .collect(),
+        };
+        for (name, set) in [
+            ("Plains", Some("lea")),
+            ("Island", Some("leb")),
+            ("Island", Some("2ed")),
+            ("Island", None),
+        ] {
+            let action = submission(name, set);
+            let DraftAction::SubmitDeck {
+                main_deck,
+                commanders,
+                printings,
+                ..
+            } = action.clone()
+            else {
+                unreachable!()
+            };
+            let deltas = apply(&mut session, action, None).unwrap();
+            assert!(deltas.contains(&DraftDelta::DeckSubmitted { seat: 0 }));
+            assert_eq!(session.status, DraftStatus::Deckbuilding);
+            assert_eq!(
+                session.submitted_decks[&PlayerId(0)],
+                DraftDeckSubmission {
+                    seat: 0,
+                    main_deck,
+                    commanders,
+                    companion: None,
+                    printings,
+                    main_printings: None,
+                },
+                "accepted resubmission replaces names and printings, including empty clearing"
+            );
+        }
+        apply(&mut session, submission("Plains", Some("lea")), None).unwrap();
+        let before = session.submitted_decks.clone();
+        assert!(apply(&mut session, submission("Not in pool", Some("bad")), None).is_err());
+        assert_eq!(
+            session.submitted_decks, before,
+            "invalid names preserve the prior submission"
+        );
+        session.status = DraftStatus::Pairing;
+        assert!(apply(&mut session, submission("Island", None), None).is_err());
+        assert_eq!(
+            session.submitted_decks, before,
+            "invalid transition preserves the prior submission"
+        );
+    }
 
     #[test]
     fn cube_booster_pool_captures_original_entries_before_picks_and_restores() {
@@ -2895,6 +3204,7 @@ mod tests {
                         name: format!("Mixed {seat}-{pack_number}-{i}"),
                         set_code: "MIX".to_string(),
                         collector_number: format!("{}", i + 1),
+                        printing: None,
                         rarity: "common".to_string(),
                         colors: Vec::new(),
                         cmc: 0,
@@ -3607,6 +3917,7 @@ mod tests {
                 name: format!("Card {i}"),
                 set_code: "TST".to_string(),
                 collector_number: format!("{i}"),
+                printing: None,
                 rarity: "common".to_string(),
                 colors: Vec::new(),
                 cmc: 0,
@@ -3624,6 +3935,9 @@ mod tests {
                 seat: 0,
                 main_deck,
                 commanders: Vec::new(),
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -3643,6 +3957,7 @@ mod tests {
                 name: format!("Card {i}"),
                 set_code: "TST".to_string(),
                 collector_number: format!("{i}"),
+                printing: None,
                 rarity: "common".to_string(),
                 colors: Vec::new(),
                 cmc: 0,
@@ -3658,6 +3973,9 @@ mod tests {
                 seat: 0,
                 main_deck,
                 commanders: Vec::new(),
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         );
@@ -3702,6 +4020,7 @@ mod tests {
                 name: format!("Card {i}"),
                 set_code: "TST".to_string(),
                 collector_number: format!("{i}"),
+                printing: None,
                 rarity: "common".to_string(),
                 colors: Vec::new(),
                 cmc: 0,
@@ -3719,6 +4038,9 @@ mod tests {
                 seat: 0,
                 main_deck,
                 commanders: Vec::new(),
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -3734,13 +4056,14 @@ mod tests {
         let (mut session, _) = test_session(2);
         session.status = DraftStatus::Deckbuilding;
 
-        for seat in 0..2 {
-            session.pools[seat] = (0..42)
+        for (seat, pool) in session.pools.iter_mut().enumerate().take(2) {
+            *pool = (0..42)
                 .map(|i| DraftCardInstance {
                     instance_id: format!("s{seat}-card-{i}"),
                     name: format!("Card {i}"),
                     set_code: "TST".to_string(),
                     collector_number: format!("{i}"),
+                    printing: None,
                     rarity: "common".to_string(),
                     colors: Vec::new(),
                     cmc: 0,
@@ -3763,6 +4086,9 @@ mod tests {
                 seat: 0,
                 main_deck: make_deck(),
                 commanders: Vec::new(),
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -3775,6 +4101,9 @@ mod tests {
                 seat: 1,
                 main_deck: make_deck(),
                 commanders: Vec::new(),
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -3823,6 +4152,7 @@ mod tests {
                 name: format!("Card {i}"),
                 set_code: "TST".to_string(),
                 collector_number: format!("{i}"),
+                printing: None,
                 rarity: "common".to_string(),
                 colors: Vec::new(),
                 cmc: 0,
@@ -3850,6 +4180,9 @@ mod tests {
                 // so `CommanderNotInDeck` cannot fire. The row's subject is
                 // unchanged -- only what makes a Commander deck legal is.
                 commanders: vec!["Card 0".to_string()],
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -3920,13 +4253,14 @@ mod tests {
             },
         ];
         session.status = DraftStatus::Deckbuilding;
-        for seat in 0..2 {
-            session.pools[seat] = (0..42)
+        for (seat, pool) in session.pools.iter_mut().enumerate().take(2) {
+            *pool = (0..42)
                 .map(|i| DraftCardInstance {
                     instance_id: format!("s{seat}-card-{i}"),
                     name: format!("Card {i}"),
                     set_code: "TST".to_string(),
                     collector_number: format!("{i}"),
+                    printing: None,
                     rarity: "common".to_string(),
                     colors: Vec::new(),
                     cmc: 0,
@@ -3955,6 +4289,9 @@ mod tests {
                 // so `CommanderNotInDeck` cannot fire. The row's subject is
                 // unchanged -- only what makes a Commander deck legal is.
                 commanders: vec!["Card 0".to_string()],
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -3978,6 +4315,9 @@ mod tests {
                 // so `CommanderNotInDeck` cannot fire. The row's subject is
                 // unchanged -- only what makes a Commander deck legal is.
                 commanders: vec!["Card 0".to_string()],
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -4013,13 +4353,14 @@ mod tests {
     fn premier_pod_reaches_pairing_then_match_in_progress() {
         let (mut session, _) = test_session(2);
         session.status = DraftStatus::Deckbuilding;
-        for seat in 0..2 {
-            session.pools[seat] = (0..42)
+        for (seat, pool) in session.pools.iter_mut().enumerate().take(2) {
+            *pool = (0..42)
                 .map(|i| DraftCardInstance {
                     instance_id: format!("s{seat}-card-{i}"),
                     name: format!("Card {i}"),
                     set_code: "TST".to_string(),
                     collector_number: format!("{i}"),
+                    printing: None,
                     rarity: "common".to_string(),
                     colors: Vec::new(),
                     cmc: 0,
@@ -4041,6 +4382,9 @@ mod tests {
                 seat: 0,
                 main_deck: make_deck(),
                 commanders: Vec::new(),
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -4055,6 +4399,9 @@ mod tests {
                 seat: 1,
                 main_deck: make_deck(),
                 commanders: Vec::new(),
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -4079,6 +4426,9 @@ mod tests {
                 seat: 0,
                 main_deck: vec![],
                 commanders: Vec::new(),
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         );
@@ -4089,6 +4439,95 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A seat-0 basics-only deck: `test_session` pools are empty, so only the
+    /// addable basics validate.
+    fn basics_submission(name: &str) -> DraftAction {
+        DraftAction::SubmitDeck {
+            seat: 0,
+            main_deck: vec![name.into(); 40],
+            commanders: Vec::new(),
+            copy_selection: None,
+            printings: Vec::new(),
+            companion: None,
+        }
+    }
+
+    /// A pod between rounds whose seat 0 already submitted 40 Plains.
+    fn round_complete_session(policy: PodPolicy) -> DraftSession {
+        let (mut session, _) = test_session(2);
+        session.config.pod_policy = policy;
+        session.status = DraftStatus::Deckbuilding;
+        apply(&mut session, basics_submission("Plains"), None).unwrap();
+        session.status = DraftStatus::RoundComplete;
+        session
+    }
+
+    #[test]
+    fn casual_pod_accepts_a_deck_revision_between_rounds_without_moving_the_pod() {
+        let mut session = round_complete_session(PodPolicy::Casual);
+
+        let deltas = apply(&mut session, basics_submission("Island"), None).unwrap();
+
+        assert_eq!(deltas, vec![DraftDelta::DeckSubmitted { seat: 0 }]);
+        assert_eq!(
+            session.submitted_decks[&PlayerId(0)].main_deck,
+            vec!["Island".to_string(); 40],
+            "MTR 7.3: the revision replaces the submission the next round reads"
+        );
+        assert_eq!(session.status, DraftStatus::RoundComplete);
+    }
+
+    #[test]
+    fn competitive_pod_refuses_a_deck_revision_between_rounds() {
+        // Reach guard: the identical payload is accepted in a Casual pod.
+        let mut casual = round_complete_session(PodPolicy::Casual);
+        assert!(apply(&mut casual, basics_submission("Island"), None).is_ok());
+
+        let mut session = round_complete_session(PodPolicy::Competitive);
+        let before = session.submitted_decks.clone();
+        let result = apply(&mut session, basics_submission("Island"), None);
+
+        assert!(matches!(
+            result,
+            Err(DraftError::InvalidTransition {
+                from: DraftStatus::RoundComplete,
+                ..
+            })
+        ));
+        assert_eq!(session.submitted_decks, before);
+    }
+
+    #[test]
+    fn between_rounds_revision_is_validated_against_the_seat_pool() {
+        let mut session = round_complete_session(PodPolicy::Casual);
+        let before = session.submitted_decks.clone();
+
+        let result = apply(&mut session, basics_submission("Not in pool"), None);
+
+        assert!(matches!(result, Err(DraftError::ValidationFailed { .. })));
+        assert_eq!(session.submitted_decks, before);
+        assert_eq!(session.status, DraftStatus::RoundComplete);
+    }
+
+    #[test]
+    fn casual_pod_refuses_a_deck_revision_outside_the_between_rounds_window() {
+        // Reach guard: `round_complete_session` itself proves Casual accepts at
+        // `RoundComplete` (the casual acceptance test covers the revision).
+        for status in [DraftStatus::Pairing, DraftStatus::MatchInProgress] {
+            let mut session = round_complete_session(PodPolicy::Casual);
+            session.status = status;
+            let before = session.submitted_decks.clone();
+
+            let result = apply(&mut session, basics_submission("Island"), None);
+
+            assert!(
+                matches!(result, Err(DraftError::InvalidTransition { from, .. }) if from == status),
+                "{status:?} must refuse SubmitDeck"
+            );
+            assert_eq!(session.submitted_decks, before);
+        }
     }
 
     #[test]
@@ -4123,8 +4562,8 @@ mod tests {
     fn swiss_pairings_include_bot_filled_seats() {
         let (mut session, _) = test_session(8);
         session.status = DraftStatus::Deckbuilding;
-        for seat in 2..8 {
-            session.seats[seat] = DraftSeat::Bot {
+        for (seat, slot) in session.seats.iter_mut().enumerate().take(8).skip(2) {
+            *slot = DraftSeat::Bot {
                 name: format!("Bot {seat}"),
             };
         }
@@ -5643,6 +6082,7 @@ mod tests {
                 name: format!("Card {i}"),
                 set_code: set_code.to_string(),
                 collector_number: format!("{i}"),
+                printing: None,
                 rarity: "common".to_string(),
                 colors: Vec::new(),
                 cmc: 0,
@@ -5676,6 +6116,9 @@ mod tests {
                 seat: 0,
                 main_deck: deck_with(2),
                 commanders: designations.clone(),
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -5690,6 +6133,9 @@ mod tests {
                 seat: 0,
                 main_deck: deck_with(3),
                 commanders: designations,
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         );
@@ -5715,6 +6161,9 @@ mod tests {
                 seat: 0,
                 main_deck,
                 commanders: vec![filler.card_name.clone()],
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -5745,6 +6194,9 @@ mod tests {
                 seat: 0,
                 main_deck: main_deck.clone(),
                 commanders: over_bound,
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         );
@@ -5772,6 +6224,9 @@ mod tests {
                 seat: 0,
                 main_deck,
                 commanders: at_bound,
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -5797,6 +6252,9 @@ mod tests {
                 seat: 0,
                 main_deck: main_deck.clone(),
                 commanders: vec!["Card 999".to_string()],
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         );
@@ -5818,6 +6276,9 @@ mod tests {
                 seat: 0,
                 main_deck,
                 commanders: vec!["Card 0".to_string()],
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -5951,6 +6412,7 @@ mod tests {
                 name: format!("Card {i}"),
                 set_code: "TST".to_string(),
                 collector_number: format!("{i}"),
+                printing: None,
                 rarity: "common".to_string(),
                 colors: Vec::new(),
                 cmc: 0,
@@ -5992,6 +6454,9 @@ mod tests {
                 seat: 0,
                 main_deck: deck.clone(),
                 commanders: Vec::new(),
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -6017,6 +6482,9 @@ mod tests {
                     seat: 0,
                     main_deck: deck.clone(),
                     commanders: Vec::new(),
+                    companion: None,
+                    copy_selection: None,
+                    printings: Vec::new(),
                 },
                 None,
             )
@@ -6050,6 +6518,9 @@ mod tests {
                 seat: 0,
                 main_deck: deck.clone(),
                 commanders: Vec::new(),
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -6078,6 +6549,9 @@ mod tests {
                 seat: 0,
                 main_deck: deck,
                 commanders: vec!["Card 0".to_string()],
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -6098,6 +6572,9 @@ mod tests {
                 seat: 0,
                 main_deck: pooled_deck(40),
                 commanders: Vec::new(),
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -6118,6 +6595,9 @@ mod tests {
                     "Card 1".to_string(),
                     "Card 2".to_string(),
                 ],
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
