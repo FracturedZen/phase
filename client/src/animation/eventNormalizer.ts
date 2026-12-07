@@ -1,6 +1,11 @@
 import type { GameEvent, GameState } from "../adapter/types";
 import type { AnimationEvent, AnimationStep, PacingCategory, StepEffect } from "./types";
 import {
+  type CombatStrikeBand,
+  combatStrikeBandForEvent,
+  combatStrikeStepMs,
+} from "./combatStrike";
+import {
   DEFAULT_DURATION,
   EVENT_DURATIONS,
   GROUPED_COMBAT_DAMAGE_DURATION_MS,
@@ -18,13 +23,17 @@ import {
 
 /** Events that produce no visual output and are skipped entirely. */
 const NON_VISUAL_EVENTS = new Set([
+  // Un-card gags play out-of-band (`flashUnActionEvents` → UnActionOverlay).
+  "UnTellPerformed",
+  "PhraseSaid",
+  "GotchaSaid",
+  "ObjectTouched",
   "PriorityPassed",
   "MulliganStarted",
   "GameStarted",
   "ExtraTurnCreated",
   "ManaAdded",
   "DamageCleared",
-  "PowerToughnessChanged",
   "CardsDrawn",
   "CardDrawn",
   "PermanentTapped",
@@ -38,6 +47,9 @@ const NON_VISUAL_EVENTS = new Set([
   // CR 714.2: same class as StackResolved — the chapter ability's own effects
   // are what the player sees; this event exists for meta-triggers.
   "SagaChapterAbilityResolved",
+  // CR 603.2: bookkeeping for observer triggers, same class as
+  // SagaChapterAbilityResolved; the observed ability's stack entry animates.
+  "AbilityTriggered",
   "ReplacementApplied",
   "Regenerated",
   "AttackersDeclared",
@@ -52,6 +64,17 @@ const NON_VISUAL_EVENTS = new Set([
   "DieRollIgnored",
   "StartingPlayerContest",
   "CoinFlipped",
+  // Engine bookkeeping with nothing on the board to show: the repetition's own events animate.
+  "ResolutionHalted",
+  "ShortcutRepetition",
+  // Placement adds a game-log entry after the mode choice.
+  "FaceDilemmaPlaced",
+  // A phase boundary is drawn by nothing: no choreography, overlay or sound reads
+  // it, and the game log is built from the engine's log entries, not from steps.
+  // A pass crossing phases would otherwise queue an empty 200 ms step per phase.
+  // TurnStarted stays a step: its banner is flashed by dispatch, its beat is kept.
+  "PhaseChanged",
+  "PhaseChangedFor",
 ]);
 
 /** Whether an event produces no visual output. CR 605.3b: a mana ability's
@@ -59,8 +82,14 @@ const NON_VISUAL_EVENTS = new Set([
  *  so tapping a land plays no ability-activation step or sound. The `kind`
  *  field is supplied by the engine. */
 function isNonVisualEvent(event: GameEvent): boolean {
+  if (event.type === "PowerToughnessChanged") {
+    return event.data.kind !== "BoundaryPresentation"
+      || !Number.isSafeInteger(event.data.incarnation)
+      || (event.data.incarnation ?? -1) < 0;
+  }
   return NON_VISUAL_EVENTS.has(event.type)
-    || (event.type === "AbilityActivated" && event.data.kind === "Mana");
+    || (event.type === "AbilityActivated" && event.data.kind === "Mana")
+    || (event.type === "PlayerPerformedAction" && event.data.action === "FaceDilemma");
 }
 
 /** Events that always begin a new step, regardless of context. */
@@ -89,6 +118,10 @@ interface NormalizeEventsOptions {
    *  a later batch, after the card has left where it was cast from; its
    *  announcement gets a step of its own so the flight lifts the card from there. */
   announcementState?: AnnouncementState | null;
+  /** The state BEFORE `events`. Combat strike bands are read from it once,
+   *  here, and carried on each effect. Omitted by callers that have none
+   *  (tests, previews): every combat hit then keeps today's fixed slam. */
+  preEventState?: GameState | null;
 }
 
 type AnnouncementState = Pick<GameState, "stack" | "has_pending_cast">;
@@ -107,6 +140,11 @@ function sameTypeGrouping(effect: StepEffect, lastStep: AnimationStep): boolean 
     ({ event }) => event.type === effect.event.type || leavesBattlefield(event)
       || ((effect.event.type === "CreatureDestroyed" || effect.event.type === "PermanentSacrificed") && libraryShuffle(event)),
   );
+}
+
+/** Only consecutive P/T effects share a step; departures are independent. */
+function sameEventTypeGrouping(effect: StepEffect, lastStep: AnimationStep): boolean {
+  return lastStep.effects.every(({ event }) => event.type === effect.event.type);
 }
 
 type DestructionType = "CreatureDestroyed" | "PermanentSacrificed";
@@ -139,11 +177,14 @@ function destructionOfMove(events: GameEvent[], index: number): { type: Destruct
  * (i.e., source and Object target are swapped), indicating a single attacker↔blocker
  * engagement. Scans all steps because the engine emits all attacker assignments
  * before any blocker assignments, so pairs are never adjacent in the event stream.
+ *
+ * Returns the already-present effect that slams, so a merged return can copy its
+ * band and duration and never move the shared impact frame.
  */
-function findCombatPairStep(
+function findCombatPairMatch(
   effect: StepEffect,
   steps: AnimationStep[],
-): AnimationStep | null {
+): { step: AnimationStep; slamming: StepEffect } | null {
   if (effect.event.type !== "DamageDealt") return null;
   const { source_id, target } = effect.event.data;
   if (!("Object" in target)) return null;
@@ -157,7 +198,7 @@ function findCombatPairStep(
         "Object" in prevTarget &&
         prevTarget.Object === source_id
       ) {
-        return step;
+        return { step, slamming: e };
       }
     }
   }
@@ -169,6 +210,7 @@ function findCombatPairStep(
  * To add a new grouping behavior, register it here.
  */
 const GROUPING_STRATEGIES: Map<string, GroupingStrategy> = new Map([
+  ["PowerToughnessChanged", sameEventTypeGrouping],
   ["CreatureDestroyed", sameTypeGrouping],
   ["PermanentSacrificed", sameTypeGrouping],
 ]);
@@ -216,11 +258,20 @@ function meldPresentedZoneChanges(events: GameEvent[]): Set<number> {
 
 function toEffect(
   event: GameEvent,
+  sourceEventOrder: number,
   pacingMultipliers: Record<PacingCategory, number>,
+  strikeBand?: CombatStrikeBand,
 ): StepEffect {
   const baseDuration = EVENT_DURATIONS[event.type] ?? DEFAULT_DURATION;
   const multiplier = pacingMultipliers[eventCategory(event.type)];
-  return { event, duration: Math.round(baseDuration * multiplier) };
+  const pacedMs = Math.round(baseDuration * multiplier);
+  const effect: StepEffect = {
+    event,
+    duration: strikeBand ? combatStrikeStepMs(strikeBand, pacedMs) : pacedMs,
+  };
+  if (strikeBand) effect.strikeBand = strikeBand;
+  if (event.type === "LifeChanged") effect.sourceEventOrder = sourceEventOrder;
+  return effect;
 }
 
 function groupedCombatDamageDuration(
@@ -374,6 +425,11 @@ function adjacentCombatSideEffects(
   return sideEffects;
 }
 
+/**
+ * One collapsed run of combat damage to a player. It is presented as a flurry,
+ * not card slams, so it carries no strike band and keeps the flurry's own fixed
+ * impact delay (`GROUPED_DAMAGE_FLURRY_IMPACT_DELAY_MS`).
+ */
 function buildGroupedStep(
   playerId: number,
   sourceIds: number[],
@@ -401,6 +457,7 @@ function buildGroupedStep(
       },
       duration: EVENT_DURATIONS.LifeChanged,
       displayOnly: true,
+      sourceEventOrder: change.sourceEventOrder,
     });
   }
 
@@ -414,8 +471,9 @@ function buildGroupedStep(
  *  sequence, or an earlier total when the final event came from a pre-field peer. */
 interface AggregatedLifeChange {
   amount: number;
-  /** `undefined` when the final consumed event came from a pre-field peer. */
+  /** `undefined` when the chronologically latest event came from a pre-field peer. */
   newTotal: number | undefined;
+  sourceEventOrder: number;
 }
 
 function addLifeChange(
@@ -423,11 +481,13 @@ function addLifeChange(
   playerId: number,
   amount: number,
   newTotal: number | undefined,
+  sourceEventOrder: number,
 ): void {
   const previous = changes.get(playerId);
   changes.set(playerId, {
     amount: (previous?.amount ?? 0) + amount,
-    newTotal,
+    newTotal: previous && previous.sourceEventOrder > sourceEventOrder ? previous.newTotal : newTotal,
+    sourceEventOrder: Math.max(previous?.sourceEventOrder ?? -1, sourceEventOrder),
   });
 }
 
@@ -442,6 +502,7 @@ function buildLifeChangeStep(lifeChanges: Map<number, AggregatedLifeChange>): An
       },
       duration: EVENT_DURATIONS.LifeChanged,
       displayOnly: true,
+      sourceEventOrder: change.sourceEventOrder,
     });
   }
   return { effects, duration: stepDuration(effects) };
@@ -470,7 +531,7 @@ function findPositiveLifeChanges(
     const event = events[index];
     if (consumed.has(index) || event.type !== "LifeChanged" || event.data.amount <= 0) continue;
     indices.add(index);
-    addLifeChange(changes, event.data.player_id, event.data.amount, event.data.new_total);
+    addLifeChange(changes, event.data.player_id, event.data.amount, event.data.new_total, index);
   }
   return { indices, changes };
 }
@@ -542,6 +603,7 @@ function findAggregateReplacements(
             lifeEvent.data.player_id,
             lifeEvent.data.amount,
             lifeEvent.data.new_total,
+            lifeChange.lifeIndex,
           );
         }
       }
@@ -617,6 +679,7 @@ function findAggregateReplacements(
               },
               duration: EVENT_DURATIONS.LifeChanged,
               displayOnly: true,
+              sourceEventOrder: change.sourceEventOrder,
             });
           }
           groupedStep.duration = stepDuration(groupedStep.effects);
@@ -697,7 +760,7 @@ function findCollapsedEventRun(
     unitCount++;
     if (unitCount <= rule.maxAnimatedUnits) {
       for (let offset = 0; offset < unitLength; offset++) {
-        effects.push(toEffect(events[index + offset], pacingMultipliers));
+        effects.push(toEffect(events[index + offset], index + offset, pacingMultipliers));
       }
     }
     index += unitLength;
@@ -732,6 +795,7 @@ function matchingAdjacentDamageUnit(
   consumed: number[];
   lifeDelta: number;
   lifeNewTotal: number | undefined;
+  lifeEventOrder: number | undefined;
 } | null {
   const leadingSideEffects: number[] = [];
   let firstIndex = index;
@@ -758,6 +822,7 @@ function matchingAdjacentDamageUnit(
         consumed: [...leadingSideEffects, firstIndex, ...interveningSideEffects, nextIndex],
         lifeDelta: first.data.amount,
         lifeNewTotal: first.data.new_total,
+        lifeEventOrder: firstIndex,
       };
     }
   }
@@ -781,9 +846,10 @@ function matchingAdjacentDamageUnit(
         consumed: [...consumed, lifeIndex],
         lifeDelta: lifeEvent.data.amount,
         lifeNewTotal: lifeEvent.data.new_total,
+        lifeEventOrder: lifeIndex,
       };
     }
-    return { damage: first, consumed, lifeDelta: 0, lifeNewTotal: undefined };
+    return { damage: first, consumed, lifeDelta: 0, lifeNewTotal: undefined, lifeEventOrder: undefined };
   }
 
   return null;
@@ -809,8 +875,8 @@ function findFallbackRun(
     if (!unit) break;
     sourceIds.push(unit.damage.data.source_id);
     totalDamage += unit.damage.data.amount;
-    if (unit.lifeDelta !== 0) {
-      addLifeChange(lifeChanges, playerId, unit.lifeDelta, unit.lifeNewTotal);
+    if (unit.lifeEventOrder !== undefined) {
+      addLifeChange(lifeChanges, playerId, unit.lifeDelta, unit.lifeNewTotal, unit.lifeEventOrder);
     }
     hitCount++;
     index += unit.consumed.length;
@@ -824,7 +890,7 @@ function findFallbackRun(
   const segmentEnd = aggregateIndex === -1 ? index - 1 : aggregateIndex - 1;
   const positiveLife = findPositiveLifeChanges(events, index, segmentEnd, new Set());
   for (const [lifePlayerId, change] of positiveLife.changes) {
-    addLifeChange(lifeChanges, lifePlayerId, change.amount, change.newTotal);
+    addLifeChange(lifeChanges, lifePlayerId, change.amount, change.newTotal, change.sourceEventOrder);
   }
 
   return {
@@ -863,7 +929,18 @@ export function normalizeEvents(
   options?: NormalizeEventsOptions,
 ): AnimationStep[] {
   const pacingMultipliers = options?.pacingMultipliers ?? defaultPacingMultipliers();
+  // One band decision per combat hit, from the state before this batch.
+  const strikeBands = new Map<GameEvent, CombatStrikeBand>();
+  for (const event of events) {
+    const band = combatStrikeBandForEvent(event, options?.preEventState);
+    if (band) strikeBands.set(event, band);
+  }
   const steps: AnimationStep[] = [];
+  // Steps before this count lie behind a phase boundary that has no step of its own. A later
+  // event never joins them: the boundary used to be the last step, and that kept a hit and a
+  // later loss (an end-step life loss after combat damage) apart.
+  let boundary = 0;
+  const openStep = () => (steps.length > boundary ? steps[steps.length - 1] : undefined);
   let destructionTail: { step: AnimationStep; until: number } | null = null;
   const { replacements: aggregateReplacements, fallbackBlockedIndices } = findAggregateReplacements(events, pacingMultipliers);
   const replacementByAggregateIndex = new Map(
@@ -900,9 +977,12 @@ export function normalizeEvents(
 
     const event = events[index];
     const isAnnouncement = event.type === "StackPushed" && announcements.has(event.data.object_id);
-    if (isNonVisualEvent(event) && !isAnnouncement) continue;
+    if (isNonVisualEvent(event) && !isAnnouncement) {
+      if (event.type === "PhaseChanged" || event.type === "PhaseChangedFor") boundary = steps.length;
+      continue;
+    }
 
-    const effect = toEffect(event, pacingMultipliers);
+    const effect = toEffect(event, index, pacingMultipliers, strikeBands.get(event));
 
     if (destructionTail && index <= destructionTail.until) {
       destructionTail.step.effects.push(effect);
@@ -919,7 +999,7 @@ export function normalizeEvents(
     const destruction = destructionOfMove(events, index);
     if (destruction) {
       // It joins a run of the same destructions, or starts its own.
-      const lastStep = steps[steps.length - 1];
+      const lastStep = openStep();
       const run = lastStep?.effects.some(({ event: other }) => other.type === destruction.type)
         && lastStep.effects.every(({ event: other }) => other.type === destruction.type || leavesBattlefield(other) || libraryShuffle(other));
       if (lastStep && run) {
@@ -932,8 +1012,12 @@ export function normalizeEvents(
       continue;
     }
 
-    if (MERGE_TYPES.has(event.type) && steps.length > 0) {
-      const lastStep = steps[steps.length - 1];
+    const openLast = openStep();
+    if (MERGE_TYPES.has(event.type) && openLast
+        && !(leavesBattlefield(event) && openLast.effects.every(
+          ({ event: previous }) => previous.type === "PowerToughnessChanged",
+        ))) {
+      const lastStep = openLast;
       lastStep.effects.push(effect);
       lastStep.duration = stepDuration(lastStep.effects);
       continue;
@@ -941,18 +1025,24 @@ export function normalizeEvents(
 
     // DamageDealt: pair attacker↔blocker into the same step regardless of position,
     // since the engine emits all attacker assignments before all blocker assignments.
-    const pairStep = findCombatPairStep(effect, steps);
-    if (pairStep) {
-      pairStep.effects.push(effect);
-      pairStep.duration = stepDuration(pairStep.effects);
+    const pair = findCombatPairMatch(effect, steps);
+    if (pair) {
+      // Only the first direction slams. The return carries the slamming effect's
+      // band and duration so its own creature's power cannot move the impact frame.
+      if (pair.slamming.strikeBand) effect.strikeBand = pair.slamming.strikeBand;
+      else delete effect.strikeBand;
+      effect.duration = pair.slamming.duration;
+      pair.step.effects.push(effect);
+      pair.step.duration = stepDuration(pair.step.effects);
       continue;
     }
 
     const grouping = GROUPING_STRATEGIES.get(event.type);
-    if (grouping && steps.length > 0 && grouping(effect, steps[steps.length - 1])) {
-      const lastStep = steps[steps.length - 1];
+    if (grouping && openLast && grouping(effect, openLast)) {
+      const lastStep = openLast;
       lastStep.effects.push(effect);
-      lastStep.duration = stepDuration(lastStep.effects);
+      // The step was already the longest of its effects, so one more only needs comparing with it.
+      lastStep.duration = Math.max(lastStep.duration, effect.duration);
       continue;
     }
 
