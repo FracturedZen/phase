@@ -7,6 +7,7 @@ import { FolderActionsMenu } from "../FolderActionsMenu.tsx";
 import { ConfirmDialog } from "../../ui/ConfirmDialog.tsx";
 import { useKeyboardShortcuts } from "../../../hooks/useKeyboardShortcuts.ts";
 import { useGameStore } from "../../../stores/gameStore.ts";
+import { holdsFullControl, usePreferencesStore } from "../../../stores/preferencesStore.ts";
 import { useUiStore } from "../../../stores/uiStore.ts";
 import { gameStateFactory } from "../../../test/factories/gameStateFactory.ts";
 import { setGameStoreForTest } from "../../../test/helpers/gameStoreHelpers.ts";
@@ -20,12 +21,15 @@ afterEach(() => {
 
 describe("PopoverMenu", () => {
   describe("keyboard boundary", () => {
-    function KeyboardPopoverHarness({ variant = "dialog" }: { variant?: "menu" | "dialog" }) {
+    function KeyboardPopoverHarness({ variant = "dialog", ownsActivationKeys = false }: {
+      variant?: "menu" | "dialog";
+      ownsActivationKeys?: boolean;
+    }) {
       useKeyboardShortcuts();
       return (
         <>
           <button type="button">Outside control</button>
-          <PopoverMenu ariaLabel="Keyboard controls" variant={variant}>
+          <PopoverMenu ariaLabel="Keyboard controls" variant={variant} ownsActivationKeys={ownsActivationKeys}>
             {(close) => (
               <>
                 <details>
@@ -44,14 +48,14 @@ describe("PopoverMenu", () => {
       dispatchActionMock.mockClear();
       useGameStore.getState().reset();
       act(() => {
-        useUiStore.setState({ helpSheetOpen: false, flexEditMode: false, fullControl: false, selectedCardIds: [10] });
+        useUiStore.setState({ helpSheetOpen: false, flexEditMode: false, selectedCardIds: [10] });
       });
     });
 
     afterEach(() => {
       cleanup();
       useGameStore.getState().reset();
-      act(() => useUiStore.setState({ selectedCardIds: [], fullControl: false }));
+      act(() => useUiStore.setState({ selectedCardIds: [] }));
     });
 
     it.each(["Enter", " "])("blocks the active game shortcut for %j inside a dialog", (key) => {
@@ -104,7 +108,7 @@ describe("PopoverMenu", () => {
         expect(event.defaultPrevented).toBe(false);
         expect(documentKeyDown).not.toHaveBeenCalled();
         expect(windowKeyDown).not.toHaveBeenCalled();
-        expect(useUiStore.getState().fullControl).toBe(false);
+        expect(holdsFullControl(usePreferencesStore.getState())).toBe(false);
       } finally {
         document.removeEventListener("keydown", documentKeyDown);
         window.removeEventListener("keydown", windowKeyDown);
@@ -145,6 +149,23 @@ describe("PopoverMenu", () => {
       expect(dispatchActionMock).toHaveBeenCalledWith({ type: "PassPriority" });
       expect(dispatch).not.toHaveBeenCalled();
       expect(screen.getByRole("menu", { name: "Keyboard controls" })).toBeInTheDocument();
+    });
+
+    it.each(["Enter", " "])("contains %j in an opted-in menu without preventing native activation", (key) => {
+      setGameStoreForTest({ gameMode: "ai", gameState: gameStateFactory.priority().build() });
+      render(<KeyboardPopoverHarness variant="menu" ownsActivationKeys />);
+      fireEvent.keyDown(screen.getByRole("button", { name: "Outside control" }), { key });
+      expect(dispatchActionMock).toHaveBeenCalledTimes(1);
+      dispatchActionMock.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: "Keyboard controls" }));
+      const button = screen.getByRole("button", { name: "Close panel" });
+      button.focus();
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      fireEvent(button, event);
+      expect(event.defaultPrevented).toBe(false);
+      expect(dispatchActionMock).not.toHaveBeenCalled();
+      fireEvent.click(button);
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     });
   });
 
