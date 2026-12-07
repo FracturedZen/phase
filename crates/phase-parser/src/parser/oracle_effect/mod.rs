@@ -20460,13 +20460,22 @@ fn try_parse_cast_from_tracked_exile_grant(tp: TextPair<'_>) -> Option<ParsedEff
             };
             let (i, parsed) = alt((singular, plural, plural_typed)).parse(i)?;
             let (i, _) = tag(" from among ").parse(i)?;
-            let (i, _) = alt((
-                tag("those exiled cards"),
-                tag("the exiled cards"),
-                tag("those cards"),
-                tag("them"),
-            ))
-            .parse(i)?;
+            // The bare anaphors "those cards"/"them" are accepted only after
+            // the look prefix (Arvinox). Without it, "you may cast spells from
+            // among them" (Apex of Power, Svella) stays on the shared
+            // `CastFromZone` exile-anaphor path (CR 608.2c), which owns its
+            // lingering/resolution driver.
+            let (i, _) = if has_look_prefix {
+                alt((
+                    tag("those exiled cards"),
+                    tag("the exiled cards"),
+                    tag("those cards"),
+                    tag("them"),
+                ))
+                .parse(i)?
+            } else {
+                alt((tag("those exiled cards"), tag("the exiled cards"))).parse(i)?
+            };
             Ok((
                 i,
                 (parsed.0, parsed.1, explicit_permission, has_look_prefix),
