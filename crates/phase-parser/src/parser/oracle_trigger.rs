@@ -15635,6 +15635,9 @@ fn trigger_condition_objects(
         destination_constraint: _,
         trigger_zones: _,
         phase: _,
+        // CR 505.1b: which main phase of the turn (a count of phases), not an
+        // object.
+        main_phase_ordinal: _,
         optional: _,
         damage_kind: _,
         secondary: _,
