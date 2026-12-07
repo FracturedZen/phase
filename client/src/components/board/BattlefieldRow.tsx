@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import { useIsCompactHeight } from "../../hooks/useIsCompactHeight.ts";
 import { usePreferencesStore } from "../../stores/preferencesStore.ts";
+import { observeViewportSize, screenScale } from "../../utils/screenScale.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import type { GroupedPermanent } from "../../viewmodel/battlefieldProps";
 import { useBoardInteractionState } from "./BoardInteractionContext.tsx";
@@ -35,6 +36,10 @@ interface BattlefieldRowProps {
    *  third-width pane's short creature band, bleeding cards over the rows
    *  above; a lower floor lets the measure-based fit actually fit. */
   splitOverview?: boolean;
+  /** An opponent's row outside a rows viewport (creatures; other in a split
+   *  pane): marked `data-opponent-cards` so the action rail's first-run hint
+   *  never covers a card in it. */
+  opponentCards?: boolean;
 }
 
 const ROW_JUSTIFY: Record<string, string> = {
@@ -80,11 +85,14 @@ export function BattlefieldRow({
   dividerBeforeIndex,
   fixedSize = false,
   splitOverview = false,
+  opponentCards = false,
 }: BattlefieldRowProps) {
   const { t } = useTranslation("game");
   const battlefieldCardDisplay = usePreferencesStore((s) => s.battlefieldCardDisplay);
   const isCompactHeight = useIsCompactHeight();
   const combatMode = useUiStore((s) => s.combatMode);
+  const [viewportScale, setViewportScale] = useState(screenScale);
+  useEffect(() => observeViewportSize(() => setViewportScale(screenScale())), []);
   const { blockableAttackerIds } = useBoardInteractionState();
   const containerRef = useRef<HTMLDivElement>(null);
   const [containerSize, setContainerSize] = useState<{ width: number; height: number } | null>(null);
@@ -144,7 +152,7 @@ export function BattlefieldRow({
    *  clamp stops firing for any band tall enough to matter. */
   const MIN_CARD_H = splitOverview ? 44 : isCompactHeight ? 56 : 80;
   /** Maximum creature card height — prevents oversized cards with few creatures */
-  const MAX_CARD_H = isCompactHeight ? 90 : 150;
+  const MAX_CARD_H = isCompactHeight ? 90 : Math.round(150 * viewportScale);
   let creatureWrap = false;
   const renderedGroups = groups.map((group) => {
     const manualExpanded = expandedGroupIds.has(group.ids[0]);
@@ -263,6 +271,7 @@ export function BattlefieldRow({
   return (
     <div
       ref={containerRef}
+      data-opponent-cards={opponentCards ? "" : undefined}
       className={`relative flex ${minH} ${rowType === "creatures" ? `${creatureClass} ${creatureWrap ? "gap-x-2 gap-y-3" : "gap-2"}` : nonCreatureClass} ${ROW_JUSTIFY[rowType]} ${className ?? ""}`}
       style={rowStyle}
     >
