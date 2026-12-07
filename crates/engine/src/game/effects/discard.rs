@@ -374,28 +374,6 @@ pub fn resolve(
         _ => (false, None, TargetFilter::Any, false, None),
     };
 
-    // CR 115.1d: Only a declared targeted discard (using the word "target") may consume targets chosen at cast time.
-    let declared_target_discard =
-        crate::types::ability::extract_target_filter_from_effect(&ability.effect).is_some();
-    // CR 608.2c: "That player discards that card" (Dread Fugue) binds the reveal
-    // choice via `ParentTarget` — not a cast-time target slot, but the forwarded
-    // object id must still be discarded. Controller-scoped "discard a card"
-    // (Macabre Waltz) must not consume propagated bounce targets (issue #3257).
-    let object_bound_discard = ability.effect.target_filter().is_some_and(|t| {
-        matches!(
-            t,
-            TargetFilter::ParentTarget
-                | TargetFilter::ParentTargetSlot { .. }
-                | TargetFilter::LastRevealed
-                | TargetFilter::LastZoneChanged
-                | TargetFilter::SelfRef
-                | TargetFilter::TriggeringSource
-                | TargetFilter::LastCreated
-                | TargetFilter::AttachedTo
-                | TargetFilter::CostPaidObject
-        )
-    });
-
     // CR 400.7 + CR 603.7c + CR 603.7b: a delayed discard whose pinned referent
     // became a new object discards nothing, and the trigger still resolves.
     //
@@ -418,9 +396,7 @@ pub fn resolve(
     // returned card as chain context (CR 608.2c); that card changing zones
     // is not this instruction's referent going stale, so the discard must
     // still happen from the player's hand.
-    if (declared_target_discard || object_bound_discard)
-        && ability.pinned_object_targets_all_stale(state)
-    {
+    if stale_pin_skips_discard(state, ability) {
         events.push(GameEvent::EffectResolved {
             kind: EffectKind::from(&ability.effect),
             source_id: ability.source_id,
@@ -798,6 +774,43 @@ pub fn resolve(
     Ok(())
 }
 
+/// CR 115.1d: Only a declared targeted discard (using the word "target") may
+/// consume targets chosen at cast time.
+fn declared_target_discard(ability: &ResolvedAbility) -> bool {
+    crate::types::ability::extract_target_filter_from_effect(&ability.effect).is_some()
+}
+
+/// CR 608.2c: "That player discards that card" (Dread Fugue) binds the reveal
+/// choice via `ParentTarget` — not a cast-time target slot, but the forwarded
+/// object id must still be discarded. Controller-scoped "discard a card"
+/// (Macabre Waltz) must not consume propagated bounce targets (issue #3257).
+fn object_bound_discard(ability: &ResolvedAbility) -> bool {
+    ability.effect.target_filter().is_some_and(|t| {
+        matches!(
+            t,
+            TargetFilter::ParentTarget
+                | TargetFilter::ParentTargetSlot { .. }
+                | TargetFilter::LastRevealed
+                | TargetFilter::LastZoneChanged
+                | TargetFilter::SelfRef
+                | TargetFilter::TriggeringSource
+                | TargetFilter::LastCreated
+                | TargetFilter::AttachedTo
+                | TargetFilter::CostPaidObject
+        )
+    })
+}
+
+/// CR 400.7 + CR 603.7c: a discard whose pinned referent became a new object
+/// discards nothing. Issue #9842 (Vanish into Memory): this applies only when
+/// the discard's object targets designate what gets discarded (declared or
+/// object-bound). A player-scoped discard that merely inherits the parent's
+/// card as chain context (CR 608.2c) still discards from the player's hand.
+fn stale_pin_skips_discard(state: &GameState, ability: &ResolvedAbility) -> bool {
+    (declared_target_discard(ability) || object_bound_discard(ability))
+        && ability.pinned_object_targets_all_stale(state)
+}
+
 /// The cards a specific-card discard names: `Some` exactly when [`resolve`]
 /// takes its specific-card branch (a declared, object-bound or parent-reveal
 /// discard), `None` when it discards from a player's hand through
@@ -867,10 +880,12 @@ fn specific_discard_cards(state: &GameState, ability: &ResolvedAbility) -> Optio
     // Any OTHER empty-`specific_targets`, declared/object-bound discard falls
     // through to the generic hand-choice/random path (`None`), exactly as
     // before #4950's broken fix.
+    let declared = declared_target_discard(ability);
+    let object_bound = object_bound_discard(ability);
     let parent_reveal_choice_found_nothing =
         ability.parent_target_missing_reason == Some(ParentTargetMissingReason::RevealHandChoice);
-    ((!specific_targets.is_empty() && (declared_target_discard || object_bound_discard))
-        || (object_bound_discard && parent_reveal_choice_found_nothing))
+    ((!specific_targets.is_empty() && (declared || object_bound))
+        || (object_bound && parent_reveal_choice_found_nothing))
         .then_some(specific_targets)
 }
 
@@ -968,7 +983,7 @@ pub(crate) fn optional_discard_is_infeasible(state: &GameState, ability: &Resolv
         || ability.optional_for.is_some()
         || ability.repeat_for.is_some()
         || ability.player_scope.is_some()
-        || ability.pinned_object_targets_all_stale(state)
+        || stale_pin_skips_discard(state, ability)
         || specific_discard_cards(state, ability).is_some()
     {
         return false;
