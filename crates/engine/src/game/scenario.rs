@@ -213,6 +213,15 @@ impl GameScenario {
     pub fn at_phase(&mut self, phase: Phase) -> &mut Self {
         self.state.phase = phase;
         self.state.turn_number = 2;
+        // CR 505.1 + CR 505.1b: a scenario placed in `phase` models a turn that
+        // reached it normally, so the main phases that turn has begun by now (the
+        // one in progress included) are on record. "First/second main phase"
+        // ordinals and "after the first main phase" checks count them.
+        for main in [Phase::PreCombatMain, Phase::PostCombatMain] {
+            if phase >= main && self.state.steps_started_this_turn.count(main) == 0 {
+                self.state.steps_started_this_turn.record(main);
+            }
+        }
         self.state.waiting_for = WaitingFor::Priority {
             player: self.state.active_player,
         };
