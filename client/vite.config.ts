@@ -105,6 +105,41 @@ function workspaceVersion(): string {
   }
 }
 
+const PRINTINGS_SHARD_FILENAME = /^scryfall-printings-shard-([0-9a-f]+)\.json$/;
+
+function hexPrefixes(width: number): string[] {
+  return Array.from({ length: 16 ** width }, (_, i) => i.toString(16).padStart(width, "0"));
+}
+
+/**
+ * Prefix width of the per-oracle printings shard family: the partition of
+ * `scryfall-printings.json` by the lowercase prefix of each oracle id that
+ * `scripts/gen-scryfall-printings.sh` emits beside the full catalog. The
+ * family's `scryfall-printings-shard-<prefix>.json` entries in data-files.json
+ * are the one declaration of this width; the generator reads it from there too.
+ * Fails closed unless the family lists every lowercase hex prefix of one width
+ * exactly once (fixed-width hex in index order is already lexicographic).
+ */
+function printingsShardPrefixWidth(manifest: readonly string[]): number {
+  const prefixes = manifest
+    .map((filename) => PRINTINGS_SHARD_FILENAME.exec(filename)?.[1])
+    .filter((prefix): prefix is string => prefix !== undefined)
+    .sort();
+  const width = prefixes[0]?.length ?? 0;
+  // The count check runs first, so a malformed long prefix never sizes the
+  // expected list.
+  if (
+    width === 0 ||
+    prefixes.length !== 16 ** width ||
+    hexPrefixes(width).some((prefix, index) => prefix !== prefixes[index])
+  ) {
+    throw new Error(
+      "data-files.json must list scryfall-printings-shard-<prefix>.json for every lowercase hex prefix of one width",
+    );
+  }
+  return width;
+}
+
 // Single source of truth: ../data-files.json lists every shared JSON the
 // frontend fetches at runtime. Generate one `__<NAME>_URL__` define per
 // filename so adding a new file is one line in data-files.json + one line
@@ -175,6 +210,12 @@ function dataFileDefines(mode: string, buildHash: string): Record<string, string
     // preview" link on the preview site itself. dev + staging → false (hidden);
     // tagged release → true (shown).
     __IS_RELEASE_BUILD__: JSON.stringify(process.env.RELEASE_BUILD === "true"),
+    // True only for the preview deploy (deploy.yml stamps ENGINE_FINGERPRINT;
+    // PREVIEW_BUILD is also accepted as an explicit override). Gates showing
+    // the commit hash next to the version in the UI.
+    __IS_PREVIEW_BUILD__: JSON.stringify(
+      process.env.PREVIEW_BUILD === "true" || Boolean(process.env.ENGINE_FINGERPRINT),
+    ),
     // Supabase cloud-sync config. Anon key is public by design (RLS is the
     // access control), so it ships in the bundle. Empty when unset → cloud sync
     // is disabled, leaving file backup as the only data-portability path. This
@@ -215,6 +256,16 @@ function dataFileDefines(mode: string, buildHash: string): Record<string, string
       process.env.SCRYFALL_IMAGES_LOCALE_URL_TEMPLATE ||
         (base ? `${base}/scryfall-images.v2.{lng}.json` : "/scryfall-images.v2.{lng}.json"),
     ),
+    // Per-oracle printings shard URL template ({prefix} replaced at runtime by
+    // the shard key of an oracle id) and the family's prefix width. The shards
+    // are explicit data-files.json entries, so they share the manifest's
+    // upload/verify/strip lifecycle, and the loop below still mints their
+    // per-file `__SCRYFALL_PRINTINGS_SHARD_<P>_URL__` tokens like the locale
+    // tokens; the client reaches the family through this template instead.
+    __SCRYFALL_PRINTINGS_SHARD_URL_TEMPLATE__: JSON.stringify(
+      `${base}/scryfall-printings-shard-{prefix}.json`,
+    ),
+    __SCRYFALL_PRINTINGS_SHARD_PREFIX_WIDTH__: JSON.stringify(printingsShardPrefixWidth(manifest)),
   };
   for (const filename of manifest) {
     // "card-names.json" → "__CARD_NAMES_URL__"; "card-data.de.json" →
@@ -256,6 +307,23 @@ function buildManifest(buildHash: string): Plugin {
 
 export default defineConfig(({ mode }) => {
   const buildHash = gitHash();
+  const define = dataFileDefines(mode, buildHash);
+  const singletonUrl = JSON.parse(define.__SCRYFALL_PRINTINGS_SINGLETONS_URL__) as string;
+  const dataJsonPattern =
+    /(?:^https:\/\/data\.phase-rs\.dev\/(?:staging\/)?|\/)(scryfall-data|scryfall-printings(?:-singletons)?|scryfall-token-images|scryfall-sets|card-names|card-data-meta|set-list|decks|draft-pools|coverage-data|coverage-summary)\.json$/;
+  const singletonRoute = /^https?:\/\//i.test(singletonUrl)
+    ? `^${new URL(singletonUrl).href.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$|`
+    : "";
+  const shardTemplate = JSON.parse(define.__SCRYFALL_PRINTINGS_SHARD_URL_TEMPLATE__) as string;
+  const shardPrefixWidth = JSON.parse(define.__SCRYFALL_PRINTINGS_SHARD_PREFIX_WIDTH__) as number;
+  const shardFile = `scryfall-printings-shard-[0-9a-f]{${shardPrefixWidth}}\\.json$`;
+  // `new URL(".", template)` drops the `{prefix}` file segment and normalizes
+  // the host, as `singletonRoute` does for its exact URL.
+  const shardRoute = new RegExp(
+    (/^https?:\/\//i.test(shardTemplate)
+      ? `^${new URL(".", shardTemplate).href.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${shardFile}|`
+      : "") + `\\/${shardFile}`,
+  );
   const offlineShellMarkerFilename = `offline-shell-${buildHash}.json`;
 
   return {
@@ -314,12 +382,26 @@ export default defineConfig(({ mode }) => {
           // over the placeholder shipped in the bundle. `.js` is in
           // globPatterns, so precaching it would pin the BUILD-TIME copy for
           // every client that already has a service worker, and the deployed
-          // one would never be read. Same mechanism as the wasm entries above,
-          // different motive: those are fetched by a runtime rule, this one
-          // must always come from the network.
+          // one would never be read. Same mechanism as the wasm entries above:
+          // the runtime rule below fetches it from the network instead.
           "**/config.js",
         ],
         runtimeCaching: [
+          {
+            // The deployment's /config.js (see the globIgnores entry above).
+            // NetworkFirst reads the deployed copy whenever the network
+            // answers, and falls back to the last copy seen only when it does
+            // not. Without that fallback an offline start loses the
+            // deployment's settings for the whole page — including the
+            // Supabase project cloud sync signs in to once connectivity
+            // returns — and runs on the build-time defaults instead.
+            urlPattern: ({ sameOrigin, url }) => sameOrigin && url.pathname === "/config.js",
+            handler: "NetworkFirst",
+            options: {
+              cacheName: "deployment-config",
+              expiration: { maxEntries: 1 },
+            },
+          },
           {
             // Tiny constant-size "what's new" pointer fetched on every app load
             // to drive the unread dot. StaleWhileRevalidate serves the cached
@@ -431,6 +513,23 @@ export default defineConfig(({ mode }) => {
             },
           },
           {
+            // Per-oracle printings shards (`scryfall-printings-shard-<prefix>.json`).
+            // Mutable like the data-json files below — regenerated each deploy
+            // and served `max-age=60, must-revalidate` — so StaleWhileRevalidate.
+            // They get their own cache because data-json's `maxEntries: 12`
+            // equals the number of names its pattern lists, so shards stored
+            // there would evict those siblings; `maxEntries` here equals the
+            // family size so every shard can stay available offline. The
+            // anchored branch follows the singleton-route reasoning: Workbox
+            // requires a cross-origin match at index 0 of the href.
+            urlPattern: shardRoute,
+            handler: "StaleWhileRevalidate",
+            options: {
+              cacheName: "printings-shards",
+              expiration: { maxEntries: 16 ** shardPrefixWidth, purgeOnQuotaError: true },
+            },
+          },
+          {
             // Remaining data-manifest JSONs (Scryfall lookup maps, precon
             // decks, draft pools, coverage, set metadata) — served from R2 in
             // production, site-root in dev/Tauri; the pattern matches both.
@@ -439,8 +538,8 @@ export default defineConfig(({ mode }) => {
             // not a re-download — the cached copy serves instantly and
             // offline, mirroring the card-locale-sidecars reasoning. This keeps
             // the image-URL lookup layer (scryfall-data.json) available offline.
-            urlPattern:
-              /\/(scryfall-data|scryfall-printings|scryfall-token-images|scryfall-sets|card-names|card-data-meta|set-list|decks|draft-pools|coverage-data|coverage-summary)\.json$/,
+            // Workbox requires a match at index zero for cross-origin requests.
+            urlPattern: new RegExp(singletonRoute + dataJsonPattern.source),
             handler: "StaleWhileRevalidate",
             options: {
               cacheName: "data-json",
@@ -504,7 +603,7 @@ export default defineConfig(({ mode }) => {
     }),
     compression({ algorithms: ["brotliCompress"] }),
   ],
-  define: dataFileDefines(mode, buildHash),
+  define,
   worker: {
     plugins: () => [wasmEnvShim(), externalEngineWasm()],
   },

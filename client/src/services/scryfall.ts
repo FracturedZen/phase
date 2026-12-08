@@ -1,6 +1,9 @@
 import type { GameFormat, TokenImageRef } from "../adapter/types";
 import { formatMetadata } from "../data/formatRegistry";
 import type { CardImageSource, ImageRungs } from "./visualPacks/types.ts";
+import { printingsShardKey, printingsShardPrefixWidth } from "./printingsShard.ts";
+
+export { printingsShardKey };
 
 /** How a face is printed, as emitted per face by `scripts/gen-scryfall-images.sh`. */
 type FaceOrientation = "landscape" | "portrait";
@@ -127,6 +130,10 @@ export interface PrintingEntry {
   set: string;
   set_name: string;
   collector_number: string;
+  finishes?: string[];
+  promo_types?: string[];
+  games?: string[];
+  frame?: string | null;
   released_at: string;
   border_color: string;
   frame_effects: string[];
@@ -134,6 +141,11 @@ export interface PrintingEntry {
   faces: ScryfallImageFace[];
 }
 
+export type FinishPrintingEntry = Pick<PrintingEntry, "set" | "collector_number" | "finishes" | "promo_types" | "games" | "frame">;
+
+/** `scryfall-data.json`, keyed by lowercased Oracle id, card name and front-face
+ * name, plus `token:<name>` for tokens. After `admitScryfallDataMap`, the keys of
+ * one Oracle may share one entry object; entries are read-only. */
 type ScryfallDataMap = Record<string, ScryfallDataEntry>;
 type PrintingsDataMap = Record<string, PrintingEntry[]>;
 type TokenImagesDataMap = Record<string, ScryfallDataEntry & { scryfall_id: string; layout: string }>;
@@ -188,6 +200,51 @@ function isScryfallDataMap(value: unknown): value is ScryfallDataMap {
   return isNonEmptyRecord(value) && Object.values(value).every(isScryfallDataEntry);
 }
 
+/**
+ * Structural equality of two values as `JSON.parse` produces them: equal
+ * primitives, or two arrays / two plain objects with the same keys in the same
+ * order and equal values. Key order counts, so a value substituted for an equal
+ * one is indistinguishable even to `Object.keys` and `JSON.stringify`.
+ */
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (let index = 0; index < aKeys.length; index += 1) {
+    const key = aKeys[index];
+    if (key !== bKeys[index]) return false;
+    if (!jsonValuesEqual((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])) return false;
+  }
+  return true;
+}
+
+/**
+ * The single admission authority for a parsed `scryfall-data.json` payload,
+ * used by `loadScryfallData` and by the owner art reader. Returns null when the
+ * payload is not a valid map. Otherwise it points every key whose entry equals
+ * the entry at that entry's own Oracle-id key at that one object, in place, and
+ * returns the payload itself.
+ *
+ * The generator emits one entry under up to three keys (Oracle id, card name,
+ * front-face name), and `JSON.parse` makes a separate copy for each; sharing
+ * them roughly halves the resident map. Entries are read-only after admission,
+ * so no lookup can tell a shared entry from a copy.
+ */
+function admitScryfallDataMap(value: unknown): ScryfallDataMap | null {
+  if (!isScryfallDataMap(value)) return null;
+  for (const key of Object.keys(value)) {
+    const entry = value[key];
+    const oracleKey = entry.oracle_id.toLowerCase();
+    if (oracleKey === key || !Object.hasOwn(value, oracleKey)) continue;
+    const canonical = value[oracleKey];
+    if (canonical !== entry && jsonValuesEqual(canonical, entry)) value[key] = canonical;
+  }
+  return value;
+}
+
 function isPrintingEntry(value: unknown): value is PrintingEntry {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const entry = value as Partial<PrintingEntry>;
@@ -197,6 +254,7 @@ function isPrintingEntry(value: unknown): value is PrintingEntry {
     && typeof entry.collector_number === "string"
     && typeof entry.released_at === "string"
     && typeof entry.border_color === "string"
+    && (entry.frame == null || typeof entry.frame === "string")
     && isStringArray(entry.frame_effects)
     && typeof entry.full_art === "boolean"
     && Array.isArray(entry.faces)
@@ -204,10 +262,13 @@ function isPrintingEntry(value: unknown): value is PrintingEntry {
     && entry.faces.every(isScryfallImageFace);
 }
 
+/** One oracle's printings list, as the full catalog and every shard store it. */
+function isPrintingsList(value: unknown): value is PrintingEntry[] {
+  return Array.isArray(value) && value.length > 0 && value.every(isPrintingEntry);
+}
+
 function isPrintingsDataMap(value: unknown): value is PrintingsDataMap {
-  return isNonEmptyRecord(value)
-    && Object.values(value).every((printings) =>
-      Array.isArray(printings) && printings.length > 0 && printings.every(isPrintingEntry));
+  return isNonEmptyRecord(value) && Object.values(value).every(isPrintingsList);
 }
 
 export function loadScryfallData(): Promise<ScryfallDataMap | null> {
@@ -215,11 +276,12 @@ export function loadScryfallData(): Promise<ScryfallDataMap | null> {
     const pending = (async () => {
       const response = await fetch(__SCRYFALL_DATA_URL__);
       if (!response.ok) return null;
-      const data: unknown = await response.json();
-      if (!isScryfallDataMap(data)) return null;
+      const data = admitScryfallDataMap(await response.json());
+      if (!data) return null;
       const foldedNameIndex = buildFoldedNameIndex(data);
       scryfallDataResolved = data;
       scryfallFoldedNameIndex = foldedNameIndex;
+      notifyOwnerArtReadiness();
       return data;
     })()
       .catch(() => null);
@@ -241,6 +303,7 @@ export function loadPrintingsData(): Promise<PrintingsDataMap | null> {
       const data: unknown = await response.json();
       if (!isPrintingsDataMap(data)) return null;
       printingsDataResolved = data;
+      notifyOwnerArtReadiness();
       return data;
     })()
       .catch(() => null);
@@ -254,7 +317,8 @@ export function loadPrintingsData(): Promise<PrintingsDataMap | null> {
 
 /**
  * True when both card-data maps are already in memory, so a caller that needs
- * them can run without a fetch.
+ * them can run without fetching either map (pack planning may still retry a
+ * shard warm-up that last failed).
  *
  * `scryfall-data.json` is 36,748,238 bytes and `scryfall-printings.json` is
  * 39,541,979 bytes, and the two loaders above memoize at module scope — so this
@@ -271,24 +335,28 @@ export function loadPrintingsData(): Promise<PrintingsDataMap | null> {
  *  - `scryfall-data.json` is the common one. `fetchCardImageAsset` and
  *    `fetchCardImageAssetByOracleId` each await `loadScryfallData` and nothing
  *    else, so any rendered card image has it.
- *  - `scryfall-printings.json` is reached only on CONDITIONAL paths: the
- *    placeholder fallback in `resolveImageAssetWithPrintingFallback` (only when
- *    the resolved art is a placeholder), `resolveStrategyInBackground` in
- *    `useCardImage` (only inside the `artChain.length > 0` branch), and the
- *    deck-pinned lookup (only when a `sourcePrinting` is set).
+ *  - `scryfall-printings.json` is loaded only by callers of `loadPrintingsData`:
+ *    the visual-pack membership planners (`planCuratedPack`, `planMembership`).
+ *    Per-card printing decisions never make it resident: they read one oracle's
+ *    list through `getCardPrintings`, which is that oracle's shard unless a
+ *    planner has made the catalog resident. Owner-art admission reads the same
+ *    resident data, and otherwise a private copy of the oracle's list from its
+ *    shard, which never becomes resident.
  *
- * So a user on the DEFAULT empty art chain, with no overrides and no
- * `(SET) NUM` annotations in their decks, can play a whole game and still have
- * the printings map unloaded — and this stays false for the life of the tab.
- * That user is not exotic; `PackSelector` ships a `curatedDefaultNote` written
- * for exactly them. For them the drift badge does not appear on mount, and
- * becomes available only when something else loads printings or when they
- * select the curated option, which plans a membership and loads both.
+ * So a user who has not selected a visual pack can play a whole game, with any
+ * art preferences, and still have the printings map unloaded — and this stays
+ * false for the life of the tab. For them the drift badge does not appear on
+ * mount, and becomes available only when something else loads printings or
+ * when they select the curated option, which plans a membership and loads
+ * both.
  *
  * The conjunction is still the right test and must NOT be widened:
  * `planCuratedPack` needs both maps, so either one missing means measuring
- * would fetch. Its failure direction is the safe one — it declines to measure
- * rather than declining to protect.
+ * would fetch. Pack planning also awaits `warmPrintingsShards`, which the
+ * first plan in a tab starts; a measurement in a tab where that warm-up last
+ * failed transiently retries it, and one where the family is not served does
+ * not (the answer is kept for the tab). The conjunction's failure direction is
+ * the safe one — it declines to measure rather than declining to protect.
  *
  * Same shape as `isLocaleArtReady`: a synchronous predicate over this module's
  * own resolved state, doubling as the caller's "do I need to load?" gate.
@@ -377,6 +445,7 @@ export function loadLocaleArt(lang: string): Promise<Map<string, LocalizedArtEnt
   desiredArtLang = lang;
   if (lang === "en") {
     localeArtResolved = null;
+    notifyOwnerArtReadiness();
     return Promise.resolve(new Map<string, LocalizedArtEntry>());
   }
   let promise = localeArtPromises.get(lang);
@@ -394,23 +463,272 @@ export function loadLocaleArt(lang: string): Promise<Map<string, LocalizedArtEnt
     localeArtPromises.set(lang, promise);
   }
   return promise.then((map) => {
-    if (desiredArtLang === lang) localeArtResolved = { lang, map };
+    if (desiredArtLang === lang) {
+      localeArtResolved = { lang, map };
+      notifyOwnerArtReadiness();
+    }
     return map;
   });
 }
 
-export function hasAlternatePrintingsSync(oracleId: string): boolean {
-  if (!printingsDataResolved) return false;
-  const printings = printingsDataResolved[oracleId];
-  if (!printings) return false;
-  const nonList = printings.filter((p) => p.set !== "plst");
-  return nonList.length > 1;
+/** The printings a viewer may select: every printing except The List (`plst`) reprints. */
+function selectablePrintings(printings: readonly PrintingEntry[]): PrintingEntry[] {
+  return printings.filter((printing) => printing.set !== "plst");
 }
 
+/**
+ * The oracle's printings list already in memory, without loading anything: the
+ * full catalog's list when an intentional whole-catalog consumer has made it
+ * resident (`[]` when the catalog lacks the oracle), otherwise the list the
+ * per-oracle loader retains, otherwise `undefined`.
+ */
+function residentOraclePrintings(oracleId: string): PrintingEntry[] | undefined {
+  if (printingsDataResolved) {
+    return Object.hasOwn(printingsDataResolved, oracleId) ? printingsDataResolved[oracleId] : [];
+  }
+  return oraclePrintingsResolved.get(oracleId);
+}
+
+/**
+ * Whether the oracle has more than one selectable printing, answered from the
+ * list already in memory (see `residentOraclePrintings`); never loads. False
+ * until that list is resident. A caller that needs the answer awaits
+ * `getCardPrintings(oracleId)` first: once it settles the list is resident,
+ * unless the shard read failed or no shard can hold the id, which leave the
+ * answer false.
+ */
+export function hasAlternatePrintingsSync(oracleId: string): boolean {
+  return selectablePrintings(residentOraclePrintings(oracleId) ?? []).length > 1;
+}
+
+/**
+ * One oracle's selectable printings: the single per-oracle authority for every
+ * per-card printing decision. Reads the resident list (see
+ * `residentOraclePrintings`) and otherwise loads only the oracle's printings
+ * shard (`loadOraclePrintings`); never starts a full-catalog load. A
+ * full-catalog load an intentional consumer has already started is awaited
+ * first, so a read during it gets the catalog's list without a shard fetch;
+ * if that load fails, the shard is read.
+ */
 export async function getCardPrintings(oracleId: string): Promise<PrintingEntry[]> {
-  const data = await loadPrintingsData();
-  const printings = data?.[oracleId] ?? [];
-  return printings.filter((p) => p.set !== "plst");
+  if (!printingsDataResolved && printingsDataPromise) await printingsDataPromise;
+  return selectablePrintings(residentOraclePrintings(oracleId) ?? await loadOraclePrintings(oracleId));
+}
+
+/** URL of the printings shard named by `shardKey` (see `printingsShardKey`). */
+export function printingsShardUrl(shardKey: string): string {
+  return __SCRYFALL_PRINTINGS_SHARD_URL_TEMPLATE__.replace("{prefix}", shardKey);
+}
+
+type PrintingsShard = Record<string, PrintingEntry[]>;
+
+/**
+ * The fixed bound on parsed shards held at once (shard reads in flight). One
+ * slot pool (`printingsShardSlots`) serves both the canonical shard loader and
+ * the owner-art reader's private shard reads, so together they read at most
+ * this many shards at once. At prefix width 1 the largest shard peaks at about
+ * 12 MB while it parses.
+ */
+const PRINTINGS_SHARD_LOAD_LIMIT = 2;
+
+/** A fixed number of concurrent shard reads; a waiter takes the next free slot, first come first served. */
+interface ShardSlots {
+  acquire(): Promise<void>;
+  release(): void;
+}
+
+function shardSlots(limit: number): ShardSlots {
+  let running = 0;
+  const queue: Array<() => void> = [];
+  return {
+    acquire() {
+      if (running < limit) {
+        running += 1;
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => queue.push(resolve));
+    },
+    release() {
+      const next = queue.shift();
+      if (next) next();
+      else running -= 1;
+    },
+  };
+}
+
+const oraclePrintingsResolved = new Map<string, PrintingEntry[]>();
+const printingsShardLoads = new Map<string, Promise<PrintingsShard | null>>();
+const printingsShardSlots = shardSlots(PRINTINGS_SHARD_LOAD_LIMIT);
+
+/** A shard: an object (empty allowed) whose every key belongs to `shardKey`. */
+function isPrintingsShard(value: unknown, shardKey: string): value is PrintingsShard {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    && Object.entries(value).every(([oracleId, printings]) =>
+      printingsShardKey(oracleId) === shardKey && isPrintingsList(printings));
+}
+
+function loadPrintingsShard(shardKey: string): Promise<PrintingsShard | null> {
+  const loading = printingsShardLoads.get(shardKey);
+  if (loading) return loading;
+  const pending = (async () => {
+    await printingsShardSlots.acquire();
+    try {
+      const response = await fetch(printingsShardUrl(shardKey));
+      if (!response.ok) return null;
+      const data: unknown = await response.json();
+      return isPrintingsShard(data, shardKey) ? data : null;
+    } finally {
+      printingsShardSlots.release();
+    }
+  })()
+    .catch(() => null);
+  printingsShardLoads.set(shardKey, pending);
+  // Dropping the entry on settle releases the parsed shard once its waiting
+  // callers have read it, and lets a failed shard retry on the next request.
+  void pending.then(() => {
+    if (printingsShardLoads.get(shardKey) === pending) printingsShardLoads.delete(shardKey);
+  });
+  return pending;
+}
+
+/**
+ * One oracle's printings list, read from its per-oracle printings shard.
+ *
+ * - Returns the list as the shard stores it: the full catalog's list,
+ *   unfiltered (`getCardPrintings` applies the `plst` rule).
+ * - Never fetches or reads the full catalog.
+ * - Retains every requested oracle's list, `[]` for an oracle its loaded shard
+ *   lacks, so residency is bounded by the oracles requested plus
+ *   `PRINTINGS_SHARD_LOAD_LIMIT` shards.
+ * - Yields `[]` and retains nothing on a failed or invalid shard, so a later
+ *   request retries, as `loadPrintingsData` does.
+ */
+export async function loadOraclePrintings(oracleId: string): Promise<PrintingEntry[]> {
+  const retained = oraclePrintingsResolved.get(oracleId);
+  if (retained) return retained;
+  const shardKey = printingsShardKey(oracleId);
+  if (shardKey === null) return [];
+  const shard = await loadPrintingsShard(shardKey);
+  if (!shard) return [];
+  const printings = Object.hasOwn(shard, oracleId) ? shard[oracleId] : [];
+  oraclePrintingsResolved.set(oracleId, printings);
+  // Owner-art readers prefer a retained list to their private copy.
+  notifyOwnerArtReadiness();
+  return printings;
+}
+
+/** Every prefix of the per-oracle printings shard family: the `16 ** width`
+ *  lowercase hex strings of the build's declared width, which data-files.json
+ *  lists exactly (vite.config.ts fails the build otherwise). */
+function printingsShardFamily(): string[] {
+  const width = printingsShardPrefixWidth();
+  return Array.from({ length: 16 ** width }, (_, index) => index.toString(16).padStart(width, "0"));
+}
+
+/**
+ * How a shard-family warm-up ended, for one shard or for the whole family.
+ * - `"warmed"`: every shard answered ok and its body was read to the end.
+ * - `"not-served"`: no shard failed transiently, and at least one answered a
+ *   status a retry will not change (404, 410, any other 4xx but 408 and 429).
+ *   The server does not serve it; online reads `[]` for its oracles too.
+ * - `"failed"`: a fetch rejected, a body read threw, or the answer was 5xx,
+ *   408 or 429. Whether the shard is served is unknown, so retry.
+ */
+export type PrintingsWarmOutcome = "warmed" | "not-served" | "failed";
+
+/** Which outcome a family reports when its shards disagree: a transient
+ *  failure over a shard the server does not serve over a shard that arrived. */
+const WARM_OUTCOME_SEVERITY = { warmed: 0, "not-served": 1, failed: 2 } as const satisfies Record<PrintingsWarmOutcome, number>;
+
+function warmOutcomeForStatus(status: number): "not-served" | "failed" {
+  return status === 408 || status === 429 || status >= 500 ? "failed" : "not-served";
+}
+
+/** Fetches one shard and reads its body to the end, discarding each chunk. */
+async function warmPrintingsShard(shardKey: string): Promise<PrintingsWarmOutcome> {
+  try {
+    const response = await fetch(printingsShardUrl(shardKey));
+    if (!response.ok) return warmOutcomeForStatus(response.status);
+    const reader = response.body?.getReader();
+    if (reader) while (!(await reader.read()).done) { /* discard */ }
+    return "warmed";
+  } catch {
+    return "failed";
+  }
+}
+
+let printingsShardWarmPromise: Promise<PrintingsWarmOutcome> | null = null;
+
+/**
+ * Fetches every printings shard in full so the service worker's runtime cache
+ * for the family holds all of them, for sessions that later run offline.
+ * Nothing is parsed or retained here: each body is drained chunk by chunk.
+ * The service worker stores its own copy of the response, so draining only
+ * makes this settle after every byte has arrived.
+ *
+ * Offline, `getCardPrintings` can read only shards that cache holds. Pack
+ * planning calls this beside `loadPrintingsData`, because planning is where
+ * the full catalog used to reach the cache for a user with installed art.
+ * Where the server does not serve a shard, online reads `[]` for its oracles
+ * too, so `"not-served"` is not a planning failure; only `"failed"` is.
+ *
+ * Single-flight per tab, like `loadPrintingsData`. `"warmed"` and
+ * `"not-served"` are kept for the tab (a data host that later gains the family
+ * is warmed after a reload); a `"failed"` attempt is dropped so the
+ * next call retries the family. The family's outcome is its worst shard's.
+ */
+export function warmPrintingsShards(): Promise<PrintingsWarmOutcome> {
+  if (!printingsShardWarmPromise) {
+    const pending = Promise.all(printingsShardFamily().map(warmPrintingsShard)).then((outcomes) =>
+      outcomes.reduce<PrintingsWarmOutcome>(
+        (worst, outcome) => (WARM_OUTCOME_SEVERITY[outcome] > WARM_OUTCOME_SEVERITY[worst] ? outcome : worst),
+        "warmed",
+      ));
+    printingsShardWarmPromise = pending;
+    void pending.then((outcome) => {
+      if (outcome === "failed" && printingsShardWarmPromise === pending) printingsShardWarmPromise = null;
+    });
+  }
+  return printingsShardWarmPromise;
+}
+
+let singletonPrintingsPromise: Promise<Record<string, unknown> | null> | undefined;
+let singletonPrintingsResolved: Record<string, unknown> | null = null;
+
+function singletonPrinting(catalog: Record<string, unknown> | null, oracleId: string) {
+  const entry = catalog?.[oracleId.toLowerCase()];
+  return isPrintingEntry(entry) && isStringArray(entry.games) && isStringArray(entry.finishes)
+    && (entry.promo_types === undefined || isStringArray(entry.promo_types)) ? entry : undefined;
+}
+
+async function loadSingletonPrintings() {
+  if (!singletonPrintingsPromise) {
+    singletonPrintingsPromise = (async () => {
+      const response = await fetch(__SCRYFALL_PRINTINGS_SINGLETONS_URL__);
+      if (!response.ok) return null;
+      const data: unknown = await response.json();
+      return isNonEmptyRecord(data) ? data : null;
+    })().catch(() => null).then((catalog) => {
+      singletonPrintingsResolved = catalog;
+      if (catalog) notifyOwnerArtReadiness();
+      else singletonPrintingsPromise = undefined;
+      return catalog;
+    });
+  }
+  return singletonPrintingsPromise;
+}
+
+/** Finish metadata for the image rendered when the stored art selector falls through. */
+export async function getCanonicalFinishPrinting(oracleId: string, printings: PrintingEntry[]) {
+  const entry = (await loadScryfallData())?.[oracleId.toLowerCase()];
+  if (!entry) return undefined;
+  const art = await resolveImageAssetWithPrintingFallback(entry, 0, "normal", entry.name, null).catch(() => null);
+  const id = art?.semantic.englishPrintingId ?? imagePrintingId(splitSizedImageUrl(art?.src));
+  if (!id) return undefined;
+  const match = findPrintingById(printings, id);
+  if (match) return match;
+  const singleton = singletonPrinting(await loadSingletonPrintings(), oracleId);
+  return singleton?.id === id ? singleton : undefined;
 }
 
 export async function getCardPrintingsByName(cardName: string): Promise<PrintingEntry[]> {
@@ -603,6 +921,13 @@ export function deriveImageUrl(url: string, size: ImageSize): string {
   return `${parsed.scheme}://${segments.join("/")}`;
 }
 
+function imagePrintingId(parsed: ReturnType<typeof splitSizedImageUrl>): string | undefined {
+  const filename = parsed?.segments[5];
+  if (!filename) return undefined;
+  const dot = filename.indexOf(".");
+  return dot < 0 ? undefined : filename.slice(0, dot);
+}
+
 /**
  * Rewrite a Scryfall image URL to the active locale's printing of the same card,
  * returning the input unchanged when there is no locale loaded, the URL is not a
@@ -619,16 +944,16 @@ export function deriveImageUrl(url: string, size: ImageSize): string {
  * cache-buster and means nothing for a different Scryfall object. Omitting it
  * costs only the ability to notice a re-scan of that art.
  */
-function localizeImageUrl(url: string): string {
-  if (!localeArtResolved) return url;
+function localizeImageUrl(
+  url: string,
+  localeMap: Map<string, LocalizedArtEntry> | null = localeArtResolved?.map ?? null,
+): string {
+  if (!localeMap) return url;
   const parsed = splitSizedImageUrl(url);
   if (!parsed) return url;
-  // segments: [host, size, face, id[0], id[1], "<id>.jpg?<timestamp>"]
-  const filename = parsed.segments[5];
-  // A UUID contains no `.`, so the first dot always ends the id.
-  const dot = filename.indexOf(".");
-  if (dot < 0) return url;
-  const localized = localeArtResolved.map.get(filename.slice(0, dot));
+  const id = imagePrintingId(parsed);
+  if (!id) return url;
+  const localized = localeMap.get(id);
   if (!localized) return url;
   const faceIndex = parsed.segments[2] === "back" ? 1 : 0;
   const face = localized.faces[faceIndex] ?? localized.faces[0];
@@ -654,6 +979,7 @@ function localizeImageUrl(url: string): string {
 function localFaceImageUrl(
   face: ScryfallImageFace | undefined,
   size: ImageSize,
+  localeMap: Map<string, LocalizedArtEntry> | null = localeArtResolved?.map ?? null,
 ): string | undefined {
   if (!face) return undefined;
   // Localization is applied here, at the single funnel every stored-URL path
@@ -662,13 +988,13 @@ function localFaceImageUrl(
   // commute — `deriveImageUrl` rewrites segment 1, `localizeImageUrl` rewrites
   // segments 3-5 — so the order below is immaterial.
   if (size === "art_crop") {
-    return face.art_crop ? localizeImageUrl(face.art_crop) : undefined;
+    return face.art_crop ? localizeImageUrl(face.art_crop, localeMap) : undefined;
   }
   if (size === "small") {
     const url = face.small ?? (face.normal ? deriveImageUrl(face.normal, "small") : undefined);
-    return url ? localizeImageUrl(url) : undefined;
+    return url ? localizeImageUrl(url, localeMap) : undefined;
   }
-  return face.normal ? localizeImageUrl(face.normal) : undefined;
+  return face.normal ? localizeImageUrl(face.normal, localeMap) : undefined;
 }
 
 export interface CardImageAsset {
@@ -693,16 +1019,18 @@ function remoteImageSource(src: string, size: ImageSize): { source: CardImageSou
 
 /** Whether face `faceIndex` of a card is printed landscape, so its image must
  * be turned to read. The generator decides this per face: Scryfall `split`
- * layouts (split cards, Rooms) are rotated as a whole image, and a battle's
- * front face is landscape while its back face is an ordinary portrait card.
- * The face lookup mirrors `resolveImageUrl` so orientation always describes the
- * image actually shown. Data generated before `orientation` existed (served
- * until the next regenerate) falls back to the layout, which covers only split
- * layouts and leaves every other face upright. */
+ * layouts (split cards, Rooms) are rotated as a whole image, except Aftermath
+ * cards, which share that layout but are printed portrait with only the
+ * Aftermath half sideways; and a battle's front face is landscape while its
+ * back face is an ordinary portrait card. The face lookup mirrors
+ * `resolveImageUrl` so orientation always describes the image actually shown.
+ * Data generated before `orientation` existed (served until the next
+ * regenerate) falls back to the layout and keywords, which covers only split
+ * layouts without Aftermath and leaves every other face upright. */
 function isSidewaysFace(entry: ScryfallDataEntry, faceIndex: number): boolean {
   const orientation = (entry.faces[faceIndex] ?? entry.faces[0])?.orientation;
   if (orientation) return orientation === "landscape";
-  return entry.layout === "split";
+  return entry.layout === "split" && !entry.keywords.includes("Aftermath");
 }
 
 function isFlipLayout(layout: string | undefined): boolean {
@@ -873,12 +1201,16 @@ function buildFoldedNameIndex(data: ScryfallDataMap): Map<string, string> {
   return index;
 }
 
-function resolveNameLookupKey(name: string): string {
+function resolveNameLookupKey(
+  name: string,
+  data: ScryfallDataMap | null = scryfallDataResolved,
+  foldedIndex: Map<string, string> | null = scryfallFoldedNameIndex,
+): string {
   const normalized = normalizeCardName(name).toLowerCase();
-  if (!scryfallDataResolved) return normalized;
-  if (scryfallDataResolved[normalized]) return normalized;
+  if (!data) return normalized;
+  if (data[normalized]) return normalized;
   const folded = foldDiacritics(normalized);
-  const foldedHit = scryfallFoldedNameIndex?.get(folded);
+  const foldedHit = foldedIndex?.get(folded);
   if (foldedHit) return foldedHit;
   // A combined multi-face name ("Front // Back", a hand-typed glued
   // "Front//Back", or a single-slash "Front/Back") is not itself an export key —
@@ -893,17 +1225,20 @@ function resolveNameLookupKey(name: string): string {
   if (normalized.includes(separator)) {
     const frontFace = normalized.split(separator)[0].trim();
     if (frontFace && frontFace !== normalized) {
-      if (scryfallDataResolved[frontFace]) return frontFace;
-      const frontFolded = scryfallFoldedNameIndex?.get(foldDiacritics(frontFace));
+      if (data[frontFace]) return frontFace;
+      const frontFolded = foldedIndex?.get(foldDiacritics(frontFace));
       if (frontFolded) return frontFolded;
     }
   }
   return normalized;
 }
 
-function lookupEntryByName(name: string): ScryfallDataEntry | undefined {
-  if (!scryfallDataResolved) return undefined;
-  return scryfallDataResolved[resolveNameLookupKey(name)];
+function lookupEntryByName(
+  name: string,
+  data: ScryfallDataMap | null = scryfallDataResolved,
+  foldedIndex: Map<string, string> | null = scryfallFoldedNameIndex,
+): ScryfallDataEntry | undefined {
+  return data?.[resolveNameLookupKey(name, data, foldedIndex)];
 }
 
 export async function fetchCardData(cardName: string): Promise<ScryfallCard> {
@@ -1058,8 +1393,9 @@ function resolveImageAsset(
   faceIndex: number,
   size: ImageSize,
   diagnosticName: string,
+  localeMap?: Map<string, LocalizedArtEntry> | null,
 ): CardImageAsset {
-  const src = resolveImageUrl(entry, faceIndex, size, diagnosticName);
+  const src = resolveImageUrl(entry, faceIndex, size, diagnosticName, localeMap);
   const remote = remoteImageSource(src, size);
   return {
     src,
@@ -1077,16 +1413,14 @@ function isPlaceholderImageUrl(url: string): boolean {
   return url === "https://errors.scryfall.com/soon.jpg";
 }
 
-function resolvePrintingFallback(
+async function resolvePrintingFallback(
   oracleId: string,
   faceIndex: number,
   size: ImageSize,
-): { id: string; url: string } | null {
-  const printings = printingsDataResolved?.[oracleId.toLowerCase()] ?? [];
-  for (const printing of printings) {
-    if (printing.set === "plst") continue;
+): Promise<{ id: string; url: string } | null> {
+  for (const printing of await getCardPrintings(oracleId.toLowerCase())) {
     const url = resolvePrintingImageUrl(printing, faceIndex, size);
-    if (url && !isPlaceholderImageUrl(url)) return { id: printing.id, url };
+    if (url) return { id: printing.id, url };
   }
   return null;
 }
@@ -1096,12 +1430,12 @@ async function resolveImageAssetWithPrintingFallback(
   faceIndex: number,
   size: ImageSize,
   diagnosticName: string,
+  localeMap?: Map<string, LocalizedArtEntry> | null,
 ): Promise<CardImageAsset> {
-  const asset = resolveImageAsset(entry, faceIndex, size, diagnosticName);
+  const asset = resolveImageAsset(entry, faceIndex, size, diagnosticName, localeMap);
   if (!isPlaceholderImageUrl(asset.src)) return asset;
 
-  await loadPrintingsData();
-  const fallback = resolvePrintingFallback(entry.oracle_id, faceIndex, size);
+  const fallback = await resolvePrintingFallback(entry.oracle_id, faceIndex, size);
   if (!fallback) return asset;
   return {
     ...asset,
@@ -1116,9 +1450,10 @@ function resolveImageUrl(
   faceIndex: number,
   size: ImageSize,
   diagnosticName: string,
+  localeMap?: Map<string, LocalizedArtEntry> | null,
 ): string {
   const face = entry.faces[faceIndex] ?? entry.faces[0];
-  const url = localFaceImageUrl(face, size);
+  const url = localFaceImageUrl(face, size, localeMap);
   if (!url) {
     throw new Error(`No ${size} image for "${diagnosticName}"`);
   }
@@ -1396,4 +1731,430 @@ export function getCardImageSmall(card: ScryfallCard): string {
   return card.image_uris?.small
     ?? card.card_faces?.[0]?.image_uris?.small
     ?? "";
+}
+
+export interface OwnerArtLookup {
+  cardName: string;
+  oracleId?: string;
+  faceName?: string;
+  faceIndex: number;
+  language?: string;
+  offline: boolean;
+  finishedPrinting?: { setCode: string; collectorNumber: string };
+}
+
+export interface OwnerArtAuthority {
+  key: string;
+  oracleId: string | null;
+  faceIndex: number;
+  printings: PrintingEntry[] | null;
+  singleton: PrintingEntry | undefined;
+  isRotated: boolean;
+  isFlip: boolean;
+}
+
+export interface OwnerArtCatalogReader {
+  read(input: OwnerArtLookup): OwnerArtAuthority;
+  prepare(input: OwnerArtLookup): Promise<void>;
+  prepareLocale(language: string, offline: boolean): Promise<void>;
+  imageUrl(printing: PrintingEntry, faceIndex: number, size: ImageSize, language: string): string | null;
+  subscribe(listener: () => void | Promise<void>): () => void;
+  release(): void;
+}
+
+const ownerArtListeners = new Set<() => void | Promise<void>>();
+
+function notifyOwnerArtReadiness(): void {
+  if (scryfallDataResolved) {
+    ownerMain.snapshot = null;
+    ownerIndexedMain = null;
+    ownerFoldedIndex = null;
+  }
+  if (printingsDataResolved) {
+    for (const shard of ownerPrintingsShards.values()) shard.resource.snapshot = null;
+  }
+  if (singletonPrintingsResolved) ownerSingletons.snapshot = null;
+  if (localeArtResolved) {
+    const resource = ownerLocales.get(localeArtResolved.lang);
+    if (resource) resource.snapshot = null;
+    ownerLocales.delete(localeArtResolved.lang);
+  }
+  for (const listener of ownerArtListeners) {
+    try {
+      void Promise.resolve(listener()).catch(() => {});
+    } catch {
+      // Observers cannot change canonical loader success or block later observers.
+    }
+  }
+}
+
+type OwnerAcquisitionOutcome = "ready" | "cache-only" | "unavailable" | "discarded";
+
+interface OwnerResource<T> {
+  snapshot: T | null;
+  pending: Promise<OwnerAcquisitionOutcome> | null;
+  consumers: Map<object, () => boolean>;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+}
+
+const OWNER_ART_IDLE_GRACE_MS = 2000;
+
+function emptyOwnerResource<T>(): OwnerResource<T> {
+  return { snapshot: null, pending: null, consumers: new Map(), idleTimer: null };
+}
+
+const ownerMain = emptyOwnerResource<ScryfallDataMap>();
+
+/**
+ * One private printings resource per printings shard. Its snapshot keeps only
+ * the lists of the oracles requested through it (`wanted`), each as the shard
+ * stores it (`[]` for an oracle the shard lacks); the parsed shard is dropped
+ * once those lists are taken. An admitted list keeps its identity when later
+ * oracles join the snapshot.
+ */
+interface OwnerPrintingsShard {
+  resource: OwnerResource<ReadonlyMap<string, PrintingEntry[]>>;
+  wanted: Set<string>;
+}
+
+const ownerPrintingsShards = new Map<string, OwnerPrintingsShard>();
+
+function ownerShardSnapshot(owner: OwnerPrintingsShard, shard: PrintingsShard): ReadonlyMap<string, PrintingEntry[]> {
+  const lists = new Map(owner.resource.snapshot ?? []);
+  for (const oracleId of owner.wanted) {
+    if (!lists.has(oracleId)) lists.set(oracleId, Object.hasOwn(shard, oracleId) ? shard[oracleId] : []);
+  }
+  return lists;
+}
+
+/**
+ * The oracle's printings list for owner admission: resident canonical data
+ * (`residentOraclePrintings`) supersedes the private shard snapshot. `[]` when
+ * no shard can hold the id; `undefined` while nothing holds the list.
+ */
+function ownerOraclePrintings(oracleId: string): PrintingEntry[] | undefined {
+  const resident = residentOraclePrintings(oracleId);
+  if (resident) return resident;
+  const shardKey = printingsShardKey(oracleId);
+  if (shardKey === null) return [];
+  return ownerPrintingsShards.get(shardKey)?.resource.snapshot?.get(oracleId);
+}
+const ownerSingletons = emptyOwnerResource<Record<string, unknown>>();
+const ownerLocales = new Map<string, OwnerResource<Map<string, LocalizedArtEntry>>>();
+const ownerSnapshotIds = new WeakMap<object, number>();
+let nextOwnerSnapshotId = 0;
+let ownerIndexedMain: ScryfallDataMap | null = null;
+let ownerFoldedIndex: Map<string, string> | null = null;
+
+function ownerSnapshotId(snapshot: object | null): number {
+  if (!snapshot) return 0;
+  let id = ownerSnapshotIds.get(snapshot);
+  if (id === undefined) {
+    id = ++nextOwnerSnapshotId;
+    ownerSnapshotIds.set(snapshot, id);
+  }
+  return id;
+}
+
+function hasOnlineOwnerConsumer<T>(resource: OwnerResource<T>): boolean {
+  for (const canFetch of resource.consumers.values()) {
+    if (canFetch()) return true;
+  }
+  return false;
+}
+
+function retainOwnerResource<T>(
+  resource: OwnerResource<T>,
+  consumer: object,
+  canFetch: () => boolean,
+  onIdle: () => void,
+): () => void {
+  if (resource.idleTimer !== null) {
+    clearTimeout(resource.idleTimer);
+    resource.idleTimer = null;
+  }
+  resource.consumers.set(consumer, canFetch);
+  return () => {
+    if (!resource.consumers.delete(consumer) || resource.consumers.size > 0) return;
+    resource.idleTimer = setTimeout(() => {
+      resource.idleTimer = null;
+      if (resource.consumers.size > 0) return;
+      resource.snapshot = null;
+      onIdle();
+    }, OWNER_ART_IDLE_GRACE_MS);
+  };
+}
+
+interface OwnerAcquisitionOptions<T> {
+  /** Whether a snapshot answers this caller; by default any snapshot does. */
+  covers?: (snapshot: T) => boolean;
+  /** The slot pool this acquisition holds while it reads and parses. */
+  slots?: ShardSlots;
+}
+
+async function prepareOwnerResource<T>(
+  resource: OwnerResource<T>,
+  url: string,
+  offline: boolean,
+  resident: () => boolean,
+  parse: (value: unknown) => T | null,
+  options: OwnerAcquisitionOptions<T> = {},
+): Promise<void> {
+  if (resident()) {
+    resource.snapshot = null;
+    return;
+  }
+  const { covers = () => true, slots } = options;
+  const covered = () => resource.snapshot !== null && covers(resource.snapshot);
+  if (covered() || resource.consumers.size === 0) return;
+  if (resource.pending) {
+    const outcome = await resource.pending;
+    if (
+      (outcome === "cache-only" && !offline && hasOnlineOwnerConsumer(resource)
+        || outcome === "discarded" && resource.consumers.size > 0
+        || outcome === "ready")
+      && !covered() && !resident()
+    ) {
+      await prepareOwnerResource(resource, url, offline, resident, parse, options);
+    }
+    return;
+  }
+  const pending = (async (): Promise<OwnerAcquisitionOutcome> => {
+    await slots?.acquire();
+    try {
+      return await acquireOwnerSnapshot(resource, url, offline, resident, parse);
+    } finally {
+      slots?.release();
+    }
+  })();
+  resource.pending = pending;
+  try {
+    await pending;
+  } finally {
+    if (resource.pending === pending) resource.pending = null;
+  }
+}
+
+async function acquireOwnerSnapshot<T>(
+  resource: OwnerResource<T>,
+  url: string,
+  offline: boolean,
+  resident: () => boolean,
+  parse: (value: unknown) => T | null,
+): Promise<OwnerAcquisitionOutcome> {
+  let snapshot: T | null = null;
+  let networkAttempted = false;
+  try {
+    const cached = await globalThis.caches?.match(url);
+    if (resource.consumers.size === 0) return "discarded";
+    if (cached?.ok) snapshot = parse(await cached.json());
+  } catch {
+    // CacheStorage may be unavailable or denied. Reads never create a bucket.
+  }
+  if (!snapshot && !offline && hasOnlineOwnerConsumer(resource) && !resident()) {
+    networkAttempted = true;
+    try {
+      const privateUrl = new URL(url, globalThis.location?.href ?? "http://localhost/");
+      privateUrl.searchParams.set("phase-owner-art", "1");
+      const response = await fetch(privateUrl.href, { cache: "no-store" });
+      if (resource.consumers.size === 0) return "discarded";
+      if (response.ok) snapshot = parse(await response.json());
+    } catch {
+      // A failed online attempt is retryable only on a new meaningful attempt.
+    }
+  }
+  if (resident()) {
+    resource.snapshot = null;
+    return "ready";
+  }
+  if (resource.consumers.size === 0) return "discarded";
+  if (!snapshot) return networkAttempted ? "unavailable" : "cache-only";
+  resource.snapshot = snapshot;
+  notifyOwnerArtReadiness();
+  return "ready";
+}
+
+/**
+ * Owner admission reads resident canonical snapshots or isolated private snapshots.
+ * It never starts/joins canonical loaders, writes their caches, or revalidates
+ * persistent metadata. Cold online resources use a query-separated no-store URL;
+ * offline resources use CacheStorage.match only. Each private resource
+ * (scryfall-data, singletons, one per locale, one per printings shard) is shared
+ * across mounts; resident canonical data supersedes it, and a resident full
+ * catalog, scryfall-data map, singletons map or locale map also drops its
+ * snapshot. Printings are read per oracle: a resident list
+ * (`residentOraclePrintings`) first, otherwise the private resource of the
+ * oracle's shard, which keeps only the lists of the oracles requested through it
+ * and reads its shard in a slot of the pool it shares with the canonical shard
+ * loader (`PRINTINGS_SHARD_LOAD_LIMIT`); a reader leases one shard resource at a
+ * time. Each reader retains its prepared resources until release(); its current
+ * locale replaces the previous locale lease. A prepare that release() or a newer
+ * prepare superseded while it awaited leases nothing further. Last-consumer
+ * release keeps settled data for 2000 ms to cover rapid remounts/toggles, then
+ * drops snapshots, name indexes and unused locale and printings-shard entries.
+ * In-flight completions with no consumers are discarded.
+ * Online callers joining a cache-only miss coalesce one online acquisition;
+ * failed online attempts do not automatically retry. Network permission is checked
+ * against live consumers immediately before fetch, including caller connectivity.
+ */
+export function createOwnerArtCatalogReader(canFetchNetwork: () => boolean = () => true): OwnerArtCatalogReader {
+  const consumer = {};
+  const leases = new Map<object, () => void>();
+  let offline = true;
+  let localeLease: object | null = null;
+  let printingsLease: object | null = null;
+  // Bumped by release() and every prepare(): an awaited prepare that finds it moved on is stale.
+  let generation = 0;
+  const retain = <T>(resource: OwnerResource<T>, onIdle: () => void) => {
+    if (!leases.has(resource)) {
+      leases.set(resource, retainOwnerResource(resource, consumer, () => !offline && canFetchNetwork(), onIdle));
+    }
+  };
+  const mainSnapshot = () => {
+    if (scryfallDataResolved) {
+      ownerMain.snapshot = null;
+      ownerIndexedMain = null;
+      ownerFoldedIndex = null;
+      return scryfallDataResolved;
+    }
+    return ownerMain.snapshot;
+  };
+  const lookupOracle = (input: OwnerArtLookup, main: ScryfallDataMap | null): string | null => {
+    if (input.oracleId) return input.oracleId.toLowerCase();
+    let index = scryfallFoldedNameIndex;
+    if (main && main !== scryfallDataResolved) {
+      if (ownerIndexedMain !== main) {
+        ownerIndexedMain = main;
+        ownerFoldedIndex = buildFoldedNameIndex(main);
+      }
+      index = ownerFoldedIndex;
+    }
+    return lookupEntryByName(input.cardName, main, index)?.oracle_id.toLowerCase() ?? null;
+  };
+  const preparePrintings = async (oracleId: string, effectiveOffline: boolean) => {
+    const shardKey = residentOraclePrintings(oracleId) === undefined ? printingsShardKey(oracleId) : null;
+    let shard = shardKey === null ? undefined : ownerPrintingsShards.get(shardKey);
+    if (shardKey !== null && !shard) {
+      shard = { resource: emptyOwnerResource(), wanted: new Set() };
+      ownerPrintingsShards.set(shardKey, shard);
+    }
+    if (printingsLease && printingsLease !== shard?.resource) {
+      leases.get(printingsLease)?.();
+      leases.delete(printingsLease);
+      printingsLease = null;
+    }
+    if (shardKey === null || !shard) return;
+    const current = shard;
+    current.wanted.add(oracleId);
+    printingsLease = current.resource;
+    retain(current.resource, () => {
+      if (ownerPrintingsShards.get(shardKey) === current) ownerPrintingsShards.delete(shardKey);
+    });
+    await prepareOwnerResource(current.resource, printingsShardUrl(shardKey), effectiveOffline,
+      () => printingsDataResolved !== null,
+      (value) => isPrintingsShard(value, shardKey) ? ownerShardSnapshot(current, value) : null,
+      { covers: (lists) => lists.has(oracleId), slots: printingsShardSlots });
+  };
+  const localeSnapshot = (language: string) => {
+    if (language === "en") return null;
+    if (localeArtResolved?.lang === language) {
+      const resource = ownerLocales.get(language);
+      if (resource) resource.snapshot = null;
+      ownerLocales.delete(language);
+      return localeArtResolved.map;
+    }
+    return ownerLocales.get(language)?.snapshot ?? null;
+  };
+  return {
+    read(input) {
+      const main = mainSnapshot();
+      const oracleId = lookupOracle(input, main);
+      const printings = oracleId ? ownerOraclePrintings(oracleId) : undefined;
+      const entry = oracleId ? main?.[oracleId] : undefined;
+      const namedFace = input.faceName ? entry?.face_names.indexOf(input.faceName.toLowerCase()) : undefined;
+      const faceIndex = namedFace !== undefined && namedFace >= 0 ? namedFace : input.faceIndex;
+      const singleton = input.finishedPrinting && oracleId
+        ? singletonPrinting(singletonPrintingsResolved ?? ownerSingletons.snapshot, oracleId)
+        : undefined;
+      return {
+        key: JSON.stringify([oracleId, faceIndex, ownerSnapshotId(main), ownerSnapshotId(printingsDataResolved),
+          ownerSnapshotId(localeSnapshot(input.language ?? "en")), ownerSnapshotId(singleton ?? null)]),
+        singleton,
+        oracleId,
+        faceIndex,
+        printings: printings === undefined ? null : selectablePrintings(printings),
+        isRotated: entry ? isSidewaysFace(entry, faceIndex) : false,
+        isFlip: isFlipLayout(entry?.layout),
+      };
+    },
+    async prepare(input) {
+      const prepared = ++generation;
+      offline = input.offline;
+      retain(ownerMain, () => {
+        ownerIndexedMain = null;
+        ownerFoldedIndex = null;
+      });
+      const requested = input.oracleId ? input.oracleId.toLowerCase() : null;
+      await Promise.all([
+        prepareOwnerResource(ownerMain, __SCRYFALL_DATA_URL__, input.offline,
+          () => scryfallDataResolved !== null, admitScryfallDataMap),
+        requested === null ? undefined : preparePrintings(requested, input.offline),
+      ]);
+      // A name-only lookup learns its oracle from scryfall-data.
+      const resolved = requested ?? lookupOracle(input, mainSnapshot());
+      // A stale prepare must not switch the shard lease of the input that superseded it.
+      if (prepared !== generation) return;
+      if (resolved !== null && resolved !== requested) await preparePrintings(resolved, input.offline);
+      if (prepared !== generation) return;
+      const source = input.finishedPrinting;
+      if (!source || selectablePrintings(ownerOraclePrintings(input.oracleId?.toLowerCase() ?? "") ?? []).some(
+        (printing) => printing.set === source.setCode && printing.collector_number === source.collectorNumber,
+      )) return;
+      if (!leases.has(ownerMain)) return;
+      retain(ownerSingletons, () => {});
+      await prepareOwnerResource(ownerSingletons, __SCRYFALL_PRINTINGS_SINGLETONS_URL__, input.offline,
+        () => singletonPrintingsResolved !== null, (value) => isNonEmptyRecord(value) ? value : null);
+    },
+    async prepareLocale(language, effectiveOffline) {
+      offline = effectiveOffline;
+      let resource = language === "en" || localeArtResolved?.lang === language
+        ? undefined : ownerLocales.get(language);
+      if (!resource && language !== "en" && localeArtResolved?.lang !== language) {
+        resource = emptyOwnerResource<Map<string, LocalizedArtEntry>>();
+        ownerLocales.set(language, resource);
+      }
+      if (localeLease && localeLease !== resource) {
+        leases.get(localeLease)?.();
+        leases.delete(localeLease);
+        localeLease = null;
+      }
+      if (!resource) return;
+      const currentResource = resource;
+      localeLease = resource;
+      retain(resource, () => {
+        if (ownerLocales.get(language) === currentResource) ownerLocales.delete(language);
+      });
+      await prepareOwnerResource(resource,
+        __SCRYFALL_IMAGES_LOCALE_URL_TEMPLATE__.replace("{lng}", language), effectiveOffline,
+        () => localeArtResolved?.lang === language,
+        (value) => value && typeof value === "object" && !Array.isArray(value) ? parseLocalizedArtMap(value) : null);
+    },
+    imageUrl(printing, faceIndex, size, language) {
+      const face = printing.faces[faceIndex] ?? printing.faces[0];
+      const url = localFaceImageUrl(face, size, localeSnapshot(language));
+      return url && !isPlaceholderImageUrl(url) ? url : null;
+    },
+    subscribe(listener) {
+      ownerArtListeners.add(listener);
+      return () => ownerArtListeners.delete(listener);
+    },
+    release() {
+      generation += 1;
+      offline = true;
+      for (const release of leases.values()) release();
+      leases.clear();
+      localeLease = null;
+      printingsLease = null;
+    },
+  };
 }
