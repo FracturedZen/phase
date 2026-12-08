@@ -114,6 +114,39 @@ describe("OpponentHud", () => {
     expect(screen.getByTitle("This player's turn is next.")).toHaveTextContent("Next Up");
   });
 
+  it("renders a Horde tab's labeled deck count instead of the heart + frozen life", () => {
+    useGameStore.setState({
+      gameState: createGameState({
+        players: buildPlayers([
+          { id: 0, life: 40 },
+          {
+            id: 1,
+            life: 100,
+            has_no_life_total: true,
+            library: Array.from({ length: 7 }, (_, n) => n + 1),
+          },
+          { id: 2, life: 40 },
+          { id: 3, life: 40 },
+        ]),
+      }),
+    });
+
+    render(<OpponentHud />);
+
+    const hordeTab = document.querySelector('button[data-player-hud="1"]');
+    expect(hordeTab).not.toBeNull();
+    const horde = within(hordeTab as HTMLElement);
+    expect(horde.getByTestId("horde-clock-1")).toBeInTheDocument();
+    expect(horde.getByText("7")).toBeInTheDocument();
+    expect(horde.getByText("CARDS")).toBeInTheDocument();
+    expect(horde.queryByText("100")).not.toBeInTheDocument();
+
+    // Control: a normal tab still shows its life total.
+    const normalTab = document.querySelector('button[data-player-hud="2"]');
+    expect(normalTab).not.toBeNull();
+    expect(within(normalTab as HTMLElement).getByText("40")).toBeInTheDocument();
+  });
+
   it("shows a tooltip and hover preview for opponent avatars with art", async () => {
     useMultiplayerStore.setState({
       playerAvatars: new Map([
@@ -347,6 +380,23 @@ describe("OpponentHud", () => {
     expect(screen.getByLabelText("Speed 2")).toBeInTheDocument();
     expect(screen.getByText("Speed: 2")).toBeInTheDocument();
     expect(screen.queryByText("Speed")).toBeNull();
+  });
+
+  it("renders the engine's unbounded life as ∞ in that opponent's tab only", () => {
+    // Only `life_magnitude` is seeded, so no `UnboundedBadge` can supply the title.
+    useGameStore.setState({
+      gameState: createGameState({ derived: { life_magnitude: { 2: "Unbounded" } } }),
+    });
+
+    render(<OpponentHud />);
+
+    const unboundedTab = document.querySelector<HTMLElement>('button[data-player-hud="2"]')!;
+    const readout = within(unboundedTab).getByText("∞");
+    expect(readout).toHaveAttribute("title", "Unbounded life (∞)");
+    expect(readout).toHaveAttribute("aria-label", "Unbounded life (∞)");
+    const finiteTab = document.querySelector<HTMLElement>('button[data-player-hud="3"]')!;
+    expect(within(finiteTab).getByText("40")).not.toHaveAttribute("title");
+    expect(within(finiteTab).queryByText("∞")).toBeNull();
   });
 
   it("hides zero poison counters", () => {
