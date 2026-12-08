@@ -119096,9 +119096,6 @@ fn discard_this_way_binds_borderland_explorers_optional_search_and_shuffle() {
     );
     assert!(shuffle.sub_ability.is_none());
 }
-         );
-     }
- }
 
 /// Issue #8096 — Haunting Imitation: "For each creature card revealed this
 /// way, create a token that's a copy of that card, …" copies each member of
