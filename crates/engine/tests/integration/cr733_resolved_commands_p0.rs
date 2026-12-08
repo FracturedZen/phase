@@ -98,6 +98,26 @@ fn authority_matrix() -> Value {
                 "crates/engine/src/types/game_state.rs:51621:_gamestate_partition_is_total:destructure"
             ]
         }));
+    // The compressed P0 snapshot also predates the game-long player-damage ledger (#8054,
+    // Gollum, Obsessed Stalker). Its one live writer is the damage funnel that also records
+    // the per-turn damage journal; the redaction pass rewrites hidden source identities in
+    // place, and the loop projection clears it only on its comparison-only clone.
+    matrix["fields"]
+        .as_array_mut()
+        .expect("CR733 authority matrix must contain a fields array")
+        .push(serde_json::json!({
+            "field": "damage_dealt_to_players_this_game",
+            "classification": "proposed_authority",
+            "authority_status": "proposed_p2_seam",
+            "owning_module": "crates/engine/src/game/ledger.rs (P2, new)",
+            "final_authority": "crate::game::ledger::apply_resolved_ledger_edit (P2, new)",
+            "command_family": "Ledgers and once-per-* facts",
+            "command_scopes": [{
+                "family": "Ledgers and once-per-* facts",
+                "scope": "append the exact player-recipient damage record with its damage-time source snapshot (CR 120.1 + CR 608.2i); never cleared at a turn boundary."
+            }],
+            "composition_policy": "append-only semantic insertion in damage order; independent of the per-turn damage journal's turn reset."
+        }));
     matrix
 }
 
