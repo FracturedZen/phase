@@ -9787,6 +9787,15 @@ fn project_out_resources(state: &GameState) -> ResourceProjectedFrame {
     // `state.objects` it is redundant, since the damage writer keeps the set and
     // the latch in lockstep, and it matters only for set entries without an object.
     s.objects_that_dealt_damage.clear();
+    // CR 120.1 + CR 608.2i + CR 732.2a: the game-long player-damage ledger (#8054,
+    // Gollum, Obsessed Stalker) appends one never-cleared record per damage event to a
+    // player, so a damage loop grows it every cycle. It is pumped HISTORY read only by
+    // `PlayerFilter::OpponentDealtDamage { scope: ThisGame }`, which `ability_scan`
+    // classifies `projected: true` (the fire-time projected-read gate stays fail-closed
+    // while such a reader is live), so it is CLEARED here like the other pumped journals.
+    // Without this, every damage-to-player loop compares unequal across cycles and is
+    // never offered.
+    s.damage_dealt_to_players_this_game.clear();
     // CR 601: per-turn / per-game cast journals.
     s.spells_cast_this_turn_by_player.clear();
     s.spells_cast_this_game.clear();
