@@ -20,7 +20,7 @@ use engine::game::combat::AttackTarget;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::parser::oracle::parse_oracle_text;
 use engine::types::ability::{
-    DamageHistoryScope, DamageKindFilter, FilterProp, PlayerFilter, TargetFilter,
+    DamageHistoryScope, DamageKindFilter, FilterProp, PlayerFilter, PlayerRelation, TargetFilter,
 };
 use engine::types::identifiers::ObjectId;
 use engine::types::phase::Phase;
@@ -65,6 +65,7 @@ fn gollum_trigger_scope_is_game_scoped_named_combat_damage() {
             kind: DamageKindFilter::CombatOnly,
             source: Some(source),
             min_sources: 1,
+            relation: PlayerRelation::Opponent,
             scope: DamageHistoryScope::ThisGame,
         }) => assert!(
             filter_names_gollum(source),
