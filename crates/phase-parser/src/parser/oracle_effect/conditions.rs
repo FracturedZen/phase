@@ -2662,7 +2662,7 @@ fn parse_if_no_revealed_card_type_conditional(text: &str) -> Option<(AbilityCond
     })?;
     if !type_filters
         .iter()
-        .any(|type_filter| type_filter_to_core_type(type_filter).is_some())
+        .any(|type_filter| nom_condition::type_filter_to_core_type(type_filter).is_some())
     {
         return None;
     }
@@ -2676,6 +2676,9 @@ fn parse_if_no_revealed_card_type_conditional(text: &str) -> Option<(AbilityCond
                         properties: vec![],
                     })),
                     caused_by: None,
+                    // CR 701.20a: revealing moves no card, so "revealed this
+                    // way" names an action, not a destination zone.
+                    destination: None,
                 },
             },
             comparator: Comparator::EQ,

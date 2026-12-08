@@ -119154,6 +119154,7 @@ fn haunting_imitation_copies_revealed_set_and_gates_return() {
                 qty: QuantityRef::FilteredTrackedSetSize {
                     filter: Box::new(creature_filter),
                     caused_by: None,
+                    destination: None,
                 },
             },
             comparator: Comparator::EQ,

@@ -62045,9 +62045,17 @@ pub(super) fn try_fold_copy_repeat_into_tracked_members(
     qty: &QuantityExpr,
 ) -> bool {
     let QuantityExpr::Ref {
-        qty: QuantityRef::FilteredTrackedSetSize { filter, caused_by },
+        qty:
+            QuantityRef::FilteredTrackedSetSize {
+                filter,
+                caused_by,
+                destination: None,
+            },
     } = qty
     else {
+        // CR 614.6: a destination-gated count ("put into a graveyard this
+        // way") cannot be expressed by `TrackedSetFiltered`, so leave it alone
+        // rather than widen the copied population.
         return false;
     };
     let Effect::CopyTokenOf { target, count, .. } = effect else {
