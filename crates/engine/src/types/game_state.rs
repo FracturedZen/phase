@@ -50519,7 +50519,10 @@ impl GameState {
             // that repeats any of those acts they grow per cycle and ranking their pins cannot
             // make two frames equal; `batched_zone_change_trigger_fired` keys on `(definition,
             // recorded turn, zone change index)` and grows the same way.
+            // `damage_dealt_to_players_this_game` (CR 120.1 + CR 608.2i) appends one
+            // never-cleared record per damage event to a player, so it grows the same way.
             sacrificed_permanents_this_turn: _,
+            damage_dealt_to_players_this_game: _,
             zone_changes_this_turn: _,
             battlefield_entry_observations: _,
             // Ledger lengths (`GameState::instruction_boundary_marks`), one per entering
