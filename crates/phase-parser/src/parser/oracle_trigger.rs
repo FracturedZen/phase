@@ -15854,6 +15854,9 @@ fn trigger_condition_objects(
         unless_pay: _,
         batched: _,
         damage_received_grouping: _,
+        // CR 700.1: a bool for plural-recipient grammar; the recipient set
+        // itself is `valid_card`, so this names no object.
+        counter_recipients_are_one_event: _,
         die_sides: _,
         expend_threshold: _,
         player_actions: _,
