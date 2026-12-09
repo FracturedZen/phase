@@ -1,6 +1,7 @@
 //! CR 608.2c + CR 613.1b: Coveted Falcon draws one card for each permanent whose control actually changed.
 //! Two-player boards with no restriction on targeting the opponent: the sole opponent receives the
-//! permanents. The recipient is never announced as a target (#9766).
+//! permanents. CR 115.1 + CR 603.3d: "target opponent" is announced as a target with the
+//! permanents (#8057, #9766), so the sole opponent fills that player slot.
 
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::ability::{
@@ -106,12 +107,23 @@ fn falcon(phase_b: bool) -> FalconOutcome {
     let mut picks = [a, b].into_iter();
     for _ in 0..6 {
         match runner.state().waiting_for.clone() {
-            WaitingFor::TriggerTargetSelection { .. } => {
-                runner
-                    .act(GameAction::ChooseTarget {
-                        target: picks.next().map(TargetRef::Object),
-                    })
-                    .unwrap();
+            WaitingFor::TriggerTargetSelection {
+                target_slots,
+                selection,
+                ..
+            } => {
+                // CR 115.1: the player slot takes the announced opponent; the
+                // object slots take the handed-over permanents.
+                let player_slot = target_slots[selection.current_slot]
+                    .legal_targets
+                    .iter()
+                    .any(|t| matches!(t, TargetRef::Player(_)));
+                let target = if player_slot {
+                    Some(TargetRef::Player(P1))
+                } else {
+                    picks.next().map(TargetRef::Object)
+                };
+                runner.act(GameAction::ChooseTarget { target }).unwrap();
             }
             WaitingFor::Priority { .. } => break,
             other => panic!("unexpected prompt: {other:?}"),
@@ -122,6 +134,7 @@ fn falcon(phase_b: bool) -> FalconOutcome {
     let StackEntryKind::TriggeredAbility { ability, .. } = &runner.state().stack[0].kind else {
         panic!("the stack entry is the Falcon's trigger");
     };
+    assert!(ability.targets.contains(&TargetRef::Player(P1)));
     assert!(ability.targets.contains(&TargetRef::Object(a)));
     assert!(ability.targets.contains(&TargetRef::Object(b)));
     assert!(matches!(
