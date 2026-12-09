@@ -31340,8 +31340,9 @@ mod unpublished_event_source_tests {
         assert_eq!(audit_semantic(&db).total_supported_audited, 2);
     }
 
-    /// CR 601.2c / CR 608.2d: a `TargetFilter::Player` or declared-target player
-    /// recipient of GiveControl is a coverage gap; a context recipient is not.
+    /// CR 115.1 + CR 601.2c: a "target player/opponent" GiveControl recipient
+    /// is announced as a target and bound through its slot (#8057), so it is
+    /// not a coverage gap; a context recipient is not either.
     #[test]
     fn give_control_player_recipient_is_an_unbound_recipient_gap() {
         for (name, type_line, types, oracle) in [
@@ -31366,10 +31367,10 @@ mod unpublished_event_source_tests {
         ] {
             let face = parsed_face(name, type_line, types, oracle);
             assert!(
-                card_face_gaps(&face)
+                !card_face_gaps(&face)
                     .iter()
                     .any(|gap| gap == GIVE_CONTROL_UNBOUND_RECIPIENT_GAP),
-                "{name}: {:?}",
+                "{name}: the announced recipient is bound: {:?}",
                 card_face_gaps(&face)
             );
         }
