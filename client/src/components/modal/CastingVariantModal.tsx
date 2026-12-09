@@ -1,4 +1,4 @@
-import type { TFunction } from "i18next";
+import type { ParseKeys, TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 
 import type {
@@ -6,6 +6,7 @@ import type {
   CastingVariant,
   CastingVariantFace,
   GameAction,
+  TopOfLibraryCastLatch,
   WaitingFor,
 } from "../../adapter/types.ts";
 import { useCanActForWaitingState } from "../../hooks/usePlayerId.ts";
@@ -20,39 +21,39 @@ type CastingVariantChoice = Extract<
   { type: "CastingVariantChoice" }
 >;
 
-// Maps each engine `CastingVariant` discriminant to its i18n key leaf. Variants
+// Maps each engine `CastingVariant` discriminant to its `castingVariant.*` key. Variants
 // not listed fall back to the parameterized `variantFallback`.
-const VARIANT_KEYS: Partial<Record<CastingVariant["type"], string>> = {
-  Normal: "variantNormal",
-  Adventure: "variantAdventure",
-  Omen: "variantOmen",
-  Warp: "variantWarp",
-  Escape: "variantEscape",
-  Retrace: "variantRetrace",
-  Harmonize: "variantHarmonize",
-  Mayhem: "variantMayhem",
-  Flashback: "variantFlashback",
-  Aftermath: "variantAftermath",
-  GraveyardPermission: "variantGraveyardPermission",
-  HandPermission: "variantHandPermission",
-  Miracle: "variantMiracle",
-  Madness: "variantMadness",
-  Evoke: "variantEvoke",
-  Suspend: "variantSuspend",
-  Plot: "variantPlot",
-  Foretell: "variantForetell",
-  Overload: "variantOverload",
-  Bestow: "variantBestow",
-  Blitz: "variantBlitz",
-  Mutate: "variantMutate",
-  Awaken: "variantAwaken",
-  Cleave: "variantCleave",
-  Impending: "variantImpending",
-  MoreThanMeetsTheEye: "variantMoreThanMeetsTheEye",
-  Prototype: "variantPrototype",
-  FaceDown: "variantFaceDown",
-  Freerunning: "variantFreerunning",
-  Fuse: "variantFuse",
+const VARIANT_KEYS: Partial<Record<CastingVariant["type"], ParseKeys<"game">>> = {
+  Normal: "castingVariant.variantNormal",
+  Adventure: "castingVariant.variantAdventure",
+  Omen: "castingVariant.variantOmen",
+  Warp: "castingVariant.variantWarp",
+  Escape: "castingVariant.variantEscape",
+  Retrace: "castingVariant.variantRetrace",
+  Harmonize: "castingVariant.variantHarmonize",
+  Mayhem: "castingVariant.variantMayhem",
+  Flashback: "castingVariant.variantFlashback",
+  Aftermath: "castingVariant.variantAftermath",
+  GraveyardPermission: "castingVariant.variantGraveyardPermission",
+  HandPermission: "castingVariant.variantHandPermission",
+  Miracle: "castingVariant.variantMiracle",
+  Madness: "castingVariant.variantMadness",
+  Evoke: "castingVariant.variantEvoke",
+  Suspend: "castingVariant.variantSuspend",
+  Plot: "castingVariant.variantPlot",
+  Foretell: "castingVariant.variantForetell",
+  Overload: "castingVariant.variantOverload",
+  Bestow: "castingVariant.variantBestow",
+  Blitz: "castingVariant.variantBlitz",
+  Mutate: "castingVariant.variantMutate",
+  Awaken: "castingVariant.variantAwaken",
+  Cleave: "castingVariant.variantCleave",
+  Impending: "castingVariant.variantImpending",
+  MoreThanMeetsTheEye: "castingVariant.variantMoreThanMeetsTheEye",
+  Prototype: "castingVariant.variantPrototype",
+  FaceDown: "castingVariant.variantFaceDown",
+  Freerunning: "castingVariant.variantFreerunning",
+  Fuse: "castingVariant.variantFuse",
 };
 
 export function CastingVariantModal() {
@@ -123,6 +124,15 @@ function CastingVariantContent({
                 )}
               </span>
             )}
+            {option.library_permission && (
+              <span className="mt-1 block text-xs text-slate-300">
+                {describeLibraryPermission(
+                  option.library_permission,
+                  objects?.[option.library_permission.source]?.name,
+                  t,
+                )}
+              </span>
+            )}
           </button>;
         })}
       </div>
@@ -138,7 +148,7 @@ function labelForFace(face: CastingVariantFace, obj: { name: string; back_face?:
 function labelForVariant(variant: CastingVariant, t: TFunction<"game">): string {
   const key = VARIANT_KEYS[variant.type];
   return key
-    ? t(`castingVariant.${key}`)
+    ? t(key)
     : t("castingVariant.variantFallback", { type: variant.type });
 }
 
@@ -177,6 +187,24 @@ function describeAuthority(
         : t("castingVariant.slotChooseType"),
     );
   } else if (authority.frequency === "OncePerTurn") {
+    parts.push(t("castingVariant.slotOncePerTurn"));
+  }
+  return parts.join(" \u00b7 ");
+}
+
+/**
+ * CR 601.2a + CR 601.2b: the top-of-library permission an option is announced
+ * under, from the engine's latch. Its cost terms are already in the option's
+ * mana and additional cost.
+ */
+function describeLibraryPermission(
+  permission: TopOfLibraryCastLatch,
+  sourceName: string | undefined,
+  t: TFunction<"game">,
+): string {
+  const parts: string[] = [];
+  if (sourceName) parts.push(t("castingVariant.viaSource", { name: sourceName }));
+  if (permission.frequency === "OncePerTurn") {
     parts.push(t("castingVariant.slotOncePerTurn"));
   }
   return parts.join(" \u00b7 ");

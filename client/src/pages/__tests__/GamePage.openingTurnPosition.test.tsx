@@ -1,0 +1,467 @@
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter, Route, Routes } from "react-router";
+import type { AnimationDefinition, HTMLMotionProps } from "framer-motion";
+import type * as Motion from "framer-motion";
+import type * as ReactModule from "react";
+
+import type { DerivedViews, GameAction, WaitingFor } from "../../adapter/types.ts";
+import { useGameStore } from "../../stores/gameStore.ts";
+import { useMultiplayerStore } from "../../stores/multiplayerStore.ts";
+import { usePreferencesStore } from "../../stores/preferencesStore.ts";
+import { useUiStore } from "../../stores/uiStore.ts";
+import { gameStateFactory } from "../../test/factories/gameStateFactory.ts";
+import { gameObjectFactory } from "../../test/factories/gameObjectFactory.ts";
+import { GamePage } from "../GamePage.tsx";
+
+const { dispatchMock, dealAnimations } = vi.hoisted(() => ({
+  dispatchMock: vi.fn(),
+  dealAnimations: new Set<() => void>(),
+}));
+
+// Keep the real motion elements and DOM. Only hold the deal's completion so
+// interaction can be tested deterministically before and after the last card.
+vi.mock("framer-motion", async (importOriginal) => {
+  const actual = await importOriginal<typeof Motion>();
+  // This hoisted mock runs before static React bindings are initialized.
+  const { forwardRef, useEffect, useRef } = await vi.importActual<typeof ReactModule>("react");
+  function useDealCompletion(props: {
+    initial?: unknown;
+    onAnimationComplete?: (definition: AnimationDefinition) => void;
+  }) {
+    const isDeal = typeof props.initial === "object" && props.initial !== null
+      && "y" in props.initial && props.initial.y === 80;
+    const complete = props.onAnimationComplete;
+    const latest = useRef(complete);
+    latest.current = complete;
+    // Like Framer, a deal plays once per mount: a kept element whose target
+    // is unchanged does not play (or complete) again on a later render.
+    useEffect(() => {
+      if (!isDeal) return;
+      const finish = () => latest.current?.({ opacity: 1, y: 0, scale: 1 });
+      dealAnimations.add(finish);
+      return () => { dealAnimations.delete(finish); };
+    }, [isDeal]);
+    return isDeal ? undefined : complete;
+  }
+  const Div = forwardRef<HTMLDivElement, HTMLMotionProps<"div">>((props, ref) => {
+    const complete = useDealCompletion(props);
+    return <actual.motion.div {...props} ref={ref} onAnimationComplete={complete} />;
+  });
+  const Button = forwardRef<HTMLButtonElement, HTMLMotionProps<"button">>((props, ref) => {
+    const complete = useDealCompletion(props);
+    return <actual.motion.button {...props} ref={ref} onAnimationComplete={complete} />;
+  });
+  return {
+    ...actual,
+    motion: new Proxy(actual.motion, {
+      get(target, key, receiver) {
+        if (key === "div") return Div;
+        if (key === "button") return Button;
+        return Reflect.get(target, key, receiver);
+      },
+    }),
+  };
+});
+
+vi.mock("../../providers/GameProvider.tsx", () => ({
+  GameProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+}));
+
+vi.mock("../../game/sessionCleanup.ts", () => ({ clearPromptOverlayState: vi.fn() }));
+vi.mock("../../hooks/useGameDispatch.ts", () => ({ useGameDispatch: () => dispatchMock }));
+vi.mock("../../game/dispatch.ts", () => ({
+  dispatchAction: vi.fn(),
+  dispatchResolveAll: vi.fn(),
+  processRemoteUpdate: vi.fn(),
+  restoreGameState: vi.fn(),
+  currentSnapshot: new Map(),
+}));
+
+vi.mock("../../hooks/useCardImage.ts", () => ({
+  useCardImage: vi.fn(() => ({
+    src: "/forest.jpg",
+    isLoading: false,
+    isRotated: false,
+    isFlip: false,
+  })),
+}));
+
+vi.mock("../../hooks/useIsMobile.ts", () => ({
+  useIsMobile: () => false,
+  useIsCompactHeight: () => false,
+}));
+vi.mock("../../audio/useAudioContext.ts", () => ({ useAudioContext: () => undefined }));
+vi.mock("../../hooks/useGameplayPreferencesSync.ts", () => ({
+  useGameplayPreferencesSync: () => undefined,
+}));
+vi.mock("../../hooks/useCardDataMeta.ts", () => ({
+  useCardDataMeta: () => null,
+  formatRelativeDate: () => "",
+}));
+
+vi.mock("../../components/board/BattlefieldBackground.tsx", () => ({
+  BattlefieldBackground: () => null,
+}));
+vi.mock("../../components/stack/StackDisplay.tsx", () => ({ StackDisplay: () => null }));
+vi.mock("../../components/debug/DebugPanel.tsx", () => ({ DebugPanel: () => null }));
+vi.mock("../../components/hud/HUD.tsx", () => ({ HUD: () => null }));
+vi.mock("../../components/board/GameBoard.tsx", () => ({ GameBoard: () => null }));
+vi.mock("../../components/modal/EngineLostModal.tsx", () => ({ EngineLostModal: () => null }));
+vi.mock("../../components/modal/CardDataMissingModal.tsx", () => ({
+  CardDataMissingModal: () => null,
+}));
+vi.mock("../../components/multiplayer/ConcedeDialog.tsx", () => ({
+  ConcedeDialog: () => null,
+}));
+vi.mock("../../components/chrome/GameMenu.tsx", () => ({ GameMenu: () => null }));
+
+vi.mock("../../stores/draftStore.ts", () => ({
+  useDraftStore: vi.fn(() => ({
+    phase: "idle",
+    pool: [],
+    picks: [],
+    packs: [],
+    currentPack: null,
+    currentPickIndex: 0,
+    draftComplete: false,
+  })),
+}));
+vi.mock("../../services/quickDraftPersistence.ts", () => ({
+  loadActiveQuickDraft: vi.fn(() => null),
+  saveQuickDraftRun: vi.fn(),
+  deleteQuickDraftRun: vi.fn(),
+}));
+vi.mock("../../adapter/draft-adapter.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../adapter/draft-adapter.ts")>()),
+  createDraftAdapter: vi.fn(),
+}));
+
+const KEEP: GameAction = { type: "MulliganDecision", data: { choice: { type: "Keep" } } };
+const MULLIGAN: GameAction = {
+  type: "MulliganDecision",
+  data: { choice: { type: "Mulligan" } },
+};
+
+const OPEN_ROUND: WaitingFor = {
+  type: "MulliganDecision",
+  data: {
+    pending: [
+      { player: 0, mulligan_count: 0, phase: { type: "Declare" } },
+      { player: 1, mulligan_count: 0, phase: { type: "Declare" } },
+    ],
+    free_first_mulligan: false,
+  },
+};
+
+// The viewer (seat 0) took one mulligan and now puts a card on the bottom.
+const BOTTOM_ONE: WaitingFor = {
+  type: "MulliganDecision",
+  data: {
+    pending: [
+      {
+        player: 0,
+        mulligan_count: 1,
+        phase: { type: "BottomCards", count: 1, then: { type: "Keep" } },
+      },
+    ],
+    free_first_mulligan: false,
+  },
+};
+
+function showOpeningHand(waitingFor: WaitingFor, derived?: DerivedViews) {
+  const state = gameStateFactory
+    .withPlayers(0, 1)
+    .waitingFor(waitingFor)
+    .build(derived ? { derived } : {});
+  act(() => {
+    useGameStore.setState({
+      gameId: "opening-turn-position",
+      gameMode: "online",
+      gameState: state,
+      waitingFor,
+      legalActions: [KEEP, MULLIGAN],
+    });
+  });
+}
+
+function dealOpeningHand(waitingFor: WaitingFor, firstId = 100, count = 7) {
+  // Forest's printed text: "({T}: Add {G}.)". No card rules are inferred here.
+  const cards = Array.from({ length: count }, (_, index) => gameObjectFactory
+    .land().named("Forest").inHand().ownedBy(0).withId(firstId + index).build());
+  const state = gameStateFactory
+    .withPlayers({ id: 0, hand: cards.map((card) => card.id) }, 1, 2, 3)
+    .withObjects(...cards)
+    .waitingFor(waitingFor)
+    .build();
+  act(() => useGameStore.setState({
+    gameId: "opening-turn-position",
+    gameMode: "online",
+    gameState: state,
+    waitingFor,
+    legalActions: [KEEP, MULLIGAN],
+  }));
+}
+
+function finishDeal(start = 0, end = dealAnimations.size) {
+  act(() => { [...dealAnimations].slice(start, end).forEach((complete) => complete()); });
+}
+
+function openingCards() {
+  const dialog = screen.queryByRole("dialog");
+  expect(dialog).not.toBeNull();
+  const images = within(dialog!).queryAllByAltText("Forest");
+  expect(images.length).toBeGreaterThan(0);
+  return images.map((image) => {
+    const card = image.closest<HTMLElement>(".flex-shrink-0");
+    expect(card).not.toBeNull();
+    return card!;
+  });
+}
+
+function renderGamePage() {
+  return render(
+    <MemoryRouter initialEntries={["/game/opening-turn-position?mode=join"]}>
+      <Routes>
+        <Route path="/game/:id" element={<GamePage />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+
+describe("GamePage opening turn position", () => {
+  beforeEach(() => {
+    dispatchMock.mockClear();
+    dealAnimations.clear();
+    act(() => {
+      useMultiplayerStore.setState({ activePlayerId: 0, isSpectator: false });
+      usePreferencesStore.setState({
+        multiplayerBoardLayout: "focused",
+        multiplayerSplitLayoutNudgeDismissed: true,
+        animationSpeedMultiplier: 1,
+        cardPreviewHoverDelayMs: 0,
+      });
+      useUiStore.setState({ pendingAbilityChoice: null, enchantmentsDialogPlayer: null, diceRoll: null, inspectedObjectId: null });
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    act(() => {
+      useGameStore.setState({
+        gameId: null,
+        gameState: null,
+        waitingFor: null,
+        adapter: null,
+        legalActions: [],
+      });
+      useMultiplayerStore.setState({ activePlayerId: null, isSpectator: false });
+    });
+  });
+
+  it("shows the draw position on the opening-hand panel", async () => {
+    showOpeningHand(OPEN_ROUND, { viewer_play_draw: "OnTheDraw" });
+    renderGamePage();
+
+    expect(await screen.findByText("You're on the draw")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Review your opening hand" })).toBeInTheDocument();
+    expect(screen.queryByText("You're on the play")).toBeNull();
+  });
+
+  it("shows the play position on the opening-hand panel", async () => {
+    showOpeningHand(OPEN_ROUND, { viewer_play_draw: "OnThePlay" });
+    renderGamePage();
+
+    expect(await screen.findByText("You're on the play")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Review your opening hand" })).toBeInTheDocument();
+    expect(screen.queryByText("You're on the draw")).toBeNull();
+  });
+
+  it("shows the viewer's turn number when there is no play/draw position", async () => {
+    showOpeningHand(OPEN_ROUND, { viewer_turn_number: 3 });
+    renderGamePage();
+
+    expect(await screen.findByText("You take turn 3")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Review your opening hand" })).toBeInTheDocument();
+  });
+
+  it("prefers the play/draw position over the turn number", async () => {
+    showOpeningHand(OPEN_ROUND, { viewer_play_draw: "OnThePlay", viewer_turn_number: 2 });
+    renderGamePage();
+
+    expect(await screen.findByText("You're on the play")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Review your opening hand" })).toBeInTheDocument();
+    expect(screen.queryByText(/You take turn/)).toBeNull();
+  });
+
+  it("renders no position badge without an engine value", async () => {
+    showOpeningHand(OPEN_ROUND);
+    renderGamePage();
+
+    expect(
+      await screen.findByRole("heading", { name: "Review your opening hand" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/You're on the/)).toBeNull();
+    expect(screen.queryByText(/You take turn/)).toBeNull();
+  });
+
+  it("shows the position on the bottom-cards panel too", async () => {
+    showOpeningHand(BOTTOM_ONE, { viewer_play_draw: "OnThePlay" });
+    renderGamePage();
+
+    expect(await screen.findByText("You're on the play")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Put 1 card on the bottom" })).toBeInTheDocument();
+  });
+
+  describe("opening-hand deal", () => {
+    it("keeps review cards inert and footer actions absent until the last card lands", () => {
+      dealOpeningHand(OPEN_ROUND);
+      renderGamePage();
+      const cards = openingCards();
+      const dialog = screen.queryByRole("dialog", { name: "Review your opening hand" });
+      expect(dialog).not.toBeNull();
+      expect(dialog!.hasAttribute("aria-modal")).toBe(false);
+      expect(cards[0].closest("[inert]")).not.toBeNull();
+      fireEvent.pointerEnter(cards[0], { pointerType: "mouse" });
+      expect(useUiStore.getState().inspectedObjectId).toBeNull();
+      expect(screen.queryByRole("button", { name: "Keep Hand" })).toBeNull();
+
+      expect(dealAnimations.size).toBe(7);
+      finishDeal(0, 6);
+      expect(screen.queryByRole("button", { name: "Keep Hand" })).toBeNull();
+      expect(openingCards()[0].closest("[inert]")).not.toBeNull();
+      expect(dispatchMock).not.toHaveBeenCalled();
+      finishDeal(6, 7);
+      const keep = screen.queryByRole("button", { name: "Keep Hand" });
+      expect(keep).not.toBeNull();
+      expect(openingCards()[0].closest("[inert]")).toBeNull();
+      fireEvent.pointerEnter(openingCards()[0], { pointerType: "mouse" });
+      expect(useUiStore.getState().inspectedObjectId).toBe(100);
+      fireEvent.click(keep!);
+      expect(dispatchMock).toHaveBeenCalledWith(KEEP);
+    });
+
+    it.each([
+      { label: "mulligan", waitingFor: BOTTOM_ONE },
+      {
+        label: "opening-hand bottom",
+        waitingFor: {
+          type: "OpeningHandBottomCards",
+          data: { pending: [{ player: 0, count: 1 }], reason: { type: "TinyLeadersMultiCommander" } },
+        } satisfies WaitingFor,
+      },
+    ])("locks $label selection and confirmation until dealing finishes", ({ waitingFor }) => {
+      dealOpeningHand(waitingFor);
+      renderGamePage();
+      const cards = openingCards();
+      const confirm = screen.queryByRole("button", { name: "Confirm Selection" }) as HTMLButtonElement | null;
+      expect(confirm).not.toBeNull();
+      expect((cards[0] as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.click(cards[0]);
+      expect(useUiStore.getState().selectedCardIds).toEqual([]);
+      expect(confirm!.disabled).toBe(true);
+      fireEvent.pointerEnter(cards[0], { pointerType: "mouse" });
+      expect(useUiStore.getState().inspectedObjectId).toBeNull();
+
+      expect(dealAnimations.size).toBe(7);
+      finishDeal(0, 6);
+      expect((openingCards()[0] as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.click(openingCards()[0]);
+      expect(useUiStore.getState().selectedCardIds).toEqual([]);
+      expect(confirm!.disabled).toBe(true);
+      fireEvent.click(confirm!);
+      expect(dispatchMock).not.toHaveBeenCalled();
+      finishDeal(6, 7);
+      expect((openingCards()[0] as HTMLButtonElement).disabled).toBe(false);
+      fireEvent.click(openingCards()[0]);
+      expect(useUiStore.getState().selectedCardIds).toEqual([100]);
+      expect(confirm!.disabled).toBe(false);
+      fireEvent.click(confirm!);
+      expect(dispatchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps bottom-card choices unlocked after the dealt hand is reordered", () => {
+      dealOpeningHand(BOTTOM_ONE);
+      renderGamePage();
+      finishDeal();
+      expect((openingCards()[0] as HTMLButtonElement).disabled).toBe(false);
+
+      // ReorderHand moves the first card past the second; the last card keeps
+      // its place and key, and the bottom-cards prompt stays pending.
+      const state = useGameStore.getState().gameState!;
+      const reordered = {
+        ...state,
+        players: state.players.map((player) => player.id === 0
+          ? { ...player, hand: [player.hand[1], player.hand[0], ...player.hand.slice(2)] }
+          : player),
+      };
+      act(() => useGameStore.setState({ gameState: reordered }));
+      expect(reordered.players.find((player) => player.id === 0)!.hand.at(-1)).toBe(106);
+
+      const cards = openingCards();
+      expect((cards[0] as HTMLButtonElement).disabled).toBe(false);
+      fireEvent.click(cards[0]);
+      expect(useUiStore.getState().selectedCardIds).toEqual([101]);
+      const confirm = screen.queryByRole("button", { name: "Confirm Selection" }) as HTMLButtonElement | null;
+      expect(confirm!.disabled).toBe(false);
+      fireEvent.click(confirm!);
+      expect(dispatchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("unlocks bottom-card choices when the last card lands after a landed card moves to the end mid-deal", () => {
+      dealOpeningHand(BOTTOM_ONE);
+      renderGamePage();
+      finishDeal(0, 6);
+      expect((openingCards()[0] as HTMLButtonElement).disabled).toBe(true);
+
+      // ReorderHand (CR 402.3) moves the first, already-landed card to the end
+      // while card 106 is still dealing; the bottom-cards prompt stays pending.
+      const state = useGameStore.getState().gameState!;
+      const reordered = {
+        ...state,
+        players: state.players.map((player) => player.id === 0
+          ? { ...player, hand: [...player.hand.slice(1), player.hand[0]] }
+          : player),
+      };
+      act(() => useGameStore.setState({ gameState: reordered }));
+      expect(reordered.players.find((player) => player.id === 0)!.hand.at(-1)).toBe(100);
+      expect(openingCards().every((card) => (card as HTMLButtonElement).disabled)).toBe(true);
+      expect((screen.queryByRole("button", { name: "Confirm Selection" }) as HTMLButtonElement | null)?.disabled).not.toBe(false);
+
+      finishDeal(6, 7);
+      const cards = openingCards();
+      expect(cards.every((card) => !(card as HTMLButtonElement).disabled)).toBe(true);
+      fireEvent.click(cards[0]);
+      expect(useUiStore.getState().selectedCardIds).toEqual([101]);
+      const confirm = screen.queryByRole("button", { name: "Confirm Selection" }) as HTMLButtonElement | null;
+      expect(confirm).not.toBeNull();
+      expect(confirm!.disabled).toBe(false);
+      fireEvent.click(confirm!);
+      expect(dispatchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("locks a replacement hand immediately even when its mulligan count is unchanged", () => {
+      dealOpeningHand(OPEN_ROUND);
+      renderGamePage();
+      finishDeal();
+      expect(screen.queryByRole("button", { name: "Keep Hand" })).not.toBeNull();
+      dealOpeningHand(OPEN_ROUND, 200);
+      expect(screen.queryByRole("button", { name: "Keep Hand" })).toBeNull();
+      expect(openingCards()[0].closest("[inert]")).not.toBeNull();
+      finishDeal();
+      expect(screen.queryByRole("button", { name: "Keep Hand" })).not.toBeNull();
+    });
+
+    it("unlocks a redraw whose last card was already in the previous hand", () => {
+      dealOpeningHand(OPEN_ROUND);
+      renderGamePage();
+      finishDeal();
+      // 94..100: card 100 was dealt first last time and is dealt last now.
+      dealOpeningHand(OPEN_ROUND, 94);
+      expect(screen.queryByRole("button", { name: "Keep Hand" })).toBeNull();
+      finishDeal();
+      expect(screen.queryByRole("button", { name: "Keep Hand" })).not.toBeNull();
+      expect(openingCards()[0].closest("[inert]")).toBeNull();
+    });
+  });
+});

@@ -1,3 +1,4 @@
+import type { ParseKeys } from "i18next";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { useTranslation } from "react-i18next";
@@ -6,6 +7,7 @@ import { useCardImage } from "../../hooks/useCardImage";
 import { useSetList, type SetMeta } from "../../hooks/useSetList";
 import { FORMAT_REGISTRY } from "../../data/formatRegistry";
 import { scryfallLegalityKey } from "../../services/scryfall";
+import type { GapDetail } from "../../services/deckCompatibility";
 import { SelectField } from "../ui/SelectField";
 import { copyText } from "../../services/copyText";
 import { getCardImageSrcSetProps } from "../card/cardImageSrcSet.ts";
@@ -25,11 +27,6 @@ interface ParsedItem {
   supported: boolean;
   details?: [string, string][];
   children?: ParsedItem[];
-}
-
-interface GapDetail {
-  handler: string;
-  source_text?: string;
 }
 
 interface CardCoverageResult {
@@ -1071,14 +1068,14 @@ function BundleRow({
 
 // --- Parse detail components ---
 
-const CATEGORY_LABEL_KEYS: Record<ParseCategory, string> = {
+const CATEGORY_LABEL_KEYS = {
   keyword: "coverage.categoryKeyword",
   ability: "coverage.categoryAbility",
   trigger: "coverage.categoryTrigger",
   static: "coverage.categoryStatic",
   replacement: "coverage.categoryReplacement",
   cost: "coverage.categoryCost",
-};
+} as const satisfies Record<ParseCategory, ParseKeys<"game">>;
 
 const CATEGORY_COLORS: Record<ParseCategory, string> = {
   keyword: "text-violet-300",
