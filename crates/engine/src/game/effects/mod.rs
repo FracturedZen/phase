@@ -15282,12 +15282,17 @@ pub(crate) fn inject_last_revealed_targets(
         // Clone Shell). Composed filters remain intact so their concrete
         // restrictions are still evaluated.
         if matches!(filter, TargetFilter::ParentTarget) {
-            // CR 608.2c + CR 701.20a: after a reveal-until, "that card" is the
-            // one card the until-loop stopped on. The other revealed cards are
-            // a different set ("all revealed cards", "the rest"). A reveal that
-            // stopped on no such card has no singular referent.
+            // CR 608.2c + CR 701.20a + CR 701.20b: after a reveal-until that
+            // left every revealed card in the library, "that card" is the one
+            // card the until-loop stopped on. The other revealed cards are a
+            // different set ("all revealed cards", "the rest"). A reveal that
+            // stopped on no such card has no singular referent. Scoped to
+            // `RevealOnly`: a `KeepEach` reveal has already moved the hit, so
+            // re-testing the until-filter against its new zone is unreliable
+            // and the existing last-revealed resolution below applies.
             if let Effect::RevealUntil {
                 filter: until_filter,
+                matched_disposition: RevealUntilDisposition::RevealOnly,
                 ..
             } = &parent_ability.effect
             {
