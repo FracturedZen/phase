@@ -27,8 +27,8 @@ import { useUiStore } from "../stores/uiStore.ts";
  * this clear. Closing that remaining race requires changing its restore path, not
  * this boundary.
  */
-export function clearPromptOverlayState(): void {
-  abandonPendingDispatches();
+export function clearPromptOverlayState(options: { keepPresentation?: boolean } = {}): void {
+  abandonPendingDispatches(options);
   useGameStore.setState({
     waitingFor: null,
     legalActions: [],
@@ -44,6 +44,7 @@ export function clearPromptOverlayState(): void {
   useUiStore.getState().setEnchantmentsDialogPlayer(null);
   useUiStore.getState().setAttachmentFanHost(null);
   useUiStore.getState().setMobileHandGesture(null);
+  useUiStore.getState().resetTurnBanner();
   useUiStore.getState().resetDiceRoll();
   useUiStore.getState().resetScryOutcome();
   // The per-game "Manual mana" toggle must never leak into the next game.
