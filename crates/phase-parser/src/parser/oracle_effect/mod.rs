@@ -60836,6 +60836,15 @@ fn parse_effect_chain_ir_body(
                     // selects nor re-binds the looked-at pile, so the scan may pass
                     // over it (and over Dig-lookback-transparent clauses); any other
                     // clause ends the scan, and only a `PutRest` binds.
+                    //
+                    // Scoped to the bare "put the rest [of the cards] on the bottom
+                    // of <owner's> library" line: a clause that names its own pile
+                    // ("the rest of the cards revealed this way", Aethermage's
+                    // Touch) is a self-contained batch move (CR 401.4 + CR 608.2c)
+                    // and is lowered by its own path.
+                    if !sequence::matches_put_rest_on_bottom_line(&normalized_text.to_lowercase()) {
+                        return None;
+                    }
                     let nearest = effective_prev_effect.as_ref()?;
                     let is_rider = |effect: &Effect| {
                         effect_installs_continuous_effect(effect)

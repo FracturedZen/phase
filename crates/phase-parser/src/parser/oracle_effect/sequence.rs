@@ -1112,7 +1112,7 @@ fn parse_put_rest_on_bottom_line(input: &str) -> OracleResult<'_, DigRestOrder> 
 
 /// Whole-line dig continuation matcher — delegates to [`parse_put_rest_on_bottom_line`]
 /// so continuation detection cannot drift from the combinator grammar.
-fn matches_put_rest_on_bottom_line(lower: &str) -> bool {
+pub(super) fn matches_put_rest_on_bottom_line(lower: &str) -> bool {
     parse_put_rest_on_bottom_line(lower.trim()).is_ok()
 }
 
