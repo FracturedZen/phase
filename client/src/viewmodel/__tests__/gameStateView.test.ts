@@ -14,6 +14,7 @@ import {
 } from "../../test/factories/gameObjectFactory";
 import {
   buildCopyTargetSlot,
+  buildFormatConfig,
   buildGameState,
   buildGameStateWithoutSeatOrder,
   buildPendingCast,
@@ -46,6 +47,7 @@ import {
   isFaceDownExileCardVisibleToViewer,
   isOneOnOne,
   isSplitBoardActive,
+  isTeammateSeat,
   resolveMultiplayerBoardLayout,
   resolveFocusedOpponent,
   resolvePileSeat,
@@ -155,6 +157,24 @@ describe("getVisibleBoardPlayerIds", () => {
 
   it("keeps 1v1 unchanged even when split is selected", () => {
     expect(getVisibleBoardPlayerIds(makeState([0, 1]), 0, null, "split")).toEqual([0, 1]);
+  });
+
+  it("retains eliminated 1v1 opponent when game is over (issue #11477)", () => {
+    const state = {
+      ...makeState([0, 1], [1]),
+      waiting_for: { type: "GameOver" as const, data: { winner: 0 } },
+    };
+    expect(getVisibleBoardPlayerIds(state, 0, null, "focused")).toEqual([0, 1]);
+  });
+
+  it("keeps multiplayer post-game focus on a live opponent", () => {
+    // P1 left earlier (CR 800.4a emptied its board), then P0 lost to P2.
+    const state = {
+      ...makeState([0, 1, 2], [1, 0]),
+      waiting_for: { type: "GameOver" as const, data: { winner: 2 } },
+    };
+    expect(getVisibleBoardPlayerIds(state, 0, null, "focused")).toEqual([0, 2]);
+    expect(getVisibleBoardPlayerIds(state, 0, null, "split")).toEqual([0, 2]);
   });
 });
 
@@ -304,6 +324,34 @@ describe("getBoardChoiceView", () => {
     expect(canConfirmBoardChoice(choice, [10], undefined)).toBe(true);
   });
 
+  it("maps Ward Blight to a singleton choice with an explicit decline", () => {
+    const choice = getBoardChoiceView({
+      type: "UnlessBlightChoice",
+      data: {
+        player: 1,
+        counters: 2,
+        creatures: [10, 11],
+        pending_effect: {},
+        cost: { type: "Blight", count: 2 },
+        remaining: [],
+        affected_object: 20,
+        effect_description: "Ward",
+      },
+    });
+    expect(choice).toEqual({
+      player: 1,
+      objectIds: [10, 11],
+      intent: "blight",
+      blightCounters: 2,
+      affectedObject: 20,
+      effectDescription: "Ward",
+      selection: { type: "exactCount", count: 1 },
+      response: { type: "SelectCards" },
+      skipAction: { type: "PayUnlessCost", data: { pay: false } },
+      skipLabel: "decline",
+    });
+  });
+
   it("maps PayCost ReturnToHand to a confirmed board choice", () => {
     const choice = getBoardChoiceView(
       {
@@ -404,6 +452,43 @@ describe("getBoardChoiceView", () => {
       sourceId: 88,
       cancelAction: { type: "CancelCast" },
     });
+  });
+
+  it("renders a CostResume::TeamTapPayment session step as a plain any-subset prompt", () => {
+    const choice = getBoardChoiceView(
+      {
+        type: "PayCost",
+        data: {
+          player: 1,
+          kind: { type: "TapCreatures", mode: "VariableX" },
+          choices: [4],
+          count: 1,
+          min_count: 0,
+          resume: {
+            type: "TeamTapPayment",
+            aggregate: { stat: "TotalPower", comparator: "GE", value: 8 },
+            eligible: [4, 5],
+            selected: [],
+            remaining: [2],
+            filter: {},
+            ability: {},
+          },
+        },
+      },
+      buildObjectMap(buildGameObject({ id: 4, zone: "Battlefield" })),
+    );
+
+    expect(choice).toMatchObject({
+      player: 1,
+      objectIds: [4],
+      intent: "tap",
+      selection: { type: "rangeCount", min: 0, max: 1 },
+      response: { type: "SelectCards" },
+    });
+    // A session step resumes a resolution, like CostResume::Resolution: no
+    // source card to highlight and no cast to cancel.
+    expect(choice?.sourceId).toBeUndefined();
+    expect(choice?.cancelAction).toBeUndefined();
   });
 
   it("extracts sourceId for PayCost with CostResume::SpellCost wire payload", () => {
@@ -699,6 +784,28 @@ describe("getBoardChoiceView", () => {
     expect(choice?.selection).toEqual({ type: "exactCount", count: 5 });
   });
 
+  it("maps an up-to keeper's engine bounds to a range that confirms with nothing kept", () => {
+    const choice = getBoardChoiceView({
+      type: "KeepExactPermanentsChoice",
+      data: {
+        player: 0,
+        target_player: 0,
+        eligible: [10],
+        required_count: 2,
+        minimum_count: 0,
+        source_id: 50,
+        remaining_players: [],
+        all_kept: [],
+        scoped_players: [0],
+      },
+    });
+
+    expect(choice).not.toBeNull();
+    if (!choice) return;
+    expect(choice.selection).toEqual({ type: "rangeCount", min: 0, max: 2 });
+    expect(canConfirmBoardChoice(choice, [], undefined)).toBe(true);
+  });
+
   it("maps simple StationTarget and Ring-bearer choices to immediate single actions", () => {
     const station = getBoardChoiceView({
       type: "StationTarget",
@@ -783,6 +890,35 @@ describe("getBoardChoiceView", () => {
     });
   });
 
+  it("allows a single advertised creature for a fixed spell tap cost", () => {
+    const waitingFor: WaitingFor = {
+      type: "PayCost",
+      data: {
+        player: 0,
+        kind: { type: "TapCreatures", mode: "Fixed" },
+        choices: [5],
+        count: 1,
+        min_count: 1,
+        resume: { type: "Spell", Spell: buildPendingCast({ object_id: 10 }) },
+      },
+    };
+    const choice = getBoardChoiceView(
+      waitingFor,
+      buildObjectMap(buildGameObject({ id: 5, zone: "Battlefield" })),
+    );
+
+    expect(choice).toMatchObject({
+      objectIds: [5],
+      intent: "tap",
+      selection: { type: "exactCount", count: 1 },
+      cancelAction: { type: "CancelCast" },
+    });
+    expect(choice && buildBoardChoiceAction(choice, [5])).toEqual({
+      type: "SelectCards",
+      data: { cards: [5] },
+    });
+  });
+
   it("maps an X-style TapCreatures PayCost to a range the player can under-fill", () => {
     const waitingFor: WaitingFor = {
       type: "PayCost",
@@ -841,7 +977,7 @@ describe("getBoardChoiceView", () => {
 
     expect(choice).not.toBeNull();
     if (!choice) return;
-    expect(choice.selection).toEqual({ type: "totalPowerAtLeast", power: 2 });
+    expect(choice.selection).toEqual({ type: "totalPowerAtLeast", power: 2, signed: true });
     // One 1-power creature (total power 1) does not satisfy "total power 2 or
     // greater" — this is the exact scenario the reviewer flagged: the old
     // `confirmedCountSelection(2, 0)` mapping would have rendered this as an
@@ -855,19 +991,17 @@ describe("getBoardChoiceView", () => {
     });
   });
 
-  // Reach guard for the engine's positive-power-only clamp over the CR 208.1
-  // power axis: a negative-power creature must not "cancel out" a positive one
-  // to help satisfy the threshold, and must not count negatively either —
-  // mirrors `tap_creature_power_contribution`'s `max(power, 0)`, NOT
-  // `totalPowerAtMost`'s signed-sum semantics.
-  it("clamps negative power to zero for an aggregate TapCreatures PayCost", () => {
+  // Reach guard for the engine's SIGNED tap-cost total (CR 107.1b): a
+  // negative-power creature genuinely lowers the total — mirrors
+  // `tap_creatures_signed_total_power`, NOT the clamped Crew summation.
+  it("sums signed power for an aggregate TapCreatures PayCost", () => {
     const waitingFor: WaitingFor = {
       type: "PayCost",
       data: {
         player: 0,
         kind: {
           type: "TapCreatures",
-          mode: { Aggregate: { stat: "TotalPower", comparator: "GE", value: 2 } },
+          mode: { Aggregate: { stat: "TotalPower", comparator: "GE", value: 1 } },
         },
         choices: [4, 5],
         count: 2,
@@ -884,10 +1018,13 @@ describe("getBoardChoiceView", () => {
 
     expect(choice).not.toBeNull();
     if (!choice) return;
-    // 1 + max(-1, 0) = 1, not 0 — the negative creature contributes 0, it
-    // does not subtract.
-    expect(boardChoiceSelectedPower(choice, [4, 5], objects)).toBe(1);
+    expect(choice.selection).toEqual({ type: "totalPowerAtLeast", power: 1, signed: true });
+    // 1 + (-1) = 0 — the pair does NOT satisfy "total power 1 or greater".
+    // A clamped summation would total 1 and wrongly enable Confirm for a
+    // payment the engine rejects.
+    expect(boardChoiceSelectedPower(choice, [4, 5], objects)).toBe(0);
     expect(canConfirmBoardChoice(choice, [4, 5], objects)).toBe(false);
+    expect(canConfirmBoardChoice(choice, [4], objects)).toBe(true);
   });
 
   it("blocks confirmation for a TapCreatures aggregate comparator with no client representation", () => {
@@ -1177,6 +1314,7 @@ const PARTITION_FIXTURES: Record<
   GameOver: NO_TARGET_REF_LEGAL_SET,
   ReplacementChoice: NO_TARGET_REF_LEGAL_SET,
   EntryControllerChoice: NO_TARGET_REF_LEGAL_SET,
+  ReplacementDecisionOrder: NO_TARGET_REF_LEGAL_SET,
   OrderTriggers: NO_TARGET_REF_LEGAL_SET,
   CopyTargetChoice: NO_TARGET_REF_LEGAL_SET,
   ExploreChoice: NO_TARGET_REF_LEGAL_SET,
@@ -1184,6 +1322,7 @@ const PARTITION_FIXTURES: Record<
   CrewVehicle: NO_TARGET_REF_LEGAL_SET,
   StationTarget: NO_TARGET_REF_LEGAL_SET,
   SaddleMount: NO_TARGET_REF_LEGAL_SET,
+  LibraryTopArrangement: NO_TARGET_REF_LEGAL_SET,
   ScryChoice: NO_TARGET_REF_LEGAL_SET,
   RippleRevealChoice: NO_TARGET_REF_LEGAL_SET,
   RippleBottomOrder: NO_TARGET_REF_LEGAL_SET,
@@ -1225,6 +1364,7 @@ const PARTITION_FIXTURES: Record<
   MiracleReveal: NO_TARGET_REF_LEGAL_SET,
   PayCost: NO_TARGET_REF_LEGAL_SET,
   BlightChoice: NO_TARGET_REF_LEGAL_SET,
+  UnlessBlightChoice: NO_TARGET_REF_LEGAL_SET,
   PayManaAbilityMana: NO_TARGET_REF_LEGAL_SET,
   ManaAbilityManaPayment: NO_TARGET_REF_LEGAL_SET,
   ChooseManaColor: NO_TARGET_REF_LEGAL_SET,
@@ -1246,9 +1386,11 @@ const PARTITION_FIXTURES: Record<
   ChooseRingBearer: NO_TARGET_REF_LEGAL_SET,
   RevealUntilKeptChoice: NO_TARGET_REF_LEGAL_SET,
   RevealUntilBottomOrder: NO_TARGET_REF_LEGAL_SET,
+  DigBottomOrder: NO_TARGET_REF_LEGAL_SET,
   RepeatDecision: NO_TARGET_REF_LEGAL_SET,
   TopOrBottomChoice: NO_TARGET_REF_LEGAL_SET,
   PopulateChoice: NO_TARGET_REF_LEGAL_SET,
+  SecretAgendaChoice: NO_TARGET_REF_LEGAL_SET,
   CompanionReveal: NO_TARGET_REF_LEGAL_SET,
   ChooseLegend: NO_TARGET_REF_LEGAL_SET,
   CommanderZoneChoice: NO_TARGET_REF_LEGAL_SET,
@@ -1267,16 +1409,19 @@ const PARTITION_FIXTURES: Record<
   ChooseFromZoneChoice: NO_TARGET_REF_LEGAL_SET,
   BeholdChoice: NO_TARGET_REF_LEGAL_SET,
   EmpowerJaceChoice: NO_TARGET_REF_LEGAL_SET,
-  SpellCopyOrderChoice: NO_TARGET_REF_LEGAL_SET,
+  MemberOrderChoice: NO_TARGET_REF_LEGAL_SET,
   EffectZoneChoice: NO_TARGET_REF_LEGAL_SET,
   DrawnThisTurnTopdeckChoice: NO_TARGET_REF_LEGAL_SET,
   AssistChoosePlayer: NO_TARGET_REF_LEGAL_SET,
   AssistPayment: NO_TARGET_REF_LEGAL_SET,
   ConniveDiscard: NO_TARGET_REF_LEGAL_SET,
   DiscardChoice: NO_TARGET_REF_LEGAL_SET,
+  HeroEventChoice: NO_TARGET_REF_LEGAL_SET,
   ManifestDreadChoice: NO_TARGET_REF_LEGAL_SET,
   LearnChoice: NO_TARGET_REF_LEGAL_SET,
   ClashChooseOpponent: NO_TARGET_REF_LEGAL_SET,
+  ChooseStartingPlayer: NO_TARGET_REF_LEGAL_SET,
+  ChooseDrawStepOrder: NO_TARGET_REF_LEGAL_SET,
   ChooseFromZoneOpponentChooser: NO_TARGET_REF_LEGAL_SET,
   ChooseAnnouncingOpponent: NO_TARGET_REF_LEGAL_SET,
   ChooseGiftRecipient: NO_TARGET_REF_LEGAL_SET,
@@ -1604,5 +1749,79 @@ describe("shared pile resolution", () => {
     const exiled = buildGameObject({ id: 301, zone: "Exile", owner: 1 });
     expect(getZoneViewerPile(shared, exiled)).toEqual({ zone: "exile", playerId: 1 });
     expect(getZoneViewerPile(shared, buildGameObject({ id: 1, zone: "Hand", owner: 1 }))).toBeNull();
+  });
+});
+
+describe("isTeammateSeat", () => {
+  const teamGame = (derived?: GameState["derived"]) =>
+    buildGameState({
+      players: buildPlayers([0, 1, 2, 3]),
+      format_config: buildFormatConfig({ format: "TwoHeadedGiant", team_based: true }),
+      ...(derived === undefined ? {} : { derived }),
+    });
+
+  it("reads engine-declared teammates, not seat pairs", () => {
+    // Non-pair teammates (0↔2): the engine projection rules, so this is true
+    // where seat arithmetic would say false.
+    const state = teamGame({ teammates: { 0: [2], 2: [0] } });
+    expect(isTeammateSeat(state, 0, 2)).toBe(true);
+    expect(isTeammateSeat(state, 2, 0)).toBe(true);
+    // The undeclared pair seat stays an opponent on the same fixture.
+    expect(isTeammateSeat(state, 0, 1)).toBe(false);
+  });
+
+  it("reports no teammates for a derived-absent pair", () => {
+    // Pair seats absent from the projection are opponents, where seat
+    // arithmetic would call them teammates.
+    const state = teamGame({ teammates: { 0: [2], 1: [], 2: [0] } });
+    expect(isTeammateSeat(state, 0, 1)).toBe(false);
+    // Reach guard: the same reader still answers true for a declared mate.
+    expect(isTeammateSeat(state, 0, 2)).toBe(true);
+  });
+
+  it("characterizes the natural-shape 2HG pair", () => {
+    const state = teamGame({ teammates: { 0: [1], 1: [0], 2: [3], 3: [2] } });
+    expect(isTeammateSeat(state, 0, 1)).toBe(true);
+    expect(isTeammateSeat(state, 1, 0)).toBe(true);
+    expect(isTeammateSeat(state, 2, 3)).toBe(true);
+    expect(isTeammateSeat(state, 0, 2)).toBe(false);
+    expect(isTeammateSeat(state, 1, 3)).toBe(false);
+    expect(isTeammateSeat(state, 0, 3)).toBe(false);
+  });
+
+  it("never pairs a seat with itself", () => {
+    const state = teamGame({ teammates: { 0: [1], 1: [0], 2: [3], 3: [2] } });
+    expect(isTeammateSeat(state, 0, 0)).toBe(false);
+    expect(isTeammateSeat(state, 2, 2)).toBe(false);
+  });
+
+  it("reports no teammates when derived membership is missing", () => {
+    // Pair seats with no projection at all: absent means no teammates, where
+    // seat arithmetic would say true.
+    expect(isTeammateSeat(teamGame(), 0, 1)).toBe(false);
+    // Reach guard: the same seats pair once the projection arrives.
+    const seeded = teamGame({ teammates: { 0: [1], 1: [0] } });
+    expect(isTeammateSeat(seeded, 0, 1)).toBe(true);
+  });
+
+  it("hides projected heroes behind the team_based presentation gate", () => {
+    // Archenemy heroes are projected but deliberately display no pill: only
+    // the 2HG family sets `team_based`. Pinned policy, not changed here.
+    const state = buildGameState({
+      players: buildPlayers([0, 1, 2, 3]),
+      format_config: buildFormatConfig({ format: "Archenemy", team_based: false }),
+      derived: { teammates: { 1: [2, 3], 2: [1, 3], 3: [1, 2] } },
+    });
+    expect(isTeammateSeat(state, 1, 2)).toBe(false);
+    expect(isTeammateSeat(state, 2, 1)).toBe(false);
+  });
+
+  it("has no teammates outside team formats", () => {
+    const duel = buildGameState({
+      players: buildPlayers([0, 1]),
+      format_config: buildFormatConfig({ format: "Commander", team_based: false }),
+    });
+    expect(isTeammateSeat(duel, 0, 1)).toBe(false);
+    expect(isTeammateSeat(null, 0, 1)).toBe(false);
   });
 });
