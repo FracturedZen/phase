@@ -25020,6 +25020,9 @@ fn refine_put_at_library_position(
     if let Some(random_order) = parse_revealed_cards_not_cast_library_bottom(&text.to_lowercase()) {
         if matches!(clause.effect, Effect::PutAtLibraryPosition { .. }) {
             clause.effect = Effect::ChangeZoneAll {
+                // CR 608.2c: no subject on "put … on the bottom", so the
+                // controller performs the move.
+                actor: crate::types::ability::LibraryInstructionActor::Controller,
                 origin: Some(Zone::Library),
                 destination: Zone::Library,
                 target: TargetFilter::LastRevealed,
@@ -25027,10 +25030,12 @@ fn refine_put_at_library_position(
                 enter_tapped: crate::types::zones::EtbTapState::Unspecified,
                 enters_attacking: false,
                 enter_with_counters: vec![],
+                conditional_enter_with_counters: vec![],
                 face_down_profile: None,
                 library_position: Some(LibraryPosition::Bottom),
-                library_shuffle: MassLibraryShuffleMode::default(),
+                library_shuffle: Default::default(),
                 random_order,
+                host_restriction: None,
             };
             return placement_target_set;
         }
