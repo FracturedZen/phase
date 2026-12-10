@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
@@ -8,6 +8,7 @@ import { useCanActForWaitingState, usePlayerId } from "../../hooks/usePlayerId.t
 import { getSeatColor } from "../../hooks/useSeatColor.ts";
 import { useGameStore } from "../../stores/gameStore.ts";
 import { getOpponentDisplayName } from "../../stores/multiplayerStore.ts";
+import { useTargetingPromptStore } from "../../stores/targetingPromptStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import {
   boardChoiceSelectedPower,
@@ -19,7 +20,7 @@ import {
   type BoardChoiceView,
 } from "../../viewmodel/gameStateView.ts";
 import { renderDescription } from "../../utils/description.ts";
-import type { GameEvent, GameObject, TargetChoiceKind, TargetObjectCategory } from "../../adapter/types.ts";
+import type { CopyRetargetKeepLabel, GameEvent, GameObject, TargetChoiceKind, TargetObjectCategory } from "../../adapter/types.ts";
 import { GAME_Z_LAYER } from "../../constants/ui.ts";
 import { flattenRichLabel, RichLabel } from "../mana/RichLabel.tsx";
 
@@ -117,8 +118,14 @@ export const TARGET_NOUN_SLUG: Record<TargetObjectCategory, TargetNounSlug> = {
   Object: "target",
 };
 
+const COPY_RETARGET_KEEP_LABEL_KEY = {
+  Remaining: "targeting.keepRemainingCopyTargets",
+  CurrentAndContinue: "targeting.keepCurrentTargetAndContinue",
+  Current: "targeting.keepCurrentTarget",
+} as const satisfies Record<CopyRetargetKeepLabel, string>;
+
 export function TargetingOverlay() {
-  const { t } = useTranslation("game");
+  const { t } = useTranslation(["game", "common"]);
   const canActForWaitingState = useCanActForWaitingState();
   const localPlayerId = usePlayerId();
   const waitingFor = useGameStore((s) => s.waitingFor);
@@ -127,6 +134,7 @@ export function TargetingOverlay() {
   const stack = useGameStore((s) => s.gameState?.stack);
   const seatOrder = useGameStore((s) => s.gameState?.seat_order);
   const targetKind = useGameStore((s) => s.gameState?.derived?.current_target_kind);
+  const copyRetargetKeepControls = useGameStore((s) => s.gameState?.derived?.copy_retarget_keep_controls);
   const legalActions = useGameStore((s) => s.legalActions);
   const allowsCancelCast = useGameStore((s) => s.gameState?.allows_cancel_cast);
   const selectedCardIds = useUiStore((s) => s.selectedCardIds);
@@ -135,11 +143,6 @@ export function TargetingOverlay() {
   const isTargetSelection = waitingFor?.type === "TargetSelection" || waitingFor?.type === "TriggerTargetSelection";
   const isCopyTargetChoice = waitingFor?.type === "CopyTargetChoice";
   const isCopyRetarget = waitingFor?.type === "CopyRetarget";
-  // CR 707.10c: both keep permissions are engine-derived (keeping still has a
-  // legal completion); the overlay only renders them.
-  const canKeepCurrentTargets = isCopyRetarget && waitingFor.data.can_keep_rest === true;
-  const canKeepCurrentTarget = isCopyRetarget
-    && waitingFor.data.target_slots[waitingFor.data.current_slot ?? 0]?.can_keep === true;
   const isExploreChoice = waitingFor?.type === "ExploreChoice";
   const isEquipTarget = waitingFor?.type === "EquipTarget";
   // CR 701.36a: Populate — choose a creature token you control to copy.
@@ -337,6 +340,9 @@ export function TargetingOverlay() {
                         ? t("targeting.chooseTargetOf", { current: Math.min(currentTargetSlot + 1, targetSlots.length), total: targetSlots.length })
                         : t("targeting.chooseTarget")
                       );
+  const affectedObject = boardChoice?.affectedObject != null
+    ? objects?.[boardChoice.affectedObject]
+    : undefined;
 
   // The engine description is free-form text of unbounded length. Collapsed it
   // is the tail of a single caption line, so the line's ellipsis is what bounds
@@ -351,6 +357,41 @@ export function TargetingOverlay() {
   const descriptionToggleAction = descriptionExpanded
     ? t("targeting.collapseDescription")
     : t("targeting.expandDescription");
+
+  // The stack panel docks on a layer below this overlay, so this block drawn
+  // over it hides the panel's header, which holds the only control that moves
+  // the panel to the other side of the board (#11004). The block publishes
+  // its top and bottom edges, and the panel keeps its header clear of them.
+  // Two kinds of change move the edges, so they are measured on both: every
+  // commit (the effect has no dependency list), which sees the page's
+  // `--game-targeting-prompt-top` and this block's own content, such as a new
+  // instruction or the description expanding; and every resize of the block,
+  // which sees what changes without a commit, such as the viewport width
+  // re-wrapping the instruction.
+  const setPromptEdges = useTargetingPromptStore((s) => s.setEdges);
+  const promptBlockRef = useRef<HTMLDivElement | null>(null);
+  const measurePromptEdges = useCallback(() => {
+    const block = promptBlockRef.current;
+    if (!block) return;
+    const { top, bottom } = block.getBoundingClientRect();
+    setPromptEdges({ topPx: top, bottomPx: bottom });
+  }, [setPromptEdges]);
+  useLayoutEffect(() => measurePromptEdges());
+  // A ref callback rather than an effect: the block exists only past the early
+  // returns below, and the callback's cleanup runs exactly when the block
+  // leaves the DOM, which is when the published edges must drop back to 0.
+  const attachPromptBlock = useCallback((block: HTMLDivElement) => {
+    promptBlockRef.current = block;
+    const observer = typeof ResizeObserver === "undefined"
+      ? null
+      : new ResizeObserver(measurePromptEdges);
+    observer?.observe(block);
+    return () => {
+      observer?.disconnect();
+      promptBlockRef.current = null;
+      setPromptEdges({ topPx: 0, bottomPx: 0 });
+    };
+  }, [measurePromptEdges, setPromptEdges]);
 
   const handleCancel = useCallback(() => {
     dispatch({ type: "CancelCast" });
@@ -385,6 +426,8 @@ export function TargetingOverlay() {
     if (!boardChoice?.cancelAction) return;
     dispatch(boardChoice.cancelAction);
   }, [boardChoice, dispatch]);
+
+  const titleId = useId();
 
   useEffect(() => {
     if (!isBoardChoice) {
@@ -466,8 +509,12 @@ export function TargetingOverlay() {
 
   return (
     <AnimatePresence>
+      {/* A non-modal dialog, so useKeyboardShortcuts leaves Enter/Space to the
+          overlay's controls; no aria-modal because the board stays live. */}
       <motion.div
         className={`pointer-events-none fixed inset-0 ${GAME_Z_LAYER.dialogHost}`}
+        role="dialog"
+        aria-labelledby={titleId}
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
@@ -571,6 +618,8 @@ export function TargetingOverlay() {
             instruction to ONE line is what keeps it clear where it clears, not
             a number. */}
         <div
+          ref={attachPromptBlock}
+          data-targeting-prompt
           className="absolute left-0 right-0 flex flex-col items-center gap-1 px-2"
           style={{ top: "var(--game-targeting-prompt-top, 0.25rem)" }}
         >
@@ -588,9 +637,17 @@ export function TargetingOverlay() {
                 that makes the instruction the loudest thing here is
                 unchanged — and it is the last of it: this is the floor a label
                 this size reads at. */}
-            <div className="text-center text-lg font-semibold text-cyan-400 leading-snug line-clamp-2">
+            <div id={titleId} className="text-center text-lg font-semibold text-cyan-400 leading-snug line-clamp-2">
               <RichLabel text={overlayPrompt} />
             </div>
+            {boardChoice?.effectDescription && (
+              <p className="text-center text-xs text-gray-400">{boardChoice.effectDescription}</p>
+            )}
+            {affectedObject && (
+              <p className="text-center text-xs text-gray-300">
+                {t("boardChoice.prompt.protectedObject", { object: affectedObject.name })}
+              </p>
+            )}
             {promptMeta.length > 0 && (
               <div className="flex w-full items-center justify-center gap-x-2 text-xs">
                 <div ref={descriptionLineRef} className="min-w-0 truncate">
@@ -762,31 +819,19 @@ export function TargetingOverlay() {
               {boardChoiceSkipLabel(boardChoice, t)}
             </button>
           )}
-          {canKeepCurrentTargets && (
+          {isCopyRetarget && copyRetargetKeepControls?.map((control) => (
             <button
-              onClick={() =>
-                dispatch({
-                  type: "KeepAllCopyTargets",
-                })
-              }
-              className="pointer-events-auto rounded-lg bg-emerald-700 px-6 py-2 font-semibold text-white shadow-lg transition hover:bg-emerald-600"
+              key={control.label}
+              onClick={() => dispatch(control.action)}
+              className={`pointer-events-auto rounded-lg px-6 py-2 font-semibold text-white shadow-lg transition ${
+                control.action.type === "KeepAllCopyTargets"
+                  ? "bg-emerald-700 hover:bg-emerald-600"
+                  : "bg-emerald-800 hover:bg-emerald-700"
+              }`}
             >
-              {t("targeting.keepCurrentTargets")}
+              {t(COPY_RETARGET_KEEP_LABEL_KEY[control.label])}
             </button>
-          )}
-          {canKeepCurrentTarget && (
-            <button
-              onClick={() =>
-                dispatch({
-                  type: "ChooseTarget",
-                  data: { target: null },
-                })
-              }
-              className="pointer-events-auto rounded-lg bg-emerald-800 px-6 py-2 font-semibold text-white shadow-lg transition hover:bg-emerald-700"
-            >
-              {t("targeting.keepCurrentTarget")}
-            </button>
-          )}
+          ))}
           {(isOptionalCurrentSlot || canSkipObjectChoice) && (
             <button
               onClick={handleSkip}
@@ -920,6 +965,9 @@ function boardChoicePrompt(
   objects: Record<number, GameObject> | undefined,
   t: TFunction<"game">,
 ): string {
+  if (choice.blightCounters !== undefined) {
+    return t("boardChoice.prompt.blightCounters", { count: choice.blightCounters });
+  }
   const action = t(`boardChoice.actions.${choice.intent}`);
   switch (choice.selection.type) {
     case "single":
@@ -982,7 +1030,9 @@ function boardChoiceConfirmLabel(
         count: choice.selection.count,
       });
     case "rangeCount":
-      if (selectedIds.length === 0 && choice.selection.min === 0) {
+      // A keep with nothing selected is a real choice (it sacrifices the
+      // rest), so it reads "Confirm (0/N)", never "Skip".
+      if (selectedIds.length === 0 && choice.selection.min === 0 && choice.intent !== "keep") {
         return t("boardChoice.skip");
       }
       if (choice.intent === "sacrifice") {
@@ -1032,6 +1082,8 @@ function boardChoiceConfirmClass(choice: BoardChoiceView): string {
 
 function boardChoiceSkipLabel(choice: BoardChoiceView, t: TFunction<"game">): string {
   switch (choice.skipLabel) {
+    case "decline":
+      return t("gamePage.unlessPayment.dontPay");
     case "keepTapped":
       return t("gamePage.untap.keepTapped");
     case undefined:
