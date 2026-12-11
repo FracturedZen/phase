@@ -423,6 +423,7 @@ fn each_target_damage_to_a_declared_player() {
         amount: QuantityExpr::Ref {
             qty: QuantityRef::Power {
                 scope: ObjectScope::Target,
+                target_slot: engine::types::ability::PowerTargetSlot::Derived,
             },
         },
         target: declared(G),
@@ -516,6 +517,7 @@ fn pending_chain(tag: Option<ChosenGroupId>) -> (GameState, StackEntry) {
             count: q(1),
             target: declared(G),
             destination: Zone::Graveyard,
+            position: engine::types::ability::LibraryPosition::Top,
         },
         vec![],
         source,
