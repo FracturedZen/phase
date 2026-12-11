@@ -32,7 +32,7 @@ export const MANA_PAYMENT_WAITING_FOR_TYPES: ReadonlySet<WaitingFor["type"]> =
  */
 export const HANDLED_WAITING_FOR_TYPES: ReadonlySet<WaitingFor["type"]> =
   new Set<WaitingFor["type"]>([
-    // Active priority — passes via PassButton / mana payment / cast.
+    // Active priority — passes via ActionButton / mana payment / cast.
     "Priority",
     // Resolve All's explicit standing-pass authorization. The final Grant
     // materializes the shared engine session directly; there is no client-side
@@ -101,6 +101,9 @@ export const HANDLED_WAITING_FOR_TYPES: ReadonlySet<WaitingFor["type"]> =
     "RespondToPrecastCopyShortcut",
     "ReplacementChoice",
     "EntryControllerChoice",
+    // CR 101.4c: choose which held replacement decision to make first
+    // (ReplacementDecisionOrderModal).
+    "ReplacementDecisionOrder",
     "CopyTargetChoice",
     "CopyRetarget",
     "ExploreChoice",
@@ -116,10 +119,12 @@ export const HANDLED_WAITING_FOR_TYPES: ReadonlySet<WaitingFor["type"]> =
     "CrewVehicle",
     "StationTarget",
     "SaddleMount",
+    "LibraryTopArrangement",
     "ScryChoice",
     "RippleRevealChoice",
     "RippleBottomOrder",
     "RevealUntilBottomOrder",
+    "DigBottomOrder",
     "ArrangePlanarDeckTopChoice",
     "CoinFlipKeepChoice",
     "DieKeepChoice",
@@ -137,12 +142,15 @@ export const HANDLED_WAITING_FOR_TYPES: ReadonlySet<WaitingFor["type"]> =
     // CR 701.71a: empower Jace N — single-pick among the controller's Jace
     // planeswalker tokens (EmpowerJaceChoiceModal, rendered via CardChoiceModal).
     "EmpowerJaceChoice",
-    // CR 405.3 + CR 707.10: pick the spell whose copy goes on the stack next
-    // (SpellCopyOrderChoiceModal, rendered via CardChoiceModal).
-    "SpellCopyOrderChoice",
+    // CR 608.2f + CR 405.3: pick the member processed next — a spell copy, or a
+    // per-member instruction whose iterations pause for a payment
+    // (MemberOrderChoiceModal, rendered via CardChoiceModal).
+    "MemberOrderChoice",
     "ChooseOneOfBranch",
     "ConniveDiscard",
     "DiscardChoice",
+    // Turtle Team-Up hero-choice Events (HeroEventModal, rendered via CardChoiceModal).
+    "HeroEventChoice",
     "EffectZoneChoice",
     "DrawnThisTurnTopdeckChoice",
     "LearnChoice",
@@ -192,6 +200,7 @@ export const HANDLED_WAITING_FOR_TYPES: ReadonlySet<WaitingFor["type"]> =
     "WardDiscardChoice",
     "WardSacrificeChoice",
     "UnlessBounceChoice",
+    "UnlessBlightChoice",
     "RevealUntilKeptChoice",
     "RepeatDecision",
     "VoteChoice",
@@ -214,6 +223,7 @@ export const HANDLED_WAITING_FOR_TYPES: ReadonlySet<WaitingFor["type"]> =
     "ChooseUntapSubset",
     "ExertChoice",
     "EnlistChoice",
+    "SecretAgendaChoice",
     "CompanionReveal",
     // Game lifecycle
     "GameOver",
@@ -221,6 +231,8 @@ export const HANDLED_WAITING_FOR_TYPES: ReadonlySet<WaitingFor["type"]> =
     "OpeningHandBottomCards",
     "BetweenGamesSideboard",
     "BetweenGamesChoosePlayDraw",
+    "ChooseStartingPlayer",
+    "ChooseDrawStepOrder",
   ]);
 
 /**

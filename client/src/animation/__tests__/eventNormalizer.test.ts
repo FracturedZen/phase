@@ -17,7 +17,14 @@ function combatPlayerDamage(sourceId: number, playerId = 0, amount = 1): GameEve
 }
 
 function lifeChanged(playerId = 0, amount = -1, newTotal?: number): GameEvent {
-  return { type: "LifeChanged", data: { player_id: playerId, amount, new_total: newTotal } };
+  const new_total = newTotal === undefined ? undefined : { total: newTotal };
+  return { type: "LifeChanged", data: { player_id: playerId, amount, new_total } };
+}
+
+/** The life loss that `sourceId`'s damage causes (CR 120.3a), reported before it. */
+function damageLoss(sourceId: number, playerId = 0, amount = -1, newTotal?: number): GameEvent {
+  const new_total = newTotal === undefined ? undefined : { total: newTotal };
+  return { type: "LifeChanged", data: { player_id: playerId, amount, new_total, damage_source: sourceId } };
 }
 
 function poisonCounterChanged(playerId = 0, amount = 1): GameEvent {
@@ -316,6 +323,37 @@ describe("normalizeEvents", () => {
     expect(steps[0].effects.map(({ event }) => event)).toEqual(events);
   });
 
+  // A faced dilemma is one public action with two engine events: the
+  // choice-time `PlayerPerformedAction { FaceDilemma }` matcher and the
+  // placement-time `FaceDilemmaPlaced` narration. Neither is a board visual, so
+  // neither may queue a 200 ms step; the visible events beside them keep theirs.
+  it("a faced dilemma queues no step while its visible neighbors keep theirs", () => {
+    const choiceMatcher: GameEvent = {
+      type: "PlayerPerformedAction",
+      data: { player_id: 0, action: "FaceDilemma" },
+    };
+    const placementNarration: GameEvent = {
+      type: "FaceDilemmaPlaced",
+      data: { player_id: 0 },
+    };
+    const spellCast: GameEvent = {
+      type: "SpellCast",
+      data: { card_id: 1, controller: 0, object_id: 1 },
+    };
+    const shuffledLibrary: GameEvent = {
+      type: "PlayerPerformedAction",
+      data: { player_id: 0, action: "ShuffledLibrary" },
+    };
+
+    expect(normalizeEvents([choiceMatcher, placementNarration])).toEqual([]);
+
+    const steps = normalizeEvents([spellCast, choiceMatcher, placementNarration, shuffledLibrary]);
+    expect(steps.map((step) => step.effects.map(({ event }) => event))).toEqual([
+      [spellCast],
+      [shuffledLibrary],
+    ]);
+  });
+
   it("ZoneChanged groups with preceding cause (SpellCast)", () => {
     const events: GameEvent[] = [
       { type: "SpellCast", data: { card_id: 1, controller: 0, object_id: 1 } },
@@ -516,10 +554,10 @@ describe("normalizeEvents", () => {
     });
   });
 
-  it("groups large aggregate combat damage with following LifeChanged pairs into one flurry step", () => {
+  it("groups large aggregate combat damage and each hit's loss into one flurry step", () => {
     const sources = Array.from({ length: GROUPED_COMBAT_DAMAGE_THRESHOLD }, (_, i) => i + 1);
     const events = [
-      ...sources.flatMap((sourceId) => [combatPlayerDamage(sourceId), lifeChanged()]),
+      ...sources.flatMap((sourceId) => [damageLoss(sourceId), combatPlayerDamage(sourceId)]),
       combatAggregate(sources),
     ];
 
@@ -538,8 +576,8 @@ describe("normalizeEvents", () => {
     // One engine event per hit, each reporting the total it left the player on.
     const events = [
       ...sources.flatMap((sourceId, hit) => [
+        damageLoss(sourceId, 0, -1, 20 - hit - 1),
         combatPlayerDamage(sourceId),
-        lifeChanged(0, -1, 20 - hit - 1),
       ]),
       combatAggregate(sources),
     ];
@@ -552,16 +590,57 @@ describe("normalizeEvents", () => {
     expect(steps[0].effects[1]).toMatchObject({
       event: {
         type: "LifeChanged",
-        data: { player_id: 0, amount: -sources.length, new_total: 20 - sources.length },
+        data: { player_id: 0, amount: -sources.length, new_total: { total: 20 - sources.length } },
       },
       displayOnly: true,
     });
   });
 
+  it.each([false, true])("retains chronological life provenance when using fallback grouping: %s", (fallback) => {
+    const sources = Array.from({ length: GROUPED_COMBAT_DAMAGE_THRESHOLD }, (_, index) => index + 1);
+    const events: GameEvent[] = sources.flatMap((sourceId, index) => [
+      damageLoss(sourceId, 0, -1, 19 - index), combatPlayerDamage(sourceId),
+    ]);
+    events.push(fallback
+      ? { type: "CombatDamageDealtToPlayer", data: { player_id: 0, total_damage: sources.length } }
+      : combatAggregate(sources));
+    const steps = normalizeEvents(events);
+    expect(steps).toHaveLength(1);
+    expect(steps[0].effects[1]).toMatchObject({
+      event: { type: "LifeChanged", data: { new_total: { total: 20 - sources.length } } },
+      sourceEventOrder: sources.length * 2 - 2,
+    });
+  });
+
+  it.each([false, true])("keeps the last hit's whole reading when grouping, fallback: %s", (fallback) => {
+    const sources = Array.from({ length: GROUPED_COMBAT_DAMAGE_THRESHOLD }, (_, index) => index + 1);
+    const reading = (hit: number) => ({
+      total: 19 - hit,
+      projection: {
+        tier: "High" as const,
+        bar: { starting: 20, filled: 19 - hit, layer: 0, layer_filled: 0, surplus: 0 },
+      },
+    });
+    const events: GameEvent[] = sources.flatMap((sourceId, hit): GameEvent[] => [
+      { type: "LifeChanged", data: { player_id: 0, amount: -1, new_total: reading(hit), damage_source: sourceId } },
+      combatPlayerDamage(sourceId),
+    ]);
+    // The aggregate lists the sources in the reverse of the order they hit in.
+    events.push(fallback
+      ? { type: "CombatDamageDealtToPlayer", data: { player_id: 0, total_damage: sources.length } }
+      : combatAggregate([...sources].reverse()));
+
+    const steps = normalizeEvents(events);
+
+    expect(steps).toHaveLength(1);
+    expect(expectLifeChanged(steps[0].effects[1].event).data.new_total).toEqual(reading(sources.length - 1));
+    expect(steps[0].effects[1].sourceEventOrder).toBe(sources.length * 2 - 2);
+  });
+
   it("leaves a collapsed run's synthesized total absent when no consumed event carried one", () => {
     const sources = Array.from({ length: GROUPED_COMBAT_DAMAGE_THRESHOLD }, (_, i) => i + 1);
     const events = [
-      ...sources.flatMap((sourceId) => [combatPlayerDamage(sourceId), lifeChanged()]),
+      ...sources.flatMap((sourceId) => [damageLoss(sourceId), combatPlayerDamage(sourceId)]),
       combatAggregate(sources),
     ];
 
@@ -574,8 +653,8 @@ describe("normalizeEvents", () => {
     const sources = Array.from({ length: GROUPED_COMBAT_DAMAGE_THRESHOLD }, (_, i) => i + 1);
     const events = [
       ...sources.flatMap((sourceId, hit) => [
+        hit === sources.length - 1 ? damageLoss(sourceId) : damageLoss(sourceId, 0, -1, 20 - hit - 1),
         combatPlayerDamage(sourceId),
-        hit === sources.length - 1 ? lifeChanged() : lifeChanged(0, -1, 20 - hit - 1),
       ]),
       combatAggregate(sources),
     ];
@@ -588,7 +667,7 @@ describe("normalizeEvents", () => {
   it("groups aggregate combat damage when replacement effects change life-loss amount", () => {
     const sources = Array.from({ length: GROUPED_COMBAT_DAMAGE_THRESHOLD }, (_, i) => i + 1);
     const events = [
-      ...sources.flatMap((sourceId) => [combatPlayerDamage(sourceId), lifeChanged(0, -2)]),
+      ...sources.flatMap((sourceId) => [damageLoss(sourceId, 0, -2), combatPlayerDamage(sourceId)]),
       combatAggregate(sources),
     ];
 
@@ -598,25 +677,11 @@ describe("normalizeEvents", () => {
     expect(expectLifeChanged(steps[0].effects[1].event).data.amount).toBe(-sources.length * 2);
   });
 
-  it("groups large aggregate combat damage with preceding LifeChanged pairs", () => {
-    const sources = Array.from({ length: GROUPED_COMBAT_DAMAGE_THRESHOLD }, (_, i) => i + 1);
-    const events = [
-      ...sources.flatMap((sourceId) => [lifeChanged(), combatPlayerDamage(sourceId)]),
-      combatAggregate(sources),
-    ];
-
-    const steps = normalizeEvents(events);
-
-    expect(steps).toHaveLength(1);
-    expect(steps[0].effects[0].event.type).toBe("GroupedDamageFlurry");
-    expect(expectLifeChanged(steps[0].effects[1].event).data.amount).toBe(-sources.length);
-  });
-
   it("groups large toxic combat damage through poison side effects", () => {
     const sources = Array.from({ length: GROUPED_COMBAT_DAMAGE_THRESHOLD }, (_, i) => i + 1);
     const steps = normalizeEvents([
       ...sources.flatMap((sourceId) => [
-        lifeChanged(),
+        damageLoss(sourceId),
         poisonCounterChanged(),
         combatPlayerDamage(sourceId),
       ]),
@@ -649,9 +714,9 @@ describe("normalizeEvents", () => {
     const firstSources = Array.from({ length: GROUPED_COMBAT_DAMAGE_THRESHOLD }, (_, i) => i + 1);
     const secondSources = Array.from({ length: GROUPED_COMBAT_DAMAGE_THRESHOLD }, (_, i) => i + 101);
     const events = [
-      ...firstSources.flatMap((sourceId) => [combatPlayerDamage(sourceId), lifeChanged()]),
+      ...firstSources.flatMap((sourceId) => [damageLoss(sourceId), combatPlayerDamage(sourceId)]),
       combatAggregate(firstSources),
-      ...secondSources.flatMap((sourceId) => [combatPlayerDamage(sourceId), lifeChanged()]),
+      ...secondSources.flatMap((sourceId) => [damageLoss(sourceId), combatPlayerDamage(sourceId)]),
       combatAggregate(secondSources),
     ];
 
@@ -794,7 +859,7 @@ describe("normalizeEvents", () => {
   it("falls back to adjacent-run grouping when aggregate source amounts are missing", () => {
     const sources = Array.from({ length: GROUPED_COMBAT_DAMAGE_THRESHOLD }, (_, i) => i + 1);
     const events: GameEvent[] = [
-      ...sources.flatMap((sourceId) => [combatPlayerDamage(sourceId), lifeChanged()]),
+      ...sources.flatMap((sourceId) => [damageLoss(sourceId), combatPlayerDamage(sourceId)]),
       { type: "CombatDamageDealtToPlayer", data: { player_id: 0, total_damage: sources.length } },
     ];
 
@@ -807,7 +872,7 @@ describe("normalizeEvents", () => {
   it("falls back when replacement effects change life-loss amount", () => {
     const sources = Array.from({ length: GROUPED_COMBAT_DAMAGE_THRESHOLD }, (_, i) => i + 1);
     const events: GameEvent[] = [
-      ...sources.flatMap((sourceId) => [combatPlayerDamage(sourceId), lifeChanged(0, -2)]),
+      ...sources.flatMap((sourceId) => [damageLoss(sourceId, 0, -2), combatPlayerDamage(sourceId)]),
       { type: "CombatDamageDealtToPlayer", data: { player_id: 0, total_damage: sources.length } },
     ];
 
@@ -842,7 +907,7 @@ describe("normalizeEvents", () => {
     const sources = Array.from({ length: GROUPED_COMBAT_DAMAGE_THRESHOLD }, (_, i) => i + 1);
     const events: GameEvent[] = [
       ...sources.flatMap((sourceId) => [
-        lifeChanged(),
+        damageLoss(sourceId),
         poisonCounterChanged(),
         combatPlayerDamage(sourceId),
       ]),
@@ -876,7 +941,7 @@ describe("normalizeEvents", () => {
 
   it("groups large adjacent combat player damage pairs without an aggregate", () => {
     const sources = Array.from({ length: GROUPED_COMBAT_DAMAGE_THRESHOLD }, (_, i) => i + 1);
-    const steps = normalizeEvents(sources.flatMap((sourceId) => [combatPlayerDamage(sourceId), lifeChanged()]));
+    const steps = normalizeEvents(sources.flatMap((sourceId) => [damageLoss(sourceId), combatPlayerDamage(sourceId)]));
 
     expect(steps).toHaveLength(1);
     expect(steps[0].effects[0].event.type).toBe("GroupedDamageFlurry");
@@ -928,5 +993,69 @@ describe("normalizeEvents", () => {
 
     expect(steps).toHaveLength(1);
     expect(steps[0].duration).toBe(GROUPED_DAMAGE_FLURRY_IMPACT_DELAY_MS);
+  });
+});
+
+describe("a life loss joins only the hit the engine names it for", () => {
+  it("keeps a loss that is no hit's out of the step of a hit right after it", () => {
+    const steps = normalizeEvents([lifeChanged(1, -2), combatPlayerDamage(11, 1, 2)]);
+
+    expect(steps.map((step) => step.effects.map((effect) => effect.event.type))).toEqual([
+      ["LifeChanged"],
+      ["DamageDealt"],
+    ]);
+  });
+
+  it("a flurry that starts after a replaced result still carries that hit's loss", () => {
+    const rest = Array.from({ length: GROUPED_COMBAT_DAMAGE_THRESHOLD - 1 }, (_, i) => i + 2);
+    const steps = normalizeEvents([
+      damageLoss(1, 1),
+      { type: "ReplacementApplied", data: { source_id: 99, event_type: "AddCounter" } },
+      poisonCounterChanged(1, 2),
+      combatPlayerDamage(1, 1),
+      ...rest.flatMap((sourceId) => [damageLoss(sourceId, 1), combatPlayerDamage(sourceId, 1)]),
+    ]);
+
+    expect(steps).toHaveLength(1);
+    expect(expectGroupedFlurry(steps[0].effects[0].event).data.hit_count).toBe(GROUPED_COMBAT_DAMAGE_THRESHOLD);
+    const changes = steps[0].effects.slice(1).map((effect) => expectLifeChanged(effect.event).data);
+    expect(changes.map((change) => change.amount)).toEqual([-GROUPED_COMBAT_DAMAGE_THRESHOLD]);
+    expect(changes[0].damage_source).toBeDefined();
+  });
+});
+
+describe("settled P/T publication", () => {
+  // Giant Growth: "Target creature gets +3/+3 until end of turn."
+  // Shield Wall: "Creatures you control get +0/+2 until end of turn."
+  // Infest: "All creatures get -2/-2 until end of turn."
+  const glow = (id: number, kind: unknown = "BoundaryPresentation", incarnation: unknown = 0): GameEvent =>
+    JSON.parse(JSON.stringify({ type: "PowerToughnessChanged", data: {
+      object_id: id, kind, incarnation, power: 5, toughness: 5, power_delta: 3, toughness_delta: 3,
+    } })) as GameEvent;
+
+  it("groups only consecutive stamped boundary readings, never adopting a departure", () => {
+    const steps = normalizeEvents([
+      glow(1), glow(2), glow(3),
+      { type: "ZoneChanged", data: { object_id: 4, from: "Battlefield", to: "Graveyard" } },
+      glow(5), glow(6),
+    ]);
+    expect(steps.map(step => step.effects.map(effect => effect.event.type))).toEqual([
+      ["PowerToughnessChanged", "PowerToughnessChanged", "PowerToughnessChanged"],
+      ["ZoneChanged"], ["PowerToughnessChanged", "PowerToughnessChanged"],
+    ]);
+    expect(steps[0].duration).toBe(150);
+  });
+
+  it("keeps legacy/layer/missing/unsafe stamps nonvisual beside a valid zero epoch", () => {
+    const legacy = JSON.parse(JSON.stringify(glow(1))) as GameEvent;
+    if (legacy.type !== "PowerToughnessChanged") throw new Error("P/T fixture");
+    Reflect.deleteProperty(legacy.data, "kind"); Reflect.deleteProperty(legacy.data, "incarnation");
+    const missing = JSON.parse(JSON.stringify(glow(2))) as GameEvent;
+    if (missing.type !== "PowerToughnessChanged") throw new Error("P/T fixture");
+    Reflect.deleteProperty(missing.data, "incarnation");
+    const steps = normalizeEvents([legacy, missing, glow(3, "LayerReevaluation"), glow(4, "BoundaryPresentation", -1),
+      glow(5, "BoundaryPresentation", Number.MAX_SAFE_INTEGER + 1), glow(6)]);
+    expect(steps.flatMap(step => step.effects.map(effect => effect.event))).toEqual([glow(6)]);
+    expect(steps[0].duration).toBe(150);
   });
 });

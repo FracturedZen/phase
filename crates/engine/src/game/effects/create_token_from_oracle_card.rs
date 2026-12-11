@@ -81,6 +81,12 @@ pub fn resolve(
             source_id: ability.source_id,
             controller: ability.controller,
             donor: None,
+            // CR 509.4: no creation replacement has bound an attacker yet.
+            blocking_attacker: None,
+            // CR 111.11: the token is defined by an Oracle card name, not
+            // created as a copy of a permanent or card (CR 707.8a), so no
+            // double-faced copy source exists.
+            double_faced: None,
         }),
     });
 

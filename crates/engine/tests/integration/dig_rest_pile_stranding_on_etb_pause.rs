@@ -59,16 +59,22 @@ fn dig_rest_pile_not_stranded_when_kept_aura_pauses_on_attachment_choice() {
         library_owner: P1,
         cards: vec![kept, rest0, rest1],
         keep_count: 1,
+        public_keep_count: Some(1),
         up_to: false,
         // No effect filter: every looked-at card is selectable.
         selectable_cards: vec![kept, rest0, rest1],
         kept_destination: Some(Zone::Battlefield),
         rest_destination: Some(Zone::Graveyard),
+        rest_remainder: engine::types::ability::DigRestRemainder::Route,
         rest_split_top_count: None,
         rest_order: engine::types::ability::DigRestOrder::Preserve,
         source_id: None,
         enter_tapped: false,
         enters_attacking: false,
+        enter_with_counters: vec![],
+        second_keep: None,
+        prior_kept: vec![],
+        constraint: None,
     };
 
     runner

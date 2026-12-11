@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { GameAction, GameObject, PlayerId, WaitingFor } from "../../../adapter/types.ts";
@@ -7,6 +7,7 @@ import { useGameStore } from "../../../stores/gameStore.ts";
 import { useUiStore } from "../../../stores/uiStore.ts";
 import {
   buildCommanderGameObject,
+  buildGameObject,
   buildObjectMap,
   gameObjectFactory,
 } from "../../../test/factories/gameObjectFactory.ts";
@@ -16,14 +17,16 @@ import {
   buildPriorityWaitingFor,
 } from "../../../test/factories/gameStateFactory.ts";
 import { CommandDock } from "../CommandDock.tsx";
-import { CommanderCardZone } from "../CommanderCardZone.tsx";
+import { CommanderCardZone, ConspiracyCardZone } from "../CommanderCardZone.tsx";
 
 vi.mock("../../../game/dispatch.ts", () => ({
   dispatchAction: vi.fn(),
 }));
 
+const dockDisplay = vi.hoisted(() => ({ mode: "compact" as "compact" | "inline" }));
+
 vi.mock("../../../hooks/useResolvedCommandZoneDisplay.ts", () => ({
-  useResolvedCommandZoneDisplay: () => "compact",
+  useResolvedCommandZoneDisplay: () => dockDisplay.mode,
 }));
 
 const localizedNames = vi.hoisted(() => new Map<string, string>());
@@ -175,6 +178,19 @@ describe("CommanderCardZone commander ninjutsu (issue #5239)", () => {
       objectId: COMMANDER_ID,
       actions,
     });
+  });
+
+  it("rings the commander while the ninjutsu chooser is open", () => {
+    seedStores([ninjutsuAction(9), ninjutsuAction(12)]);
+    const { container } = render(<CommanderCardZone playerId={0} />);
+    const ring = () => container.querySelector('[data-ability-choice-ring="true"]');
+    expect(ring()).toBeNull();
+
+    fireEvent.click(screen.getByRole("button"));
+    expect(ring()).toHaveClass("shadow-[0_0_0_2px_#67e8f9,0_0_14px_4px_rgba(103,232,249,0.55)]");
+
+    act(() => useUiStore.getState().setPendingAbilityChoice(null));
+    expect(ring()).toBeNull();
   });
 
   it("inspects (does not cast) on a single click when only a cast action is legal", () => {
@@ -395,4 +411,94 @@ describe("CommanderCardZone art resolution", () => {
 
     expect(screen.getByAltText("Kefka, Court Mage")).toHaveAttribute("src", ART_URL);
   });
+});
+
+const CONSPIRACY_ID = 201;
+
+function conspiracyObject(overrides: Partial<GameObject> = {}): GameObject {
+  return buildGameObject({
+    id: CONSPIRACY_ID,
+    name: "Brago's Favor",
+    owner: 0,
+    controller: 0,
+    is_commander: false,
+    is_conspiracy: true,
+    card_types: { core_types: ["Conspiracy"], supertypes: [], subtypes: [] },
+    zone: "Command",
+    face_down: true,
+    ...overrides,
+  });
+}
+
+function turnFaceUpAction(objectId = CONSPIRACY_ID): GameAction {
+  return {
+    type: "TurnFaceUp",
+    data: { object_id: objectId },
+  };
+}
+
+describe("ConspiracyCardZone", () => {
+  beforeEach(() => {
+    localizedNames.clear();
+    vi.mocked(dispatchAction).mockClear();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("renders conspiracy badge and dispatches TurnFaceUp when clicked", () => {
+    const conspiracy = conspiracyObject();
+    const action = turnFaceUpAction();
+    const gameState = makeState(conspiracy);
+    useGameStore.setState({
+      gameMode: "local",
+      gameState,
+      waitingFor: gameState.waiting_for,
+      legalActions: [action],
+      legalActionsByObject: { [String(CONSPIRACY_ID)]: [action] },
+      spellCosts: {},
+    });
+    useUiStore.setState({
+      inspectedObjectId: null,
+      pendingAbilityChoice: null,
+      debugInteractionMode: false,
+    });
+
+    render(<ConspiracyCardZone playerId={0} />);
+
+    expect(screen.getByText("Conspiracy")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button"));
+
+    expect(dispatchAction).toHaveBeenCalledTimes(1);
+    expect(dispatchAction).toHaveBeenCalledWith(action);
+  });
+
+  // CR 315.5b: an opponent's face-down conspiracy reaches the client with no
+  // card types, so the engine's display classification alone keeps it visible.
+  it.each(["compact", "inline"] as const)(
+    "shows an opponent's redacted face-down conspiracy in the %s command dock",
+    (mode) => {
+      dockDisplay.mode = mode;
+      const conspiracy = conspiracyObject({
+        owner: 1,
+        controller: 1,
+        name: "Hidden Card",
+        card_types: { core_types: [], supertypes: [], subtypes: [] },
+      });
+      const gameState = makeState(conspiracy);
+      useGameStore.setState({
+        gameMode: "local",
+        gameState,
+        waitingFor: gameState.waiting_for,
+        legalActions: [],
+        legalActionsByObject: {},
+        spellCosts: {},
+      });
+
+      render(<CommandDock playerId={1} isMirrored />);
+
+      expect(screen.getByRole("img", { name: "Hidden Card" })).toBeInTheDocument();
+    },
+  );
 });

@@ -1,11 +1,15 @@
 use crate::game::filter::{matches_target_filter, FilterContext};
 use crate::game::quantity::resolve_quantity_with_targets;
 use crate::types::ability::{
-    DigRestOrder, DigSource, Effect, EffectError, EffectKind, ParentTargetMissingReason,
-    ResolvedAbility, TargetFilter,
+    ChooseFromZoneConstraint, DigRestOrder, DigRestRemainder, DigSecondKeep, DigSource, Effect,
+    EffectError, EffectKind, ParentTargetMissingReason, QuantityExpr, ResolvedAbility,
+    TargetFilter,
 };
+use crate::types::counter::CounterType;
 use crate::types::events::GameEvent;
-use crate::types::game_state::{BatchCompletion, GameState, WaitingFor};
+use crate::types::game_state::{BatchCompletion, DigSecondKeepPrompt, GameState, WaitingFor};
+use crate::types::identifiers::ObjectId;
+use crate::types::player::PlayerId;
 use crate::types::zones::{EtbTapState, Zone};
 
 /// CR 701.20e + CR 608.2c: Look at top N cards (shown only to the looking player),
@@ -23,52 +27,45 @@ pub fn resolve(
         filter,
         kept_dest,
         rest_dest,
+        rest_remainder,
         rest_split_top,
         rest_order,
         is_reveal,
         enter_tapped,
         enters_attacking,
         dig_source,
+        keep_counter_exprs,
+        second_keep,
+        constraint,
     ) = match &ability.effect {
         Effect::Dig {
             player,
-            count,
-            keep_count,
-            keep_count_expr,
             up_to,
             filter,
             destination,
             rest_destination,
+            rest_remainder,
             rest_split_top_count,
             rest_order,
             reveal,
             enter_tapped,
             enters_attacking,
             source,
+            enter_with_counters,
+            second_keep,
+            constraint,
+            ..
         } => {
-            let resolved_count =
-                resolve_quantity_with_targets(state, count, ability).max(0) as usize;
-            // CR 107.1b: a dynamic keep count that resolves negative is clamped
-            // to zero (no card is kept), never a negative selection bound.
-            let dynamic_keep = keep_count_expr
-                .as_ref()
-                .map(|e| resolve_quantity_with_targets(state, e, ability).max(0) as usize);
-            let keep_all_for_reorder = destination == &Some(Zone::Library)
-                && rest_destination == &Some(Zone::Library)
-                && keep_count.is_none()
-                && dynamic_keep.is_none();
+            let counts = dig_counts(state, ability).unwrap_or(DigCounts { looked: 1, kept: 1 });
             (
                 player,
-                resolved_count,
-                if keep_all_for_reorder {
-                    resolved_count
-                } else {
-                    dynamic_keep.unwrap_or_else(|| keep_count.unwrap_or(1) as usize)
-                },
+                counts.looked,
+                counts.kept,
                 *up_to,
                 filter.clone(),
                 *destination,
                 *rest_destination,
+                *rest_remainder,
                 // CR 608.2c + CR 107.1b: the split size is fixed as the effect
                 // is applied (and clamped non-negative), exactly like the
                 // sibling `keep_count_expr` above.
@@ -80,6 +77,9 @@ pub fn resolve(
                 *enter_tapped,
                 *enters_attacking,
                 *source,
+                enter_with_counters.clone(),
+                second_keep.clone(),
+                constraint.clone(),
             )
         }
         _ => (
@@ -90,14 +90,23 @@ pub fn resolve(
             TargetFilter::Any,
             None,
             None,
+            DigRestRemainder::Route,
             None,
             DigRestOrder::Preserve,
             false,
             false,
             false,
             DigSource::Library,
+            Vec::new(),
+            None,
+            None,
         ),
     };
+
+    // CR 122.1 + CR 614.1c: resolve entry-counter counts to concrete u32
+    // values up front so the prompt and the zone-move pipeline carry
+    // fully-resolved counts (mirrors the ChangeZone resolver).
+    let keep_counters = resolve_entry_counters(state, ability, &keep_counter_exprs);
 
     let Some(library_owner) =
         super::resolve_player_for_context_ref(state, ability, library_owner_filter)
@@ -130,10 +139,14 @@ pub fn resolve(
             filter,
             kept_dest,
             rest_dest,
+            rest_remainder,
             rest_split_top,
             rest_order,
             enter_tapped,
             enters_attacking,
+            keep_counters,
+            second_keep,
+            constraint,
         );
     }
 
@@ -143,9 +156,8 @@ pub fn resolve(
         .find(|p| p.id == library_owner)
         .ok_or(EffectError::PlayerNotFound)?;
 
-    // CR 609.3: If a library has fewer cards than required, use as many as available.
-    let count = dig_num.min(state.library_of(player.id).len());
-    if count == 0 {
+    let cards = top_of_library(state, player.id, dig_num);
+    if cards.is_empty() {
         // CR 608.2c: Nothing was looked at — a chained `ParentTarget` consumer
         // ("put up to one of them on top … the rest on the bottom") has no
         // cards to act on and must not fall back to acting on this ability's
@@ -160,12 +172,6 @@ pub fn resolve(
         return Ok(());
     }
 
-    let cards: Vec<_> = state
-        .library_of(player.id)
-        .iter()
-        .take(count)
-        .copied()
-        .collect::<Vec<_>>();
     let raw_keep_count = raw_keep_num.min(cards.len());
 
     // CR 701.20e / CR 701.20a: Pure-peek pattern (keep_count = 0): "look at" /
@@ -186,6 +192,7 @@ pub fn resolve(
                 .collect();
             events.push(GameEvent::CardsRevealed {
                 player: ability.controller,
+                occurrences: state.disclosed_occurrences(&cards),
                 card_ids: cards.clone(),
                 card_names,
             });
@@ -218,13 +225,14 @@ pub fn resolve(
         for &card_id in &cards {
             state.revealed_cards.insert(card_id);
         }
-        state.last_revealed_ids = cards.clone();
+        super::record_revealed_result(state, cards.clone());
         let card_names: Vec<String> = cards
             .iter()
             .filter_map(|id| state.objects.get(id).map(|o| o.name.clone()))
             .collect();
         events.push(GameEvent::CardsRevealed {
             player: ability.controller,
+            occurrences: state.disclosed_occurrences(&cards),
             card_ids: cards.clone(),
             card_names,
         });
@@ -258,8 +266,10 @@ pub fn resolve(
     // "choose N" prompt (issue #2896, Muxus, Goblin Grandee). When the kept
     // destination is `None` (the reveal-only tracked-set form, e.g. Zimone's
     // Experiment), downstream sub_abilities route the kept cards by type, so that
-    // form still goes through the choice path below.
-    if raw_keep_num == u32::MAX as usize && !is_up_to {
+    // form still goes through the choice path below. A pending second keep also
+    // takes the choice path: the mass shortcut delivers one partition only, and
+    // the prompt below clamps the unbounded first keep to a select-all.
+    if raw_keep_num == u32::MAX as usize && !is_up_to && second_keep.is_none() {
         if let Some(dest) = kept_dest {
             resolve_mass_put_all(
                 state,
@@ -268,9 +278,11 @@ pub fn resolve(
                 &selectable_cards,
                 dest,
                 rest_dest,
+                rest_remainder,
                 rest_order,
                 enter_tapped,
                 enters_attacking,
+                keep_counters,
                 events,
             );
             return Ok(());
@@ -282,21 +294,44 @@ pub fn resolve(
     } else {
         raw_keep_count
     };
+    // CR 701.20e + CR 608.2h: the count viewers without private access see —
+    // the printed count clamped by the public pile size (`raw_keep_count`
+    // is already pile-clamped above); the pile size for the unbounded
+    // sentinel, which keeps everything rather than naming a number.
+    let public_keep_count = if raw_keep_num == u32::MAX as usize {
+        Some(cards.len())
+    } else {
+        Some(raw_keep_count)
+    };
 
     state.waiting_for = WaitingFor::DigChoice {
         player: ability.controller,
         library_owner,
         selectable_cards,
-        cards,
+        cards: cards.clone(),
         keep_count,
+        public_keep_count,
         up_to: is_up_to,
         kept_destination: kept_dest,
         rest_destination: rest_dest,
+        rest_remainder,
         rest_split_top_count: rest_split_top,
         rest_order,
         source_id: Some(ability.source_id),
         enter_tapped,
         enters_attacking,
+        enter_with_counters: keep_counters,
+        second_keep: second_keep.as_ref().map(|second| {
+            Box::new(second_keep_prompt(
+                state,
+                ability,
+                second,
+                &cards,
+                library_owner,
+            ))
+        }),
+        prior_kept: vec![],
+        constraint,
     };
 
     events.push(GameEvent::EffectResolved {
@@ -306,6 +341,145 @@ pub fn resolve(
     });
 
     Ok(())
+}
+
+/// How many cards a Dig looks at and how many it keeps on this step.
+struct DigCounts {
+    looked: usize,
+    kept: usize,
+}
+
+/// CR 107.1b + CR 608.2c: `ability`'s Dig counts, fixed as the effect is
+/// applied, or `None` when its effect is not a Dig. Shared by [`resolve`] and
+/// [`looked_cards`], so the handler and every reader of its selection count
+/// the same cards.
+fn dig_counts(state: &GameState, ability: &ResolvedAbility) -> Option<DigCounts> {
+    let Effect::Dig {
+        count,
+        keep_count,
+        keep_count_expr,
+        destination,
+        rest_destination,
+        ..
+    } = &ability.effect
+    else {
+        return None;
+    };
+    let looked = resolve_quantity_with_targets(state, count, ability).max(0) as usize;
+    // CR 107.1b: a dynamic keep count that resolves negative is clamped
+    // to zero (no card is kept), never a negative selection bound.
+    let dynamic_keep = keep_count_expr
+        .as_ref()
+        .map(|e| resolve_quantity_with_targets(state, e, ability).max(0) as usize);
+    let keep_all_for_reorder = destination == &Some(Zone::Library)
+        && rest_destination == &Some(Zone::Library)
+        && keep_count.is_none()
+        && dynamic_keep.is_none();
+    let kept = if keep_all_for_reorder {
+        looked
+    } else {
+        dynamic_keep.unwrap_or_else(|| keep_count.unwrap_or(1) as usize)
+    };
+    Some(DigCounts { looked, kept })
+}
+
+/// CR 122.1 + CR 614.1c: resolve entry-counter `QuantityExpr` counts to
+/// concrete u32 values up front (mirrors the ChangeZone resolver).
+fn resolve_entry_counters(
+    state: &GameState,
+    ability: &ResolvedAbility,
+    counters: &[(CounterType, QuantityExpr)],
+) -> Vec<(CounterType, u32)> {
+    counters
+        .iter()
+        .map(|(counter_type, qty)| {
+            let n = resolve_quantity_with_targets(state, qty, ability).max(0) as u32;
+            (counter_type.clone(), n)
+        })
+        .collect()
+}
+
+/// CR 701.20e + CR 608.2c: build the pending-second-keep carrier for a
+/// `DigChoice` prompt over `cards` — the FULL looked-at pile, not the
+/// remainder (the first keep has not been chosen yet). The completion
+/// intersects `selectable_cards` with the remainder the first keep leaves.
+/// Counts and counters resolve here, at apply time, like the first keep's.
+fn second_keep_prompt(
+    state: &GameState,
+    ability: &ResolvedAbility,
+    second: &DigSecondKeep,
+    cards: &[ObjectId],
+    library_owner: PlayerId,
+) -> DigSecondKeepPrompt {
+    let selectable_cards = if matches!(second.filter, TargetFilter::Any) {
+        cards.to_vec()
+    } else {
+        let ctx = FilterContext::from_ability(ability);
+        cards
+            .iter()
+            .filter(|&&card_id| matches_target_filter(state, card_id, &second.filter, &ctx))
+            .copied()
+            .collect()
+    };
+    DigSecondKeepPrompt {
+        keep_count: second.keep_count.unwrap_or(1) as usize,
+        up_to: second.up_to,
+        selectable_cards,
+        destination: second.destination,
+        enter_tapped: second.enter_tapped,
+        enters_attacking: second.enters_attacking,
+        enter_with_counters: resolve_entry_counters(state, ability, &second.enter_with_counters),
+        prior_kept: Vec::new(),
+        library_owner,
+    }
+}
+
+/// CR 401.5: the top `count` cards of `owner`'s library, top first. If the
+/// library has fewer cards than required, as many as there are.
+fn top_of_library(state: &GameState, owner: PlayerId, count: usize) -> Vec<ObjectId> {
+    state
+        .library_of(owner)
+        .iter()
+        .take(count)
+        .copied()
+        .collect()
+}
+
+/// The cards a library Dig looks at, and whether it hands them on.
+pub(crate) struct DigLook {
+    pub(crate) cards: Vec<ObjectId>,
+    /// CR 701.20e + CR 608.2c: whether resolving the Dig publishes `cards` to
+    /// `last_revealed_ids` for its sub-abilities and returns — the pure peek,
+    /// which keeps nothing on this step. A Dig that keeps one or more pauses
+    /// on `WaitingFor::DigChoice` instead, and its continuation is bound to the
+    /// cards the player keeps.
+    pub(crate) publishes_revealed: bool,
+}
+
+/// CR 701.20e + CR 401.5: what resolving `ability`'s library Dig would look
+/// at right now — the same owner, counts and selection [`resolve`] uses.
+/// `None` for a non-Dig effect, a Dig over an earlier look
+/// (`DigSource::PriorLook`, which reads `private_look_ids`), a player
+/// reference that names no one, and an owner who is not in the game.
+pub(crate) fn looked_cards(state: &GameState, ability: &ResolvedAbility) -> Option<DigLook> {
+    let Effect::Dig { player, source, .. } = &ability.effect else {
+        return None;
+    };
+    if *source == DigSource::PriorLook {
+        return None;
+    }
+    let counts = dig_counts(state, ability)?;
+    // CR 608.2b: a player reference that names no one looks at nothing.
+    let owner = super::resolve_player_for_context_ref(state, ability, player)?;
+    if !state.players.iter().any(|candidate| candidate.id == owner) {
+        return None;
+    }
+    let cards = top_of_library(state, owner, counts.looked);
+    let publishes_revealed = !cards.is_empty() && counts.kept.min(cards.len()) == 0;
+    Some(DigLook {
+        cards,
+        publishes_revealed,
+    })
 }
 
 /// CR 701.20e + CR 608.2c: Resolve a Dig whose card set comes from a
@@ -332,11 +506,23 @@ fn resolve_from_prior_look(
     filter: TargetFilter,
     kept_dest: Option<Zone>,
     rest_dest: Option<Zone>,
+    rest_remainder: DigRestRemainder,
     rest_split_top: Option<usize>,
     rest_order: DigRestOrder,
     enter_tapped: bool,
     enters_attacking: bool,
+    keep_counters: Vec<(CounterType, u32)>,
+    second_keep: Option<DigSecondKeep>,
+    constraint: Option<ChooseFromZoneConstraint>,
 ) -> Result<(), EffectError> {
+    // CR 701.20e: a silent remainder was only looked at, so nothing is routed —
+    // the two "route the rest" branches below take no destination and therefore
+    // leave those cards exactly where they are.
+    let rest_dest = if rest_remainder.is_route() {
+        rest_dest
+    } else {
+        None
+    };
     let cards = state.private_look_ids.clone();
     if cards.is_empty() {
         // CR 608.2c: mirrors the empty-library branch in `resolve` (issue
@@ -359,6 +545,20 @@ fn resolve_from_prior_look(
     // cards to rest_dest without any interactive prompt.
     if raw_keep_count == 0 {
         if let Some(dest) = rest_dest {
+            // CR 701.20e + CR 608.2c: If the rest cards are being placed on the
+            // bottom of the library in any order (PlayerChoice) and there are 2
+            // or more cards, pause for the controller to announce their
+            // permutation. This handles cards like Petals of Insight where the
+            // player chooses "put on bottom in any order" as one of the options.
+            if dest == Zone::Library && rest_order == DigRestOrder::PlayerChoice && cards.len() >= 2
+            {
+                state.waiting_for = WaitingFor::DigBottomOrder {
+                    player: ability.controller,
+                    source_id: ability.source_id,
+                    cards: cards.clone(),
+                };
+                return Ok(());
+            }
             match crate::game::engine_resolution_choices::route_rest_partition(
                 state,
                 &cards,
@@ -445,21 +645,44 @@ fn resolve_from_prior_look(
     } else {
         raw_keep_num.min(selectable_cards.len())
     };
+    // CR 701.20e + CR 608.2h: the count viewers without private access see —
+    // the printed count clamped by the public pile size (`raw_keep_count`
+    // is already pile-clamped above); the pile size for the unbounded
+    // sentinel, which keeps everything rather than naming a number.
+    let public_keep_count = if raw_keep_num == u32::MAX as usize {
+        Some(cards.len())
+    } else {
+        Some(raw_keep_count)
+    };
 
     state.waiting_for = WaitingFor::DigChoice {
         player: ability.controller,
         library_owner,
         selectable_cards,
-        cards,
+        cards: cards.clone(),
         keep_count,
+        public_keep_count,
         up_to: is_up_to,
         kept_destination: kept_dest,
         rest_destination: rest_dest,
+        rest_remainder,
         rest_split_top_count: rest_split_top,
         rest_order,
         source_id: Some(ability.source_id),
         enter_tapped,
         enters_attacking,
+        enter_with_counters: keep_counters,
+        second_keep: second_keep.as_ref().map(|second| {
+            Box::new(second_keep_prompt(
+                state,
+                ability,
+                second,
+                &cards,
+                library_owner,
+            ))
+        }),
+        prior_kept: vec![],
+        constraint,
     };
 
     events.push(GameEvent::EffectResolved {
@@ -491,16 +714,39 @@ fn resolve_mass_put_all(
     selectable: &[crate::types::identifiers::ObjectId],
     dest: Zone,
     rest_destination: Option<Zone>,
+    rest_remainder: DigRestRemainder,
     rest_order: DigRestOrder,
     enter_tapped: bool,
     enters_attacking: bool,
+    enter_with_counters: Vec<(CounterType, u32)>,
     events: &mut Vec<GameEvent>,
 ) {
-    let rest: Vec<_> = cards
-        .iter()
-        .filter(|id| !selectable.contains(id))
-        .copied()
-        .collect();
+    let rest: Vec<_> = if rest_remainder.is_route() {
+        cards
+            .iter()
+            .filter(|id| !selectable.contains(id))
+            .copied()
+            .collect()
+    } else {
+        // CR 701.20e: the instruction never sent the unkept cards anywhere, so
+        // there is no rest pile to move — they stay in the library untouched.
+        Vec::new()
+    };
+
+    if !rest_remainder.is_route() {
+        // CR 701.20a + CR 701.20e: the mass-put form leaves its unchosen
+        // looked-at cards in the library, so their reveal ends with the
+        // instruction that caused it instead of publishing the positions a
+        // later shuffle gives them (CR 401.2).
+        let unkept: Vec<_> = cards
+            .iter()
+            .filter(|id| !selectable.contains(id))
+            .copied()
+            .collect();
+        crate::game::engine_resolution_choices::end_reveal_for_cards_left_in_library(
+            state, &unkept,
+        );
+    }
 
     // Route the (deterministic) rest pile first so a kept-card pause cannot
     // strand it. None => bottom of library (CR 701.20a "in a random order").
@@ -520,6 +766,7 @@ fn resolve_mass_put_all(
             dest,
             EtbTapState::from_legacy_bool(enter_tapped),
             enters_attacking,
+            enter_with_counters,
             events,
         ),
         crate::game::zone_pipeline::BatchMoveResult::NeedsChoice => {
@@ -532,6 +779,7 @@ fn resolve_mass_put_all(
                     destination: dest,
                     enter_tapped: EtbTapState::from_legacy_bool(enter_tapped),
                     enters_attacking,
+                    enter_with_counters,
                 },
             );
         }
@@ -551,6 +799,7 @@ pub(crate) fn move_mass_put_all_selected(
     destination: Zone,
     enter_tapped: EtbTapState,
     enters_attacking: bool,
+    enter_with_counters: Vec<(CounterType, u32)>,
     events: &mut Vec<GameEvent>,
 ) {
     let requests = selected
@@ -564,6 +813,11 @@ pub(crate) fn move_mass_put_all_selected(
             .hand_taker(player);
             request.mods.enter_tapped = enter_tapped;
             request.mods.enters_attacking = enters_attacking;
+            // CR 122.6 + CR 614.1c: entry counters ride the battlefield
+            // entry only.
+            if destination == Zone::Battlefield {
+                request.mods.enter_with_counters = enter_with_counters.clone();
+            }
             request
         })
         .collect();
@@ -579,6 +833,158 @@ pub(crate) fn move_mass_put_all_selected(
         Some(completion),
         events,
     );
+}
+
+/// Shared fixture for the whole-set-constraint (total mana value budget) dig
+/// tests in this module and in `ai_support::candidates`, `game::interaction`
+/// and `game::visibility`.
+#[cfg(test)]
+pub(crate) mod constrained_dig_fixture {
+    use super::*;
+    use crate::game::zones::create_object;
+    use crate::types::ability::Comparator;
+    use crate::types::card_type::CoreType;
+    use crate::types::identifiers::CardId;
+    use crate::types::mana::ManaCost;
+    use crate::types::phase::Phase;
+
+    pub(crate) const P0: PlayerId = PlayerId(0);
+
+    /// Ao, the Dawn Sky's budget: "with total mana value 4 or less".
+    pub(crate) fn budget_le_4() -> ChooseFromZoneConstraint {
+        ChooseFromZoneConstraint::TotalManaValue {
+            comparator: Comparator::LE,
+            value: 4,
+        }
+    }
+
+    /// The looked-at artifact cards (top first: mana values 1, 3, 2, 5, 0) and
+    /// three filler cards beneath them, in a main-phase state where P0 holds
+    /// priority.
+    pub(crate) struct BudgetPile {
+        pub(crate) state: GameState,
+        pub(crate) source: ObjectId,
+        pub(crate) mv1: ObjectId,
+        pub(crate) mv3: ObjectId,
+        pub(crate) mv2: ObjectId,
+        pub(crate) mv5: ObjectId,
+        pub(crate) mv0: ObjectId,
+        pub(crate) fillers: Vec<ObjectId>,
+    }
+
+    impl BudgetPile {
+        pub(crate) fn new() -> Self {
+            let (mut state, source) = main_phase_state();
+            let mut artifact = |mana_value| {
+                library_card(
+                    &mut state,
+                    ManaCost::generic(mana_value),
+                    CoreType::Artifact,
+                )
+            };
+            let (mv1, mv3, mv2, mv5, mv0) = (
+                artifact(1),
+                artifact(3),
+                artifact(2),
+                artifact(5),
+                artifact(0),
+            );
+            let fillers = (0..3)
+                .map(|_| library_card(&mut state, ManaCost::zero(), CoreType::Sorcery))
+                .collect();
+            Self {
+                state,
+                source,
+                mv1,
+                mv3,
+                mv2,
+                mv5,
+                mv0,
+                fillers,
+            }
+        }
+
+        /// The five looked-at cards, top first.
+        pub(crate) fn looked(&self) -> Vec<ObjectId> {
+            vec![self.mv1, self.mv3, self.mv2, self.mv5, self.mv0]
+        }
+    }
+
+    /// A two-player state in P0's precombat main phase with P0 holding
+    /// priority, and a battlefield source object for the dig.
+    pub(crate) fn main_phase_state() -> (GameState, ObjectId) {
+        let mut state = GameState::new_two_player(42);
+        state.turn_number = 2;
+        state.phase = Phase::PreCombatMain;
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.waiting_for = WaitingFor::Priority { player: P0 };
+        let source_card = CardId(state.next_object_id);
+        let source = create_object(
+            &mut state,
+            source_card,
+            P0,
+            "Dig source".to_string(),
+            Zone::Battlefield,
+        );
+        (state, source)
+    }
+
+    /// Puts a card of `core_type` costing `cost` on the bottom of P0's library.
+    pub(crate) fn library_card(
+        state: &mut GameState,
+        cost: ManaCost,
+        core_type: CoreType,
+    ) -> ObjectId {
+        let id = create_object(
+            state,
+            CardId(state.next_object_id),
+            P0,
+            "Library card".to_string(),
+            Zone::Library,
+        );
+        let object = state.objects.get_mut(&id).expect("object was just created");
+        object.mana_cost = cost;
+        object.card_types.core_types.push(core_type);
+        id
+    }
+
+    /// A constructed dig keep in the shape of Ao, the Dawn Sky's first mode
+    /// ("Look at the top seven cards of your library. Put any number of nonland
+    /// permanent cards with total mana value 4 or less from among them onto the
+    /// battlefield. Put the rest on the bottom of your library in a random
+    /// order."), narrowed for unit tests: it looks at the top five cards and
+    /// keeps any card, with the whole-set constraint as a parameter.
+    pub(crate) fn budget_dig(constraint: Option<ChooseFromZoneConstraint>) -> Effect {
+        Effect::Dig {
+            player: TargetFilter::Controller,
+            count: QuantityExpr::Fixed { value: 5 },
+            destination: Some(Zone::Battlefield),
+            keep_count: Some(u32::MAX),
+            keep_count_expr: None,
+            up_to: true,
+            filter: TargetFilter::Any,
+            rest_destination: Some(Zone::Library),
+            rest_remainder: DigRestRemainder::Route,
+            rest_split_top_count: None,
+            rest_order: DigRestOrder::Random,
+            reveal: false,
+            enter_tapped: false,
+            enters_attacking: false,
+            source: DigSource::Library,
+            enter_with_counters: vec![],
+            second_keep: None,
+            constraint,
+        }
+    }
+
+    /// Resolves `effect` as P0's ability from `source` through the production
+    /// resolver dispatch.
+    pub(crate) fn resolve_dig(state: &mut GameState, source: ObjectId, effect: Effect) {
+        let ability = ResolvedAbility::new(effect, vec![], source, P0);
+        crate::game::effects::resolve_ability_chain(state, &ability, &mut Vec::new(), 0)
+            .expect("the dig must resolve to its keep prompt");
+    }
 }
 
 #[cfg(test)]
@@ -602,6 +1008,12 @@ mod tests {
     use crate::types::zones::Zone;
     use rand::seq::SliceRandom;
 
+    use super::constrained_dig_fixture::{
+        budget_dig, budget_le_4, library_card, main_phase_state, resolve_dig, BudgetPile, P0,
+    };
+    use crate::game::engine::{apply_as_current, EngineError};
+    use crate::types::identifiers::TrackedSetId;
+
     fn make_dig_ability(dig_num: u32) -> ResolvedAbility {
         ResolvedAbility::new(
             Effect::Dig {
@@ -615,17 +1027,100 @@ mod tests {
                 up_to: false,
                 filter: TargetFilter::Any,
                 rest_destination: None,
+                rest_remainder: crate::types::ability::DigRestRemainder::Route,
                 rest_split_top_count: None,
                 rest_order: DigRestOrder::Preserve,
                 reveal: false,
                 enter_tapped: false,
                 enters_attacking: false,
                 source: DigSource::Library,
+                enter_with_counters: vec![],
+                second_keep: None,
+                constraint: None,
             },
             vec![],
             ObjectId(100),
             PlayerId(0),
         )
+    }
+
+    /// CR 701.20a + CR 701.20e: the deterministic "put ALL matching cards" form
+    /// resolves with no choice prompt. With a silent remainder its unchosen
+    /// looked-at cards never move, so the reveal has to end here too — a marker
+    /// left on a library card pairs its name with the position any later shuffle
+    /// gives it, disclosing library order (CR 401.2).
+    #[test]
+    fn mass_put_all_with_a_silent_remainder_ends_the_reveal_of_the_unkept_cards() {
+        let mut state = GameState::new_two_player(42);
+        let mut cards = Vec::new();
+        for i in 0..3u64 {
+            let id = create_object(
+                &mut state,
+                CardId(i + 1),
+                PlayerId(0),
+                format!("Card {i}"),
+                Zone::Library,
+            );
+            if i == 0 {
+                state
+                    .objects
+                    .get_mut(&id)
+                    .unwrap()
+                    .card_types
+                    .core_types
+                    .push(CoreType::Land);
+            }
+            cards.push(id);
+        }
+        // A reveal-dig makes every looked-at card public while it runs.
+        for &card in &cards {
+            state.revealed_cards.insert(card);
+        }
+
+        let ability = ResolvedAbility::new(
+            Effect::Dig {
+                player: TargetFilter::Controller,
+                count: QuantityExpr::Fixed { value: 3 },
+                destination: Some(Zone::Battlefield),
+                keep_count: Some(u32::MAX),
+                keep_count_expr: None,
+                up_to: false,
+                filter: TargetFilter::Typed(TypedFilter::land()),
+                rest_destination: None,
+                rest_remainder: crate::types::ability::DigRestRemainder::StayInLibrary,
+                rest_split_top_count: None,
+                rest_order: DigRestOrder::Preserve,
+                reveal: true,
+                enter_tapped: true,
+                enters_attacking: false,
+                source: DigSource::Library,
+                enter_with_counters: vec![],
+                second_keep: None,
+                constraint: None,
+            },
+            vec![],
+            ObjectId(100),
+            PlayerId(0),
+        );
+        let mut events = Vec::new();
+
+        resolve(&mut state, &ability, &mut events).unwrap();
+
+        // Positive reach guards: the deterministic form really resolved (no
+        // prompt) and the matching land really moved.
+        assert!(
+            !matches!(state.waiting_for, WaitingFor::DigChoice { .. }),
+            "the deterministic mass form must not prompt, got {:?}",
+            state.waiting_for
+        );
+        assert_eq!(state.objects[&cards[0]].zone, Zone::Battlefield);
+        assert_eq!(state.objects[&cards[1]].zone, Zone::Library);
+        assert_eq!(state.objects[&cards[2]].zone, Zone::Library);
+        assert!(
+            !state.revealed_cards.contains(&cards[1]) && !state.revealed_cards.contains(&cards[2]),
+            "the reveal ends with the instruction that caused it, got {:?}",
+            state.revealed_cards
+        );
     }
 
     #[test]
@@ -712,12 +1207,16 @@ mod tests {
                 up_to: false,
                 filter: TargetFilter::Any,
                 rest_destination: None,
+                rest_remainder: crate::types::ability::DigRestRemainder::Route,
                 rest_split_top_count: None,
                 rest_order: DigRestOrder::Preserve,
                 reveal: false,
                 enter_tapped: false,
                 enters_attacking: false,
                 source: DigSource::Library,
+                enter_with_counters: vec![],
+                second_keep: None,
+                constraint: None,
             },
             vec![crate::types::ability::TargetRef::Player(PlayerId(1))],
             ObjectId(100),
@@ -768,12 +1267,16 @@ mod tests {
                 up_to: false,
                 filter: TargetFilter::Any,
                 rest_destination: None,
+                rest_remainder: crate::types::ability::DigRestRemainder::Route,
                 rest_split_top_count: None,
                 rest_order: DigRestOrder::Preserve,
                 reveal: false,
                 enter_tapped: false,
                 enters_attacking: false,
                 source: DigSource::Library,
+                enter_with_counters: vec![],
+                second_keep: None,
+                constraint: None,
             },
             vec![],
             ObjectId(100),
@@ -824,12 +1327,16 @@ mod tests {
                 up_to: false,
                 filter: TargetFilter::Any,
                 rest_destination: Some(Zone::Library),
+                rest_remainder: crate::types::ability::DigRestRemainder::Route,
                 rest_split_top_count: None,
                 rest_order: DigRestOrder::Preserve,
                 reveal: false,
                 enter_tapped: false,
                 enters_attacking: false,
                 source: DigSource::Library,
+                enter_with_counters: vec![],
+                second_keep: None,
+                constraint: None,
             },
             vec![],
             ObjectId(100),
@@ -894,14 +1401,20 @@ mod tests {
             selectable_cards: cards_on_top.clone(),
             cards: cards_on_top.clone(),
             keep_count: 2,
+            public_keep_count: Some(2),
             up_to: true,
             kept_destination: None,
             rest_destination: Some(Zone::Library),
+            rest_remainder: crate::types::ability::DigRestRemainder::Route,
             rest_split_top_count: None,
             rest_order: DigRestOrder::Preserve,
             source_id: Some(ObjectId(100)),
             enter_tapped: false,
             enters_attacking: false,
+            enter_with_counters: vec![],
+            second_keep: None,
+            prior_kept: vec![],
+            constraint: None,
         };
         let action = GameAction::SelectCards {
             cards: kept.clone(),
@@ -978,14 +1491,20 @@ mod tests {
             selectable_cards: cards.clone(),
             cards,
             keep_count: 2,
+            public_keep_count: Some(2),
             up_to: true,
             kept_destination: None,
             rest_destination: Some(Zone::Library),
+            rest_remainder: crate::types::ability::DigRestRemainder::Route,
             rest_split_top_count: None,
             rest_order: DigRestOrder::Preserve,
             source_id: Some(ObjectId(100)),
             enter_tapped: false,
             enters_attacking: false,
+            enter_with_counters: vec![],
+            second_keep: None,
+            prior_kept: vec![],
+            constraint: None,
         };
         let mut events = Vec::new();
 
@@ -1041,14 +1560,20 @@ mod tests {
             selectable_cards: cards_on_top.clone(),
             cards: cards_on_top,
             keep_count: 3,
+            public_keep_count: Some(3),
             up_to: false,
             kept_destination: Some(Zone::Library),
             rest_destination: Some(Zone::Library),
+            rest_remainder: crate::types::ability::DigRestRemainder::Route,
             rest_split_top_count: None,
             rest_order: DigRestOrder::Preserve,
             source_id: Some(ObjectId(100)),
             enter_tapped: false,
             enters_attacking: false,
+            enter_with_counters: vec![],
+            second_keep: None,
+            prior_kept: vec![],
+            constraint: None,
         };
         state.park_ability_continuation(PendingContinuation::new(
             Box::new(ResolvedAbility::new(
@@ -1115,14 +1640,20 @@ mod tests {
             selectable_cards: cards_on_top.clone(),
             cards: cards_on_top.clone(),
             keep_count: 3,
+            public_keep_count: Some(3),
             up_to: false,
             kept_destination: Some(Zone::Library),
             rest_destination: Some(Zone::Library),
+            rest_remainder: crate::types::ability::DigRestRemainder::Route,
             rest_split_top_count: None,
             rest_order: DigRestOrder::Preserve,
             source_id: Some(ObjectId(100)),
             enter_tapped: false,
             enters_attacking: false,
+            enter_with_counters: vec![],
+            second_keep: None,
+            prior_kept: vec![],
+            constraint: None,
         };
 
         let mut events = Vec::new();
@@ -1181,14 +1712,20 @@ mod tests {
             selectable_cards: Vec::new(),
             cards: cards_on_top,
             keep_count: 1,
+            public_keep_count: Some(1),
             up_to: true,
             kept_destination: Some(Zone::Hand),
             rest_destination: Some(Zone::Graveyard),
+            rest_remainder: crate::types::ability::DigRestRemainder::Route,
             rest_split_top_count: None,
             rest_order: DigRestOrder::Preserve,
             source_id: Some(ObjectId(100)),
             enter_tapped: false,
             enters_attacking: false,
+            enter_with_counters: vec![],
+            second_keep: None,
+            prior_kept: vec![],
+            constraint: None,
         };
 
         let mut events = Vec::new();
@@ -1244,14 +1781,20 @@ mod tests {
             selectable_cards: Vec::new(),
             cards: cards_on_top.clone(),
             keep_count: 1,
+            public_keep_count: Some(1),
             up_to: true,
             kept_destination: Some(Zone::Hand),
             rest_destination: Some(Zone::Graveyard),
+            rest_remainder: crate::types::ability::DigRestRemainder::Route,
             rest_split_top_count: None,
             rest_order: DigRestOrder::Preserve,
             source_id: Some(ObjectId(100)),
             enter_tapped: false,
             enters_attacking: false,
+            enter_with_counters: vec![],
+            second_keep: None,
+            prior_kept: vec![],
+            constraint: None,
         };
 
         let mut events = Vec::new();
@@ -1316,14 +1859,20 @@ mod tests {
             selectable_cards: vec![kept, other],
             cards: vec![kept, other],
             keep_count: 1,
+            public_keep_count: Some(1),
             up_to: true,
             kept_destination: Some(Zone::Hand),
             rest_destination: Some(Zone::Library),
+            rest_remainder: crate::types::ability::DigRestRemainder::Route,
             rest_split_top_count: None,
             rest_order: DigRestOrder::Preserve,
             source_id: Some(ObjectId(100)),
             enter_tapped: false,
             enters_attacking: false,
+            enter_with_counters: vec![],
+            second_keep: None,
+            prior_kept: vec![],
+            constraint: None,
         };
         let mut gain_life = ResolvedAbility::new(
             Effect::GainLife {
@@ -1343,6 +1892,7 @@ mod tests {
             ])),
             use_lki: false,
             subject_slot: None,
+            subject: crate::types::ability::ObjectScope::Target,
         });
         state.park_ability_continuation(PendingContinuation::new(Box::new(gain_life), &state));
 
@@ -1391,14 +1941,20 @@ mod tests {
             selectable_cards: vec![first],
             cards: vec![first, second],
             keep_count: 1,
+            public_keep_count: Some(1),
             up_to: true,
             kept_destination: Some(Zone::Hand),
             rest_destination: Some(Zone::Library),
+            rest_remainder: crate::types::ability::DigRestRemainder::Route,
             rest_split_top_count: None,
             rest_order: DigRestOrder::Preserve,
             source_id: Some(ObjectId(100)),
             enter_tapped: false,
             enters_attacking: false,
+            enter_with_counters: vec![],
+            second_keep: None,
+            prior_kept: vec![],
+            constraint: None,
         };
         let mut gain_life = ResolvedAbility::new(
             Effect::GainLife {
@@ -1460,14 +2016,20 @@ mod tests {
             selectable_cards: vec![first],
             cards: vec![first, second],
             keep_count: 1,
+            public_keep_count: Some(1),
             up_to: true,
             kept_destination: Some(Zone::Hand),
             rest_destination: Some(Zone::Library),
+            rest_remainder: crate::types::ability::DigRestRemainder::Route,
             rest_split_top_count: None,
             rest_order: DigRestOrder::Preserve,
             source_id: Some(ObjectId(100)),
             enter_tapped: false,
             enters_attacking: false,
+            enter_with_counters: vec![],
+            second_keep: None,
+            prior_kept: vec![],
+            constraint: None,
         };
         let mut gain_life = ResolvedAbility::new(
             Effect::GainLife {
@@ -1543,12 +2105,16 @@ mod tests {
                 up_to: false,
                 filter,
                 rest_destination: None,
+                rest_remainder: crate::types::ability::DigRestRemainder::Route,
                 rest_split_top_count: None,
                 rest_order: DigRestOrder::Preserve,
                 reveal: false,
                 enter_tapped: false,
                 enters_attacking: false,
                 source: DigSource::Library,
+                enter_with_counters: vec![],
+                second_keep: None,
+                constraint: None,
             },
             vec![],
             ObjectId(100),
@@ -1622,12 +2188,16 @@ mod tests {
                 up_to: false,
                 filter: TargetFilter::Typed(TypedFilter::creature()),
                 rest_destination: Some(Zone::Library),
+                rest_remainder: crate::types::ability::DigRestRemainder::Route,
                 rest_split_top_count: None,
                 rest_order: DigRestOrder::Preserve,
                 reveal: false,
                 enter_tapped: false,
                 enters_attacking: false,
                 source: DigSource::Library,
+                enter_with_counters: vec![],
+                second_keep: None,
+                constraint: None,
             },
             vec![],
             ObjectId(100),
@@ -1727,6 +2297,8 @@ mod tests {
         // live-object consumer would instead capture through
         // `CostPaidObjectSnapshot::capture`.
         let sac_snapshot = CostPaidObjectSnapshot {
+            resolution_read_zone: None,
+            cost_origin: Default::default(),
             object_id: sacrificed,
             lki: state
                 .objects
@@ -1937,12 +2509,16 @@ mod tests {
                 up_to: true,
                 filter: filter.clone(),
                 rest_destination: Some(Zone::Library),
+                rest_remainder: crate::types::ability::DigRestRemainder::Route,
                 rest_split_top_count: None,
                 rest_order: DigRestOrder::Preserve,
                 reveal: false,
                 enter_tapped: false,
                 enters_attacking: false,
                 source: DigSource::Library,
+                enter_with_counters: vec![],
+                second_keep: None,
+                constraint: None,
             },
             vec![],
             ObjectId(200),
@@ -1996,12 +2572,16 @@ mod tests {
                 up_to: true,
                 filter: filter_you,
                 rest_destination: Some(Zone::Library),
+                rest_remainder: crate::types::ability::DigRestRemainder::Route,
                 rest_split_top_count: None,
                 rest_order: DigRestOrder::Preserve,
                 reveal: false,
                 enter_tapped: false,
                 enters_attacking: false,
                 source: DigSource::Library,
+                enter_with_counters: vec![],
+                second_keep: None,
+                constraint: None,
             },
             vec![],
             ObjectId(201),
@@ -2063,14 +2643,20 @@ mod tests {
             selectable_cards: cards_on_top.clone(),
             cards: cards_on_top.clone(),
             keep_count: 1,
+            public_keep_count: Some(1),
             up_to: true,
             kept_destination: Some(Zone::Battlefield),
             rest_destination: Some(Zone::Library),
+            rest_remainder: crate::types::ability::DigRestRemainder::Route,
             rest_split_top_count: None,
             rest_order: DigRestOrder::Preserve,
             source_id: Some(ObjectId(100)),
             enter_tapped: false,
             enters_attacking: false,
+            enter_with_counters: vec![],
+            second_keep: None,
+            prior_kept: vec![],
+            constraint: None,
         };
         let action = GameAction::SelectCards {
             cards: kept.clone(),
@@ -2413,7 +2999,7 @@ mod tests {
     }
 
     /// Issue #1365 (Thassa's Oracle reanimated via Dread Return with an empty
-    /// library — Hermit Druid milled the whole deck first). CR 401.5: a Dig
+    /// library — Hermit Druid milled the whole deck first). CR 609.3: a Dig
     /// against an empty library looks at zero cards. The chained "put up to
     /// one of them on top … the rest on the bottom" instruction has nothing to
     /// place, but the trailing `WinTheGame` gate (devotion >= library size)
@@ -2421,7 +3007,8 @@ mod tests {
     /// Oracle must still be on the battlefield and the library must still be
     /// empty when the condition is checked.
     ///
-    /// Pre-fix, the `PutAtLibraryPosition` link's `ParentTarget` resolution
+    /// The current parser folds placement into `Dig`. The historical chain
+    /// used a separate `PutAtLibraryPosition` link. Its `ParentTarget` resolution
     /// fell back to "self" (no prior Dig selection, empty `ability.targets`),
     /// moving Thassa's Oracle itself from the battlefield onto its own
     /// library — corrupting devotion (no longer on the battlefield) and the
@@ -2469,5 +3056,331 @@ mod tests {
             state.eliminated_players.contains(&PlayerId(1)),
             "devotion (1) >= library size (0) must win the game (CR 104.2b)"
         );
+    }
+
+    fn select(state: &mut GameState, cards: Vec<ObjectId>) -> Result<(), EngineError> {
+        apply_as_current(state, GameAction::SelectCards { cards }).map(|_| ())
+    }
+
+    fn assert_priority(state: &GameState) {
+        assert!(
+            matches!(state.waiting_for, WaitingFor::Priority { player: P0 }),
+            "the dig must complete and return priority, got {:?}",
+            state.waiting_for
+        );
+    }
+
+    /// CR 701.20e + CR 608.2d + CR 202.3: a dig keep with a total mana value
+    /// budget raises its prompt carrying the budget, and a set within the
+    /// budget is kept: those cards enter the battlefield and the rest go to the
+    /// library bottom beneath the cards that were never looked at.
+    #[test]
+    fn budgeted_dig_prompt_carries_the_budget_and_keeps_a_conforming_set() {
+        let BudgetPile {
+            mut state,
+            source,
+            mv1,
+            mv3,
+            mv2,
+            mv5,
+            mv0,
+            fillers,
+        } = BudgetPile::new();
+        resolve_dig(&mut state, source, budget_dig(Some(budget_le_4())));
+
+        match &state.waiting_for {
+            WaitingFor::DigChoice {
+                keep_count,
+                up_to,
+                selectable_cards,
+                constraint,
+                ..
+            } => {
+                assert_eq!(*keep_count, 5);
+                assert!(*up_to);
+                assert_eq!(selectable_cards.len(), 5);
+                assert_eq!(*constraint, Some(budget_le_4()));
+            }
+            other => panic!("expected the budgeted DigChoice, got {other:?}"),
+        }
+
+        let next_set = state.next_tracked_set_id;
+        select(&mut state, vec![mv1, mv3]).expect("1 + 3 is within the budget of 4");
+        for id in [mv1, mv3] {
+            assert_eq!(state.objects[&id].zone, Zone::Battlefield);
+            assert_eq!(state.objects[&id].controller, P0);
+        }
+        let library = &state.players[0].library;
+        assert_eq!(library.len(), 6);
+        assert_eq!(library.iter().take(3).copied().collect::<Vec<_>>(), fillers);
+        let mut bottom: Vec<_> = library.iter().skip(3).copied().collect();
+        bottom.sort();
+        let mut rest = vec![mv2, mv5, mv0];
+        rest.sort();
+        assert_eq!(bottom, rest, "the rest go beneath the unlooked-at cards");
+        assert_eq!(
+            state.tracked_object_sets.get(&TrackedSetId(next_set)),
+            Some(&vec![mv1, mv3]),
+            "the kept set is still published"
+        );
+        assert_priority(&state);
+    }
+
+    /// CR 608.2d + CR 202.3: a set over the budget is refused before any card
+    /// moves, whether it is several cards or one card over the budget alone.
+    #[test]
+    fn budgeted_dig_refuses_an_over_budget_set_before_any_card_moves() {
+        let BudgetPile {
+            mut state,
+            source,
+            mv3,
+            mv2,
+            mv5,
+            mv0,
+            ..
+        } = BudgetPile::new();
+        resolve_dig(&mut state, source, budget_dig(Some(budget_le_4())));
+        let prompt = state.waiting_for.clone();
+        let library = state.players[0].library.clone();
+        let battlefield = state.battlefield.clone();
+
+        for over in [vec![mv3, mv2], vec![mv5]] {
+            let err = select(&mut state, over.clone()).expect_err("over the budget of 4");
+            assert!(
+                matches!(err, EngineError::InvalidAction(_)),
+                "{over:?}: {err:?}"
+            );
+            assert_eq!(state.waiting_for, prompt, "the prompt stays open");
+            assert_eq!(
+                state.players[0].library, library,
+                "no card left the library"
+            );
+            assert_eq!(state.battlefield, battlefield, "nothing entered");
+        }
+
+        // Reach-guard: the same prompt accepts a set within the budget.
+        select(&mut state, vec![mv3, mv0]).expect("3 + 0 is within the budget");
+        assert_eq!(state.objects[&mv3].zone, Zone::Battlefield);
+        assert_priority(&state);
+    }
+
+    /// Sibling of the refusal: without a budget the same set is accepted, so
+    /// the refusal comes from the budget and not from the count or filter gates.
+    #[test]
+    fn unbudgeted_dig_accepts_the_set_a_budget_refuses() {
+        let BudgetPile {
+            mut state,
+            source,
+            mv3,
+            mv2,
+            ..
+        } = BudgetPile::new();
+        resolve_dig(&mut state, source, budget_dig(None));
+        assert!(matches!(
+            state.waiting_for,
+            WaitingFor::DigChoice {
+                constraint: None,
+                ..
+            }
+        ));
+        select(&mut state, vec![mv3, mv2]).expect("no budget, any number");
+        assert_eq!(state.objects[&mv3].zone, Zone::Battlefield);
+        assert_eq!(state.objects[&mv2].zone, Zone::Battlefield);
+        assert_priority(&state);
+    }
+
+    /// CR 107.1c + CR 608.2d: "any number" includes zero, and the empty set's
+    /// total of 0 is within any budget; every looked-at card goes to the bottom.
+    #[test]
+    fn budgeted_dig_accepts_the_empty_keep() {
+        let pile = BudgetPile::new();
+        let mut looked = pile.looked();
+        looked.sort();
+        let BudgetPile {
+            mut state,
+            source,
+            fillers,
+            ..
+        } = pile;
+        resolve_dig(&mut state, source, budget_dig(Some(budget_le_4())));
+        let next_set = state.next_tracked_set_id;
+
+        select(&mut state, vec![]).expect("the empty keep is legal");
+        let library = &state.players[0].library;
+        assert_eq!(library.len(), 8);
+        assert_eq!(library.iter().take(3).copied().collect::<Vec<_>>(), fillers);
+        let mut bottom: Vec<_> = library.iter().skip(3).copied().collect();
+        bottom.sort();
+        assert_eq!(bottom, looked);
+        assert_eq!(
+            state.tracked_object_sets.get(&TrackedSetId(next_set)),
+            Some(&vec![])
+        );
+        assert_priority(&state);
+    }
+
+    /// CR 202.3e: X is 0 for a card in the library, so a `{X}{G}` card counts
+    /// 1 toward the budget (Michelangelo's Technique ruling).
+    #[test]
+    fn budgeted_dig_counts_x_as_zero_in_the_library() {
+        let (mut state, source) = main_phase_state();
+        let mv3 = library_card(&mut state, ManaCost::generic(3), CoreType::Artifact);
+        let xg = library_card(
+            &mut state,
+            ManaCost::Cost {
+                shards: vec![ManaCostShard::X, ManaCostShard::Green],
+                generic: 0,
+            },
+            CoreType::Creature,
+        );
+        let mv2 = library_card(&mut state, ManaCost::generic(2), CoreType::Artifact);
+        assert_eq!(state.objects[&xg].effective_mana_value(), 1);
+        resolve_dig(&mut state, source, budget_dig(Some(budget_le_4())));
+
+        assert!(
+            select(&mut state, vec![mv3, mv2]).is_err(),
+            "3 + 2 breaks the budget, so the boundary bites"
+        );
+        select(&mut state, vec![mv3, xg]).expect("3 + 1 (X is 0) is within the budget");
+        assert_eq!(state.objects[&xg].zone, Zone::Battlefield);
+        assert_priority(&state);
+    }
+
+    /// The prior-look path (a look-only dig, then the keep from the looked-at
+    /// cards) carries the budget onto its prompt and the handler enforces it.
+    #[test]
+    fn prior_look_dig_carries_and_enforces_the_budget() {
+        let BudgetPile {
+            mut state,
+            source,
+            mv1,
+            mv3,
+            mv2,
+            ..
+        } = BudgetPile::new();
+        let mut look = budget_dig(None);
+        let Effect::Dig {
+            destination,
+            keep_count,
+            rest_destination,
+            ..
+        } = &mut look
+        else {
+            unreachable!("budget_dig builds a Dig");
+        };
+        *destination = None;
+        *keep_count = Some(0);
+        *rest_destination = None;
+        let mut keep = budget_dig(Some(budget_le_4()));
+        let Effect::Dig {
+            source: dig_source,
+            keep_count,
+            ..
+        } = &mut keep
+        else {
+            unreachable!("budget_dig builds a Dig");
+        };
+        *dig_source = DigSource::PriorLook;
+        *keep_count = Some(2);
+        let chain = ResolvedAbility {
+            sub_ability: Some(Box::new(ResolvedAbility::new(keep, vec![], source, P0))),
+            ..ResolvedAbility::new(look, vec![], source, P0)
+        };
+        crate::game::effects::resolve_ability_chain(&mut state, &chain, &mut Vec::new(), 0)
+            .expect("the look and then the keep must resolve to the keep prompt");
+
+        assert!(matches!(
+            &state.waiting_for,
+            WaitingFor::DigChoice { constraint, .. } if *constraint == Some(budget_le_4())
+        ));
+        assert!(select(&mut state, vec![mv3, mv2]).is_err(), "3 + 2 > 4");
+        select(&mut state, vec![mv1, mv3]).expect("1 + 3 is within the budget");
+        assert_eq!(state.objects[&mv1].zone, Zone::Battlefield);
+        assert_eq!(state.objects[&mv3].zone, Zone::Battlefield);
+        assert_priority(&state);
+    }
+
+    /// The second keep's prompt has no budget: the first keep's budget does
+    /// not leak onto it.
+    #[test]
+    fn second_keep_prompt_does_not_inherit_the_first_keeps_budget() {
+        let BudgetPile {
+            mut state,
+            source,
+            mv1,
+            mv5,
+            ..
+        } = BudgetPile::new();
+        let mut effect = budget_dig(Some(budget_le_4()));
+        let Effect::Dig { second_keep, .. } = &mut effect else {
+            unreachable!("budget_dig builds a Dig");
+        };
+        *second_keep = Some(DigSecondKeep {
+            destination: Some(Zone::Hand),
+            keep_count: Some(1),
+            up_to: true,
+            filter: TargetFilter::Any,
+            enter_tapped: false,
+            enters_attacking: false,
+            enter_with_counters: vec![],
+        });
+        resolve_dig(&mut state, source, effect);
+
+        assert!(matches!(
+            &state.waiting_for,
+            WaitingFor::DigChoice { constraint, .. } if *constraint == Some(budget_le_4())
+        ));
+        select(&mut state, vec![mv1]).expect("1 is within the budget");
+        match &state.waiting_for {
+            WaitingFor::DigChoice {
+                constraint,
+                prior_kept,
+                ..
+            } => {
+                assert_eq!(*constraint, None);
+                assert_eq!(*prior_kept, vec![mv1]);
+            }
+            other => panic!("expected the second keep's prompt, got {other:?}"),
+        }
+        // mv5 alone breaks the first keep's budget.
+        select(&mut state, vec![mv5]).expect("the second keep has no budget");
+        assert!(state.players[0].hand.contains(&mv5));
+        assert_priority(&state);
+    }
+
+    /// The new field is omitted from the serialized effect and prompt when
+    /// absent (so existing card data stays byte-identical) and round-trips when
+    /// present.
+    #[test]
+    fn dig_constraint_serializes_only_when_present() {
+        let absent = serde_json::to_value(budget_dig(None)).unwrap();
+        assert!(absent.get("constraint").is_none(), "{absent}");
+
+        let present = budget_dig(Some(budget_le_4()));
+        let value = serde_json::to_value(&present).unwrap();
+        assert_eq!(
+            value["constraint"],
+            serde_json::json!({"type": "TotalManaValue", "comparator": "LE", "value": 4})
+        );
+        assert_eq!(serde_json::from_value::<Effect>(value).unwrap(), present);
+
+        let BudgetPile {
+            mut state, source, ..
+        } = BudgetPile::new();
+        resolve_dig(&mut state, source, budget_dig(Some(budget_le_4())));
+        let prompt = state.waiting_for.clone();
+        let value = serde_json::to_value(&prompt).unwrap();
+        assert_eq!(
+            value["data"]["constraint"],
+            serde_json::json!({"type": "TotalManaValue", "comparator": "LE", "value": 4})
+        );
+        assert_eq!(serde_json::from_value::<WaitingFor>(value).unwrap(), prompt);
+
+        let WaitingFor::DigChoice { constraint, .. } = &mut state.waiting_for else {
+            unreachable!("resolve_dig raised a DigChoice");
+        };
+        *constraint = None;
+        let value = serde_json::to_value(&state.waiting_for).unwrap();
+        assert!(value["data"].get("constraint").is_none(), "{value}");
     }
 }
