@@ -243,6 +243,13 @@ fn unknown_named_token_stays_unimplemented() {
     // catalog (zero hits in known-tokens.toml) and no printed card exhibits
     // the unregistered-name shape (confirmed against the Step 0.5 class
     // query: no `squib` card), so honest red is the only correct outcome.
+    //
+    // CR 111.11: a bare "<Name> token" with no other characteristics is the
+    // Oracle card with that name, and the grammar cannot tell "Squibnocket"
+    // from "Tarmogoyf" (Disa the Restless). So the parser must not resolve a
+    // false-positive PRESET; it emits the CR 111.11 name-defined shape, and the
+    // database build (`oracle_token_name_gate`), which knows no card carries
+    // this name, records the honest Unimplemented gap.
     let parsed = parse_oracle_text(
         "At the beginning of each upkeep, create a Squibnocket token.",
         "Squibnocket Maker",
@@ -250,15 +257,33 @@ fn unknown_named_token_stays_unimplemented() {
         &["Creature".to_string()],
         &[],
     );
-    let upkeep = parsed
-        .triggers
-        .iter()
-        .find(|t| t.mode == TriggerMode::Phase && t.phase == Some(Phase::Upkeep))
-        .expect("reach guard: upkeep trigger parses");
-    let execute = upkeep.execute.as_ref().expect("trigger body exists");
+    let mut face = engine::types::card::CardFace {
+        name: "Squibnocket Maker".to_string(),
+        triggers: parsed.triggers,
+        ..Default::default()
+    };
+    let upkeep_effect = |face: &engine::types::card::CardFace| -> Effect {
+        let upkeep = face
+            .triggers
+            .iter()
+            .find(|t| t.mode == TriggerMode::Phase && t.phase == Some(Phase::Upkeep))
+            .expect("reach guard: upkeep trigger parses");
+        (*upkeep.execute.as_ref().expect("trigger body exists").effect).clone()
+    };
     assert!(
-        matches!(*execute.effect, Effect::Unimplemented { .. }),
-        "an unregistered bare-descriptor token must stay Unimplemented, not resolve a false-positive preset"
+        matches!(
+            upkeep_effect(&face),
+            Effect::CreateTokenFromOracleCard { ref name, .. } if name == "Squibnocket"
+        ),
+        "an unregistered bare-descriptor token must not resolve a false-positive preset"
+    );
+    engine::database::oracle_token_name_gate::gate_unknown_oracle_token_names(
+        &mut face,
+        &|_: &str| false,
+    );
+    assert!(
+        matches!(upkeep_effect(&face), Effect::Unimplemented { .. }),
+        "a name-defined token no card carries must stay Unimplemented after the database build"
     );
 }
 

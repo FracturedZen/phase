@@ -17,6 +17,7 @@ pub mod meld;
 pub mod mtgjson;
 pub mod name_copy_gate;
 pub mod oracle_loader;
+pub mod oracle_token_name_gate;
 pub mod removed_cards;
 pub mod search;
 pub mod set_catalog;

@@ -10,6 +10,7 @@ use crate::database::card_db::{
 use crate::database::legality::normalize_legalities;
 use crate::database::mtgjson::{load_atomic_cards, AtomicCardsFile};
 use crate::database::name_copy_gate::gate_unmaterializable_name_copies;
+use crate::database::oracle_token_name_gate::gate_unknown_oracle_token_names;
 use crate::database::synthesis::{
     build_oracle_face, build_oracle_face_multi, layout_faces, layout_faces_mut, map_layout,
     LayoutKind,
@@ -154,6 +155,19 @@ pub(crate) fn load_from_atomic_cards(atomic: AtomicCardsFile) -> CardDatabase {
     for rules in cards.values_mut() {
         for face in layout_faces_mut(&mut rules.layout) {
             gate_unmaterializable_name_copies(face, &is_single_faced_card);
+        }
+    }
+
+    // CR 111.11: a token defined by a name no card in the database carries is an
+    // honest gap, not a silent no-op. Both stores of each face are gated.
+    let card_names: std::collections::HashSet<String> = face_index.keys().cloned().collect();
+    let is_card_name = |name: &str| card_names.contains(&name.to_lowercase());
+    for face in face_index.values_mut() {
+        gate_unknown_oracle_token_names(face, &is_card_name);
+    }
+    for rules in cards.values_mut() {
+        for face in layout_faces_mut(&mut rules.layout) {
+            gate_unknown_oracle_token_names(face, &is_card_name);
         }
     }
 

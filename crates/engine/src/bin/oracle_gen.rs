@@ -774,6 +774,19 @@ fn gate_unmaterializable_name_copies_in_export(face_index: &mut BTreeMap<String,
     }
 }
 
+/// CR 111.11: gap every name-defined token whose name no exported card carries
+/// (see `database::oracle_token_name_gate`).
+fn gate_unknown_oracle_token_names_in_export(face_index: &mut BTreeMap<String, CardExportEntry>) {
+    let card_names: HashSet<String> = face_index.keys().cloned().collect();
+    let is_card_name = |name: &str| card_names.contains(&name.to_lowercase());
+    for entry in face_index.values_mut() {
+        engine::database::oracle_token_name_gate::gate_unknown_oracle_token_names(
+            &mut entry.face,
+            &is_card_name,
+        );
+    }
+}
+
 fn build_export_layout(
     faces: &[AtomicCard],
     oracle_id: Option<String>,
@@ -1751,6 +1764,7 @@ fn main() {
     }
 
     gate_unmaterializable_name_copies_in_export(&mut face_index);
+    gate_unknown_oracle_token_names_in_export(&mut face_index);
     let misparses = engine::types::confirmed_misparse::ConfirmedMisparses::committed();
     let stamped = misparses.stamp_all(
         face_index
