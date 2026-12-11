@@ -1,6 +1,8 @@
 //! Application payloads and optional command ownership share one ordered FIFO.
 //! Correlation is envelope metadata: legacy payloads, including unit replies,
 //! retain their existing wire shape.
+//! A single resync admission owner travels from decoder to dispatch to this
+//! FIFO and the encoding worker. Only its response carries a forced-FULL hint.
 
 use serde::{Deserialize, Serialize};
 use server_core::protocol::{ClientMessage, CommandId, ServerMessage, WithheldFrame};
@@ -13,6 +15,28 @@ pub(crate) const MAX_PENDING_QUOTA_REFUSALS: usize = 8;
 pub(crate) enum RefusalError {
     Full,
     Closed,
+}
+
+#[derive(Debug)]
+pub(crate) struct ResyncPermit {
+    _permit: OwnedSemaphorePermit,
+}
+
+#[derive(Debug, Default)]
+pub(crate) enum StateEncoding {
+    #[default]
+    Automatic,
+    Resync(ResyncPermit),
+}
+
+impl StateEncoding {
+    /// The admission owner of a mailbox-local resync response, which forces FULL.
+    pub(crate) fn resync(&self) -> Option<&ResyncPermit> {
+        match self {
+            Self::Automatic => None,
+            Self::Resync(permit) => Some(permit),
+        }
+    }
 }
 
 /// Why a correlated command was refused before reaching its handler.
@@ -37,6 +61,8 @@ pub(crate) struct ClientEnvelope {
     pub(crate) message: ClientMessage,
     #[serde(default)]
     command_id: Option<CommandId>,
+    #[serde(skip)]
+    pub(crate) resync: Option<ResyncPermit>,
 }
 
 pub(crate) enum QuotaRecovery {
@@ -95,6 +121,8 @@ pub(crate) struct Envelope {
     pub(crate) command_id: Option<CommandId>,
     #[serde(skip)]
     pub(crate) quota_refusal: Option<OwnedSemaphorePermit>,
+    #[serde(skip)]
+    pub(crate) state_encoding: StateEncoding,
 }
 
 /// Shown in place of a `StateUpdate` over the frame bound.
@@ -115,7 +143,8 @@ impl Envelope {
         let Self {
             mut message,
             command_id,
-            ..
+            quota_refusal: _,
+            state_encoding,
         } = self;
         let withheld = |full_key: &mut Option<_>, state_revision: u64, frame| {
             Some(ServerMessage::StateWithheld {
@@ -215,12 +244,11 @@ impl Envelope {
             | ServerMessage::TimerUpdate { .. }
             | ServerMessage::Pong { .. }
             | ServerMessage::PeerInfo { .. }
-            | ServerMessage::DraftCreated { .. }
-            | ServerMessage::DraftJoined { .. }
+            | ServerMessage::DraftCommandAccepted { .. }
+            | ServerMessage::DraftCommandRefused { .. }
             | ServerMessage::DraftStateUpdate { .. }
             | ServerMessage::DraftMatchStart { .. }
             | ServerMessage::DraftTimerSync { .. }
-            | ServerMessage::DraftActionRejected { .. }
             | ServerMessage::DraftOver { .. }
             | ServerMessage::DraftSpectatorView { .. }
             | ServerMessage::TakebackRequested { .. }
@@ -232,28 +260,69 @@ impl Envelope {
             | ServerMessage::TournamentListUpdate { .. }
             | ServerMessage::TournamentActionAck { .. }
             | ServerMessage::TournamentActionRejected { .. }
-            | ServerMessage::TournamentCredentialRenewed { .. } => return OverBound::Skip(reason),
+            | ServerMessage::TournamentCredentialRenewed { .. }
+            | ServerMessage::HostedSeatGranted { .. }
+            | ServerMessage::HostedSeatRefused { .. } => return OverBound::Skip(reason),
         };
         OverBound::Retry(Box::new(Envelope {
             message: replacement.unwrap_or(message),
             command_id,
             quota_refusal: None,
+            // A forced-FULL resync answered by a stripped update stays FULL,
+            // and its permit stays held until the retry is prepared.
+            state_encoding,
         }))
     }
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Sender(mpsc::UnboundedSender<Envelope>, Arc<Semaphore>);
+pub(crate) struct Sender(
+    mpsc::UnboundedSender<Envelope>,
+    Arc<Semaphore>,
+    Arc<Semaphore>,
+);
 
 pub(crate) fn channel() -> (Sender, Receiver) {
     let (tx, rx) = mpsc::unbounded_channel();
     (
-        Sender(tx, Arc::new(Semaphore::new(MAX_PENDING_QUOTA_REFUSALS))),
+        Sender(
+            tx,
+            Arc::new(Semaphore::new(MAX_PENDING_QUOTA_REFUSALS)),
+            Arc::new(Semaphore::new(1)),
+        ),
         Receiver(rx),
     )
 }
 
 impl Sender {
+    pub(crate) fn try_admit_resync(&self) -> Result<ResyncPermit, RefusalError> {
+        if self.is_closed() {
+            return Err(RefusalError::Closed);
+        }
+        self.2
+            .clone()
+            .try_acquire_owned()
+            .map(|permit| ResyncPermit { _permit: permit })
+            .map_err(|_| RefusalError::Full)
+    }
+
+    /// Recipient-local recovery only; failed large projections stay owned by
+    /// the caller until it can drop them outside route locks on a CPU worker.
+    pub(crate) fn send_resync(
+        &self,
+        message: ServerMessage,
+        permit: ResyncPermit,
+        on_closed: impl FnOnce(ServerMessage),
+    ) -> Result<(), mpsc::error::SendError<()>> {
+        self.enqueue(
+            message,
+            None,
+            None,
+            StateEncoding::Resync(permit),
+            on_closed,
+        )
+    }
+
     pub(crate) fn send(&self, message: ServerMessage) -> Result<(), mpsc::error::SendError<()>> {
         self.send_completion(message, None)
     }
@@ -263,7 +332,7 @@ impl Sender {
         message: ServerMessage,
         command_id: Option<CommandId>,
     ) -> Result<(), mpsc::error::SendError<()>> {
-        self.enqueue(message, command_id, None, drop)
+        self.enqueue(message, command_id, None, StateEncoding::Automatic, drop)
     }
 
     pub(crate) fn send_refusal(
@@ -276,8 +345,14 @@ impl Sender {
             .clone()
             .try_acquire_owned()
             .map_err(|_| RefusalError::Full)?;
-        self.enqueue(message, command_id, Some(permit), drop)
-            .map_err(|_| RefusalError::Closed)
+        self.enqueue(
+            message,
+            command_id,
+            Some(permit),
+            StateEncoding::Automatic,
+            drop,
+        )
+        .map_err(|_| RefusalError::Closed)
     }
 
     /// Preserve failed payload ownership for callers that defer large drops
@@ -287,7 +362,7 @@ impl Sender {
         message: ServerMessage,
         on_closed: impl FnOnce(ServerMessage),
     ) -> Result<(), mpsc::error::SendError<()>> {
-        self.enqueue(message, None, None, on_closed)
+        self.enqueue(message, None, None, StateEncoding::Automatic, on_closed)
     }
 
     fn enqueue(
@@ -295,6 +370,7 @@ impl Sender {
         message: ServerMessage,
         command_id: Option<CommandId>,
         quota_refusal: Option<OwnedSemaphorePermit>,
+        state_encoding: StateEncoding,
         on_closed: impl FnOnce(ServerMessage),
     ) -> Result<(), mpsc::error::SendError<()>> {
         self.0
@@ -302,6 +378,7 @@ impl Sender {
                 message,
                 command_id,
                 quota_refusal,
+                state_encoding,
             })
             .map_err(|error| {
                 on_closed(error.0.message);
@@ -362,6 +439,7 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use server_core::protocol::{DraftCommandResult, DraftRequestId};
 
     #[tokio::test]
     async fn unflushed_refusal_admission_survives_dequeue_and_is_reusable_after_flush() {
@@ -394,6 +472,60 @@ mod tests {
                 .send_refusal(ServerMessage::ActionNoOp, Some(CommandId(id as u64)))
                 .unwrap();
             drop(receiver.recv_envelope().await.unwrap());
+        }
+    }
+
+    /// The native socket decodes a pre-change client's Brawl create frame as its
+    /// engine wrote it; only Full mode, which runs the config, refuses it.
+    #[test]
+    fn native_decode_admits_a_legacy_create_frame() {
+        use engine::types::format::FormatConfig;
+        use server_core::client_message_wire_guard::guard_client_message_before_dispatch;
+        use server_core::protocol::ServerMode;
+        let frame = |config: FormatConfig, threshold: u8| {
+            let mut frame = serde_json::to_value(ClientMessage::CreateGameWithSettings {
+                deck: Default::default(),
+                display_name: "Host".into(),
+                public: true,
+                password: None,
+                timer_seconds: None,
+                player_count: 2,
+                match_config: Default::default(),
+                ai_seats: Vec::new(),
+                format_config: Some(config),
+                room_name: None,
+                host_peer_id: Some("peer-1".into()),
+                draft_metadata: None,
+                start_when_full: true,
+                ranked: false,
+                requested_code: None,
+                booster_pack_pool: None,
+            })
+            .unwrap();
+            frame["data"]["format_config"]["commander_damage_threshold"] = threshold.into();
+            frame["command_id"] = 7.into();
+            frame
+        };
+        for config in [FormatConfig::brawl(), FormatConfig::historic_brawl()] {
+            let envelope: ClientEnvelope = serde_json::from_value(frame(config.clone(), 21))
+                .expect("a recorded Brawl threshold decodes");
+            let ClientMessage::CreateGameWithSettings {
+                format_config: Some(decoded),
+                ..
+            } = &envelope.message
+            else {
+                panic!("expected a settings create with a format config");
+            };
+            assert_eq!(decoded.commander_damage_threshold, Some(21));
+            assert!(
+                guard_client_message_before_dispatch(&envelope.message, ServerMode::LobbyOnly)
+                    .is_ok()
+            );
+            let refusal = guard_client_message_before_dispatch(&envelope.message, ServerMode::Full)
+                .unwrap_err();
+            assert!(refusal.contains("commander_damage_threshold"), "{refusal}");
+
+            assert!(serde_json::from_value::<ClientEnvelope>(frame(config, 0)).is_err());
         }
     }
 
@@ -439,6 +571,7 @@ mod tests {
         let log: Vec<_> = (0..events.len() as u32)
             .map(|seq| GameLogEntry {
                 seq,
+                game_number: 1,
                 turn: 1,
                 phase: Phase::PreCombatMain,
                 category: LogCategory::Game,
@@ -450,7 +583,7 @@ mod tests {
             &crate::game_executor::StateUpdateSource {
                 revision: 6,
                 state: &state,
-                events: &events,
+                events: std::borrow::Cow::Borrowed(&events),
                 log_entries: &log,
                 decision: None,
             },
@@ -469,6 +602,7 @@ mod tests {
             message,
             command_id,
             quota_refusal: None,
+            state_encoding: StateEncoding::Automatic,
         }
     }
 
@@ -477,6 +611,40 @@ mod tests {
             OverBound::Retry(next) => *next,
             OverBound::Skip(reason) => panic!("skipped: {reason}"),
         }
+    }
+
+    #[test]
+    fn codec_bound_over_bound_retry_retains_resync_permit() {
+        let (sender, _mailbox) = channel();
+        let mut next = envelope(state_update(3), Some(CommandId(9)));
+        next.state_encoding = StateEncoding::Resync(sender.try_admit_resync().unwrap());
+        let stripped = retried(next.over_bound("strip".into()));
+        assert!(matches!(
+            &stripped.message,
+            ServerMessage::StateUpdate { events, log_entries, .. }
+                if events.is_empty() && log_entries.is_empty()
+        ));
+        assert!(
+            matches!(&stripped.state_encoding, StateEncoding::Resync(_)),
+            "stripped retry must retain the resync owner"
+        );
+        assert!(matches!(sender.try_admit_resync(), Err(RefusalError::Full)));
+        let withheld = retried(stripped.over_bound("withhold".into()));
+        assert!(matches!(
+            &withheld.message,
+            ServerMessage::StateWithheld { .. }
+        ));
+        assert!(
+            matches!(&withheld.state_encoding, StateEncoding::Resync(_)),
+            "withheld retry must retain the resync owner"
+        );
+        assert!(matches!(sender.try_admit_resync(), Err(RefusalError::Full)));
+        drop(withheld);
+        drop(
+            sender
+                .try_admit_resync()
+                .expect("dropping retry releases resync admission"),
+        );
     }
 
     #[test]
@@ -638,6 +806,15 @@ mod tests {
                 withheld: WithheldFrame::StateUpdate,
                 reason: STATE_UPDATE_WITHHELD.to_string(),
             },
+            ServerMessage::draft_accepted(
+                DraftRequestId::try_from(1).unwrap(),
+                DraftCommandResult::Created {
+                    draft_code: "ABCD12".to_string(),
+                    player_token: "tok".to_string(),
+                    seat_index: 0,
+                },
+            ),
+            ServerMessage::draft_rejected(DraftRequestId::try_from(2).unwrap(), "refused"),
         ] {
             assert!(matches!(
                 envelope(message, Some(CommandId(1))).over_bound("r".to_string()),
@@ -652,6 +829,7 @@ mod tests {
             message: ServerMessage::ActionNoOp,
             command_id: Some(CommandId(37)),
             quota_refusal: None,
+            state_encoding: StateEncoding::Automatic,
         };
         let wire = serde_json::to_value(envelope).unwrap();
         assert_eq!(wire["command_id"], 37);
@@ -667,11 +845,74 @@ mod tests {
             message: ServerMessage::ActionNoOp,
             command_id: None,
             quota_refusal: None,
+            state_encoding: StateEncoding::Automatic,
         })
         .unwrap();
         assert!(
             plain.get("command_id").is_none(),
             "ambient replies must not invent completion ownership"
         );
+    }
+
+    #[tokio::test]
+    async fn resync_ownership_releases_on_drop_and_closed_queue() {
+        let (sender, mut receiver) = channel();
+        let mut request: ClientEnvelope = serde_json::from_value(serde_json::json!({
+            "type": "ResyncState", "command_id": 99, "resync": true,
+        }))
+        .unwrap();
+        assert!(request.resync.is_none(), "clients cannot mint ownership");
+        assert_eq!(request.command_id(), None);
+        request.resync = Some(sender.try_admit_resync().unwrap());
+        assert!(matches!(sender.try_admit_resync(), Err(RefusalError::Full)));
+        drop(request);
+        let permit = sender.try_admit_resync().unwrap();
+        sender
+            .send_resync(ServerMessage::ActionNoOp, permit, drop)
+            .unwrap();
+        let response = receiver.recv_envelope().await.unwrap();
+        assert!(
+            matches!(sender.try_admit_resync(), Err(RefusalError::Full)),
+            "dequeue must not release ownership"
+        );
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            serde_json::json!({"type": "ActionNoOp"})
+        );
+        drop(response);
+        let permit = sender.try_admit_resync().unwrap();
+        drop(receiver);
+        let mut recovered = None;
+        assert!(sender
+            .send_resync(ServerMessage::Pong { timestamp: 17 }, permit, |message| {
+                recovered = Some(message)
+            })
+            .is_err());
+        assert!(matches!(
+            recovered,
+            Some(ServerMessage::Pong { timestamp: 17 })
+        ));
+        assert_eq!(sender.2.available_permits(), 1, "failed enqueue releases");
+        assert!(matches!(
+            sender.try_admit_resync(),
+            Err(RefusalError::Closed)
+        ));
+
+        let (sender, receiver) = channel();
+        sender
+            .send_resync(
+                ServerMessage::ActionNoOp,
+                sender.try_admit_resync().unwrap(),
+                drop,
+            )
+            .unwrap();
+        drop(receiver);
+        assert_eq!(
+            sender.2.available_permits(),
+            1,
+            "teardown drops queued owners"
+        );
+        let (fresh, _receiver) = channel();
+        assert!(fresh.try_admit_resync().is_ok());
     }
 }
