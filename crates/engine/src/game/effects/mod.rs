@@ -38008,6 +38008,41 @@ fn evaluate_target_matches_filter(
     }
     // CR 107.3a + CR 601.2b: ability-context filter evaluation on the live object.
     let live = || crate::game::filter::matches_target_filter(state, id, filter, &ctx);
+    // CR 400.7e + CR 608.2h: a present-tense read ("if it's a permanent card") of the
+    // object a zone-change trigger names, where the event's pin is the DEPARTED
+    // incarnation, refers to the new object the move created — a trigger "can find
+    // the new object that it became in the zone it moved to … if that zone is a public
+    // zone". While that successor is still in the destination and has not moved again,
+    // its current characteristics answer, not the departed incarnation's LKI (Yarus,
+    // Roar of the Old Gods: a manifested instant that dies is an instant card in the
+    // graveyard, not a permanent card). Battlefield entries pin the entrant itself and
+    // are read live by the pin arm below.
+    if !use_lki {
+        if let Some(GameEvent::ZoneChanged {
+            object_id,
+            to,
+            record,
+            ..
+        }) = state.current_trigger_event.as_ref()
+        {
+            let pin_is_departed_event_subject = referent.pin.is_some_and(|pin| {
+                record
+                    .trigger_source_context()
+                    .is_some_and(|context| context.identity.reference == pin)
+            });
+            if *object_id == id
+                && *to != Zone::Battlefield
+                && pin_is_departed_event_subject
+                && state.objects.get(&id).is_some_and(|obj| {
+                    crate::types::ability::zone_change_record_has_live_successor(
+                        state, record, *to, obj.zone, None,
+                    )
+                })
+            {
+                return live();
+            }
+        }
+    }
     let id_keyed_chain = || {
         if use_lki {
             // CR 400.7: Check last-known information for past-tense conditions.
