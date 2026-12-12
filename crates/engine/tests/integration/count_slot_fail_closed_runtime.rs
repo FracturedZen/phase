@@ -251,15 +251,16 @@ fn taster_of_wares_reveals_exactly_x_and_exiles_one_of_them() {
         })
         .expect("P1 choosing cards to reveal must be accepted");
 
-    // CR 608.2c: P0 chooses one of those revealed cards.
-    let WaitingFor::RevealChoice {
+    // CR 608.2c: P0 chooses one of those revealed cards through the chain's
+    // single `ChooseFromZoneChoice` (no separate `RevealChoice` first).
+    let WaitingFor::ChooseFromZoneChoice {
         player,
         cards: offered,
         ..
     } = runner.state().waiting_for.clone()
     else {
         panic!(
-            "expected RevealChoice prompt, got {:?}",
+            "expected ChooseFromZoneChoice prompt, got {:?}",
             runner.state().waiting_for
         );
     };
@@ -284,9 +285,9 @@ fn taster_of_wares_reveals_exactly_x_and_exiles_one_of_them() {
 
     // CR 701.20c: X greater than the hand reveals the whole (one-card) hand without prompt.
     let (runner, p1_cards, _) = taster_at_reveal(1);
-    let WaitingFor::RevealChoice { player, cards, .. } = &runner.state().waiting_for else {
+    let WaitingFor::ChooseFromZoneChoice { player, cards, .. } = &runner.state().waiting_for else {
         panic!(
-            "expected RevealChoice prompt directly when hand <= X, got {:?}",
+            "expected ChooseFromZoneChoice prompt directly when hand <= X, got {:?}",
             runner.state().waiting_for
         );
     };
@@ -345,14 +346,14 @@ fn thieving_sprite_reveals_x_cards_and_discards_chosen() {
         .expect("P1 choosing cards to reveal must be accepted");
 
     // P0 chooses one of those cards.
-    let WaitingFor::RevealChoice {
+    let WaitingFor::ChooseFromZoneChoice {
         player,
         cards: offered,
         ..
     } = runner.state().waiting_for.clone()
     else {
         panic!(
-            "expected RevealChoice prompt, got {:?}",
+            "expected ChooseFromZoneChoice prompt, got {:?}",
             runner.state().waiting_for
         );
     };

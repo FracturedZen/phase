@@ -270,7 +270,15 @@ pub fn resolve(
             cards: candidates,
             count: n,
             chooser,
-            card_filter,
+            // CR 608.2c: when the chain's `ChooseFromZone` makes the "you choose
+            // one of those cards" choice, the reveal itself parks no card choice:
+            // the chosen-to-reveal set is published and the chain prompts the
+            // chooser over exactly those cards (same shape as the uncounted path).
+            card_filter: if chosen_by_chain_choose_from_zone {
+                TargetFilter::None
+            } else {
+                card_filter
+            },
             choice_optional,
             source_id: ability.source_id,
         };
