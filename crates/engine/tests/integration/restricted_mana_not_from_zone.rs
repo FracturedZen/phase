@@ -45,7 +45,7 @@ fn cannot_cast_from_hand_restriction() -> ManaRestriction {
 fn spell_cast_from(zone: Zone) -> SpellMeta {
     SpellMeta {
         types: vec!["Artifact".to_string()],
-        cast_from_zone: Some(zone),
+        cast_origin: Some(engine::types::zones::CastProvenance::Zone(zone)),
         ..SpellMeta::default()
     }
 }
@@ -172,6 +172,7 @@ fn karolina_restriction_is_a_narrow_cast_prohibition() {
         source_types: &source_types,
         source_subtypes: &source_subtypes,
         ability_tag: None,
+        granted_mana_spending: None,
         mana_color_constraint: ActivationManaColorConstraint::Unrestricted,
     };
     let mut activation_pool = make_pool();

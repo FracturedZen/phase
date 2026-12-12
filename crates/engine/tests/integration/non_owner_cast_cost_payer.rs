@@ -99,6 +99,7 @@ fn board(
         .unwrap()
         .casting_permissions
         .push(CastingPermission::PlayFromExile {
+            graveyard_replacement: None,
             provenance: PlayFromExileProvenance::Impulse,
             duration: Duration::UntilEndOfTurn,
             granted_to: P0,
@@ -106,6 +107,7 @@ fn board(
             frequency: CastFrequency::Unlimited,
             source_id: None,
             invalidation: None,
+            source_name: None,
             exiled_by_ability_controller: None,
             mana_spend_permission: None,
             card_filter: None,
@@ -181,7 +183,7 @@ impl Board {
             let action = match self.runner.state().waiting_for {
                 WaitingFor::OptionalCostChoice { .. } => {
                     offered = true;
-                    GameAction::DecideOptionalCost { pay: true }
+                    GameAction::DecideOptionalCost { index: 0 }
                 }
                 WaitingFor::TargetSelection { .. } => GameAction::ChooseTarget {
                     target: Some(self.target.clone()),
@@ -444,18 +446,12 @@ fn deferred_sacrifice_additional_cost_reads_the_caster() {
             tap_lands: false,
             aim: Aim::Opponent,
         };
-        // One creature each: the parsed "all" cost carries a count of one.
         let mut b = board(spec, owner, |sc| {
             (sc.add_vanilla(P0, 2, 2), sc.add_vanilla(P1, 2, 2))
         });
         b.cast().unwrap();
-        assert_eq!(
-            b.pay_cost(),
-            (PayCostKind::Sacrifice, vec![b.mine]),
-            "owner {owner:?}"
-        );
-        b.select_mine_and_finish();
-        assert_eq!(b.zone(b.mine), Zone::Graveyard);
+        b.assert_cast_on_stack();
+        assert_eq!(b.zone(b.mine), Zone::Graveyard, "owner {owner:?}");
         assert_eq!(b.zone(b.theirs), Zone::Battlefield);
     }
 }

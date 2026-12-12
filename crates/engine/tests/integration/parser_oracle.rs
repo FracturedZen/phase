@@ -13,7 +13,6 @@ use engine::types::phase::Phase;
 use engine::types::replacements::ReplacementEvent;
 use engine::types::statics::StaticMode;
 use engine::types::triggers::TriggerMode;
-use engine::types::zones::Zone;
 
 /// Build a single-face `CardFace` from an oracle `text` through the real
 /// synthesis path (`build_oracle_face`), so coverage checks recurse into
@@ -535,14 +534,10 @@ fn vizier_of_remedies_parses_to_single_counter_replacement() {
     );
 }
 
-/// CR 610.3: Realm Razer's LTB return carries an entry modifier ("return the
-/// exiled cards to the battlefield TAPPED") that the automatic
-/// `ExileLink::UntilSourceLeaves` return path can't apply — it performs a
-/// plain, unmodified zone move. `trigger_is_ltb_return` must reject a return
-/// trigger with any entry modifier, so `detect_etb_exile_ltb_return` never
-/// stamps `Duration::UntilHostLeavesPlay` on the ETB — correctly excluded
-/// rather than silently dropping the tapped rider. Because that leaves Realm
-/// Razer with no working return path, the unsupported return must be VISIBLE to
+/// CR 607.2a: Realm Razer's LTB return carries an entry modifier ("return the
+/// exiled cards to the battlefield TAPPED") the emitted `ExiledBySource` return
+/// can't carry, so the pair is `ModifierUnsupported`: the LTB is not rewritten
+/// and the unsupported return must be VISIBLE to
 /// the coverage tooling (an `Effect::unimplemented("modifier_bearing_linked_return")`
 /// marker on the LTB trigger) rather than the card showing as falsely
 /// supported. Oracle text verbatim from Scryfall (2026-07). Caught in review of
@@ -558,20 +553,25 @@ fn mass_exile_ltb_return_with_entry_modifier_is_not_paired() {
     let name = "Realm Razer";
     let result = parse(oracle, name, &[], &["Creature"], &[]);
 
-    let etb = result
+    let ltb = result
         .triggers
         .iter()
-        .find(|t| t.mode == TriggerMode::ChangesZone && t.destination == Some(Zone::Battlefield))
-        .unwrap_or_else(|| panic!("{name} must have an ETB trigger"));
-
-    let execute = etb
+        .find(|t| t.mode == TriggerMode::LeavesBattlefield)
+        .unwrap_or_else(|| panic!("{name} must have an LTB trigger"));
+    let ltb_effect = &ltb
         .execute
         .as_deref()
-        .unwrap_or_else(|| panic!("{name} ETB must have execute"));
-    assert_eq!(
-        execute.duration, None,
-        "{name}: mass-exile ETB must NOT be stamped UntilHostLeavesPlay — its LTB return has a \
-         tapped modifier the automatic return path can't carry"
+        .unwrap_or_else(|| panic!("{name} LTB must have execute"))
+        .effect;
+    assert!(
+        matches!(
+            &**ltb_effect,
+            Effect::ChangeZone {
+                target: TargetFilter::TrackedSet { .. },
+                ..
+            }
+        ),
+        "{name}: the modifier-bearing LTB return must not be rewritten, got {ltb_effect:?}"
     );
 
     // Coverage-honesty gate (the maintainer's explicit ask, #6055): the
@@ -604,7 +604,7 @@ fn mass_exile_ltb_return_with_entry_modifier_is_not_paired() {
 /// the already-merged unmodified class (Worldgorger Dragon) must still report
 /// ZERO coverage gaps after the modifier-unsupported path was added — proving
 /// the coverage-honesty fix did not regress the supported class. Oracle text
-/// verbatim from `crates/engine/tests/fixtures/integration_cards.json.gz` (2026-07).
+/// verbatim from `crates/engine/tests/fixtures/integration_cards/` (2026-07).
 #[test]
 fn mass_exile_ltb_return_unmodified_class_reports_no_gaps() {
     use engine::game::coverage::{card_face_gaps, card_face_has_unimplemented_parts};
@@ -789,10 +789,23 @@ fn census_variant_names(body: &str) -> Vec<String> {
 /// it.
 #[test]
 fn render_net_effect_carrier_census() {
-    const EFFECT_VARIANT_PIN: usize = 238;
+    // 240 = base 237 + `Effect::CreateCardCopyByName` (Garth One-Eye) + `Effect::HordePlayCard` (Turtle Team-Up; bare-`u32`
+    // payload, reaches no `description`, so no RENDER_DESCEND arm) +
+    // `Effect::AbandonScheme` (CR 701.33b; fieldless, reaches no `description`).
+    // 241: + `Effect::ResumeDamageBatch` (internal paused damage batch; its portions carry
+    // `DamageContextSnapshot`, `TargetRef`, `ObjectId` and `EffectKind`, none of which reaches a
+    // `description`, so no RENDER_DESCEND arm).
+    // 242: + `Effect::SetSchemeInMotion` (single `TargetFilter`, reaches no `description`, so
+    // no RENDER_DESCEND arm).
+    // 243: + `Effect::ReselectAttackTarget` (CR 508.7; Misleading Signpost, Portal Mage). Its only
+    // field is a `TargetFilter`, the same payload as `Effect::BecomeBlocked`, which reaches no
+    // `description`, so no RENDER_DESCEND arm.
+    // 244: + `Effect::ArrangeLibraryTop` (a `QuantityExpr` count and a `TargetFilter` holder,
+    // neither of which reaches a `description`, so no RENDER_DESCEND arm).
+    const EFFECT_VARIANT_PIN: usize = 244;
     /// `(enum header, pinned variant count, the ONE variant the net destructures)`.
     const PAYLOAD_ENUM_PINS: &[(&str, usize, &str)] = &[
-        ("pub enum CastingPermission {", 8, "ExileWithAltCost"),
+        ("pub enum CastingPermission {", 7, "ExileWithAltCost"),
         ("pub enum ExiledSpellRider {", 2, "ReturnTo"),
         ("pub enum CounterSourceRider {", 2, "LosesAbilities"),
         ("pub enum VoteSubject {", 2, "Objects"),
@@ -826,7 +839,8 @@ fn render_net_effect_carrier_census() {
         "Vote",
     ];
 
-    let ability_src = crate::source_census::code_lines(include_str!("../../src/types/ability.rs"));
+    let ability_src =
+        crate::source_census::code_lines(include_str!("../../../phase-ast/src/types/ability.rs"));
     let variants = census_variant_names(census_body(&ability_src, "pub enum Effect {"));
     assert!(
         variants.len() > 200 && variants.iter().any(|v| v == "GenericEffect"),
@@ -843,7 +857,8 @@ fn render_net_effect_carrier_census() {
          RENDER_DESCEND, then bump this pin."
     );
 
-    let mana_src = crate::source_census::code_lines(include_str!("../../src/types/mana.rs"));
+    let mana_src =
+        crate::source_census::code_lines(include_str!("../../../phase-ast/src/types/mana.rs"));
     for (header, pin, destructured) in PAYLOAD_ENUM_PINS.iter().copied().chain([(
         "pub enum ManaSpellGrant {",
         4usize,
@@ -872,7 +887,9 @@ fn render_net_effect_carrier_census() {
         );
     }
 
-    let oracle_src = crate::source_census::code_lines(include_str!("../../src/parser/oracle.rs"));
+    let oracle_src = crate::source_census::code_lines(include_str!(
+        "../../../phase-parser/src/parser/oracle.rs"
+    ));
     let net = census_body(&oracle_src, "fn render_effect_descriptions(");
     let mut arms: Vec<String> = Vec::new();
     for (i, _) in net.match_indices("Effect::") {
@@ -1080,12 +1097,11 @@ fn as_enters_choose_line_with_source_enters_with_sentence_is_one_enters_with_cla
 /// to the right shape: the second ability ("When you gain control of this
 /// enchantment from another player, ...") is the gain-side
 /// `ChangesController`, and the first is the upkeep `GiveControl` of the
-/// enchantment to the scoped (active) player. The card nevertheless stays
-/// honestly unsupported: layer-2 control changes (Confiscate, Control Magic)
-/// emit no `ControllerChanged` (phase-rs/phase#9903), so `card_face_gaps`
-/// reports exactly the gain-side trigger until that emitter lands.
+/// enchantment to the scoped (active) player. Every control change a full
+/// layer evaluation derives publishes `ControllerChanged`, so the card has no
+/// coverage gap.
 #[test]
-fn risky_move_gain_side_control_trigger_parses_but_card_stays_unsupported() {
+fn risky_move_gain_side_control_trigger_parses_and_card_is_supported() {
     use engine::types::triggers::{ControlChangeSide, TriggerMode};
     let face = oracle_face_for(
         "Risky Move",
@@ -1094,10 +1110,7 @@ fn risky_move_gain_side_control_trigger_parses_but_card_stays_unsupported() {
         &[],
     );
     let gaps = engine::game::coverage::card_face_gaps(&face);
-    assert_eq!(
-        gaps,
-        vec![String::from("Trigger:ChangesController { side: Gains }")]
-    );
+    assert_eq!(gaps, Vec::<String>::new());
     assert_eq!(face.triggers.len(), 2, "{:#?}", face.triggers);
     let upkeep = &face.triggers[0];
     assert_eq!(upkeep.mode, TriggerMode::Phase);
@@ -1119,5 +1132,172 @@ fn risky_move_gain_side_control_trigger_parses_but_card_stays_unsupported() {
         TriggerMode::ChangesController {
             side: ControlChangeSide::Gains
         }
+    );
+}
+
+/// Coverage details show a token-creation count iff it is not exactly one.
+mod token_creation_details_render_every_non_unit_count {
+    use super::oracle_face_for;
+    use engine::game::coverage::{build_parse_details_for_face, ParsedItem};
+
+    fn token_creation_details(
+        name: &str,
+        text: &str,
+        types: &[&str],
+    ) -> Vec<Vec<(String, String)>> {
+        fn walk(items: &[ParsedItem], out: &mut Vec<Vec<(String, String)>>) {
+            for item in items {
+                if item.label == "Token" || item.label == "CopyTokenOf" {
+                    out.push(item.details.clone());
+                }
+                walk(&item.children, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(
+            &build_parse_details_for_face(&oracle_face_for(name, text, types, &[])),
+            &mut out,
+        );
+        assert_eq!(out.len(), 1, "{name}: {out:?}");
+        out
+    }
+
+    fn detail(name: &str, text: &str, key: &str) -> Option<String> {
+        token_creation_details(name, text, &["Instant"])[0]
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn multiply_count_renders() {
+        let rows = token_creation_details(
+            "Pest Infestation",
+            "Destroy up to X target artifacts and/or enchantments. Create twice X 1/1 black and green Pest creature tokens with \"When this token dies, you gain 1 life.\"",
+            &["Sorcery"],
+        );
+        assert_eq!(
+            rows[0]
+                .iter()
+                .find(|(k, _)| k == "token")
+                .map(|(_, v)| v.as_str()),
+            Some("2*X× +1/+1 Black/Green Pest (Creature Pest)")
+        );
+    }
+
+    #[test]
+    fn fixed_count_renders() {
+        assert_eq!(
+            detail(
+                "Raise the Alarm",
+                "Create two 1/1 white Soldier creature tokens.",
+                "token"
+            )
+            .as_deref(),
+            Some("2× +1/+1 White Soldier (Creature Soldier)")
+        );
+    }
+
+    #[test]
+    fn ref_count_renders() {
+        assert_eq!(
+            detail(
+                "Secure the Wastes",
+                "Create X 1/1 white Warrior creature tokens.",
+                "token"
+            )
+            .as_deref(),
+            Some("X× +1/+1 White Warrior (Creature Warrior)")
+        );
+    }
+
+    #[test]
+    fn unit_count_is_omitted() {
+        assert_eq!(
+            detail(
+                "Beast Within",
+                "Destroy target permanent. Its controller creates a 3/3 green Beast creature token.",
+                "token",
+            )
+            .as_deref(),
+            Some("+3/+3 Green Beast (Creature Beast)")
+        );
+    }
+
+    #[test]
+    fn copy_token_fixed_count_renders() {
+        assert_eq!(
+            detail(
+                "Saw in Half",
+                "Destroy target creature. If that creature dies this way, its controller creates two tokens that are copies of that creature, except their power is half that creature's power and their toughness is half that creature's toughness. Round up each time.",
+                "count",
+            )
+            .as_deref(),
+            Some("2")
+        );
+    }
+
+    #[test]
+    fn copy_token_unit_count_is_omitted() {
+        let text = "Create a token that's a copy of target creature you control.\nFlashback {5}{U}{U} (You may cast this card from your graveyard for its flashback cost. Then exile it.)";
+        assert!(detail("Cackling Counterpart", text, "copies").is_some());
+        assert_eq!(detail("Cackling Counterpart", text, "count"), None);
+    }
+}
+
+#[test]
+fn plumb_the_forbidden_exports_supported_payment_gated_copy_trigger() {
+    use engine::game::coverage::card_face_coverage;
+    use engine::types::ability::{
+        AdditionalCostOrigin, AdditionalCostPaymentMeasure, AdditionalCostPaymentSource,
+        CopyRetargetPermission, QuantityExpr, QuantityRef, TriggerCondition,
+    };
+    use engine::types::zones::Zone;
+
+    let face = oracle_face_for(
+        "Plumb the Forbidden",
+        "As an additional cost to cast this spell, you may sacrifice one or more creatures. When you do, copy this spell for each creature sacrificed this way.\nYou draw a card and lose 1 life.",
+        &["Instant"],
+        &[],
+    );
+    let coverage = card_face_coverage(&face);
+    let gaps = coverage.explained_gap_details("plumb the forbidden", &face);
+    assert!(coverage.is_supported(), "{gaps:?}");
+    let [trigger] = face.triggers.as_slice() else {
+        panic!("expected a single payment trigger, got {:?}", face.triggers);
+    };
+    assert_eq!(trigger.mode, TriggerMode::SpellCast);
+    assert_eq!(trigger.trigger_zones, [Zone::Stack]);
+    assert_eq!(trigger.valid_card, Some(TargetFilter::SelfRef));
+    assert!(matches!(
+        trigger.condition,
+        Some(TriggerCondition::AdditionalCostPaid {
+            source: AdditionalCostPaymentSource::NonKicker,
+            origin: Some(AdditionalCostOrigin::Printed),
+            origin_ordinal: Some(0),
+            variant: None,
+            kicker_cost: None,
+            min_count: 1,
+        })
+    ));
+    let execute = trigger.execute.as_deref().expect("copy ability");
+    // CR 707.10: the copies inherit the original spell's targets.
+    assert!(matches!(
+        execute.effect.as_ref(),
+        Effect::CopySpell {
+            target: TargetFilter::SelfRef,
+            retarget: CopyRetargetPermission::KeepOriginalTargets,
+            ..
+        }
+    ));
+    assert_eq!(
+        execute.repeat_for,
+        Some(QuantityExpr::Ref {
+            qty: QuantityRef::AdditionalCostPaymentCountFor {
+                origin: AdditionalCostOrigin::Printed,
+                origin_ordinal: Some(0),
+                measure: AdditionalCostPaymentMeasure::ObjectsPaid,
+            },
+        })
     );
 }

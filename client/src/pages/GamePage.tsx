@@ -3,6 +3,8 @@ import {
   type RefObject,
   useCallback,
   useEffect,
+  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -14,32 +16,43 @@ import { Trans, useTranslation } from "react-i18next";
 import type { ParseKeys, TFunction } from "i18next";
 
 import type {
+  ChallengeDeck,
   CompanionRevealChoice,
   DeckCardCount,
   FormatConfig,
   GameFormat,
   MatchConfig,
+  ObjectAction,
   ObjectId,
+  PlayDrawPosition,
   SerializedAbilityCost,
   AiDecisionDiagnosticReceipt,
+  TakebackEvent,
+  TakebackResolution,
 } from "../adapter/types";
 import {
   supportsAiDecisionDiagnostics,
   supportsDebugHandReveal,
   supportsMatchConcede,
+  supportsTakeback,
 } from "../adapter/types";
 import type {
   InteractionManaRestriction,
+  InteractionManaSpellProperty,
   InteractionPresentationSurface,
   ViewerInteraction,
 } from "../adapter/generated/interaction";
 import { useDraftStore } from "../stores/draftStore";
 import { loadActiveQuickDraft } from "../services/quickDraftPersistence";
 import type { DraftMatchResult } from "../services/quickDraftPersistence";
+import { useNudgeYieldsToOpponentRows } from "../hooks/useNudgeYieldsToOpponentRows.ts";
 import { useResolvedGridRows, useResolvedSplitGridRows } from "../hooks/useResolvedGridRows.ts";
+import { observeViewportSize, screenScale } from "../utils/screenScale.ts";
 import { useDebugHandReveal } from "../hooks/useDebugHandReveal";
+import { isValidFinalView } from "../services/fullTerminalResult";
 import { useIsMobile } from "../hooks/useIsMobile.ts";
-import { formatLifeReadout, lifeReadout } from "../hooks/useDisplayedLife.ts";
+import { useIsCompactHeight } from "../hooks/useIsCompactHeight.ts";
+import { seatClockText } from "../hooks/useHordeClock.ts";
 import { useLocalizedCardContent } from "../hooks/useLocalizedCardContent.ts";
 import { CardTextReference } from "../components/card/CardTextReference.tsx";
 import { useGameViewportLock } from "../hooks/useGameViewportLock.ts";
@@ -49,9 +62,11 @@ import { BetweenGamesSideboardModal } from "../components/multiplayer/BetweenGam
 import { audioManager } from "../audio/AudioManager.ts";
 import { useAudioContext } from "../audio/useAudioContext.ts";
 import { AnimationOverlay } from "../components/animation/AnimationOverlay.tsx";
+import { TriggerTagLayer } from "../components/animation/TriggerTagLayer.tsx";
 import { RevealOverlay } from "../components/animation/RevealOverlay.tsx";
 import { TurnBanner } from "../components/animation/TurnBanner.tsx";
 import { DiceRollOverlay } from "../components/animation/DiceRollOverlay.tsx";
+import { UnActionsHost } from "../components/unactions/UnActionsHost.tsx";
 import { ScryOutcomeOverlay } from "../components/animation/ScryOutcomeOverlay.tsx";
 import { flashStartingPlayerContest } from "../game/diceContest.ts";
 import { loopDetectionModeFromQuery } from "../game/loopDetectionMode.ts";
@@ -70,8 +85,9 @@ import { GameCardPreview } from "../components/card/GameCardPreview.tsx";
 import { CardReportDialog } from "../components/card/CardReportDialog.tsx";
 import { isFocusTargetAvailable } from "../components/ui/focusTarget.ts";
 import { ActionButton } from "../components/board/ActionButton.tsx";
-import { FullControlToggle } from "../components/controls/FullControlToggle.tsx";
-import { CombatPhaseIndicator } from "../components/controls/PhaseStopBar.tsx";
+import { ActionRailStatusRow } from "../components/board/ActionRailStatusRow.tsx";
+import { PriorityModeChip } from "../components/controls/PriorityModeChip.tsx";
+import { CombatPhaseIndicator, PhaseTick } from "../components/controls/PhaseStopBar.tsx";
 import { MobilePhaseChip } from "../components/controls/MobilePhaseChip.tsx";
 import { MayTriggerAutoChoiceList } from "../components/board/MayTriggerAutoChoiceList.tsx";
 import { PriorityYieldList } from "../components/board/PriorityYieldList.tsx";
@@ -127,7 +143,9 @@ import { ZoneOpponentChooserModal } from "../components/modal/ZoneOpponentChoose
 import { PileOpponentModal } from "../components/modal/PileOpponentModal.tsx";
 import { AnnouncingOpponentModal } from "../components/modal/AnnouncingOpponentModal.tsx";
 import { GiftRecipientModal } from "../components/modal/GiftRecipientModal.tsx";
+import { DrawStepOrderModal } from "../components/modal/DrawStepOrderModal.tsx";
 import { EntryControllerModal } from "../components/modal/EntryControllerModal.tsx";
+import { ReplacementDecisionOrderModal } from "../components/modal/ReplacementDecisionOrderModal.tsx";
 import { TributeModal } from "../components/modal/TributeModal.tsx";
 import { CombatTaxModal } from "../components/modal/CombatTaxModal.tsx";
 import { TopOrBottomChoiceModalContent } from "../components/modal/TopOrBottomChoiceModal.tsx";
@@ -176,7 +194,14 @@ import { usePriorityAttentionController } from "../hooks/usePriorityAttention.ts
 import { usePriorityChime } from "../hooks/usePriorityChime.ts";
 import { usePriorityTabTitle } from "../hooks/usePriorityTabTitle.ts";
 import { clearPromptOverlayState } from "../game/sessionCleanup.ts";
-import { clearGame, hasRemoteHumans, loadActiveGame, useGameStore } from "../stores/gameStore.ts";
+import {
+  clearGame,
+  hasRemoteHumans,
+  loadActiveGame,
+  seatSource,
+  useGameStore,
+} from "../stores/gameStore.ts";
+import { CONFIRM_ACTIVATION_GUARD_MS, PLAYER_ID } from "../constants/game";
 import { useUiStore } from "../stores/uiStore.ts";
 import { usePreferencesStore } from "../stores/preferencesStore.ts";
 import {
@@ -188,19 +213,24 @@ import {
   type PlayerSlot,
 } from "../stores/multiplayerStore.ts";
 import { formatMetadata, isSetupFormat } from "../data/formatRegistry.ts";
+import { withChallengeDeck } from "../data/challengeDeckRegistry.ts";
 import { useMultiplayerDraftStore } from "../stores/multiplayerDraftStore.ts";
 import { SpectatorChrome } from "../components/spectator/SpectatorChrome.tsx";
 import { useSpectatorMode } from "../hooks/useSpectatorMode.ts";
 import { GameProvider } from "../providers/GameProvider.tsx";
 import { useCanActForWaitingState, usePerspectivePlayerId, usePlayerId } from "../hooks/usePlayerId.ts";
 import { ABILITY_BLOCK_REASON_KEY } from "../viewmodel/abilityBlockReason.ts";
+import { collectObjectActions } from "../viewmodel/cardActionChoice.ts";
 import {
   abilityChoiceLabel,
   abilityLabel,
   formatAbilityCost,
+  formatBlightCost,
   loyaltyBadge,
   stripCostPrefix,
   stripLoyaltyCostPrefix,
+  unlessDrawCostLabel,
+  unlessPaymentCanBeDeclined,
 } from "../viewmodel/costLabel.ts";
 import { renderDescription } from "../utils/description.ts";
 import { LoyaltyBadge } from "../components/ui/LoyaltyBadge.tsx";
@@ -217,7 +247,7 @@ import {
   shouldRenderFocusedOpponentTopRow,
 } from "../viewmodel/gameStateView.ts";
 import { gameButtonClass } from "../components/ui/buttonStyles.ts";
-import { GAME_Z_LAYER } from "../constants/ui.ts";
+import { GAME_Z, GAME_Z_LAYER } from "../constants/ui.ts";
 
 type ZoneRailStyle = CSSProperties & {
   "--card-w": string;
@@ -257,6 +287,24 @@ const HOSTING_FAILURE_MESSAGE_KEYS = {
   room_still_claimed: "gamePage.toasts.roomStillClaimed",
 } as const satisfies Record<Extract<P2PAdapterEvent, { type: "hostingFailed" }>["reason"], ParseKeys<"game">>;
 
+/** The toast each takeback resolution shows; an approval's feedback is the restored board. */
+const TAKEBACK_RESOLUTION_TOAST_KEYS = {
+  approved: null,
+  declined: "takebackDialog.declinedToast",
+  cancelled: "takebackDialog.cancelledToast",
+  withdrawn: "takebackDialog.withdrawnToast",
+} as const satisfies Record<TakebackResolution, ParseKeys<"multiplayer"> | null>;
+
+/** The route's normalized game mode — the census key `seatSource` classifies. */
+type GamePageMode =
+  | "ai"
+  | "online"
+  | "local"
+  | "p2p-host"
+  | "p2p-join"
+  | "draft-match"
+  | "spectate";
+
 export function GamePage() {
   const { t } = useTranslation(["game", "multiplayer"]);
   const navigate = useNavigate();
@@ -281,6 +329,8 @@ export function GamePage() {
   const difficulty = searchParams.get("difficulty") ?? "Medium";
   const joinCode = searchParams.get("code") ?? "";
   const formatParam = searchParams.get("format") as GameFormat | null;
+  // Which self-piloting Horde deck the survivors face (Horde format only).
+  const hordeDeckParam = searchParams.get("hordeDeck") as ChallengeDeck | null;
   const playersParam = searchParams.get("players");
   const matchParam = searchParams.get("match");
   const loopParam = searchParams.get("loop");
@@ -317,14 +367,21 @@ export function GamePage() {
   // treats as new). The explicit memo makes the stability guarantee
   // self-documenting.
   const formatConfig = useMemo(() => {
-    if (isDirectSoloRouteMode(rawMode)) {
-      if (savedFormatConfig && isDirectSetupFormat(savedFormatConfig.format)) {
-        return savedFormatConfig;
+    const base = (() => {
+      if (isDirectSoloRouteMode(rawMode)) {
+        if (savedFormatConfig && isDirectSetupFormat(savedFormatConfig.format)) {
+          return savedFormatConfig;
+        }
+        return setupFormatConfig ?? directSetupFormatConfig(formatParam);
       }
-      return setupFormatConfig ?? directSetupFormatConfig(formatParam);
-    }
-    return savedFormatConfig ?? (formatParam ? FORMAT_DEFAULTS[formatParam] : undefined);
-  }, [formatParam, rawMode, savedFormatConfig, setupFormatConfig]);
+      return savedFormatConfig ?? (formatParam ? FORMAT_DEFAULTS[formatParam] : undefined);
+    })();
+    // Horde: apply the challenge deck picked on the setup screen. The engine owns
+    // each deck's rules, so this swaps in that deck's whole `HordeRuleset` (wave
+    // policy, setup turns, life deltas) rather than only the deck id — see
+    // `withChallengeDeck`. No-ops for non-Horde formats and unknown decks.
+    return base && hordeDeckParam ? withChallengeDeck(base, hordeDeckParam) : base;
+  }, [formatParam, rawMode, savedFormatConfig, setupFormatConfig, hordeDeckParam]);
   // CR 103.1: 0 = play first, 1 = draw first, undefined = random
   const firstPlayer = firstParam === "play" ? 0 : firstParam === "draw" ? 1 : undefined;
   const matchConfig = useMemo<MatchConfig>(
@@ -338,7 +395,7 @@ export function GamePage() {
   );
 
   // Map URL modes to GameProvider modes
-  const mode: "ai" | "online" | "local" | "p2p-host" | "p2p-join" | "draft-match" | "spectate" =
+  const mode: GamePageMode =
     rawMode === "p2p-host"
       ? "p2p-host"
       : rawMode === "p2p-join"
@@ -388,10 +445,54 @@ export function GamePage() {
   const [gameStartedAt, setGameStartedAt] = useState<number | null>(null);
   const [terminalReason, setTerminalReason] = useState<string | null>(null);
   const hasConcededRef = useRef(false);
+  // The id of the game whose terminal result has been displayed. Keyed by game
+  // rather than a bare flag: Rematch navigates to a new game id on this same
+  // mounted page, and a transport failure of that new game must still surface
+  // the Connection Lost banner.
+  const endedGameIdRef = useRef<string | null>(null);
+  const markGameOver = useCallback(() => {
+    endedGameIdRef.current = gameId ?? null;
+  }, [gameId]);
+  const isGameOver = useCallback(
+    () => gameId !== undefined && endedGameIdRef.current === gameId,
+    [gameId],
+  );
   // GH #1507: "request takeback" — the table-wide pending request, if any.
   const [pendingTakeback, setPendingTakeback] = useState<
-    { requester: number; requesterName: string } | null
+    { requester: number; requesterName: string; voters: number[] } | null
   >(null);
+
+  const handleTakebackEvent = useCallback((event: TakebackEvent) => {
+    switch (event.type) {
+      case "takebackRequested":
+        setPendingTakeback({
+          requester: event.requester,
+          requesterName: event.requesterName,
+          voters: event.voters,
+        });
+        break;
+      case "takebackResolved": {
+        setPendingTakeback(null);
+        if (event.resolution === "approved") {
+          useGameStore.setState((s) => ({ rewindCount: s.rewindCount + 1 }));
+        }
+        const toastKey = TAKEBACK_RESOLUTION_TOAST_KEYS[event.resolution];
+        if (toastKey !== null) {
+          useMultiplayerStore.getState().showToast(t(toastKey, { ns: "multiplayer" }));
+        }
+        break;
+      }
+      case "requestRejected":
+        // The authority refused a request; the session is intact. Deliberately
+        // does NOT touch `reconnectState` — that is the whole point of this
+        // case existing beside `error` rather than being folded into it.
+        // `event.reason` is authority-authored and so passes through raw, per
+        // `client/src/i18n/README.md` ("a string gets `t()` if and only if the
+        // frontend authored it").
+        useMultiplayerStore.getState().showToast(event.reason);
+        break;
+    }
+  }, [t]);
 
   const handleWsEvent = useCallback((event: WsAdapterEvent) => {
     switch (event.type) {
@@ -436,7 +537,9 @@ export function GamePage() {
         setReconnectState({ status: "idle" });
         break;
       case "reconnectFailed":
-        setReconnectState({ status: "failed" });
+        if (!isGameOver()) {
+          setReconnectState({ status: "failed" });
+        }
         break;
       case "stateChanged":
         // Record game start time on first state update
@@ -455,20 +558,25 @@ export function GamePage() {
         // Skip if we already navigated away from a self-concede — the server sends
         // both Conceded and GameOver to all players, so this would race with navigate.
         if (hasConcededRef.current) break;
+        markGameOver();
         // Server-initiated game end (concede, disconnect timeout, etc.)
         // Map the server's authoritative winner into the store so GameOverScreen renders.
-        clearPromptOverlayState();
+        clearPromptOverlayState({ keepPresentation: true });
         if (gameId) clearGame(gameId);
         useGameStore.setState({
           waitingFor: { type: "GameOver", data: { winner: event.winner } },
         });
         break;
       case "terminalDelivery":
-        clearPromptOverlayState();
+        markGameOver();
+        clearPromptOverlayState({ keepPresentation: true });
         if (gameId) clearGame(gameId);
         setTerminalReason(event.delivery.display.reason);
         useGameStore.setState({
           waitingFor: { type: "GameOver", data: { winner: event.delivery.display.winner } },
+          ...(event.delivery.finalView && isValidFinalView(event.delivery.finalView)
+            ? { gameState: event.delivery.finalView }
+            : {}),
         });
         break;
       case "terminalUnavailable":
@@ -493,16 +601,12 @@ export function GamePage() {
         }));
         break;
       case "takebackRequested":
-        setPendingTakeback({
-          requester: event.requester,
-          requesterName: event.requesterName,
-        });
-        break;
       case "takebackResolved":
+      case "requestRejected":
+        handleTakebackEvent(event);
+        break;
+      case "bootstrapDelivered":
         setPendingTakeback(null);
-        if (!event.approved) {
-          useMultiplayerStore.getState().showToast(t("multiplayer:takebackDialog.declinedToast"));
-        }
         break;
       case "playerDisconnected":
         // Multiplayer (3+ players): a specific player disconnected
@@ -561,18 +665,9 @@ export function GamePage() {
         useMultiplayerStore.getState().showToast(event.message);
         // Native engine sockets emit an error before close; the provider disposes
         // that terminal adapter, so no reconnectFailed event follows.
-        if (!isOnlineMode) {
+        if (!isOnlineMode && !isGameOver()) {
           setReconnectState({ status: "failed" });
         }
-        break;
-      case "requestRejected":
-        // The server refused a request; the session is intact. Deliberately
-        // does NOT touch `reconnectState` — that is the whole point of this
-        // case existing beside `error` rather than being folded into it.
-        // `event.reason` is server-authored and so passes through raw, per
-        // `client/src/i18n/README.md` ("a string gets `t()` if and only if the
-        // frontend authored it").
-        useMultiplayerStore.getState().showToast(event.reason);
         break;
       case "deckRejected":
         navigate("/multiplayer", {
@@ -587,10 +682,18 @@ export function GamePage() {
         });
         break;
     }
-  }, [gameId, navigate, joinCode, serverParam, isOnlineMode, t]);
+  }, [gameId, navigate, joinCode, serverParam, isOnlineMode, t, handleTakebackEvent, markGameOver, isGameOver]);
 
   const handleP2PEvent = useCallback((event: P2PAdapterEvent) => {
     switch (event.type) {
+      case "takebackRequested":
+      case "takebackResolved":
+      case "requestRejected":
+        handleTakebackEvent(event);
+        break;
+      case "bootstrapDelivered":
+        setPendingTakeback(null);
+        break;
       case "roomCreated": {
         setHostGameCode(event.roomCode);
         const effectivePlayerCount = playerCount ?? formatConfig?.max_players ?? 2;
@@ -690,20 +793,24 @@ export function GamePage() {
         );
         break;
       case "reconnectFailed":
-        setReconnectState({ status: "failed" });
+        if (!isGameOver()) {
+          setReconnectState({ status: "failed" });
+        }
         break;
       case "playerSlotsUpdated":
         useMultiplayerStore.setState({ playerSlots: event.slots });
         break;
       case "gameOver":
-        clearPromptOverlayState();
+        markGameOver();
+        clearPromptOverlayState({ keepPresentation: true });
         if (gameId) clearGame(gameId);
         useGameStore.setState({
           waitingFor: { type: "GameOver", data: { winner: event.winner } },
         });
         break;
       case "terminalResult":
-        clearPromptOverlayState();
+        markGameOver();
+        clearPromptOverlayState({ keepPresentation: true });
         // Display is independent of native guest convergence. The provider /
         // adapter owns deletion after durable cleanup ownership is established.
         setTerminalReason(event.result.display.reason);
@@ -729,7 +836,9 @@ export function GamePage() {
         break;
       case "error":
         useMultiplayerStore.getState().showToast(event.message);
-        setReconnectState({ status: "failed" });
+        if (!isGameOver()) {
+          setReconnectState({ status: "failed" });
+        }
         break;
       case "hostingFailed": {
         // Pre-game setup failure — distinct from `error` (catch-all for
@@ -750,7 +859,7 @@ export function GamePage() {
         break;
       }
     }
-  }, [navigate, formatConfig, matchConfig, playerCount, gameId, joinCode, t]);
+  }, [navigate, formatConfig, matchConfig, playerCount, gameId, joinCode, t, handleTakebackEvent, markGameOver, isGameOver]);
 
   const handleReady = useCallback(() => {
     setWaitingForOpponent(false);
@@ -787,6 +896,9 @@ export function GamePage() {
     setResumeResetReason(reason);
   }, []);
 
+  const routesWsEvents = mode === "ai" || mode === "online" || mode === "spectate";
+  const routesP2PEvents = mode === "p2p-host" || mode === "p2p-join";
+
   if (!gameId) return null;
 
   return (
@@ -805,10 +917,9 @@ export function GamePage() {
       draftId={draftIdParam}
       serverUrl={serverParam}
       pile={pileParam}
-      onWsEvent={mode === "ai" || mode === "online" || mode === "spectate" ? handleWsEvent : undefined}
-      onP2PEvent={
-        mode === "p2p-host" || mode === "p2p-join" ? handleP2PEvent : undefined
-      }
+      launchDeck={location.state?.launchDeck}
+      onWsEvent={routesWsEvents ? handleWsEvent : undefined}
+      onP2PEvent={routesP2PEvents ? handleP2PEvent : undefined}
       onReady={
         mode === "online" || mode === "spectate" || mode === "p2p-host" || mode === "p2p-join"
           ? handleReady
@@ -821,7 +932,9 @@ export function GamePage() {
       <GamePageContent
         gameId={gameId}
         mode={rawMode}
+        seatMode={mode}
         isOnlineMode={isOnlineMode}
+        receivesAdapterEvents={routesWsEvents || routesP2PEvents}
         hostGameCode={hostGameCode}
         waitingForOpponent={waitingForOpponent}
         opponentDisconnected={opponentDisconnected}
@@ -856,7 +969,11 @@ export function GamePage() {
 interface GamePageContentProps {
   gameId: string;
   mode: string | null;
+  /** The normalized mode, for seat derivation a raw route mode cannot answer. */
+  seatMode: GamePageMode;
   isOnlineMode: boolean;
+  /** Whether this page routes its adapter's events to a handler. */
+  receivesAdapterEvents: boolean;
   hostGameCode: string | null;
   waitingForOpponent: boolean;
   opponentDisconnected: boolean;
@@ -875,7 +992,7 @@ interface GamePageContentProps {
   timerRemaining: Record<number, number>;
   gameStartedAt: number | null;
   terminalReason: string | null;
-  pendingTakeback: { requester: number; requesterName: string } | null;
+  pendingTakeback: { requester: number; requesterName: string; voters: number[] } | null;
   onCloseTakebackDialog: () => void;
   // 3-4p P2P additions
   disconnectChoice: { playerId: number; gracePeriodMs: number } | null;
@@ -888,10 +1005,15 @@ interface GamePageContentProps {
   onDismissBracketViolation: () => void;
 }
 
+/** The slim bar's narrowest arrangement that still shows every control, in HUD px. */
+const MIN_BAR_BESIDE_RAIL_PX = 265;
+
 function GamePageContent({
   gameId,
   mode,
+  seatMode,
   isOnlineMode,
+  receivesAdapterEvents,
   hostGameCode,
   waitingForOpponent: _waitingForOpponent,
   opponentDisconnected,
@@ -919,11 +1041,20 @@ function GamePageContent({
   const { t } = useTranslation("game");
   const navigate = useNavigate();
   const containerRef = useRef<HTMLDivElement>(null);
+  // The board paints its table wash into this background layer, behind the
+  // hand row and every rail, instead of inside the battlefield row (which
+  // stacks above the hand). A callback ref re-renders once when it mounts.
+  const [tableWashHost, setTableWashHost] = useState<HTMLDivElement | null>(null);
 
   const waitingFor = useGameStore((s) => s.waitingFor);
+  const gameOver = waitingFor?.type === "GameOver";
   const lobbyProgress = useGameStore((s) => s.lobbyProgress);
   const dispatch = useGameDispatch();
   const isMobile = useIsMobile();
+  const isCompactHeight = useIsCompactHeight();
+  // The docked slim bar is the normal-height desktop HUD. Below `lg`, and on
+  // compact-height desktops, the stacked HUD stays in the board.
+  const slimBar = !isMobile && !isCompactHeight;
   useGameViewportLock();
   const focusedGridTemplateRows = useResolvedGridRows();
   const splitGridTemplateRows = useResolvedSplitGridRows();
@@ -937,7 +1068,7 @@ function GamePageContent({
   // committed atomically with the waiting state.
   const engineWaitingFor = useGameStore((s) => s.waitingFor);
   const deckPools = useGameStore((s) => s.gameState?.deck_pools);
-  const stackLength = useGameStore((s) => s.gameState?.stack.length ?? 0);
+  const stackLength = useGameStore((s) => s.gameState?.stack?.length ?? 0);
   const isSandboxGame = useGameStore(
     (s) => s.gameState?.format_config?.allow_debug_actions === true,
   );
@@ -948,25 +1079,15 @@ function GamePageContent({
   // identity-ref latch makes the consume idempotent under React StrictMode's
   // double-invoke and after the clear (the re-run sees `null`).
   const startingContest = useGameStore((s) => s.startingContest);
-  const openingTurnOrder = useGameStore((s) => s.gameState?.derived?.turn_order);
-  const openingViewerTurnNumber = useGameStore(
-    (s) => s.gameState?.derived?.viewer_turn_number,
-  );
   const consumedContestRef = useRef<typeof startingContest>(null);
   useEffect(() => {
     if (!startingContest || consumedContestRef.current === startingContest) return;
     consumedContestRef.current = startingContest;
-    flashStartingPlayerContest(
-      startingContest.events,
-      startingContest.startingPlayer,
-      openingTurnOrder,
-      openingViewerTurnNumber,
-    );
+    flashStartingPlayerContest(startingContest.events);
     useGameStore.getState().clearStartingContest();
-  }, [openingTurnOrder, openingViewerTurnNumber, startingContest]);
+  }, [startingContest]);
   // CR 103.1 before CR 103.5: the starting-player contest must finish before the
-  // mulligan UI appears (the roll determines who's on the play, which precedes
-  // drawing opening hands). True from `initGame` setting the carrier through the
+  // mulligan UI appears (the roll-off precedes drawing opening hands). True from `initGame` setting the carrier through the
   // dice overlay's full life — the store hands `startingContest` off to
   // `uiStore.diceRoll` atomically, so there's no gap. Degrades to `false`
   // immediately for instant speed and explicit play/draw (no contest).
@@ -1043,11 +1164,14 @@ function GamePageContent({
   );
   const debugPanelOpen = useUiStore((s) => s.debugPanelOpen);
   const debugClickModeButtonVisible = useUiStore((s) => s.debugClickModeButtonVisible);
+  const debugInteractionMode = useUiStore((s) => s.debugInteractionMode);
+  const toggleDebugInteractionMode = useUiStore((s) => s.toggleDebugInteractionMode);
   const logPanelOpen = useUiStore((s) => s.logPanelOpen);
   const toggleDebugClickModeButtonVisible = useUiStore(
     (s) => s.toggleDebugClickModeButtonVisible,
   );
   const opponentDisplayName = useMultiplayerStore((s) => s.opponentDisplayName);
+  const stateWithheld = useMultiplayerStore((s) => s.stateWithheld);
   const adapter = useGameStore((s) => s.adapter);
   const aiDecisionCaptureEnabled = useUiStore((s) => s.aiDecisionCaptureEnabled);
   const setAiDecisionCaptureEnabled = useUiStore((s) => s.setAiDecisionCaptureEnabled);
@@ -1116,6 +1240,31 @@ function GamePageContent({
     !untapForcedSplit &&
     !multiplayerSplitLayoutNudgeDismissed;
   const gridTemplateRows = splitBoardActive ? splitGridTemplateRows : focusedGridTemplateRows;
+  // The table wash is painted in the battlefield row's box and starts at the
+  // screen's bottom: publish the room between that row and the grid's bottom.
+  // Neither element changes size when the board layout is reset (the rows
+  // move, keeping their heights), so a change of the resolved rows measures
+  // again too.
+  useEffect(() => {
+    const host = tableWashHost;
+    const grid = host?.parentElement;
+    if (!host || !grid) return;
+    const publish = () => {
+      const hostBox = host.getBoundingClientRect();
+      const scale = host.offsetHeight > 0 ? hostBox.height / host.offsetHeight : 1;
+      const below = Math.max(0, grid.getBoundingClientRect().bottom - hostBox.bottom) / (scale || 1);
+      host.style.setProperty("--wash-below", `${below}px`);
+    };
+    publish();
+    const observer = new ResizeObserver(publish);
+    observer.observe(host);
+    observer.observe(grid);
+    window.addEventListener("resize", publish);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", publish);
+    };
+  }, [tableWashHost, gridTemplateRows]);
   const handleKickPlayer = useCallback((pid: number) => {
     const adapter = useGameStore.getState().adapter as
       | { kickPlayer?: (pid: number) => Promise<void> }
@@ -1141,7 +1290,18 @@ function GamePageContent({
     ),
     [handleKickPlayer, isOnlineMode, opponentDisplayName, isP2PHost, splitBoardActive],
   );
-  const playerHud = useMemo(() => <PlayerHud />, []);
+  // The action rail's status row keeps clear of the HUD on short landscape
+  // screens, so it needs the HUD's node. A callback ref into state (the setter
+  // is stable, so the memo holds) hands over each node the HUD mounts with.
+  const [playerHudElement, setPlayerHudElement] = useState<HTMLDivElement | null>(null);
+  const [sideControlsHost, setSideControlsHost] = useState<HTMLDivElement | null>(null);
+  // With the slim bar the action rail stops growing where the bar beside it
+  // would no longer hold its controls; the saved scale is left alone.
+  const [railMaxScale, setRailMaxScale] = useState(Infinity);
+  const playerHud = useMemo(
+    () => <PlayerHud ref={setPlayerHudElement} sideControlsHost={sideControlsHost} railMaxScale={railMaxScale} />,
+    [sideControlsHost, railMaxScale],
+  );
 
   useAudioContext("battlefield");
 
@@ -1184,14 +1344,14 @@ function GamePageContent({
   // GH #1507: "request takeback" — ask every other human player to approve
   // rolling the game back to before this player's last action.
   const handleRequestTakeback = useCallback(() => {
-    if (adapter && adapter instanceof WebSocketAdapter) {
+    if (supportsTakeback(adapter)) {
       adapter.sendRequestTakeback();
     }
   }, [adapter]);
 
   const handleRespondTakeback = useCallback(
     (approve: boolean) => {
-      if (adapter && adapter instanceof WebSocketAdapter) {
+      if (supportsTakeback(adapter)) {
         adapter.sendRespondTakeback(approve);
       }
       onCloseTakebackDialog();
@@ -1200,7 +1360,7 @@ function GamePageContent({
   );
 
   const handleCancelTakeback = useCallback(() => {
-    if (adapter && adapter instanceof WebSocketAdapter) {
+    if (supportsTakeback(adapter)) {
       adapter.sendCancelTakeback();
     }
     onCloseTakebackDialog();
@@ -1222,7 +1382,8 @@ function GamePageContent({
     navigate("/");
   }, [isOnlineMode, gameId, handleConcede, navigate]);
 
-  useKeyboardShortcuts();
+  const sandboxToolsAvailable = mode === "ai" || mode === "local" || isSandboxGame;
+  useKeyboardShortcuts({ sandboxToolsAvailable });
 
   // Priority-attention cues: one controller writes the store; each cue reads it.
   usePriorityAttentionController();
@@ -1239,6 +1400,17 @@ function GamePageContent({
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
+  }, []);
+
+  useEffect(() => {
+    const style = document.documentElement.style;
+    const stop = observeViewportSize(() => {
+      style.setProperty("--screen-scale", String(screenScale()));
+    });
+    return () => {
+      stop();
+      style.removeProperty("--screen-scale");
+    };
   }, []);
 
   // Sync card size preference to CSS custom properties
@@ -1383,6 +1555,54 @@ function GamePageContent({
 
 
 
+  // Flex Layout's scale is independent of the screen-scaled layout width.
+  const playerPilesScale = usePreferencesStore((s) => s.flexLayout.scales?.playerPiles ?? 1);
+
+  // Desktop corner column: the action rail owns the bottom-right corner, so the
+  // hand row pads its right by the rail's measured width and the fan's budget
+  // (index.css) subtracts the same reserve; it can never run under the rail.
+  // The rail's width is read, not assumed: a different rail layout or a widget
+  // scale moves the reserve with it. Zero below `lg` and for a spectator (who
+  // has no action buttons), so mobile geometry is unchanged.
+  const reservesRail = !isMobile && !isSpectatorMode;
+  useLayoutEffect(() => {
+    const page = containerRef.current;
+    if (!page || !reservesRail) return;
+    const rail = document.querySelector<HTMLElement>('[data-flex-zone="actionRail"]');
+    if (!rail) return;
+    const slot = document.querySelector<HTMLElement>("[data-player-bar-slot]");
+    const publish = () => {
+      const hud = slot?.querySelector<HTMLElement>("[data-player-hud]");
+      if (slot && hud?.offsetHeight && rail.offsetWidth) {
+        const screenScale = hud.getBoundingClientRect().height / hud.offsetHeight;
+        // The slot's width, less its pile reserve, the 16px and 8px kept
+        // beside the rail, and the narrowest bar.
+        const room = slot.clientWidth - parseFloat(getComputedStyle(slot).paddingLeft)
+          - 24 - MIN_BAR_BESIDE_RAIL_PX * screenScale;
+        setRailMaxScale(Math.max(1, room / rail.offsetWidth));
+      } else {
+        setRailMaxScale(Infinity);
+      }
+      const width = rail.getBoundingClientRect().width;
+      page.style.setProperty("--corner-column-width", `${width}px`);
+      page.style.setProperty("--corner-hand-reserve", `${width + 16}px`);
+    };
+    publish();
+    const observer = new ResizeObserver(publish);
+    observer.observe(rail);
+    if (slot) observer.observe(slot);
+    // Flex Layout scales and moves the rail with a transform, which resizes
+    // nothing; it arrives as a style write.
+    const styleObserver = new MutationObserver(publish);
+    styleObserver.observe(rail, { attributes: true, attributeFilter: ["style"] });
+    return () => {
+      observer.disconnect();
+      styleObserver.disconnect();
+      page.style.removeProperty("--corner-column-width");
+      page.style.removeProperty("--corner-hand-reserve");
+    };
+  }, [reservesRail, slimBar]);
+
   const isReconnecting = reconnectState.status !== "idle";
   const topOverlayOffsetPx = reconnectState.status === "idle" ? 0 : 56;
   const gamePageStyle = {
@@ -1396,13 +1616,24 @@ function GamePageContent({
     "--game-targeting-prompt-top": splitBoardActive
       ? isMobile ? "4.25rem" : "4.75rem"
       : "0.25rem",
-  } as CSSProperties;
+    // CSS composes the desktop hand-fan budget from these on this element.
+    // Below `lg` the pile cluster keeps its previous geometry: only the desktop
+    // hand row and fan budget reserve it.
+    ...(isMobile
+      ? { "--hand-piles-reserve": "0px" }
+      : {
+          "--player-piles-widget-scale": `${playerPilesScale}`,
+          // The desktop game log docks beside the board (`lg:w-80`), so the
+          // fan's budget gives up its width too.
+          "--game-log-width": logPanelOpen ? "20rem" : "0px",
+        }),
+  } as CSSProperties & Record<`--${string}`, string>;
   const playerZoneRailStyle: ZoneRailStyle = isMobile
     ? { "--card-w": "28px", "--card-h": "39px" }
-    : { "--card-w": "clamp(45px, 4.5vw, 70px)", "--card-h": "clamp(63px, 6.3vw, 98px)" };
+    : { "--card-w": "max(clamp(45px, 4.5vw, 70px), min(6.48vh, 3.65vw))", "--card-h": "max(clamp(63px, 6.3vw, 98px), min(9.07vh, 5.11vw))" };
   const pileSize = isMobile
     ? { width: "38px", height: "53px" }
-    : { width: "clamp(45px, 4.5vw, 70px)", height: "clamp(63px, 6.3vw, 98px)" };
+    : { width: "max(clamp(45px, 4.5vw, 70px), min(6.48vh, 3.65vw))", height: "max(clamp(63px, 6.3vw, 98px), min(9.07vh, 5.11vw))" };
   const handleViewZone = useCallback(
     (
       zone: "graveyard" | "exile" | "library",
@@ -1481,13 +1712,31 @@ function GamePageContent({
     canActForWaitingState &&
     stackLength === 0;
 
+  // A first-run hint yields only while it would push the action rail over an
+  // opponent's battlefield rows (measured), so their lands are never covered.
+  const railNudge = showFlowHelpNudge
+    ? "flow"
+    : showSandboxToolsNudge
+      ? "sandbox"
+      : showReportCardNudge
+        ? "report"
+        : null;
+  const railNudgeYields = useNudgeYieldsToOpponentRows(railNudge, effectiveMultiplayerBoardLayout);
+
   return (
     <div
       className={`game-no-select flex h-[100dvh] w-full flex-col bg-gray-950 lg:flex-row${showDebugBounds ? " debug-bounds" : ""}`}
     >
       <div
         ref={containerRef}
-        className="relative min-h-0 min-w-0 flex-1 overflow-hidden contain-paint"
+        data-log-open={logPanelOpen ? "" : undefined}
+        // Where focus lands when an ability chooser closes and the control that
+        // opened it is gone (a drawer or viewer that closed as it opened it).
+        data-focus-fallback=""
+        tabIndex={-1}
+        data-game-board-column=""
+        className="relative min-h-0 min-w-0 flex-1 overflow-hidden contain-paint outline-none"
+        data-corner-column=""
         style={gamePageStyle}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -1520,6 +1769,17 @@ function GamePageContent({
         </div>
       )}
 
+      {/* Adapter-supplied reason, shown raw; non-interactive so the menu stays reachable. */}
+      {stateWithheld && (
+        <div
+          className="pointer-events-none fixed left-0 right-0 top-0 z-30 select-none bg-amber-600 px-4 py-1 text-center text-xs font-bold text-white shadow-md"
+          role="status"
+          data-testid="state-withheld-banner"
+        >
+          {stateWithheld.reason}
+        </div>
+      )}
+
       {/* Reconnecting banner */}
       {reconnectState.status === "reconnecting" && (
         <div className="fixed left-0 right-0 top-0 z-40 bg-amber-600 px-4 py-2 text-center text-sm font-semibold text-white">
@@ -1546,19 +1806,32 @@ function GamePageContent({
       )}
 
       <DebugModeBanner />
+      <PhaseTick />
 
       {/* Full-screen board layout — CSS Grid with 3 rows: opp hand, battlefield, player hand.
           Board choices lift the grid above normal HUD rails, but must stay below
           DialogHost/TargetingOverlay so confirm controls are not hidden behind
           the player hand. Keep this ordering in GAME_Z_LAYER. */}
       <div
-        className={`relative ${boardChoiceLayerActive && !isReconnecting ? GAME_Z_LAYER.boardChoiceGrid : GAME_Z_LAYER.board} grid min-w-0 h-full${isReconnecting ? " pointer-events-none" : ""}`}
+        data-board-grid=""
+        className={`relative ${boardChoiceLayerActive && !isReconnecting ? GAME_Z_LAYER.boardChoiceGrid : GAME_Z_LAYER.board} grid min-w-0 h-full${isReconnecting ? " pointer-events-none [--tap-through-events:none]" : ""}`}
         style={{
           paddingTop: "var(--game-top-overlay-offset, 0px)",
           gridTemplateRows,
           gridTemplateColumns: "1fr",
         }}
       >
+        {/* Background layer for the table wash: the battlefield row's own box,
+            painted under every row, so the wash sits behind the hand, the slim
+            bar and all controls. Absolute, so it takes no grid track. */}
+        <div
+          ref={setTableWashHost}
+          aria-hidden
+          data-testid="table-wash-host"
+          className="pointer-events-none absolute inset-0 z-0"
+          style={{ gridArea: "2 / 1 / 3 / 2" }}
+        />
+
         {/* Row 1: Opponent hand + zone piles. Equal flexible side tracks keep
             the focused hand centered on the viewport while the piles remain
             right-aligned; split layouts render their hands inside seat panes. */}
@@ -1613,13 +1886,14 @@ function GamePageContent({
         </div>
 
         {/* Row 2: Battlefield — takes remaining space; HUDs passed inline to PlayerAreas */}
-        <div className="relative z-30 flex min-h-0 min-w-0 flex-col">
+        <div className="relative z-30 flex min-h-0 min-w-0 flex-col" data-flex-zone="battlefield" data-tap-through>
           <GameBoard
             effectiveMultiplayerBoardLayout={effectiveMultiplayerBoardLayout}
             oppHud={oppHud}
-            playerHud={playerHud}
+            playerHud={slimBar ? undefined : playerHud}
             onKickPlayer={isP2PHost ? handleKickPlayer : undefined}
             onViewZone={handleViewZone}
+            tableWashHost={tableWashHost}
           />
         </div>
 
@@ -1636,16 +1910,49 @@ function GamePageContent({
             grown band opens empty space ABOVE the row (trading with the
             battlefield) rather than shoving the hand up. */}
         <div
-          className="relative min-w-0 self-end overflow-visible"
+          className={`relative min-w-0 self-end overflow-visible ${slimBar ? "pointer-events-none z-[31]" : ""}`}
           style={{ height: "var(--game-player-row-height)" }}
           data-flex-zone="player-row"
         >
-          <div className="flex items-end justify-center" data-flex-zone="playerHandRow">
-            {/* Castable graveyard/exile cards now render as colored wings inside
-                PlayerHand's own fan (see ZoneFanCard), so the row is just the hand.
-                The `playerHandRow` flex-zone hook drives the mobile hand-lift
-                transform in index.css. */}
-            <PlayerHand interactionDisabled={boardChoiceLayerActive} />
+          {/* The fan reserves the desktop corner column on its right and the
+              bottom-left pile cluster on its left, so it never runs under
+              either. Both tokens are zero below `lg`, so mobile geometry is
+              unchanged.
+
+              With the slim bar the hand band is lifted so its bottom edge is the
+              bar's top edge; cards keep their resting geometry and simply run
+              on behind the bar, so the part of every resting card visible above
+              the bar is exactly what was visible on screen before the bar. The
+              band is NOT clipped. A hovered, selected or carried card draws
+              itself above the bar through its own stacking layer (see
+              PlayerHand); resting cards stay below it. */}
+          <div
+            // The row lifts both the hand and HUD above the board. Don't give
+            // the band its own layer: card z-indices must interleave with the HUD.
+            className={slimBar ? "absolute inset-x-0" : undefined}
+            style={slimBar
+              ? {
+                  // A quarter of a card more than the bar's own height, so
+                  // most of each resting card shows above it.
+                  bottom: "calc(var(--player-bar-clearance, 0px) + var(--hand-card-h, 0px) * 0.25)",
+                  height: "var(--game-player-row-height)",
+                }
+              : undefined}
+          >
+            <div
+              className="flex items-end justify-center"
+              data-flex-zone="playerHandRow"
+              style={{
+                paddingLeft: "var(--hand-piles-reserve, 0px)",
+                paddingRight: "var(--corner-hand-reserve, 0px)",
+              }}
+            >
+              {/* Castable graveyard/exile cards now render as colored wings inside
+                  PlayerHand's own fan (see ZoneFanCard), so the row is just the hand.
+                  The `playerHandRow` flex-zone hook drives the mobile hand-lift
+                  transform in index.css. */}
+              <PlayerHand interactionDisabled={boardChoiceLayerActive} slimBar={slimBar} />
+            </div>
           </div>
           <DraggableWidget
             target={{ kind: "widget", key: "playerPiles" }}
@@ -1684,16 +1991,51 @@ function GamePageContent({
               />
             </div>
           </DraggableWidget>
+          {/* The slim bar, docked under the hand and centred on the same centre
+              as the hand: the layer pads by the same two reserves the hand row
+              uses, so the bar's centre and the fan's centre coincide at every
+              width (including the docked game log, whose width the board
+              column already excludes). It stays a Flex Layout widget. It sits
+              at `GAME_Z.slimBar`, above every resting hand card and below a
+              hovered, selected or carried one. */}
+          {slimBar && (
+            <div
+              data-player-bar-slot=""
+              className="@container pointer-events-none absolute inset-x-0 flex justify-center"
+              style={{
+                bottom: "var(--player-bar-bottom, 0px)",
+                // This container's content width excludes only the piles and
+                // action rail; the side buttons reserve nothing in it.
+                paddingLeft: "var(--hand-piles-reserve, 0px)",
+                // 8px of clear board between a full-width bar and the action
+                // panel, whose left edge the reserve ends on.
+                paddingRight: "calc(var(--corner-hand-reserve, 0px) + 8px)",
+                zIndex: GAME_Z.slimBar,
+              }}
+            >
+              <DraggableWidget
+                target={{ kind: "widget", key: "playerHud" }}
+                flexZone="playerHud"
+                // Only the bar and its buttons take the pointer: the boxes
+                // around them would take it from a card showing past the
+                // bar's rounded corners.
+                className="pointer-events-none w-fit min-w-0 max-w-full [&_[data-hud-plate]]:pointer-events-auto"
+              >
+                {playerHud}
+              </DraggableWidget>
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Bottom UI: mobile splits hand/full-control (left) from phases + pass (right). */}
+      {/* Bottom UI: portrait separates phase/mode chips (left) from pass (right). */}
       <DraggableWidget
         target={{ kind: "widget", key: "actionRail" }}
         flexZone="actionRail"
         scaleKey="actionRail"
+        maxScale={railMaxScale}
         resizeCorner="bl"
-        className="fixed z-30 flex flex-col items-end gap-1.5 max-lg:portrait:w-full max-lg:portrait:flex-row max-lg:portrait:items-end max-lg:portrait:justify-between max-lg:portrait:gap-2"
+        className="pointer-events-none fixed z-30 flex flex-col items-end gap-1.5 max-lg:portrait:w-full max-lg:portrait:flex-row max-lg:portrait:items-end max-lg:portrait:justify-between max-lg:portrait:gap-2"
         style={{
           bottom: "calc(env(safe-area-inset-bottom) + var(--action-btn-bottom))",
           right: "calc(env(safe-area-inset-right) + var(--game-edge-right) + var(--game-right-rail-offset, 0px))",
@@ -1701,59 +2043,79 @@ function GamePageContent({
           transformOrigin: "bottom right",
         }}
       >
+        {slimBar && !isSpectatorMode && (
+          // First, and outside data-mobile-action-right: growing upward from
+          // the fixed bottom moves no existing chip, action or first-run hint,
+          // nor does it change the hint's independently measured footprint.
+          // Empty means display:none, so there is no unused row or flex gap.
+          // Zero width keeps control labels out of the rail/hand width reserve.
+          // Portaled controls follow the rail's drag/scale, not the HUD's drag.
+          <div
+            ref={setSideControlsHost}
+            data-player-hud-side-host=""
+            className="pointer-events-none flex w-0 flex-col items-end empty:hidden"
+          />
+        )}
         {!isSpectatorMode && (
           <div
             data-mobile-action-left
+            data-tap-through
             className="hidden flex-col gap-1 max-lg:portrait:flex max-lg:portrait:min-w-0"
           >
-            <div className="flex flex-col gap-1 max-lg:gap-1">
-              <MobilePhaseChip className="w-full" />
+            <div data-tap-through className="flex flex-col gap-1 max-lg:gap-1">
+              <div data-tap-through className="flex items-center gap-1.5">
+                <MobilePhaseChip compact />
+                {isMobile && <PriorityModeChip />}
+              </div>
               <HandBadge className="w-full" />
               <DayNightBadge />
             </div>
-            <div className="flex items-center gap-1.5">
+            <div data-tap-through className="flex items-center gap-1.5">
               <PriorityYieldList />
               <MayTriggerAutoChoiceList />
-              <FullControlToggle className="w-full" />
             </div>
           </div>
         )}
         <div
           data-mobile-action-right
-          className="flex flex-col items-end gap-1.5 max-lg:min-w-0 max-lg:portrait:items-stretch lg:items-end"
+          data-tap-through
+          // Beside the slim bar the column's width is fixed, since the bar is
+          // placed from it: a wider one-time tip overhangs to the left instead.
+          className={`flex flex-col items-end gap-1.5 max-lg:min-w-0 max-lg:portrait:items-stretch lg:items-end ${slimBar ? "w-[21.5rem] [&>[data-rail-nudge]]:w-max" : ""} tight-rail:w-[12.5rem] tight-rail:[&>*]:max-w-full`}
         >
-          {showFlowHelpNudge && <FlowHelpNudge />}
-          {showSandboxToolsNudge && <SandboxToolsNudge />}
-          {showReportCardNudge && <ReportCardNudge />}
-          <div className="hidden max-lg:landscape:block lg:block">
+          {railNudge === "flow" && !railNudgeYields && <FlowHelpNudge />}
+          {railNudge === "sandbox" && !railNudgeYields && <SandboxToolsNudge />}
+          {railNudge === "report" && !railNudgeYields && <ReportCardNudge />}
+          {/* Combat steps live on the slim bar (or beside the stacked plate on a
+              short desktop); only landscape phones keep this copy in the rail. */}
+          <div data-tap-through className="hidden max-lg:landscape:block">
             <CombatPhaseIndicator />
           </div>
           {isSpectatorMode ? (
-            <div className="flex flex-row items-center gap-1.5">
+            <div data-tap-through className="flex flex-row items-center gap-1.5">
               <TurnStatusLine />
               <DayNightBadge />
             </div>
           ) : (
             <>
-              <div className="hidden max-lg:portrait:block max-lg:portrait:w-full">
+              <div data-tap-through className="hidden max-lg:portrait:block max-lg:portrait:w-full">
                 <TurnStatusLine />
               </div>
-              <div className="hidden flex-row items-center gap-1.5 max-lg:landscape:flex lg:flex">
-                {/* <lg only: desktop conveys phase via the PhaseDot strips in
-                    PlayerHud, which are hidden on mobile. */}
-                <MobilePhaseChip className="lg:hidden" />
-                <TurnStatusLine />
-                <HandBadge />
-                <DayNightBadge />
-                {/* CR 117.3d: standing priority-yield summary chip, beside the
-                    Full Control toggle (self-hides when no yields stand). */}
-                <PriorityYieldList />
-                {/* CR 603.5: standing "don't ask again" auto-choice summary chip,
-                    beside the priority-yield chip (self-hides when none stand). */}
-                <MayTriggerAutoChoiceList />
-                <FullControlToggle />
+              <ActionRailStatusRow playerHud={playerHudElement} />
+              <div
+                data-testid="action-column"
+                data-tap-through
+                // Beside the slim bar the column is one width whatever the button
+                // says: the bar is placed from it.
+                className={`flex min-w-[15rem] ${slimBar ? "w-[21.5rem]" : "w-fit"} flex-col gap-1.5 max-lg:portrait:w-full max-lg:portrait:min-w-0 tight-rail:w-full tight-rail:min-w-0 tight-rail:[&>:last-child_button]:!min-h-12`}
+              >
+                {!slimBar && !isMobile && (
+                  <div className="flex justify-end">
+                    <PriorityModeChip />
+                  </div>
+                )}
+                <ActionButton />
               </div>
-              <ActionButton />
             </>
           )}
         </div>
@@ -1788,30 +2150,26 @@ function GamePageContent({
         menuTriggerRef={gameMenuTriggerRef}
         onHelpClick={() => setHelpSheetOpen(true)}
         onConcede={onShowConcedeDialog}
-        // Takeback is a TRANSPORT capability, not a mode policy: only
-        // `WebSocketAdapter` implements `sendRequestTakeback`, which is why
-        // `handleRequestTakeback` already guards on the adapter type. Gating
-        // the prop the same way makes the button's presence agree with the
-        // handler instead of duplicating a different rule.
-        //
-        // `isOnlineMode` was wrong twice over. It is URL-derived and can never
-        // see `native-ai` (desktop solo arrives as `mode=ai`), so desktop solo
-        // — which has a real server-authoritative takeback and no client-side
-        // undo — never got the button. And it showed the button to spectators,
-        // whom `request_takeback` rejects server-side.
-        //
-        // A mode-based replacement would be wrong in the other direction:
-        // `p2p-host`/`p2p-join`/`draft-match` are also wire-authoritative but
-        // do not necessarily carry a `WebSocketAdapter`, so they would get a
-        // dead button that silently no-ops inside the handler's own guard.
+        // CR 104.1 + CR 104.3a: conceding makes a player leave and lose the
+        // game, and once the game has ended there is no game left to leave; the
+        // engine refuses `Concede` at GameOver (`check_actor_authorization`). The menu
+        // stays usable after the game for its log and replay export, so it must
+        // not offer Concede then, nor a draft exit that records a loss or leaves
+        // the pod before the results screen has recorded the real result.
+        gameOver={gameOver}
+        // Offered when the adapter carries takeback and this page renders its
+        // takeback events, while the game is unfinished: the engine refuses a
+        // takeback after the game has ended (`game/takeback.rs`).
         onRequestTakeback={
-          adapter instanceof WebSocketAdapter && mode !== "spectate"
+          supportsTakeback(adapter) && receivesAdapterEvents && mode !== "spectate" && !gameOver
             ? handleRequestTakeback
             : undefined
         }
         takebackAudience={hasRemoteHumans(storeGameMode) ? "table" : "solo"}
-        showSandboxTools={mode === "ai" || mode === "local" || isSandboxGame}
+        showSandboxTools={sandboxToolsAvailable}
         onSandboxToolsClick={() => useUiStore.getState().openSandboxTools()}
+        debugInteractionMode={debugInteractionMode}
+        onToggleDebugInteractionMode={sandboxToolsAvailable ? toggleDebugInteractionMode : undefined}
         debugClickModeButtonVisible={debugClickModeButtonVisible}
         onToggleDebugClickModeButtonVisible={toggleDebugClickModeButtonVisible}
         showReportCard={canReportCard}
@@ -1995,11 +2353,14 @@ function GamePageContent({
 
           {/* Animation overlay (above board, below modals) */}
           <AnimationOverlay containerRef={containerRef} />
+          {/* Committed triggered-ability tags on their battlefield sources */}
+          <TriggerTagLayer />
           {/* Multi-card top-of-library reveal (CR 701.20b), e.g. Lead the Stampede */}
           <RevealOverlay />
           <TurnBanner />
-          <DiceRollOverlay />
+          <DiceRollOverlay boardRef={containerRef} />
           <ScryOutcomeOverlay />
+          <UnActionsHost />
 
           {/* Combat SVG overlays: blocker assignments + attack target arrows */}
           <BlockAssignmentLines effectiveMultiplayerBoardLayout={effectiveMultiplayerBoardLayout} />
@@ -2040,7 +2401,7 @@ function GamePageContent({
               canActForWaitingState && <AssistPaymentUI />}
             {waitingFor?.type === "ReplacementChoice" &&
               canActForWaitingState && <ReplacementModal />}
-            {canActForWaitingState && <ResolveAllConsentModal playerId={playerId} />}
+            {canActForWaitingState && <ResolveAllConsentModal />}
             {waitingFor?.type === "OrderTriggers" &&
               canActForWaitingState && <TriggerOrderModal />}
             {waitingFor?.type === "OrderCostReductions" &&
@@ -2053,7 +2414,9 @@ function GamePageContent({
             <PileOpponentModal />
             <AnnouncingOpponentModal />
             <GiftRecipientModal />
+            <DrawStepOrderModal />
             <EntryControllerModal />
+            <ReplacementDecisionOrderModal />
             <TributeModal />
             <CombatTaxModal />
             <AlternativeCostModal />
@@ -2274,7 +2637,7 @@ function GamePageContent({
             })()}
 
           {waitingFor?.type === "BetweenGamesChoosePlayDraw" &&
-            waitingFor.data.player === playerId && (
+            canActForWaitingState && (
               <ChoiceModal
                 title={t("gamePage.playDraw.title", { gameNumber: waitingFor.data.game_number })}
                 subtitle={t("gamePage.playDraw.matchScore", {
@@ -2297,7 +2660,58 @@ function GamePageContent({
               />
             )}
 
+          {/* CR 103.1: the chooser names the seat that takes the first turn, once
+              the starting-player contest has finished. */}
+          {waitingFor?.type === "ChooseStartingPlayer" &&
+            !startingContestActive &&
+            canActForWaitingState && (
+              <ChoiceModal
+                title={t("gamePage.startingPlayer.title")}
+                options={waitingFor.data.candidates.map((seat) =>
+                  seat === playerId
+                    ? {
+                        id: String(seat),
+                        label: t("gamePage.playDraw.playFirst"),
+                        description: t("gamePage.playDraw.playFirstDescription"),
+                      }
+                    : {
+                        id: String(seat),
+                        label: t("gamePage.startingPlayer.playerPlaysFirst", {
+                          name: getOpponentDisplayName(seat),
+                        }),
+                      },
+                )}
+                onChoose={(id) =>
+                  dispatch({ type: "ChooseStartingPlayer", data: { player: Number(id) } })
+                }
+              />
+            )}
+
+          {waitingFor?.type === "ChooseStartingPlayer" &&
+            !startingContestActive &&
+            !canActForWaitingState && (
+              <div className="fixed inset-0 z-50 flex items-center justify-center">
+                <div className="absolute inset-0 bg-[radial-gradient(circle_at_top,rgba(31,41,55,0.55),rgba(2,6,23,0.92)_58%,rgba(2,6,23,0.98))]" />
+                <div className="relative text-center">
+                  <p className="text-base font-semibold text-white">
+                    {t("gamePage.startingPlayer.opponentChoosing", {
+                      name: getOpponentDisplayName(waitingFor.data.player),
+                    })}
+                  </p>
+                </div>
+              </div>
+            )}
+
           {/* Multiplayer UX overlays */}
+          <TakebackRequestDialog
+            isOpen={pendingTakeback !== null
+              && (pendingTakeback.requester === playerId || pendingTakeback.voters.includes(playerId))}
+            requesterName={pendingTakeback?.requesterName ?? ""}
+            isOwnRequest={pendingTakeback?.requester === playerId}
+            onApprove={() => handleRespondTakeback(true)}
+            onDecline={() => handleRespondTakeback(false)}
+            onCancel={handleCancelTakeback}
+          />
           {isOnlineMode && (
             <>
               <ConcedeDialog
@@ -2314,14 +2728,6 @@ function GamePageContent({
                 }
                 onCancel={onHideConcedeDialog}
                 returnFocusRef={gameMenuTriggerRef}
-              />
-              <TakebackRequestDialog
-                isOpen={pendingTakeback !== null}
-                requesterName={pendingTakeback?.requesterName ?? ""}
-                isOwnRequest={pendingTakeback?.requester === playerId}
-                onApprove={() => handleRespondTakeback(true)}
-                onDecline={() => handleRespondTakeback(false)}
-                onCancel={handleCancelTakeback}
               />
               {!isSpectatorMode && (
                 <EmoteOverlay
@@ -2347,10 +2753,11 @@ function GamePageContent({
             </>
           )}
 
-          {waitingFor?.type === "GameOver" && (
+          {gameOver && (
             <GameOverScreen
               winner={waitingFor.data.winner}
               mode={mode}
+              seatMode={seatMode}
               isOnlineMode={isOnlineMode}
               gameStartedAt={gameStartedAt}
               terminalReason={terminalReason}
@@ -2398,12 +2805,38 @@ interface MulliganDecisionPromptProps {
   onChoose: (id: string) => void;
 }
 
+// CR 103.1: engine-provided play/draw label keys; `satisfies` makes a new
+// engine variant a type error here.
+const PLAY_DRAW_LABEL_KEYS = {
+  OnThePlay: "gamePage.mulligan.onThePlay",
+  OnTheDraw: "gamePage.mulligan.onTheDraw",
+} as const satisfies Record<PlayDrawPosition, ParseKeys<"game">>;
+
+/** The viewer's engine-provided opening turn position (CR 103.1). Formats only. */
+function OpeningTurnPosition() {
+  const { t } = useTranslation("game");
+  const playDraw = useGameStore((s) => s.gameState?.derived?.viewer_play_draw);
+  const turnNumber = useGameStore((s) => s.gameState?.derived?.viewer_turn_number);
+  const label = playDraw
+    ? t(PLAY_DRAW_LABEL_KEYS[playDraw])
+    : turnNumber != null
+      ? t("gamePage.mulligan.takeTurn", { turn: turnNumber })
+      : null;
+  if (!label) return null;
+  return (
+    <div className="mt-1 inline-flex w-fit items-center rounded-full border border-cyan-400/30 bg-cyan-400/10 px-2.5 py-0.5 text-xs font-semibold text-cyan-200">
+      {label}
+    </div>
+  );
+}
+
 interface MulliganPanelProps {
   eyebrow: string;
   title: string;
   subtitle: string;
   children: React.ReactNode;
   footer?: React.ReactNode;
+  dealing?: boolean;
 }
 
 function MulliganPanel({
@@ -2412,11 +2845,13 @@ function MulliganPanel({
   subtitle,
   children,
   footer,
+  dealing = false,
 }: MulliganPanelProps) {
   // Reuse the DialogHost peek affordance so the player can slide the (large)
   // mulligan modal out of the way to see the table — identical collapse
   // muscle-memory to engine dialogs, via the shared slide math + tab components.
   const { peeked, togglePeek, setPeeked, isNarrow, slideTransform } = useModalPeek();
+  const titleId = useId();
 
   return (
     <>
@@ -2433,8 +2868,12 @@ function MulliganPanel({
         {/* Grow with the card row so a whole hand shows without scrolling when
             the viewport fits it; never narrower than 72rem (or the viewport),
             never wider than the viewport (the row scrolls again below that). */}
+        {/* A non-modal dialog, so useKeyboardShortcuts leaves Enter/Space to
+            the panel's controls; no aria-modal because it can be peeked away. */}
         <motion.div
           className="card-scale-reset pointer-events-auto relative z-10 w-fit min-w-[min(100%,72rem)] max-w-full"
+          role="dialog"
+          aria-labelledby={titleId}
           initial={{ opacity: 0, y: 18, scale: 0.98 }}
           animate={{ opacity: 1, scale: 1, ...slideTransform }}
           transition={{ duration: 0.24, ease: "easeOut" }}
@@ -2444,18 +2883,19 @@ function MulliganPanel({
               <div className="modal-eyebrow uppercase tracking-[0.24em] text-slate-500">
                 {eyebrow}
               </div>
-              <h2 className="font-semibold text-white">
+              <h2 id={titleId} className="font-semibold text-white">
                 {title}
               </h2>
               <p className="modal-subtitle max-w-2xl text-slate-400">
                 {subtitle}
               </p>
+              <OpeningTurnPosition />
             </div>
 
-            <div className="flex flex-1 flex-col px-2 py-2 lg:px-5 lg:py-5">{children}</div>
+            <div inert={dealing} className="flex flex-1 flex-col px-2 py-2 lg:px-5 lg:py-5">{children}</div>
 
             {footer && (
-              <div className="border-t border-white/10 bg-black/15 px-3 py-2 lg:px-6 lg:py-4">
+              <div inert={dealing} className="border-t border-white/10 bg-black/15 px-3 py-2 lg:px-6 lg:py-4">
                 {footer}
               </div>
             )}
@@ -2490,14 +2930,22 @@ function MulliganDecisionPrompt({
   const objects = useGameStore((s) => s.gameState?.objects);
   const legalActions = useGameStore((s) => s.legalActions);
   const hoverProps = useInspectHoverProps();
-  // `animationDone` is the raw signal from Framer's `onAnimationComplete`
-  // on the last card. `buttonsVisible` is the derived predicate — buttons
-  // show once card-deal animations finish *or* immediately when the hand
-  // is empty and there's nothing to animate (mulligan-to-zero path), so the
-  // last-card callback never fires.
-  const [animationDone, setAnimationDone] = useState(false);
-  const handCount = player?.hand.length ?? 0;
-  const buttonsVisible = animationDone || handCount === 0;
+  // Key the completion to the dealt hand, so redraws lock immediately even
+  // when this prompt stays mounted (free reveals and Serum Powder included).
+  // Buttons show once the last card lands, or at once for an empty hand.
+  const [dealtHand, setDealtHand] = useState<string | null>(null);
+  // Keyed by occurrence (id + incarnation, CR 400.7): a card that left and came
+  // back under the same id is a new card and deals again.
+  const handKey = player?.hand.map((id) => `${id}:${objects?.[id]?.incarnation ?? 0}`).join(",") ?? "";
+  // Each new hand key remounts the cards and replays the deal, so a completion
+  // recorded for an earlier generation of the same key (A → B → A) is dropped.
+  const [dealGeneration, setDealGeneration] = useState(handKey);
+  if (dealGeneration !== handKey) {
+    setDealGeneration(handKey);
+    setDealtHand(null);
+  }
+  const buttonsVisible = (dealGeneration === handKey && dealtHand === handKey)
+    || (player?.hand.length ?? 0) === 0;
 
   // Engine rule (CR 103.5 + 103.5c): bottom_count_on_keep = mulligan_count - (free_first ? 1 : 0).
   // The *next* mulligan is "free" iff applying that formula at mulligan_count + 1 yields 0.
@@ -2577,6 +3025,7 @@ function MulliganDecisionPrompt({
   const handObjects = player.hand.map((id) => objects[id]).filter(Boolean);
   return (
     <MulliganPanel
+      dealing={!buttonsVisible}
       eyebrow={
         mulliganCount > 0
           ? t("gamePage.mulligan.eyebrowMulligan", { count: mulliganCount })
@@ -2593,7 +3042,7 @@ function MulliganDecisionPrompt({
             : t("gamePage.mulligan.subtitleOpeningOne")
       }
       footer={
-        <AnimatePresence>
+        <AnimatePresence key={handKey}>
           {buttonsVisible && (
             <motion.div
               className="flex w-full flex-row items-center justify-end gap-2 lg:gap-3"
@@ -2656,7 +3105,9 @@ function MulliganDecisionPrompt({
           <div className="mx-auto flex w-max min-w-full items-center justify-center px-2 sm:px-4">
             {handObjects.map((obj, index) => (
               <motion.div
-                key={obj.id}
+                // Keyed to the deal too: a redraw that keeps a card (even the
+                // last one) re-deals it, so its completion unlocks this hand.
+                key={`${handKey}:${obj.id}`}
                 className="cursor-pointer flex-shrink-0 rounded-[18px] transition-shadow duration-200 hover:z-50 hover:shadow-[0_0_24px_rgba(56,189,248,0.22)]"
                 style={{
                   marginLeft: index === 0 ? 0 : "clamp(-26px, -3vw, -16px)",
@@ -2668,14 +3119,16 @@ function MulliganDecisionPrompt({
                   duration: 0.4,
                   ease: "easeOut",
                 }}
-                whileHover={{ scale: 1.06, y: -12 }}
+                whileHover={buttonsVisible ? { scale: 1.06, y: -12 } : undefined}
                 onAnimationComplete={() => {
-                  if (index === handObjects.length - 1) setAnimationDone(true);
+                  if (index === handObjects.length - 1) setDealtHand(handKey);
                 }}
-                {...hoverProps(obj.id)}
+                {...(buttonsVisible ? hoverProps(obj.id) : {})}
               >
                 <CardImage
                   cardName={obj.name}
+                  ownerPrinting={obj.printing}
+                  ownerPrintedRef={obj.printed_ref}
                   size="normal"
                   className="h-[clamp(200px,40vh,360px)] w-[clamp(143px,28.6vh,257px)]"
                 />
@@ -2795,6 +3248,17 @@ function MulliganBottomCardsPrompt({
   const cycleSelectedCard = useUiStore((s) => s.cycleSelectedCard);
   const clearSelectedCards = useUiStore((s) => s.clearSelectedCards);
   const hoverProps = useInspectHoverProps();
+  // Cards whose deal animation has finished, by id. Tracking ids rather than
+  // the last display index keeps the lock order-independent: a card dragged to
+  // the end mid-deal cannot strand it. A card stays landed while it stays in
+  // hand (its element is kept, so it never deals again); a card that joins the
+  // hand, as a sandbox draw can, must land before the prompt unlocks.
+  // Keyed by occurrence (id + incarnation, CR 400.7), so a card that leaves and
+  // returns under the same id, even between two rendered snapshots, deals again.
+  const [landedIds, setLandedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleSelectedCard = useUiStore((s) => s.toggleSelectedCard);
+  const handOccurrences = player?.hand.map((id) => `${id}:${objects?.[id]?.incarnation ?? 0}`).join(",") ?? "";
+  const committedOccurrences = useRef(handOccurrences);
 
   // Issue #1546: `selectedCardIds` is a single store array shared with targeting,
   // convoke, and tap-for-mana overlays. If a prior overlay left a stale selection
@@ -2806,6 +3270,21 @@ function MulliganBottomCardsPrompt({
     clearSelectedCards();
     return () => clearSelectedCards();
   }, [clearSelectedCards]);
+  // A selection belongs to the occurrence that was clicked (CR 400.7). When a
+  // selected card leaves the hand (a sandbox removal), or leaves and returns
+  // under the same id, its choice is dropped, so Confirm never submits a card
+  // the player did not choose in its current form. Reads the store at the time
+  // of the hand change, so it cannot re-add an id the mount clear removed.
+  useEffect(() => {
+    const before = new Set(committedOccurrences.current.split(",").filter(Boolean));
+    committedOccurrences.current = handOccurrences;
+    const now = new Map(handOccurrences.split(",").filter(Boolean)
+      .map((key) => [Number(key.split(":")[0]), key] as const));
+    for (const id of useUiStore.getState().selectedCardIds) {
+      const key = now.get(id);
+      if (key === undefined || !before.has(key)) toggleSelectedCard(id);
+    }
+  }, [handOccurrences, toggleSelectedCard]);
 
   if (!player || !objects) return null;
 
@@ -2816,7 +3295,20 @@ function MulliganBottomCardsPrompt({
     .filter((id) => id !== excludedCardId)
     .map((id) => objects[id])
     .filter(Boolean);
-  const isReady = selectedCardIds.length === count;
+  // A card that leaves the hand forgets its landing, so if it returns (and
+  // remounts) it must land again.
+  const occurrence = (obj: { id: number; incarnation?: number }) => `${obj.id}:${obj.incarnation ?? 0}`;
+  const inHand = new Set(handObjects.map(occurrence));
+  if ([...landedIds].some((key) => !inHand.has(key))) {
+    setLandedIds(new Set([...landedIds].filter((key) => inHand.has(key))));
+  }
+  const buttonsVisible = handObjects.every((obj) => landedIds.has(occurrence(obj)));
+  const markLanded = (key: string) => {
+    setLandedIds((prev) => (prev.has(key) ? prev : new Set(prev).add(key)));
+  };
+  const handIdSet = new Set(handObjects.map((obj) => obj.id));
+  const isReady = buttonsVisible && selectedCardIds.length === count
+    && selectedCardIds.every((id) => handIdSet.has(id));
 
   const handleConfirm = () => {
     onChoose(selectedCardIds.join(","));
@@ -2824,6 +3316,7 @@ function MulliganBottomCardsPrompt({
 
   return (
     <MulliganPanel
+      dealing={!buttonsVisible}
       eyebrow={
         openingHandBottom
           ? t("gamePage.bottomCards.eyebrowTinyLeaders")
@@ -2877,8 +3370,9 @@ function MulliganBottomCardsPrompt({
               const isSelected = selectedCardIds.includes(obj.id);
               return (
                 <motion.button
-                  key={obj.id}
+                  key={occurrence(obj)}
                   onClick={() => cycleSelectedCard(obj.id, count)}
+                  disabled={!buttonsVisible}
                   className={`flex-shrink-0 rounded-[18px] p-1 transition hover:z-50 ${
                     isSelected
                       ? "z-40 ring-2 ring-cyan-300 shadow-[0_0_0_1px_rgba(103,232,249,0.55)] opacity-75"
@@ -2894,11 +3388,14 @@ function MulliganBottomCardsPrompt({
                     duration: 0.4,
                     ease: "easeOut",
                   }}
-                  whileHover={{ scale: 1.06, y: -12 }}
-                  {...hoverProps(obj.id)}
+                  whileHover={buttonsVisible ? { scale: 1.06, y: -12 } : undefined}
+                  onAnimationComplete={() => markLanded(occurrence(obj))}
+                  {...(buttonsVisible ? hoverProps(obj.id) : {})}
                 >
                   <CardImage
                     cardName={obj.name}
+                    ownerPrinting={obj.printing}
+                    ownerPrintedRef={obj.printed_ref}
                     size="normal"
                     className="h-[clamp(200px,40vh,360px)] w-[clamp(143px,28.6vh,257px)]"
                   />
@@ -2954,15 +3451,17 @@ function VictoryParticles() {
   );
 }
 
-function GameOverScreen({
+export function GameOverScreen({
   winner,
   mode,
+  seatMode,
   isOnlineMode = false,
   gameStartedAt,
   terminalReason,
 }: {
   winner: number | null;
   mode: string | null;
+  seatMode: GamePageMode;
   isOnlineMode?: boolean;
   gameStartedAt?: number | null;
   terminalReason?: string | null;
@@ -2974,30 +3473,84 @@ function GameOverScreen({
   const gameState = useGameStore((s) => s.gameState);
   const players = gameState?.players;
   const [buttonsVisible, setButtonsVisible] = useState(false);
+  // Collapses the results overlay into a banner so the final board, the game
+  // log and the game menu (Help → Export Replay) stay reachable after the game.
+  // The screen stays mounted while collapsed: the draft result reporting below
+  // must run whether or not the player is looking at the board.
+  const [reviewingBoard, setReviewingBoard] = useState(false);
+  // The board behind this screen is the final board only when the engine's
+  // state installed in the store is itself the terminal one. A result delivered
+  // as a summary alone (a reopened online game whose final view is still being
+  // fetched, or never comes) leaves no board, or the last one seen in play, so
+  // there is nothing to review until a final view is installed.
+  const finalBoardAvailable = gameState?.waiting_for.type === "GameOver";
+  const showingBoard = reviewingBoard && finalBoardAvailable;
+  // The game menu's dropdown opens under the board's paint containment, below
+  // this screen's portal, so the review banner steps aside while it is open.
+  const gameMenuOpen = useUiStore((s) => s.gameMenuOpen);
+  const reviewBoard = () => {
+    // Close the menu first: a keyboard user can reach View Board with the
+    // dropdown still open, and the banner (with its focus target) must render.
+    useUiStore.getState().setGameMenuOpen(false);
+    setReviewingBoard(true);
+  };
+  const viewBoardButtonRef = useRef<HTMLButtonElement>(null);
+  const showResultsButtonRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    // The button the player pressed has just unmounted, so hand focus to its
+    // counterpart. On mount this is inert: View Board only renders once the
+    // title animation completes, after this effect has run.
+    (showingBoard ? showResultsButtonRef : viewBoardButtonRef).current?.focus();
+  }, [showingBoard]);
+  // The game's length is fixed when it ends, not each time the results render:
+  // reviewing the board re-renders this screen.
+  const [endedAt] = useState(() => Date.now());
 
-  const activePlayerId = useMultiplayerStore((s) => s.activePlayerId) ?? 0;
+  // Which seat this client holds is the mode census's answer, never a default:
+  // a wire-assigned seat is authoritative only once the wire has delivered it.
+  // A legacy online save carries no player id, so a recovered result must not be
+  // labelled from seat 0's perspective while the seat is unknown.
+  const assignedSeat = useMultiplayerStore((s) => s.activePlayerId);
+  const seatOrigin = seatSource(seatMode);
+  const localSeat = seatOrigin === "seat-zero" ? PLAYER_ID : assignedSeat;
+  const seatKnown = localSeat !== null;
+  const activePlayerId = localSeat ?? PLAYER_ID;
 
-  const playerLife = formatLifeReadout(lifeReadout(gameState, activePlayerId));
-  const opponentId = players?.find((p) => p.id !== activePlayerId)?.id;
+  // Horde-aware: a seat with no life total shows its remaining library ("Library
+  // (N cards)"), never the frozen `life` field, which would read as a real total.
+  const formatLibrary = (count: number) => t("zone.libraryCount", { count });
+  const playerLife = gameState && seatKnown
+    ? seatClockText(gameState, activePlayerId, formatLibrary)
+    : null;
+  const opponentId = seatKnown ? players?.find((p) => p.id !== activePlayerId)?.id : undefined;
   const opponentLife =
-    opponentId === undefined ? "0" : formatLifeReadout(lifeReadout(gameState, opponentId));
+    gameState && seatKnown && opponentId !== undefined
+      ? seatClockText(gameState, opponentId, formatLibrary)
+      : null;
 
-  const isVictory = winner === activePlayerId;
+  const isVictory = seatKnown && winner === activePlayerId;
   const isDraw = winner == null;
+  // A winner with no known seat is neither this client's victory nor its defeat.
+  const outcomeUnknown = winner != null && !seatKnown;
 
   const turnCount = gameState?.turn_number ?? 0;
   const gameDuration = gameStartedAt
-    ? Math.floor((Date.now() - gameStartedAt) / 1000)
+    ? Math.floor((endedAt - gameStartedAt) / 1000)
     : null;
 
   const titleText = isDraw
     ? t("gamePage.gameOver.draw")
-    : isVictory
-      ? t("gamePage.gameOver.victory")
-      : t("gamePage.gameOver.defeat");
-  const titleColor = isDraw ? "#B0B0B0" : isVictory ? "#C9B037" : "#991B1B";
+    : outcomeUnknown
+      ? t("gamePage.gameOver.complete")
+      : isVictory
+        ? t("gamePage.gameOver.victory")
+        : t("gamePage.gameOver.defeat");
+  const titleColor = isDraw || outcomeUnknown ? "#B0B0B0" : isVictory ? "#C9B037" : "#991B1B";
+  // The review banner's small title has no glow behind it, so defeat takes a
+  // lighter red there to stay readable on the banner's dark ground.
+  const bannerTitleColor = !isDraw && !outcomeUnknown && !isVictory ? "#F87171" : titleColor;
 
-  const glowColor = isDraw
+  const glowColor = isDraw || outcomeUnknown
     ? "rgba(176,176,176,0.5)"
     : isVictory
       ? "rgba(201,176,55,0.8)"
@@ -3005,7 +3558,7 @@ function GameOverScreen({
 
   const textShadow = `0 0 20px ${glowColor}, 0 0 40px ${glowColor.replace(/[\d.]+\)$/, "0.5)")}, 0 0 80px ${glowColor.replace(/[\d.]+\)$/, "0.3)")}`;
 
-  const bgGradient = isDraw
+  const bgGradient = isDraw || outcomeUnknown
     ? "radial-gradient(ellipse at center, rgba(50,50,50,0.6) 0%, rgba(0,0,0,0.95) 70%)"
     : isVictory
       ? "radial-gradient(ellipse at center, rgba(60,50,10,0.6) 0%, rgba(0,0,0,0.95) 70%)"
@@ -3021,17 +3574,17 @@ function GameOverScreen({
   const [runOver, setRunOver] = useState(false);
 
   useEffect(() => {
-    if (!isDraft || !gameId || resultRecorded) return;
+    if (!isDraft || !gameId || resultRecorded || !seatKnown) return;
     const result: DraftMatchResult = isDraw ? "draw" : isVictory ? "win" : "loss";
     useDraftStore.getState().recordMatchResult(gameId, result).then(() => {
       setResultRecorded(true);
       const meta = loadActiveQuickDraft();
       if (meta?.phase === "complete") setRunOver(true);
     });
-  }, [isDraft, gameId, isDraw, isVictory, resultRecorded]);
+  }, [isDraft, gameId, isDraw, isVictory, resultRecorded, seatKnown]);
 
   useEffect(() => {
-    if (!isDraftPodMatch || resultRecorded) return;
+    if (!isDraftPodMatch || resultRecorded || !seatKnown) return;
     void useMultiplayerDraftStore
       .getState()
       .reportActiveMatchGameResult(winner)
@@ -3039,7 +3592,7 @@ function GameOverScreen({
       .catch((err) => {
         console.error("[GameOverScreen] failed to report draft pod match result:", err);
       });
-  }, [isDraftPodMatch, resultRecorded, winner]);
+  }, [isDraftPodMatch, resultRecorded, winner, seatKnown]);
 
   const handleRematch = () => {
     const newId = crypto.randomUUID();
@@ -3084,6 +3637,39 @@ function GameOverScreen({
       .finally(() => navigate("/draft-pod"));
   };
 
+  if (showingBoard) {
+    if (gameMenuOpen) return null;
+    return (
+      <div
+        role="region"
+        aria-label={t("gamePage.gameOver.reviewBanner")}
+        className={`fixed left-1/2 ${GAME_Z_LAYER.dialogHost} flex max-w-[calc(100vw-7rem)] -translate-x-1/2 items-center gap-3 rounded-[10px] border border-white/10 bg-slate-950/90 py-1.5 pl-4 pr-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.38)] backdrop-blur-sm`}
+        // Placed where the targeting prompt is: the page's top offset clears
+        // the split layout's seat panes. The width cap keeps clear of the game
+        // menu trigger at the top left, which stays usable beside it. In a
+        // sandbox game it covers the Click Mode toggle (`DebugModeBanner`), as
+        // the targeting prompt does; `K` and the game menu still toggle it.
+        style={{ top: "var(--game-targeting-prompt-top, 0.25rem)" }}
+      >
+        {/* The title gives way on a narrow screen; the way back never does. */}
+        <span
+          className="min-w-0 truncate text-sm font-black tracking-[0.2em]"
+          style={{ color: bannerTitleColor }}
+        >
+          {titleText}
+        </span>
+        <button
+          ref={showResultsButtonRef}
+          type="button"
+          onClick={() => setReviewingBoard(false)}
+          className={gameButtonClass({ tone: "neutral", size: "sm", className: "shrink-0" })}
+        >
+          {t("gamePage.gameOver.showResults")}
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div
       className="fixed inset-0 z-50 flex flex-col items-center justify-center px-4"
@@ -3116,18 +3702,20 @@ function GameOverScreen({
             transition={{ duration: 0.4 }}
           >
             {terminalReason && <p className="mb-2 text-sm text-slate-300">{terminalReason}</p>}
-            <p className="text-base text-gray-200 sm:text-lg">
-              <Trans
-                i18nKey="gamePage.gameOver.lifeSummary"
-                t={t}
-                values={{ playerLife, opponentLife }}
-                components={{
-                  player: <span className="font-bold text-white" />,
-                  sep: <span className="mx-3 text-gray-500" />,
-                  opponent: <span className="font-bold text-white" />,
-                }}
-              />
-            </p>
+            {gameState && seatKnown && playerLife !== null && opponentLife !== null && (
+              <p className="text-base text-gray-200 sm:text-lg">
+                <Trans
+                  i18nKey="gamePage.gameOver.lifeSummary"
+                  t={t}
+                  values={{ playerLife, opponentLife }}
+                  components={{
+                    player: <span className="font-bold text-white" />,
+                    sep: <span className="mx-3 text-gray-500" />,
+                    opponent: <span className="font-bold text-white" />,
+                  }}
+                />
+              </p>
+            )}
             {(turnCount > 0 || gameDuration !== null) && (
               <p className="mt-2 text-xs text-gray-400 sm:text-sm">
                 {turnCount > 0 && <span>{t("gamePage.gameOver.turns", { count: turnCount })}</span>}
@@ -3150,7 +3738,7 @@ function GameOverScreen({
       <AnimatePresence>
         {buttonsVisible && (
           <motion.div
-            className="relative z-10 mt-8 flex w-full max-w-[min(28rem,calc(100vw-2rem))] flex-col gap-3 rounded-[10px] border border-white/10 bg-[#0b1020] p-2 shadow-[0_12px_32px_rgba(0,0,0,0.38)] sm:w-auto sm:max-w-fit sm:flex-row sm:items-center sm:justify-center"
+            className="relative z-10 mt-8 flex w-full max-w-[min(28rem,calc(100vw-2rem))] flex-col gap-3 rounded-[10px] border border-white/10 bg-[#0b1020] p-2 shadow-[0_12px_32px_rgba(0,0,0,0.38)] sm:w-auto sm:max-w-fit sm:flex-row sm:flex-wrap sm:items-center sm:justify-center"
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ delay: 0.15, duration: 0.3 }}
@@ -3218,6 +3806,24 @@ function GameOverScreen({
                 </button>
               </>
             )}
+            {/* Without a final board, say so rather than offer the last board
+                seen in play, or an empty one, as the board the game ended on. */}
+            <button
+              ref={viewBoardButtonRef}
+              type="button"
+              disabled={!finalBoardAvailable}
+              onClick={reviewBoard}
+              className={gameButtonClass({
+                tone: "neutral",
+                size: "lg",
+                disabled: !finalBoardAvailable,
+                className: "w-full justify-center sm:w-auto sm:min-w-[12rem]",
+              })}
+            >
+              {finalBoardAvailable
+                ? t("gamePage.gameOver.viewBoard")
+                : t("gamePage.gameOver.finalBoardUnavailable")}
+            </button>
           </motion.div>
         )}
       </AnimatePresence>
@@ -3232,13 +3838,15 @@ export function manaRestrictionLabel(
   restriction: InteractionManaRestriction,
 ): string {
   switch (restriction.type) {
-    case "onlyForTypeSpellsOrAbilities":
-      return t(
-        restriction.data.ability === "ofSpellType"
-          ? "gamePage.manaRestrictions.onlyForTypeSpellsOrAbilitiesOfSpellType"
-          : "gamePage.manaRestrictions.onlyForTypeSpellsOrAbilitiesAny",
-        { spellType: restriction.data.spellType },
-      );
+    case "onlyForTypeSpellsOrAbilities": {
+      const { ability, spellType } = restriction.data;
+      const labelKeys = {
+        ofSpellType: "gamePage.manaRestrictions.onlyForTypeSpellsOrAbilitiesOfSpellType",
+        any: "gamePage.manaRestrictions.onlyForTypeSpellsOrAbilitiesAny",
+        anyNonSpellPayment: "gamePage.manaRestrictions.cannotCastSpellsOutsideType",
+      } as const;
+      return t(labelKeys[ability], { spellType });
+    }
     case "onlyForSpell":
       return t("gamePage.manaRestrictions.onlyForSpell");
     case "onlyForActivation":
@@ -3287,6 +3895,17 @@ export function manaRestrictionLabel(
       });
     case "onlyForSpecialAction":
       return t("gamePage.manaRestrictions.onlyForSpecialAction", restriction.data);
+    case "onlyForSpellProperty": {
+      const propertyKeys = {
+        commander: "gamePage.manaRestrictions.spellProperty.commander",
+        notOwnedByCaster: "gamePage.manaRestrictions.spellProperty.notOwnedByCaster",
+        noAbilities: "gamePage.manaRestrictions.spellProperty.noAbilities",
+        withoutXInManaCost: "gamePage.manaRestrictions.spellProperty.withoutXInManaCost",
+      } as const satisfies Record<InteractionManaSpellProperty, ParseKeys<"game">>;
+      return t("gamePage.manaRestrictions.onlyForSpellProperty", {
+        property: t(propertyKeys[restriction.data.property]),
+      });
+    }
     case "impossible":
       return t("gamePage.manaRestrictions.impossible");
     case "convokePayment":
@@ -3356,6 +3975,20 @@ export function projectedManaChoices(
   return choices;
 }
 
+/**
+ * Whether every action a chooser offers is still one the engine publishes for
+ * its object. Actions are compared by value: the engine's published entries
+ * are plain serialized data, and a card that changed zones may publish a
+ * different action under the same id (CR 400.7).
+ */
+function pendingActionsStillPublished(
+  offered: readonly ObjectAction[],
+  published: readonly ObjectAction[],
+): boolean {
+  const live = new Set(published.map((a) => JSON.stringify(a)));
+  return offered.every((a) => live.has(JSON.stringify(a)));
+}
+
 function AbilityChoiceModal() {
   const { t } = useTranslation("game");
   const dispatch = useGameDispatch();
@@ -3364,6 +3997,8 @@ function AbilityChoiceModal() {
   const obj = useGameStore((s) =>
     pending ? s.gameState?.objects[pending.objectId] : undefined,
   );
+  const hasGameState = useGameStore((s) => s.gameState != null);
+  const promptSeq = useUiStore((s) => s.abilityChoicePromptSeq);
   const localized = useLocalizedCardContent(obj?.name ?? null);
   const objects = useGameStore((s) => s.gameState?.objects);
   const webSlingingCosts = useGameStore(
@@ -3385,6 +4020,39 @@ function AbilityChoiceModal() {
   // page for a display-only feature. Mirrors `legalResultState`'s own
   // `result.activationBlockReasons ?? {}` default.
   const activationBlockReasons = useGameStore((s) => s.activationBlockReasons) ?? {};
+
+  // The prompt names an object the board no longer has (an undo or restore
+  // replaced the game underneath it), or one the engine no longer publishes any
+  // action for (destroyed into the graveyard, left the hand). Drop it: an open
+  // prompt makes the keyboard shortcuts leave Enter/Space alone, so a stale one
+  // would leave them dead, or offer an ability the engine would refuse. Every
+  // chooser opener (board, hand, command zone, library, zone viewer) builds its
+  // actions from this same published map.
+  //
+  // A card can also leave and come back under the same id with different
+  // actions (a destroyed Fatestitcher offers Unearth from the graveyard), so
+  // "has some action" is not enough: the prompt stays only while every action
+  // it offers is still one the engine publishes for the object, and while it is
+  // the same incarnation of the object that the prompt opened on (CR 400.7: a
+  // flickered permanent returns as a new object in the same zone).
+  const legalActionsByObject = useGameStore((s) => s.legalActionsByObject);
+  const openedOn = useRef<{ seq: number; incarnation: number | undefined } | null>(null);
+  if (pending != null && obj != null && openedOn.current?.seq !== promptSeq) {
+    openedOn.current = { seq: promptSeq, incarnation: obj.incarnation };
+  }
+  const sourceGone =
+    pending != null
+    && hasGameState
+    && (obj == null
+      || (openedOn.current?.seq === promptSeq
+        && openedOn.current.incarnation !== obj.incarnation)
+      || !pendingActionsStillPublished(
+        pending.actions,
+        collectObjectActions(legalActionsByObject, pending.objectId),
+      ));
+  useEffect(() => {
+    if (sourceGone) setPending(null);
+  }, [sourceGone, setPending]);
 
   if (!pending || !obj) return null;
 
@@ -3420,11 +4088,20 @@ function AbilityChoiceModal() {
 
   return (
     <ChoiceModal
+      // A new prompt remounts the chooser, so its pointer-guard window starts
+      // over rather than inheriting the previous prompt's. The prompt's own
+      // sequence is the identity: choosing the same permanent again is a new
+      // prompt too.
+      key={promptSeq}
       title={localized?.name || obj.name}
-      scrollable
+      // The opening click must not accept any ability chooser.
+      pointerGuardMs={CONFIRM_ACTIVATION_GUARD_MS}
+      autoFocusFirstOption
+      trapFocus
       footer={<CardTextReference text={localized?.oracle_text} />}
       subtitle={subtitle}
       previewCardName={obj.name}
+      previewObjectId={obj.id}
       previewCardTypes={obj.card_types}
       options={[
         ...pending.actions.map((action, i) => {
@@ -3447,6 +4124,9 @@ function AbilityChoiceModal() {
           action.type === "ActivateAbility"
             ? obj.abilities[action.data.ability_index]
             : undefined;
+        // A lone runtime-granted action with no published ability entry still
+        // dispatches directly. In a mixed bucket its row shows the label helper's
+        // fallback above; no kind or cost is inferred for it.
         const badge = loyaltyBadge(ability?.cost);
         if (badge) {
           return {
@@ -3585,11 +4265,11 @@ function DefilerPaymentModal() {
       title={t("gamePage.defiler.title")}
       subtitle={t("gamePage.defiler.subtitle", { lifeCost: life_cost })}
       options={[
-        { id: "pay", label: t("gamePage.defiler.payLife", { lifeCost: life_cost }) },
-        { id: "skip", label: t("gamePage.defiler.decline") },
+        { id: "0", label: t("gamePage.defiler.payLife", { lifeCost: life_cost }) },
+        { id: "1", label: t("gamePage.defiler.decline") },
       ]}
       onChoose={(id) =>
-        dispatch({ type: "DecideOptionalCost", data: { pay: id === "pay" } })
+        dispatch({ type: "DecideOptionalCost", data: { index: id === "0" ? 0 : 1 } })
       }
       onClose={() => dispatch({ type: "CancelCast" })}
     />
@@ -3778,6 +4458,8 @@ function formatUnlessCost(
         cost?: { type: string; shards?: string[]; generic?: number };
         amount?: number;
         count?: number;
+        /** Un-card `SayPhrase` cost: the phrase the payer says. */
+        phrase?: string;
       },
   t: TFunction<"game">,
 ): string {
@@ -3809,8 +4491,12 @@ function formatUnlessCost(
     return t("gamePage.cost.playerCounters", { count: cost.count, kind });
   }
   switch (cost.type) {
+    case "Blight":
+      return formatBlightCost(cost.count) ?? t("gamePage.cost.generic");
     // Legacy `UnlessCost` JSON (pre-2026-05-09 fold) — preserved for
     // saved-game compat.
+    case "SayPhrase":
+      return t("unActions.sayPhrase.say", { phrase: cost.phrase ?? "" });
     case "Fixed":
       return cost.cost ? formatManaCost(cost.cost) : "0";
     case "DiscardCard":
@@ -3842,16 +4528,122 @@ function formatUnlessCost(
   }
 }
 
+/** The say-it prompt for a `SayPhrase` unless-cost. Answering "pay" says the phrase. */
+function SayPhrasePanel({ phrase, effect }: { phrase: string; effect?: string }) {
+  const { t } = useTranslation("game");
+  const dispatch = useGameDispatch();
+
+  return (
+    <AnimatePresence>
+      <motion.div
+        className="fixed inset-x-0 bottom-0 z-40 flex justify-center px-2 pb-4"
+        initial={{ y: 80, opacity: 0 }}
+        animate={{ y: 0, opacity: 1 }}
+        exit={{ y: 80, opacity: 0 }}
+        transition={{ duration: 0.25 }}
+      >
+        <div className="w-full max-w-md rounded-xl border border-fuchsia-300/30 bg-gray-900/95 p-4 shadow-2xl ring-1 ring-gray-700">
+          <h3 className="mb-3 text-center text-sm font-semibold text-gray-300">
+            {t("unActions.sayPhrase.title")}
+          </h3>
+          {effect && (
+            <p className="mb-2 text-center text-xs text-gray-400">{effect}</p>
+          )}
+          <div className="flex flex-col items-center gap-3">
+            <motion.button
+              type="button"
+              onClick={() =>
+                dispatch({ type: "PayUnlessCost", data: { pay: true } })
+              }
+              className={gameButtonClass({ tone: "emerald", size: "md" })}
+              animate={{ rotate: [0, -2, 2, -2, 0], scale: [1, 1.03, 1] }}
+              transition={{ duration: 1.2, repeat: Infinity }}
+              whileTap={{ scale: 0.92, rotate: 6 }}
+            >
+              <span aria-hidden className="mr-2">{"\u{1F64F}"}</span>
+              {t("unActions.sayPhrase.say", { phrase })}
+            </motion.button>
+            <button
+              type="button"
+              onClick={() =>
+                dispatch({ type: "PayUnlessCost", data: { pay: false } })
+              }
+              className="min-h-11 rounded-lg bg-gray-700 px-4 py-1.5 text-sm font-semibold text-gray-200 transition hover:bg-gray-600"
+            >
+              {t("unActions.sayPhrase.stayQuiet")}
+            </button>
+          </div>
+        </div>
+      </motion.div>
+    </AnimatePresence>
+  );
+}
+
+function PriorUnlessPollChoices() {
+  const { t } = useTranslation("game");
+  const poll = useGameStore((s) => s.gameState?.pending_player_scope_unless_punishment);
+  const objects = useGameStore((s) => s.gameState?.objects);
+
+  if (!poll || (poll.payments.length === 0 && poll.declining_players.length === 0)) {
+    return null;
+  }
+
+  return (
+    <div className="mb-3 space-y-1 rounded-lg border border-white/10 bg-black/25 px-3 py-2 text-xs text-gray-300">
+      {poll.payments.map((payment) => {
+        const choice =
+          payment.action === "Sacrifice"
+            ? payment.objects
+                .map((pin) => objects?.[pin.object_id]?.name)
+                .filter((name): name is string => Boolean(name))
+                .join(", ") || t("gamePage.cost.sacrifice_one")
+            : t("gamePage.cost.discardCard");
+        return (
+          <div key={`pay-${payment.player}`}>
+            {t("gamePage.unlessPayment.priorChoice", { id: payment.player + 1, choice })}
+          </div>
+        );
+      })}
+      {poll.declining_players.map((playerId) => (
+        <div key={`decline-${playerId}`}>
+          {t("gamePage.unlessPayment.priorChoice", {
+            id: playerId + 1,
+            choice: t("gamePage.unlessPayment.dontPay"),
+          })}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function UnlessPaymentPanel() {
   const { t } = useTranslation("game");
   const dispatch = useGameDispatch();
   const waitingFor = useGameStore((s) => s.waitingFor);
+  // CR 118.12a: the engine names the object the payment decides (each revealed
+  // card of a Sword-Point Diplomacy loop), so the payer knows what they protect.
+  const affectedObjectId =
+    waitingFor?.type === "UnlessPayment" ? waitingFor.data.affected_object : undefined;
+  const affectedObject = useGameStore((s) =>
+    affectedObjectId != null ? s.gameState?.objects[affectedObjectId] : undefined,
+  );
+  const inspectHoverProps = useInspectHoverProps();
+  const drawCost = useGameStore((s) => s.gameState?.derived?.unless_draw_cost);
 
   if (waitingFor?.type !== "UnlessPayment") return null;
 
-  const costDisplay = formatUnlessCost(waitingFor.data.cost, t);
   const description = waitingFor.data.effect_description ?? t("gamePage.unlessPayment.defaultEffect");
   const effect = description.charAt(0).toUpperCase() + description.slice(1);
+
+  // Un-card say-it payment (Rod of Spanking's "unless that player says ..."):
+  // the "payment" is a spoken phrase, so it gets its own button and gag.
+  if (waitingFor.data.cost.type === "SayPhrase") {
+    return <SayPhrasePanel phrase={waitingFor.data.cost.phrase} effect={effect} />;
+  }
+
+  const costDisplay = drawCost
+    ? unlessDrawCostLabel(drawCost)
+    : formatUnlessCost(waitingFor.data.cost, t);
 
   return (
     <AnimatePresence>
@@ -3869,6 +4661,15 @@ function UnlessPaymentPanel() {
               size="sm"
             />
           </h3>
+          {affectedObject && affectedObjectId != null && (
+            <p
+              className="-mt-2 mb-3 text-center text-xs font-medium text-gray-400"
+              {...inspectHoverProps(affectedObjectId)}
+            >
+              {affectedObject.name}
+            </p>
+          )}
+          <PriorUnlessPollChoices />
           <div className="flex justify-center gap-3">
             <button
               onClick={() =>
@@ -3881,14 +4682,16 @@ function UnlessPaymentPanel() {
                 size="sm"
               />
             </button>
-            <button
-              onClick={() =>
-                dispatch({ type: "PayUnlessCost", data: { pay: false } })
-              }
-              className="rounded-lg bg-gray-700 px-4 py-1.5 text-sm font-semibold text-gray-200 transition hover:bg-gray-600"
-            >
-              {t("gamePage.unlessPayment.dontPay")}
-            </button>
+            {unlessPaymentCanBeDeclined(drawCost) && (
+              <button
+                onClick={() =>
+                  dispatch({ type: "PayUnlessCost", data: { pay: false } })
+                }
+                className="rounded-lg bg-gray-700 px-4 py-1.5 text-sm font-semibold text-gray-200 transition hover:bg-gray-600"
+              >
+                {t("gamePage.unlessPayment.dontPay")}
+              </button>
+            )}
           </div>
         </div>
       </motion.div>
@@ -3905,9 +4708,13 @@ function UnlessPaymentChooseCostModal() {
   const { t } = useTranslation("game");
   const dispatch = useGameDispatch();
   const waitingFor = useGameStore((s) => s.waitingFor);
+  const objects = useGameStore((s) => s.gameState?.objects);
 
   if (waitingFor?.type !== "UnlessPaymentChooseCost") return null;
 
+  const affectedObjectId = waitingFor.data.affected_object;
+  const affectedObject =
+    affectedObjectId != null ? objects?.[affectedObjectId] : undefined;
   const costs = waitingFor.data.costs as Array<{
     type: string;
     cost?: { type: string; shards?: string[]; generic?: number };
@@ -3925,10 +4732,13 @@ function UnlessPaymentChooseCostModal() {
   return (
     <ChoiceModal
       title={t("gamePage.unlessPayment.titleChooseOne", { effect })}
+      subtitle={affectedObject?.name}
+      previewObjectId={affectedObject ? affectedObjectId : undefined}
       options={[
         ...branchOptions,
         { id: "decline", label: t("gamePage.unlessPayment.takeEffect") },
       ]}
+      footer={<PriorUnlessPollChoices />}
       onChoose={(id) => {
         // CR 118.12a: Typed `UnlessCostBranch` discriminant — `Decline`
         // falls through to the effect, `Pay { index }` selects the

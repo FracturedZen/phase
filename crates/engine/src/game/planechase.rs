@@ -176,6 +176,7 @@ pub fn roll_planar_die(
         player_id,
         sides: 6,
         result: None,
+        pre_entry_source: None,
     });
     match face {
         // CR 901.9a / CR 901.9c: the Planeswalker symbol triggers the synthetic
@@ -224,6 +225,7 @@ fn queue_planeswalk_trigger(
         description: Some("Planeswalking ability".into()),
         may_trigger_origin: None,
         subject_match_count: None,
+        damage_total: None,
         die_result: None,
         provenance: None,
     };
@@ -307,6 +309,9 @@ pub fn planeswalk(state: &mut GameState, player_id: PlayerId, events: &mut Vec<G
     // CR 603.3: collect both endpoints' triggers while the departing card is
     // still in the command zone; they are deferred to the next priority.
     crate::game::triggers::collect_triggers_into_deferred(state, &[planeswalk_event]);
+    // CR 603.2c: the next ordinary scan must skip this already-collected movement.
+    let planeswalked = events.len() - 1;
+    crate::game::triggers::claim_events_for_ordinary_collection(state, events, planeswalked);
 
     // CR 701.31b: now finish moving the departing card to the bottom of the
     // planar deck, removing it from the command zone (face down). In the
@@ -540,19 +545,16 @@ pub fn check_phenomenon_planeswalk_sba(
     state: &mut GameState,
     events: &mut Vec<GameEvent>,
     any_performed: &mut bool,
+    waiting: &[crate::game::triggers::PendingTriggerContext],
 ) -> Option<PlaneswalkResolution> {
     let controller = state.planar_controller?;
     if !active_is_phenomenon(state) {
         return None;
     }
     let phenomenon_id = active_plane(state)?;
-    // CR 704.6f: do not planeswalk while the phenomenon's own triggered ability
-    // is still on the stack.
-    let has_ability_on_stack = state
-        .stack
-        .iter()
-        .any(|entry| entry.source_id == phenomenon_id);
-    if has_ability_on_stack {
+    // CR 704.6f: do not planeswalk while a triggered ability of the phenomenon
+    // has triggered but not yet left the stack.
+    if crate::game::sba::is_source_of_ability_not_yet_left_stack(state, waiting, phenomenon_id) {
         return None;
     }
     let resolution = resolve_planeswalk_via_replacements(
