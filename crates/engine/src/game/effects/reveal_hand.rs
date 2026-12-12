@@ -341,7 +341,6 @@ pub fn resolve(
             card_ids: hand.clone(),
             card_names,
         });
-        super::publish_reveal_result(state, hand.clone());
     } else {
         // CR 701.20e + CR 109.5: "Look at" privately shows the hand to the printed controller (the chooser) — inside a player-scope fan-out `controller` is the iterating player.
         state.remember_card_identities(
@@ -350,7 +349,6 @@ pub fn resolve(
         );
         state.private_look_ids = hand.clone();
         state.private_look_player = Some(chooser);
-        super::publish_reveal_result(state, hand.clone());
     }
 
     if !needs_reveal_choice {
