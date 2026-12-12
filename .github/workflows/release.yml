@@ -38,7 +38,7 @@ jobs:
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       release_sha: ${{ steps.resolve.outputs.release_sha }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -95,8 +95,15 @@ jobs:
     env:
       RELEASE_SHA: ${{ needs.resolve-release-ref.outputs.release_sha }}
       WRANGLER_VERSION: "4.113.0"
+      # Data files built from inputs outside the repository. combo-table.json
+      # comes from a pinned Commander Spellbook snapshot that CI does not hold, so
+      # a missing one is warned and skipped instead of failing the job. Keep this
+      # list aligned with phase-server's best-effort data files.
+      # draft-pools.json is still required here because this job generates and
+      # publishes its content-addressed copy before the mutable manifest loop.
+      BEST_EFFORT_DATA_FILES: "combo-table.json"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.RELEASE_SHA }}
 
@@ -123,7 +130,7 @@ jobs:
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
           cache-dependency-path: client/pnpm-lock.yaml
 
@@ -326,15 +333,24 @@ jobs:
           ./scripts/gen-scryfall-printings.sh
 
       - name: Restore locale card-art maps
-        # Caches the OUTPUT (five small JSON maps), not the ~169 MB AllSetFiles
-        # input the generator downloads to build them. Folding that input into
-        # the `data/mtgjson` entry is not an option: that cache is saved far
-        # earlier (it is complete before this step runs) and GitHub caches are
-        # immutable, so a later hit could never contain it — and the extracted
-        # set files would add ~1 GB to an entry shared with deploy.yml.
+        # Caches the generator's intermediate — the seven oracle-stamped whole
+        # maps and the fallback marker in data/scryfall-locale-images (the
+        # generator's MAP_DIR) — not the ~169 MB AllSetFiles input it downloads
+        # to build them, and not the published per-oracle shards, which the
+        # generator re-projects from the maps in seconds on a hit. Folding that
+        # input into the `data/mtgjson` entry is not an
+        # option: that cache is saved far earlier (it is complete before this
+        # step runs) and GitHub caches are immutable, so a later hit could never
+        # contain it — and the extracted set files would add ~1 GB to an entry
+        # shared with deploy.yml.
         #
         # Same `mtgjson-` prefix as the draft-pools pair (so /clear-caches
-        # mtgjson sweeps it) and the same published-data suffix. The generator's
+        # mtgjson sweeps it) and the same published-data suffix. The hashes of
+        # the scripts that determine the output join the key: LOCALE_MAP lives
+        # in the generator, so a locale added there must rebuild, and the
+        # fallback pass stamps every entry (the shards are not cached, so the
+        # projector does not join the key); the data-version suffix alone cannot
+        # see a source change.
         # The v2 schema name prevents an old ID-only cache entry from reaching a
         # client that expects exact face URLs. The Scryfall bulk cache rolls
         # daily, so its day belongs in this output cache key too: exact face
@@ -345,17 +361,20 @@ jobs:
         id: locale-images-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: client/public/scryfall-images.v2.*.json
-          key: mtgjson-locale-images-v2-${{ steps.mtgjson-key.outputs.suffix }}-${{ steps.cache-keys.outputs.day }}-${{ hashFiles('scripts/gen-scryfall-locale-images.sh') }}
+          path: data/scryfall-locale-images
+          key: mtgjson-locale-images-v2-${{ steps.mtgjson-key.outputs.suffix }}-${{ steps.cache-keys.outputs.day }}-${{ hashFiles('scripts/gen-scryfall-locale-images.sh', 'scripts/lib/localized-image-fallback.py') }}
 
       # Separate from the Scryfall step: this reads MTGJSON set files, not the
       # Scryfall bulk exports, so it is not covered by the data/scryfall cache.
       #
-      # The generator no-ops when all five maps are already present, so a cache
-      # hit skips the AllSetFiles download entirely. It gates on the files
-      # themselves rather than `cache-hit` (same reasoning as "Generate draft
-      # pools"): a poisoned or partial entry reports a hit with nothing on disk,
-      # and regenerating on an absent file lets the cache self-heal.
+      # The generator skips or re-projects when the seven stamped maps and the
+      # marker in data/scryfall-locale-images are present, so a cache hit skips
+      # the AllSetFiles download entirely and rebuilds only the shards.
+      # It gates on the files themselves rather than `cache-hit` (same reasoning
+      # as "Generate draft pools"): a poisoned or partial entry reports a hit
+      # with nothing on disk, and an absent file regenerates on this run; a bad
+      # cached entry is not re-saved, so it persists until the key changes
+      # (daily, or with any keyed script).
       - name: Generate locale card-art maps
         run: ./scripts/gen-scryfall-locale-images.sh
 
@@ -365,8 +384,8 @@ jobs:
         if: ${{ steps.locale-images-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: client/public/scryfall-images.v2.*.json
-          key: mtgjson-locale-images-v2-${{ steps.mtgjson-key.outputs.suffix }}-${{ steps.cache-keys.outputs.day }}-${{ hashFiles('scripts/gen-scryfall-locale-images.sh') }}
+          path: data/scryfall-locale-images
+          key: mtgjson-locale-images-v2-${{ steps.mtgjson-key.outputs.suffix }}-${{ steps.cache-keys.outputs.day }}-${{ hashFiles('scripts/gen-scryfall-locale-images.sh', 'scripts/lib/localized-image-fallback.py') }}
 
       - name: Save Scryfall bulk data
         # data/scryfall is complete once the four generators have run. Banking
@@ -458,8 +477,9 @@ jobs:
         run: command -v brotli >/dev/null || { sudo apt-get update && sudo apt-get install -y brotli; }
 
       - name: Upload data to R2
-        # Single source of truth: data-files.json at the repo root drives this
-        # loop, the verify step below, and vite.config.ts URL defines.
+        # Single source of truth: data-files.json at the repo root. This step
+        # uploads its entries through scripts/lib/upload-data-files.sh; it also
+        # drives the verify step below and vite.config.ts URL defines.
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -486,15 +506,10 @@ jobs:
           brotli -q 9 -c client/public/draft-pools.json > "$BRDIR/draft-pools.br"
           wrangler r2 object put "phase-rs-data/$DRAFT_POOLS_FILENAME" --file "$BRDIR/draft-pools.br" --remote --content-type application/json --content-encoding br --cache-control "public, max-age=31536000, immutable"
 
-          # Mutable shared JSONs. Loop over the manifest.
-          while IFS= read -r f; do
-            if [ ! -f "client/public/$f" ]; then
-              echo "::error::Expected data file client/public/$f was not generated"
-              exit 1
-            fi
-            brotli -q 9 -c "client/public/$f" > "$BRDIR/$f.br"
-            wrangler r2 object put "phase-rs-data/$f" --file "$BRDIR/$f.br" --remote --content-type application/json --content-encoding br --cache-control "public, max-age=60, must-revalidate"
-          done < <(jq -r '.[]' data-files.json)
+          # Mutable shared JSONs: every manifest entry, uploaded bounded-parallel
+          # by the helper deploy.yml also calls (see its header for the time
+          # budget and fail-closed contract).
+          bash scripts/lib/upload-data-files.sh data-files.json client/public "phase-rs-data" "$BRDIR" wrangler
 
       - name: Verify R2 uploads landed
         env:
@@ -504,6 +519,12 @@ jobs:
         run: |
           BASE="https://data.phase-rs.dev"
           fail=0
+          is_best_effort() {
+            case " $BEST_EFFORT_DATA_FILES " in
+              *" $1 "*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
           check() {
             local f="$1"
             local status
@@ -523,7 +544,13 @@ jobs:
           check "$CARD_DATA_FILENAME"
           check "$DRAFT_POOLS_FILENAME"
           check "wasm/$ENGINE_WASM_FILENAME"
-          while IFS= read -r f; do check "$f"; done < <(jq -r '.[]' data-files.json)
+          while IFS= read -r f; do
+            if is_best_effort "$f" && [ ! -f "client/public/$f" ]; then
+              echo "::warning::Best-effort data file client/public/$f was not uploaded in this run; skipping verification"
+              continue
+            fi
+            check "$f"
+          done < <(jq -r '.[]' data-files.json)
           # Prove the brotli round-trip end-to-end on one small file: --compressed
           # requests + decodes br, jq confirms it decoded to valid JSON.
           curl -fsS --compressed --connect-timeout 5 --max-time 30 --retry 3 --retry-all-errors "$BASE/scryfall-sets.json" | jq empty \
@@ -594,7 +621,7 @@ jobs:
             triple: aarch64-unknown-linux-musl
             cargo_cmd: zigbuild
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.RELEASE_SHA }}
 
@@ -660,7 +687,7 @@ jobs:
       RELEASE_SHA: ${{ needs.resolve-release-ref.outputs.release_sha }}
       IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/phase-server
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.RELEASE_SHA }}
 
@@ -724,7 +751,7 @@ jobs:
       RELEASE_SHA: ${{ needs.resolve-release-ref.outputs.release_sha }}
       IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/phase-web
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.RELEASE_SHA }}
 
@@ -777,7 +804,7 @@ jobs:
       # is held outside client/public/ so the GitHub Pages preview deploy
       # (deploy.yml) never serves it at /_headers.
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download frontend artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -817,7 +844,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve-release-ref.outputs.release_sha }}
 
@@ -904,7 +931,7 @@ jobs:
             extension: .exe
             prebuilt: ""
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.RELEASE_SHA }}
 
@@ -1036,7 +1063,7 @@ jobs:
       DRAFT_POOLS_HASH16: ${{ needs.build-wasm.outputs.draft_pools_hash16 }}
       WRANGLER_VERSION: "4.113.0"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.RELEASE_SHA }}
           fetch-depth: 0
@@ -1048,7 +1075,7 @@ jobs:
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22
+          node-version: 24
 
       - name: Install pinned Wrangler
         run: npm install --global "wrangler@$WRANGLER_VERSION"

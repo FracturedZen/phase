@@ -1,8 +1,9 @@
+import { CardFoilImage, type CardFoilTilt } from "../animation/cardVfx/CardFoilOverlay.tsx";
 import { useTranslation } from "react-i18next";
 import { useCardImage } from "../../hooks/useCardImage.ts";
 import { useEngineCardData } from "../../hooks/useEngineCardData.ts";
 import type { TokenSearchFilters } from "../../services/scryfall.ts";
-import type { FaceDownCause, TokenImageRef } from "../../adapter/types.ts";
+import type { CardPrinting, FaceDownCause, PrintedRef, TokenImageRef } from "../../adapter/types.ts";
 import { faceDownMarkerName, faceDownMarkerRef } from "./faceDownMarker.ts";
 import { getBevelBorderStyle } from "./cardFrame.ts";
 import { getCardImageSrcSetProps } from "./cardImageSrcSet.ts";
@@ -23,6 +24,7 @@ interface CardImageProps {
   tokenFilters?: TokenSearchFilters;
   tokenImageRef?: TokenImageRef | null;
   faceDown?: boolean;
+  sleeve?: import("../../services/sleeves.ts").BackPresentation;
   /**
    * Which keyword action turned the permanent face down. Selects the marker
    * token paper play uses (Morph / Manifest / A Mysterious Creature); without
@@ -43,6 +45,12 @@ interface CardImageProps {
    */
   oracleId?: string;
   faceName?: string;
+  /** Engine-delivered printing; the image facade owns the viewer preference. */
+  ownerPrinting?: CardPrinting | null;
+  ownerPrintedRef?: PrintedRef | null;
+  foilHidden?: boolean;
+  foilObjectId?: number;
+  foilTilt?: CardFoilTilt;
   /**
    * Oracle text rendered inside the broken-image fallback when the image fails
    * to load. If omitted, the component looks it up via the engine card database.
@@ -62,10 +70,16 @@ export function CardImage({
   tokenFilters,
   tokenImageRef,
   faceDown = false,
+  sleeve,
   faceDownCause,
   tapIndicator = false,
   oracleId,
   faceName,
+  ownerPrinting,
+  ownerPrintedRef,
+  foilHidden,
+  foilObjectId,
+  foilTilt,
   oracleText,
 }: CardImageProps) {
   const { t } = useTranslation("game");
@@ -74,7 +88,7 @@ export function CardImage({
   // Ixidron class, which has no printing) the lookup is skipped entirely and the
   // generic card back is rendered exactly as before.
   const faceDownMarker = faceDownMarkerRef(faceDown, faceDownCause);
-  const { src, isLoading, rungs, advanceFailedSource } = useCardImage(faceDown ? "" : cardName, {
+  const { src, isLoading, rungs, advanceFailedSource, ownerFace } = useCardImage(faceDown ? "" : cardName, {
     size,
     faceIndex,
     isToken: faceDown ? faceDownMarker !== null : isToken,
@@ -82,6 +96,8 @@ export function CardImage({
     tokenImageRef: faceDown ? (faceDownMarker ?? undefined) : tokenImageRef,
     oracleId: faceDown ? undefined : oracleId,
     faceName: faceDown ? undefined : faceName,
+    ownerPrinting: faceDown ? undefined : ownerPrinting,
+    ownerPrintedRef: faceDown ? undefined : ownerPrintedRef,
   });
   // Only resolve rules text when the art lookup has definitively failed. On the
   // first render `src` is null for every card while useCardImage is loading; an
@@ -100,8 +116,10 @@ export function CardImage({
     ? getBevelBorderStyle(colors)
     : undefined;
 
-  // Genuinely still resolving art — pulse until the async lookup settles.
-  if (!faceDown && isLoading) {
+  // Genuinely still resolving art: pulse until the async lookup settles. A
+  // card re-resolving its art (a reload of the same card elsewhere, a printings
+  // fetch) keeps showing its last good image, which the hook hands back as `src`.
+  if (!faceDown && isLoading && !src) {
     return (
       <div
         className={`${baseClasses} bg-gray-700 shadow-md animate-pulse`}
@@ -119,6 +137,7 @@ export function CardImage({
     <div className="relative inline-block w-fit select-none">
       {faceDown && (!faceDownMarker || !src) ? (
         <CardBackFallback
+          sleeve={sleeve}
           className={`${baseClasses} shadow-lg`}
           style={borderStyle ?? { border: "1px solid #4b5563" }}
         />
@@ -133,7 +152,11 @@ export function CardImage({
           style={borderStyle ?? { border: "1px solid #4b5563" }}
         />
       ) : (
-        <img
+        <CardFoilImage
+          ownerFace={ownerFace}
+          foilHidden={foilHidden}
+          foilObjectId={foilObjectId}
+          foilTilt={foilTilt}
           src={src!}
           {...getCardImageSrcSetProps(src, rungs)}
           alt={renderedAlt}

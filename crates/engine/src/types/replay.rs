@@ -8,7 +8,45 @@ use crate::game::deck_loading::DeckList;
 
 /// Version 3 adds atomic Resolve All boundaries and verified AI pass markers.
 /// Version 2 recordings remain readable because they contain neither feature.
-pub const REPLAY_FORMAT_VERSION: u32 = 3;
+/// Version 4 records the CR 103.1 game-one choice as an ordinary
+/// `ChooseStartingPlayer` action; versions 2 and 3 predate it, and their
+/// contest winner took the first turn.
+/// Version 5 gives the active player priority between the first-strike and the
+/// regular combat damage step even with an empty stack (CR 510.3 + CR 510.4).
+/// Versions 2 through 4 recorded such a combat, when the first step left the
+/// stack empty, as one action that dealt both steps; `ReplayPlayer` rejects a pre-5 recording that reaches that window
+/// (see `COMBAT_DAMAGE_WINDOW_FORMAT_VERSION`) instead of replaying it into a
+/// different combat state.
+/// Version 6 selects sticker sheets after companions and uses the game RNG
+/// to sample constructed registrations. It also rebuilds registered Attraction
+/// and Contraption decks when starting the next game of a match.
+/// Version 7 preserves the remainder in fresh fixed-team starting-life deals.
+/// Versions 2–6 reconstruct the floor shares their writers actually dealt.
+/// Version 8 makes `PriorityPassingMode::AutoPass` pass over new opposing stack
+/// objects. Versions 2–7 stopped there, so `ReplayPlayer` rejects an older
+/// recording that selects Auto-pass instead of replaying it into other windows.
+/// Version 9 records the seat named by an interaction or ordinary AI priority
+/// pass. Older untyped passes are rejected when they could replay with different
+/// attribution. Verified AI passes already carried their owner.
+pub const REPLAY_FORMAT_VERSION: u32 = 9;
+
+/// First format version that records the named owner of a priority pass.
+pub const OWNED_PRIORITY_PASS_FORMAT_VERSION: u32 = 9;
+
+/// First format version recorded with Auto-pass as a full pass.
+pub const FULL_AUTO_PASS_FORMAT_VERSION: u32 = 8;
+
+pub const STICKER_SELECTION_FORMAT_VERSION: u32 = 6;
+
+/// First version that loads registered Attraction and Contraption decks again
+/// when starting the next game of a match.
+pub const SUPPLEMENTARY_DECK_RESTART_FORMAT_VERSION: u32 = 6;
+
+pub const EXACT_TEAM_DEAL_VERSION: u32 = 7;
+
+/// First format version recorded with the CR 510.3 priority window between the
+/// two combat damage steps of a first-strike or double-strike combat.
+pub const COMBAT_DAMAGE_WINDOW_FORMAT_VERSION: u32 = 5;
 
 /// Everything needed to reconstruct a game's starting state, deterministically,
 /// from scratch. Mirrors the inputs `initialize_game` already accepts at the
@@ -16,11 +54,14 @@ pub const REPLAY_FORMAT_VERSION: u32 = 3;
 /// start instead of thrown away.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplayHeader {
+    /// Decoded with the values its game was recorded under, so reconstruction replays those rules.
+    #[serde(deserialize_with = "FormatConfig::deserialize_recorded")]
     pub format_config: FormatConfig,
     pub match_config: MatchConfig,
     pub player_count: u8,
     /// CR 103.1: `Some(0)` / `Some(1)` for an explicit starting player,
-    /// `None` for the engine's own d20 contest.
+    /// `None` for the engine's own d20 contest (the chooser's answer is then a
+    /// recorded action, from version 4).
     pub first_player: Option<u8>,
     pub seed: u64,
     /// `None` when the game was started with empty libraries (no deck data
@@ -38,10 +79,9 @@ pub struct RecordedAction {
     pub seq: u32,
     pub actor: PlayerId,
     pub action: GameAction,
-    /// Distinguishes an ordinary submitted action from an AI pass that was
-    /// admitted through the current decision contract and therefore starts or
-    /// continues the engine-owned stack recheck session. Missing means the
-    /// legacy ordinary-action spelling.
+    /// Distinguishes a bare submission from a named pass or a verified AI
+    /// pass that carries stack continuation authority. Missing means the
+    /// ordinary-action spelling.
     #[serde(default, skip_serializing_if = "RecordedActionKind::is_submitted")]
     pub kind: RecordedActionKind,
 }
@@ -56,6 +96,11 @@ pub enum RecordedActionKind {
     #[default]
     Submitted,
     VerifiedAiPriorityPass {
+        semantic_owner: PlayerId,
+    },
+    /// An interaction slot or AI proposal named this seat. Playback re-enters
+    /// `apply_interaction` with that owner (CR 723.5 + CR 805.5b).
+    OwnedPriorityPass {
         semantic_owner: PlayerId,
     },
 }
@@ -131,6 +176,17 @@ impl ReplayLog {
         });
     }
 
+    /// Records a named pass without the verified-AI stack continuation.
+    pub fn push_owned_priority_pass(&mut self, actor: PlayerId, semantic_owner: PlayerId) {
+        let seq = self.actions.len() as u32;
+        self.actions.push(RecordedAction {
+            seq,
+            actor,
+            action: GameAction::PassPriority,
+            kind: RecordedActionKind::OwnedPriorityPass { semantic_owner },
+        });
+    }
+
     /// Records the transport-owned consumption of an already-ready Resolve All
     /// latch. Playback runs the same engine consumer after this many ordinary
     /// actions, preserving automatic follow-up without replaying its internal
@@ -180,5 +236,24 @@ mod tests {
                 semantic_owner: PlayerId(0)
             }
         ));
+    }
+
+    #[test]
+    fn owned_pass_round_trips_and_bare_pass_omits_kind() {
+        let mut log = ReplayLog::new(header());
+        log.push_owned_priority_pass(PlayerId(0), PlayerId(1));
+        log.push_action(PlayerId(0), GameAction::PassPriority);
+
+        let json = serde_json::to_value(&log).expect("replay serializes");
+        assert_eq!(json["actions"][0]["kind"]["type"], "OwnedPriorityPass");
+        assert!(json["actions"][1].get("kind").is_none());
+        let restored: ReplayLog = serde_json::from_value(json).expect("replay deserializes");
+        assert_eq!(
+            restored.actions[0].kind,
+            RecordedActionKind::OwnedPriorityPass {
+                semantic_owner: PlayerId(1),
+            }
+        );
+        assert_eq!(restored.actions[1].kind, RecordedActionKind::Submitted);
     }
 }

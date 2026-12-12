@@ -1,3 +1,4 @@
+import { activateGameSleeve, activateOwnGameSleeve, type GameSleeveBindings } from "../services/gameSleeves";
 import { createContext, useEffect, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
@@ -7,6 +8,8 @@ import {
   type GameAction,
   type MatchConfig,
   type MatchType,
+  type PlayerId,
+  type TokenImageRef,
   persistedGameStateView,
 } from "../adapter/types";
 import { AdapterError, AdapterErrorCode } from "../adapter/types";
@@ -17,20 +20,27 @@ import {
   NativeEngineVersionMismatchError,
   WebSocketAdapter,
   acknowledgeFullTerminalDelivery,
-  bootstrapFullTerminalDelivery,
   readFullTerminalResult,
 } from "../adapter/ws-adapter";
 import { audioManager } from "../audio/AudioManager";
-import type { DeckData, NativeAiSeat, WsAdapterEvent } from "../adapter/ws-adapter";
+import type { NativeAiSeat, WsAdapterEvent } from "../adapter/ws-adapter";
 import {
   ACTIVE_DECK_KEY,
   isRandomDeckSelection,
   loadActiveDeck,
   loadActiveDeckBracket,
+  loadActiveDeckComboDeclaration,
 } from "../constants/storage";
-import type { CommanderBracket } from "../types/bracket";
+import type { ComboDeclaration, CommanderBracket } from "../types/bracket";
 import { bracketToEngineTier, type CommanderBracketTier } from "../types/bracketEstimate";
-import { buildLegalAiDeckCatalog } from "../services/aiDeckCatalog";
+import {
+  buildLegalAiDeckCatalog,
+  candidateDeclarations,
+  candidateSeatDeck,
+  submitCandidateSeatDeck,
+  type AiDeckCandidate,
+  type SeatDeclarations,
+} from "../services/aiDeckCatalog";
 import { pickRandomDeckCandidate } from "../services/randomDeckSelection";
 import { withCatalogSavedNames } from "../services/randomPoolSelection";
 import { cedhSeatProblem, pickAiSeatDecks, resolveRandomDrawPool } from "../services/aiRandomPool";
@@ -47,7 +57,19 @@ import { hostRoom, joinRoom } from "../network/connection";
 import type { BrokerClient } from "../services/brokerClient";
 import { loadP2PSession } from "../services/p2pSession";
 import { loadP2PTerminalResult, type P2PTerminalResult } from "../services/p2pTerminalResult";
-import { expandParsedDeck, type ParsedDeck } from "../services/deckParser";
+import type { ExpandedDeck, ParsedDeck } from "../services/deckParser";
+import {
+  captureActiveDeckSleeve,
+  captureLaunchDeck,
+  captureSeatSleeve,
+  captureSubmissionArtPreferences,
+  captureSubmissionSleeve,
+  submitDeckList,
+  submitParsedDeck,
+  type LaunchDeckSnapshot,
+  type SubmittedDeck,
+  type SubmissionDeck,
+} from "../services/deckSubmission";
 import { formatSuppliesDeck } from "../data/formatRegistry";
 import { emptySeatDeck, pileSeatDeck, pileSourceFromParam, type PileSource } from "../services/pileSource";
 import { consumeRecentAutoUpdateMarker } from "../pwa/updateMarker";
@@ -55,18 +77,18 @@ import { inspectActiveQuickDraftLifecycle, loadDraftRun } from "../services/quic
 import {
   clearFullTerminalCleanupStrict,
   clearGameStrict,
+  clearNativeSoloSession,
+  clearOnlineSession,
   loadFullTerminalCleanupStrict,
   loadGameStrict,
+  markNativeSoloSessionTerminal,
+  type NativeSoloSessionIdentity,
 } from "../services/gamePersistence";
 import type { DraftRunState } from "../services/quickDraftPersistence";
+import { draftSessionFormatConfig } from "../services/draftFormatConfig";
 import { SPECTATOR_PLAYER_ID } from "../constants/game";
-import { clearWsSession, loadWsSession, saveWsSession } from "../services/multiplayerSession";
-import {
-  commitFullTerminalDelivery,
-  loadFullTerminalDelivery,
-  replaceFullTerminalDelivery,
-  type FullTerminalDelivery,
-} from "../services/fullTerminalResult";
+import { loadWsSession, saveWsSession } from "../services/multiplayerSession";
+import { recoverFullTerminal } from "../services/fullTerminalRecovery";
 import { detectServerUrl } from "../services/serverDetection";
 import {
   canAttemptNativeEngine,
@@ -81,19 +103,27 @@ import {
   loadActiveGame,
   loadGame,
   loadP2PHostSession,
+  hasLocalInstallation,
+  retireLocalInstallation,
   nextGameSessionGeneration,
   saveActiveGame,
   useGameStore,
+  type LocalGameSetup,
 } from "../stores/gameStore";
+import { currentEngineClaim } from "../stores/engineRecoveryGate";
 import type { AISeatBinding } from "../game/controllers/aiController";
 import { useMultiplayerStore } from "../stores/multiplayerStore";
 import { useMultiplayerDraftStore } from "../stores/multiplayerDraftStore";
-import { isCoherentUnresolvedDraftStage } from "../stores/draftStore";
+import { isCoherentUnresolvedDraftStage, matchPayload } from "../stores/draftStore";
 import {
+  TURTLE_TEAMUP_SURVIVOR_IDENTITIES,
   assignRandomAvatars,
   avatarCardNameForName,
+  fetchBossAvatarUrl,
 } from "../services/playerAvatars";
 import type { PlayerAvatarIdentity } from "../services/playerAvatars";
+import { getSeatCount } from "../viewmodel/seatCount";
+import { releaseEngineOnLeave } from "../game/engineRecovery";
 
 /** Build per-seat AI controller bindings for a game about to start. Reads
  *  the session-scoped `aiSeats` snapshot from `ActiveGameMeta` (written at
@@ -134,10 +164,26 @@ function setupRandomAvatars(playerCount: number, seed: string, preservePlayerNam
   );
 }
 
+/**
+ * Install one commander-derived identity per owner, and report whether it did.
+ *
+ * Derived from EVERY `is_commander` object in the state — deliberately NOT from
+ * `command_zone`, which is only the cards sitting in the command zone at this
+ * instant (`viewmodel/commanderColumn.ts` reads it that way). A commander that
+ * has been cast, that died, or that was exiled is still its owner's commander
+ * (CR 903.3), but it no longer appears in `command_zone` — so gating on that
+ * list made a mid-game reload skip this derivation entirely and keep the random
+ * planeswalker identities `setupRandomAvatars` seeded, swapping every seat's
+ * name and avatar on refresh (issue #8053).
+ *
+ * A state with no commander object at all — a non-Commander game, or a snapshot
+ * that has not loaded yet — writes NOTHING and answers `false`, so a caller's
+ * existing fallback identities survive instead of being erased to empty maps.
+ */
 function setupCommanderAvatars(
   gameState: { objects: Record<number, { name: string; owner: number; is_commander?: boolean }> },
   preservePlayerNames = false,
-) {
+): boolean {
   const names = new Map<number, string>();
   const commanderNames = new Map<number, string>();
   const playerAvatars = new Map<number, PlayerAvatarIdentity>();
@@ -148,6 +194,8 @@ function setupCommanderAvatars(
     commanderNames.set(obj.owner, obj.name);
   }
 
+  if (commanderNames.size === 0) return false;
+
   for (const [playerId, cardName] of commanderNames) {
     names.set(playerId, cardName.split(",")[0].split(" //")[0]);
     playerAvatars.set(playerId, { kind: "card", cardName });
@@ -156,6 +204,93 @@ function setupCommanderAvatars(
   useMultiplayerStore.setState(
     preservePlayerNames ? { playerAvatars } : { playerNames: names, playerAvatars },
   );
+  return true;
+}
+
+/**
+ * Install Turtle Team-Up Horde seat identities, and report whether it did.
+ *
+ * Horde seats have no commander (boss-deck games are Constructed), so without
+ * this the random fallback `setupRandomAvatars` seeds names the TMNT villains
+ * after arbitrary planeswalkers ("Vivien") and gives survivors arbitrary
+ * avatar art ("Karn"). Horde seats take the deployed Boss's short name and
+ * pinned art instead; survivors take the Turtle roster in seat order.
+ *
+ * Seat and Boss SELECTION is the engine's (`derived.horde`, built from the
+ * game-state authorities): this renders that projection and only formats it —
+ * short names, Turtle theming, image lookup. It never scans `command_zone`
+ * for a Boss and never classifies seats from the raw seat vector, so a
+ * snapshot omitting that vector still resolves. The projection lists deployed
+ * Bosses only — never the face-down Boss pile — so hidden Bosses cannot leak
+ * through the seat identity. The Turtle-Team-Up gate below is presentation
+ * theming (which avatar roster), not game-state derivation: other challenge
+ * decks keep the existing random/commander identities.
+ *
+ * Like `setupCommanderAvatars`, writes NOTHING and answers `false` when this
+ * isn't a Turtle Team-Up game or no Boss is deployed yet, so the caller's
+ * fallback identities survive and the subscription keeps listening.
+ */
+function setupHordeAvatars(
+  gameState: {
+    format_config?: { format?: string; horde_ruleset?: { challenge_deck?: string } | null } | null;
+    derived?: {
+      horde?: {
+        horde_seat_ids?: readonly number[];
+        hero_player_ids?: readonly number[];
+        deployed_boss_ids?: readonly number[];
+      } | null;
+    };
+    objects: Record<number, { name: string; token_image_ref?: TokenImageRef | null }>;
+  },
+  gameId: string,
+): boolean {
+  if (gameState.format_config?.format !== "Horde") return false;
+  if (gameState.format_config?.horde_ruleset?.challenge_deck !== "TurtleTeamUpHorde") {
+    return false;
+  }
+  const horde = gameState.derived?.horde;
+  const bossId = horde?.deployed_boss_ids?.[0];
+  const boss = bossId != null ? gameState.objects[bossId] : undefined;
+  if (!horde || bossId == null || !boss) return false;
+  const hordeSeats = horde.horde_seat_ids ?? [];
+  const names = new Map<number, string>();
+  const playerAvatars = new Map<number, PlayerAvatarIdentity>();
+  const bossShortName = boss.name.split(",")[0].split(" //")[0];
+  for (const seatId of hordeSeats) {
+    names.set(seatId, bossShortName);
+  }
+  (horde.hero_player_ids ?? []).forEach((seatId, survivorIndex) => {
+    const turtle = TURTLE_TEAMUP_SURVIVOR_IDENTITIES[
+      survivorIndex % TURTLE_TEAMUP_SURVIVOR_IDENTITIES.length
+    ];
+    names.set(seatId, turtle.name);
+    playerAvatars.set(seatId, { kind: "card", cardName: turtle.cardName });
+  });
+  useMultiplayerStore.setState({ playerNames: names, playerAvatars });
+  // Boss art resolves async through the token-image sidecar, so names never
+  // wait on it. Merged into the stored map when it lands, bound to the game
+  // id, the session generation, and the requested Boss: a debug import
+  // replaces the session under the same route id (bumping only the
+  // generation), and a stage clear replaces the Boss under the same session,
+  // so an id-only fence would paint a stale portrait either way. A sidecar
+  // miss leaves the seat without an avatar entry and the HUD renders the
+  // initial tile.
+  const bossRef = boss.token_image_ref;
+  if (bossRef?.scryfall_id) {
+    const generation = useGameStore.getState().gameSessionGeneration;
+    void fetchBossAvatarUrl(bossRef).then((url) => {
+      const current = useGameStore.getState();
+      if (!url || current.gameId !== gameId) return;
+      if (current.gameSessionGeneration !== generation) return;
+      if (current.gameState?.derived?.horde?.deployed_boss_ids?.[0] !== bossId) return;
+      const next = new Map(useMultiplayerStore.getState().playerAvatars);
+      for (const seatId of hordeSeats) {
+        next.set(seatId, { kind: "external", url });
+      }
+      useMultiplayerStore.setState({ playerAvatars: next });
+    });
+  }
+  return true;
 }
 
 function setupDraftMatchAvatars(seed: string) {
@@ -249,20 +384,12 @@ function playerNamesRecordToMap(playerNames: Record<number, string>): Map<number
   return names;
 }
 
-function parsedDeckToDeckData(deck: ParsedDeck): DeckData {
-  return expandParsedDeck(deck);
-}
-
-type ExpandedDeckWithTier = {
-  main_deck: string[];
-  sideboard: string[];
-  commander: string[];
-  planar_deck: string[];
-  scheme_deck: string[];
-  signature_spell: string[];
-  companion: string[];
-  sticker_sheets: string[];
-  bracket_tier: CommanderBracketTier;
+type ExpandedDeckWithTier = SubmittedDeck<ExpandedDeck> & {
+  /** The owner's declared bracket; `null` is undeclared (the engine plays the estimate). */
+  bracket_tier: CommanderBracketTier | null;
+  /** The deck owner's two-card-combo answer; omitted means unanswered (the engine's default). */
+  combo_declaration?: ComboDeclaration;
+  sleeve?: SubmissionDeck["sleeve"];
 };
 type DeckListPayload = {
   player: ExpandedDeckWithTier;
@@ -287,14 +414,20 @@ function sameStringArray(value: unknown, expected: readonly string[]): boolean {
     && value.every((entry, index) => typeof entry === "string" && entry === expected[index]);
 }
 
-/** The raw object is forwarded unchanged to the engine, so every key and value must match publication. */
+/** Validate the name-only publication before decorating a separate in-memory submission. */
 function matchesPublishedDraftPayload(value: unknown, run: DraftRunState): boolean {
   if (!hasExactKeys(value, ["player", "opponent", "ai_decks"], ["booster_pack_pool"])) return false;
-  const matchesDeck = (deck: unknown, mainDeck: string[]) => hasExactKeys(deck, ["main_deck", "sideboard", "commander"])
+  const matchesDeck = (deck: unknown, mainDeck: string[], companion: readonly string[] = []) =>
+    hasExactKeys(deck, ["main_deck", "sideboard", "commander"], ["companion"])
     && sameStringArray(deck.main_deck, mainDeck)
     && sameStringArray(deck.sideboard, [])
-    && sameStringArray(deck.commander, []);
-  if (!matchesDeck(value.player, run.playerDeck) || !matchesDeck(value.opponent, run.opponentDeck)
+    && sameStringArray(deck.commander, [])
+    // CR 702.139a: the designation is published (even when empty) for the seat
+    // that drafted it; it must be exactly the stored run's, and an absent key
+    // means no designation.
+    && sameStringArray(deck.companion ?? [], companion);
+  if (!matchesDeck(value.player, run.playerDeck, run.companion ? [run.companion] : [])
+    || !matchesDeck(value.opponent, run.opponentDeck)
     || !Array.isArray(value.ai_decks) || value.ai_decks.length !== 0) return false;
   const pool = run.booster_pack_pool;
   if (pool === undefined) return !Object.prototype.hasOwnProperty.call(value, "booster_pack_pool");
@@ -308,6 +441,33 @@ function nativeAiSeatsFromDeckList(deckList: DeckListPayload): NativeAiSeat[] {
     difficulty: deckList.ai_difficulties[index] ?? "Medium",
     deck,
   }));
+}
+
+/** One fresh handoff binds every locally configured seat without changing publication. */
+async function submitLocalHandoff<T extends {
+  player: SubmissionDeck;
+  opponent: SubmissionDeck;
+  ai_decks: SubmissionDeck[];
+}>(
+  payload: T,
+  presentation: Pick<SubmissionDeck, "sleeve">,
+  run: DraftRunState | null,
+) {
+  const snapshot = captureSubmissionArtPreferences();
+  const human = { ...payload.player, sleeve: presentation.sleeve };
+  const [player, opponent, ...ai_decks] = await Promise.all(
+    [human, payload.opponent, ...payload.ai_decks].map((deck) => submitDeckList(deck, snapshot)),
+  );
+  // The loader consumes canonical copies first and clamps the following art
+  // rows to the remaining section/name budget.
+  const bindMainPrintings = (deck: typeof player, rows: DraftRunState["playerMainPrintings"]) =>
+    rows === undefined ? deck : { ...deck, printings: [...rows, ...(deck.printings ?? [])] };
+  return {
+    ...payload,
+    player: bindMainPrintings(player, run?.playerMainPrintings),
+    opponent: bindMainPrintings(opponent, run?.opponentMainPrintings),
+    ai_decks,
+  };
 }
 
 /** Restores normal local resume behavior only after native setup has failed. */
@@ -355,39 +515,130 @@ function nativeFallbackReason(error: unknown): string {
     : "native_engine_unavailable";
 }
 
+// Server address of the shell-owned native engine; its sockets come from a factory.
+const NATIVE_ENGINE_SERVER_URL = "native-engine";
+
 // The empty decklist a seat submits when it has no deck to send.
 const EMPTY_PARSED_DECK: ParsedDeck = { main: [], sideboard: [] };
 
 function emptySeat(): ExpandedDeckWithTier {
-  return { ...emptySeatDeck(), bracket_tier: "core" };
+  return { ...emptySeatDeck(), bracket_tier: null };
 }
 
 function buildPlayerOnlyDeckList(player: ExpandedDeckWithTier): DeckListPayload {
   return { player, opponent: emptySeat(), ai_decks: [], ai_difficulties: [] };
 }
 
-async function buildLocalAiDeckList(
+// Exported for the Horde payload regression tests; production callers go
+// through the GameProvider start flow.
+export async function buildLocalAiDeckList(
   t: TFunction<["game", "multiplayer"]>,
   deck: ParsedDeck | null,
   playerCount: number,
   formatConfig: FormatConfig | undefined,
   selectedMatchType: MatchType | undefined,
   playerBracket: CommanderBracket | null,
+  comboDeclaration: ComboDeclaration,
   pileSource: PileSource,
   seats: readonly LocalAiSeatPlan[],
+  launchDeck?: LaunchDeckSnapshot,
+  localSleeves?: GameSleeveBindings,
 ): Promise<DeckListPayload> {
+  const presentation = launchDeck?.presentation ?? (deck && !(formatConfig && formatSuppliesDeck(formatConfig.format))
+    ? captureActiveDeckSleeve()
+    : captureSubmissionSleeve());
   // Supplied-deck formats have no AI deck catalog: the pile seat submits the
   // host's pile (empty for the default or an engine-fixed deck) and every other
   // seat submits nothing, leaving the engine to load the shared or fixed deck.
   if (formatConfig && formatSuppliesDeck(formatConfig.format)) {
     const opponentCount = Math.max(1, playerCount - 1);
-    const pile = await pileSeatDeck(formatConfig.format, pileSource);
+    const pile = await pileSeatDeck(formatConfig.format, pileSource, undefined, launchDeck?.parsedDeck);
     if (!pile) throw new Error(t("multiplayer:page.couldNotLoadDeck"));
     const aiDifficulties = seats.map((seat) => seat.difficulty);
     return {
-      player: { ...pile, bracket_tier: "core" },
+      player: { ...pile, ...presentation, bracket_tier: null },
       opponent: emptySeat(),
       ai_decks: Array.from({ length: opponentCount - 1 }, emptySeat),
+      ai_difficulties: aiDifficulties,
+    };
+  }
+
+  // Horde: the human is a survivor bringing their own constructed deck; the
+  // Horde seats are the self-piloting Horde, whose libraries are the
+  // engine-supplied challenge decks injected by `load_horde_library`. No saved
+  // deck is tagged "Horde", so Horde seats submit empty and must NOT be drawn
+  // from the (empty) Horde-filtered catalog — but AI seats OUTSIDE the Horde
+  // roster are allied survivors and need real decks from the unfiltered
+  // catalog, or they start with an empty library and lose on their first draw.
+  if (formatConfig && formatConfig.format === "Horde") {
+    const { aiSeats, cedhMode } = usePreferencesStore.getState();
+    const opponentCount = Math.max(1, playerCount - 1);
+    // One catalog fetch serves the human Random fallback AND the AI survivor
+    // seats: no format tag (the pool is unrestricted), but the picked
+    // challenge deck, so the engine validates each candidate against the
+    // challenge's survivor requirements (Commander shape for EDH hordes,
+    // unrestricted for constructed-block hordes).
+    const survivorCatalog = await buildLegalAiDeckCatalog({
+      selectedMatchType,
+      selectedChallengeDeck: formatConfig.horde_ruleset?.challenge_deck ?? null,
+    });
+    let hordePlayerDeck = deck;
+    let hordePlayerDeclarations: SeatDeclarations = {
+      bracket_tier: bracketToEngineTier(playerBracket),
+      combo_declaration: comboDeclaration,
+    };
+    if (!hordePlayerDeck) {
+      // Human chose "Random Deck": pick from the unfiltered catalog rather
+      // than the Horde-tagged one (which is empty).
+      const pick = pickRandomDeckCandidate(survivorCatalog.candidates, {});
+      if (!pick) {
+        throw new Error(t("gameProvider.noLegalAiDecks.generic"));
+      }
+      hordePlayerDeck = pick.deck;
+      hordePlayerDeclarations = candidateDeclarations(pick);
+    }
+    // Seat map: player = seat 0 (human survivor), opponent = seat 1 (Horde
+    // primary — the init path remaps archenemy_player onto the first AI seat),
+    // ai_decks[i] = seat 2+i. The Horde roster is the primary plus one seat
+    // per co-Horde deck; roster seats submit empty (the engine injects
+    // challenge libraries), every other AI seat is an allied survivor.
+    const hordeSeatCount =
+      1 + (formatConfig.horde_ruleset?.co_horde_decks?.length ?? 0);
+    const takenDeckIds = new Set<string>();
+    const hordePicks: (AiDeckCandidate | null)[] = [];
+    for (let i = 0; i < opponentCount - 1; i++) {
+      if (i < hordeSeatCount - 1) {
+        hordePicks.push(null);
+        continue;
+      }
+      const pick = pickRandomDeckCandidate(survivorCatalog.candidates, {
+        excludeIds: takenDeckIds,
+      });
+      if (!pick) {
+        throw new Error(t("gameProvider.noLegalAiDecks.generic"));
+      }
+      takenDeckIds.add(pick.id);
+      hordePicks.push(pick);
+    }
+    const aiDifficulties = Array.from({ length: opponentCount }, (_, i) =>
+      effectiveAiDifficulty(aiSeats[i]?.difficulty ?? "Medium", cedhMode),
+    );
+    const snapshot = captureSubmissionArtPreferences();
+    const [playerSubmitted, aiDecks] = await Promise.all([
+      submitParsedDeck(hordePlayerDeck, snapshot, presentation),
+      Promise.all(hordePicks.map(async (pick) => {
+        if (!pick) return emptySeat();
+        const submitted = await submitParsedDeck(pick.deck, snapshot);
+        return candidateSeatDeck(pick, submitted);
+      })),
+    ]);
+    return {
+      player: {
+        ...playerSubmitted,
+        ...hordePlayerDeclarations,
+      },
+      opponent: emptySeat(),
+      ai_decks: aiDecks,
       ai_difficulties: aiDifficulties,
     };
   }
@@ -447,9 +698,15 @@ async function buildLocalAiDeckList(
   }
 
   const excludeIds = new Set<string>();
-  let playerDeck = deck;
-  let resolvedPlayerBracket = playerBracket;
-  if (!playerDeck) {
+  let playerDeck: ParsedDeck;
+  let playerDeclarations: SeatDeclarations;
+  if (deck) {
+    playerDeck = deck;
+    playerDeclarations = {
+      bracket_tier: bracketToEngineTier(playerBracket),
+      combo_declaration: comboDeclaration,
+    };
+  } else {
     // A deferred human Random pick draws from the shared bracket-then-curation
     // layering, so it lands in the same bracket(s) as the AI seats (falling
     // back the same way when the selection matches nothing).
@@ -470,7 +727,7 @@ async function buildLocalAiDeckList(
       );
     }
     playerDeck = playerPick.deck;
-    resolvedPlayerBracket = playerPick.bracket;
+    playerDeclarations = candidateDeclarations(playerPick);
     excludeIds.add(playerPick.id);
   }
 
@@ -486,16 +743,20 @@ async function buildLocalAiDeckList(
     excludeIds,
   });
 
-  const playerExpanded = expandParsedDeck(playerDeck);
-  const playerTier = bracketToEngineTier(resolvedPlayerBracket);
-  // Build ai_difficulties in the same order as the AI seats: opponent first,
-  // then any additional ai_decks. Seat 0 maps to the opponent, seats 1+ map
-  // to ai_decks. The plan's difficulties are already cEDH-mapped.
+  const snapshot = captureSubmissionArtPreferences();
+  const [playerSubmitted, ...aiSubmitted] = await Promise.all([
+    submitParsedDeck(playerDeck, snapshot, presentation),
+    ...picks.map((candidate, index) => submitCandidateSeatDeck(candidate, snapshot, requestedDeckIds[index], (hashes) => {
+      if (localSleeves) localSleeves[index + 1] = hashes;
+    })),
+  ]);
+  // The opponent is PlayerId 1 and ai_decks starts at PlayerId 2. The
+  // cEDH-mapped difficulties follow that same AI seat order.
   const aiDifficulties = seats.map((seat) => seat.difficulty);
   return {
-    player: { ...playerExpanded, bracket_tier: playerTier },
-    opponent: { ...expandParsedDeck(picks[0].deck), bracket_tier: bracketToEngineTier(picks[0].bracket) },
-    ai_decks: picks.slice(1).map((c) => ({ ...expandParsedDeck(c.deck), bracket_tier: bracketToEngineTier(c.bracket) })),
+    player: { ...playerSubmitted, ...playerDeclarations },
+    opponent: aiSubmitted[0],
+    ai_decks: aiSubmitted.slice(1),
     ai_difficulties: aiDifficulties,
   };
 }
@@ -512,6 +773,7 @@ const GameDispatchContext = createContext<(action: GameAction) => Promise<void>>
 // gameState to null and GameBoard flashes "Waiting for game..." before the
 // next initGame/resumeGame repopulates the store.
 let pendingStoreReset: ReturnType<typeof setTimeout> | null = null;
+let latestProviderSetup = 0;
 
 /**
  * Fire a browser notification that an opponent joined the host's game.
@@ -586,6 +848,7 @@ export interface GameProviderProps {
   serverUrl?: string;
   /** The saved-deck name the host picked as a `HostPile` format's pile; absent = the default pile. */
   pile?: string;
+  launchDeck?: LaunchDeckSnapshot;
   onWsEvent?: (event: WsAdapterEvent) => void;
   onP2PEvent?: (event: P2PAdapterEvent) => void;
   onReady?: () => void;
@@ -615,6 +878,7 @@ export function GameProvider({
   draftId,
   serverUrl: originUrl,
   pile,
+  launchDeck,
   onWsEvent,
   onP2PEvent,
   onReady,
@@ -648,27 +912,6 @@ export function GameProvider({
   onNoDeckRef.current = onNoDeck;
   onResumeResetRef.current = onResumeReset;
   tRef.current = t;
-
-  useEffect(() => {
-    if (mode !== "ai") return;
-    let applied = false;
-    const applyCommanderAvatars = (state: ReturnType<typeof useGameStore.getState>) => {
-      if (state.gameId !== gameId || !state.gameState?.command_zone?.length) return false;
-      setupCommanderAvatars(state.gameState);
-      return true;
-    };
-    const unsub = useGameStore.subscribe((state) => {
-      if (applied || !applyCommanderAvatars(state)) return;
-      applied = true;
-      unsub();
-    });
-    const state = useGameStore.getState();
-    if (!applied && applyCommanderAvatars(state)) {
-      applied = true;
-      unsub();
-    }
-    return unsub;
-  }, [mode, gameId]);
 
   useEffect(() => {
     // A Commander pod's launched game is admitted here for its names and
@@ -706,12 +949,16 @@ export function GameProvider({
     }
     let appliedCommanderAvatars = false;
     const applyCommanderAvatars = (gameState: typeof state) => {
-      if (!gameState?.format_config?.uses_commander || !gameState.command_zone?.length) return;
-      appliedCommanderAvatars = true;
+      if (!gameState?.format_config?.uses_commander) return;
+      // Same zone-independent derivation as the AI path: `command_zone` is
+      // empty as soon as a commander is on the battlefield, and gating on it
+      // made a mid-game reload keep the random identities (issue #8053).
       // The lobby modes keep their names; the Commander pod game has none to
       // keep and takes commander-derived ones for every seat. Never `false` for
       // `setupRandomAvatars` above — that one would write a literal "You".
-      setupCommanderAvatars(gameState, !isCommanderDraftMatch);
+      if (setupCommanderAvatars(gameState, !isCommanderDraftMatch)) {
+        appliedCommanderAvatars = true;
+      }
     };
     applyCommanderAvatars(state);
     const unsub = useGameStore.subscribe((next) => {
@@ -722,6 +969,7 @@ export function GameProvider({
   }, [mode, gameId, playerCount]);
 
   useEffect(() => {
+    const providerSetup = ++latestProviderSetup;
     // A prior cleanup may have deferred a store reset. Cancel it — this mount
     // is about to populate the store via initGame/resumeGame, and a fire from
     // the previous cleanup would null out the state we just wrote.
@@ -804,6 +1052,7 @@ export function GameProvider({
         onNoDeckRef.current?.();
         return;
       }
+      activateGameSleeve(gameId);
       onReadyRef.current?.();
       audioManager.setContext("battlefield");
       return () => {
@@ -819,8 +1068,15 @@ export function GameProvider({
       // host's no-deck refusal waits until pending terminal cleanup has run:
       // finishing a retained cleanup needs no deck.
       const suppliedFormat = formatConfig && formatSuppliesDeck(formatConfig.format) ? formatConfig.format : null;
-      const parsedDeck = suppliedFormat ? null : loadActiveDeck();
+      const parsedDeck = suppliedFormat ? null : launchDeck ? launchDeck.parsedDeck : loadActiveDeck();
+      const selection = launchDeck ?? captureSeatSleeve(parsedDeck ? localStorage.getItem(ACTIVE_DECK_KEY) : null);
+      const { presentation } = selection;
+      activateGameSleeve(gameId);
+      // Keep the active deck's bracket bound to the same pre-preparation selection.
+      const playerBracket = suppliedFormat ? null : launchDeck ? launchDeck.bracket : loadActiveDeckBracket();
+      const playerComboDeclaration = suppliedFormat ? undefined : launchDeck ? launchDeck.combo : loadActiveDeckComboDeclaration();
 
+      let freshGuestSleeve: readonly string[] | undefined;
       const wireP2PEvents = (adapter: P2PHostAdapter | P2PGuestAdapter) => {
         // Host-only: proactively request notification permission while the
         // user is at the "waiting for opponent" screen so the later
@@ -838,6 +1094,8 @@ export function GameProvider({
           }
           if (event.type === "playerIdentity") {
             useMultiplayerStore.getState().setActivePlayerId(event.playerId);
+            if (!signal.aborted) activateOwnGameSleeve(gameId, event.playerId, freshGuestSleeve);
+            freshGuestSleeve = undefined;
             if (event.playerNames) {
               useMultiplayerStore.setState({
                 playerNames: playerNamesRecordToMap(event.playerNames),
@@ -937,27 +1195,6 @@ export function GameProvider({
               return;
             }
           }
-          if (mode === "p2p-host" && !parsedDeck && !suppliedFormat) {
-            onNoDeckRef.current?.();
-            return;
-          }
-          let player: ExpandedDeckWithTier;
-          if (!suppliedFormat) {
-            player = {
-              ...expandParsedDeck(parsedDeck ?? EMPTY_PARSED_DECK),
-              bracket_tier: bracketToEngineTier(loadActiveDeckBracket()),
-            };
-          } else if (mode === "p2p-host") {
-            const pileDeck = await pileSeatDeck(suppliedFormat, pileSourceFromParam(pile));
-            if (!pileDeck) {
-              if (!signal.aborted) onNoDeckRef.current?.(tRef.current("multiplayer:page.couldNotLoadDeck"));
-              return;
-            }
-            player = { ...pileDeck, bracket_tier: "core" };
-          } else {
-            player = emptySeat();
-          }
-          const deckList = buildPlayerOnlyDeckList(player);
           signal.throwIfAborted();
 
           if (mode === "p2p-host") {
@@ -1001,6 +1238,7 @@ export function GameProvider({
               && savedSession !== null
               && savedSession.gameStarted;
             const isResume = isNativeResume || isWasmResume;
+            if (!isResume) activateOwnGameSleeve(gameId, 0, selection.localSleeve);
             if (!isNativeResume && (savedState !== null) !== (savedSession !== null)) {
               // Inconsistent: one record present, the other missing.
               // Drop both so the menu's Resume button doesn't re-offer.
@@ -1046,6 +1284,27 @@ export function GameProvider({
                 return;
               }
               throw new Error("The local native engine is unavailable for this hosted game.");
+            }
+            if (!isResume && !parsedDeck && !suppliedFormat) {
+              onNoDeckRef.current?.();
+              return;
+            }
+            let deckList: unknown = savedSession?.hostDeckData;
+            if (!isResume) {
+              const prepared = suppliedFormat
+                ? await pileSeatDeck(suppliedFormat, pileSourceFromParam(pile), undefined, launchDeck?.parsedDeck)
+                : await submitParsedDeck(parsedDeck!, undefined, presentation);
+              signal.throwIfAborted();
+              if (!prepared) {
+                onNoDeckRef.current?.(tRef.current("multiplayer:page.couldNotLoadDeck"));
+                return;
+              }
+              deckList = buildPlayerOnlyDeckList({
+                ...prepared,
+                ...presentation,
+                bracket_tier: bracketToEngineTier(playerBracket),
+                combo_declaration: playerComboDeclaration,
+              });
             }
 
             // Only open a fresh broker client when starting a fresh
@@ -1167,6 +1426,7 @@ export function GameProvider({
             const sessionKey = `phase-${code}`;
             const existing = await loadP2PSession(sessionKey);
             signal.throwIfAborted();
+            if (!existing) freshGuestSleeve = selection.localSleeve;
             if (existing) {
               const terminal = await loadP2PTerminalResult(existing.authority.sessionKey);
               signal.throwIfAborted();
@@ -1186,6 +1446,15 @@ export function GameProvider({
             const { conn, peer } = await joinRoom(code, signal);
             hostPeerHandle = peer;
             signal.throwIfAborted();
+            const player = existing || suppliedFormat
+              ? { ...emptySeat(), ...presentation }
+              : {
+                  ...await submitParsedDeck(parsedDeck ?? EMPTY_PARSED_DECK, undefined, presentation),
+                  bracket_tier: bracketToEngineTier(playerBracket),
+                  combo_declaration: playerComboDeclaration,
+                };
+            signal.throwIfAborted();
+            const deckList = buildPlayerOnlyDeckList(player);
             const adapter = new P2PGuestAdapter(
               deckList,
               peer,
@@ -1276,15 +1545,6 @@ export function GameProvider({
     let cancelled = false;
 
     if (isOnline || isReconnect) {
-      const parsedDeck = isSpectate ? null : loadActiveDeck();
-      // A guest of a supplied-deck room submits nothing; the room's format rides the join URL.
-      const suppliedJoin = Boolean(joinCode) && formatConfig !== undefined && formatSuppliesDeck(formatConfig.format);
-      const deck = parsedDeck && !suppliedJoin
-        ? {
-            ...parsedDeckToDeckData(parsedDeck),
-            bracket_tier: bracketToEngineTier(loadActiveDeckBracket()),
-          }
-        : emptySeatDeck();
 
       const mpStore = useMultiplayerStore.getState();
       mpStore.setConnectionStatus("connecting");
@@ -1293,6 +1553,22 @@ export function GameProvider({
       }
 
       const wsMode = isSpectate ? "spectate" : joinCode ? "join" : "host";
+      // Reconnect/spectator authority carries no fresh deck; select only at a new join.
+      const suppliedJoin = formatConfig !== undefined && formatSuppliesDeck(formatConfig.format);
+      const parsedDeck = wsMode === "join" && !suppliedJoin
+        ? (launchDeck ? launchDeck.parsedDeck : loadActiveDeck())
+        : null;
+      const playerBracket = parsedDeck ? (launchDeck ? launchDeck.bracket : loadActiveDeckBracket()) : null;
+      const combo = parsedDeck ? (launchDeck ? launchDeck.combo : loadActiveDeckComboDeclaration()) : undefined;
+      const selection = launchDeck ?? captureSeatSleeve(parsedDeck ? localStorage.getItem(ACTIVE_DECK_KEY) : null);
+      const { presentation } = selection;
+      activateGameSleeve(gameId);
+      let freshJoinSleeve = wsMode === "join" && !isReconnect ? selection.localSleeve : undefined;
+      const bindFreshJoinSleeve = (seat: PlayerId | undefined) => {
+        if (cancelled || seat === undefined || seat === SPECTATOR_PLAYER_ID || !freshJoinSleeve) return;
+        activateOwnGameSleeve(gameId, seat, freshJoinSleeve);
+        freshJoinSleeve = undefined;
+      };
 
       // Track adapter for cleanup (needed for StrictMode double-mount)
       let wsAdapter: WebSocketAdapter | null = null;
@@ -1335,108 +1611,29 @@ export function GameProvider({
           return;
         }
         if (reconnectSession) {
-          const terminalDelivery = await loadFullTerminalDelivery(reconnectSession.fullKey);
-          if (cancelled) return;
-          if (reconnectSession.terminalOnly && !terminalDelivery) {
-            onWsEventRef.current?.({
-              type: "terminalUnavailable",
-              message: tRef.current("gameProvider.toasts.retainedTerminalUnreadable"),
-            });
-            return;
-          }
-
-          if (terminalDelivery) {
-            // A retained terminal capability is read only through the small raw
-            // socket helper. This branch intentionally returns before any
-            // playable adapter, controller, deck, or reconnect setup exists.
-            saveWsSession({ ...reconnectSession, terminalOnly: true }, reconnectSession);
-            // Show the cached result summary immediately. A refreshed delivery
-            // must establish matching authority before reusing a private view.
-            onWsEventRef.current?.({
-              type: "terminalDelivery", delivery: { ...terminalDelivery, finalView: undefined },
-            });
-            try {
-              const refreshed = await readFullTerminalResult(
-                reconnectSession.serverUrl,
-                terminalDelivery.credential,
-              );
-              if (cancelled) return;
-              const retainsLocalFinalView = refreshed !== null
-                && refreshed.key.game_code === terminalDelivery.key.game_code
-                && refreshed.key.generation === terminalDelivery.key.generation
-                && refreshed.deliveryId === terminalDelivery.deliveryId
-                && refreshed.credential === terminalDelivery.credential
-                && refreshed.finalView === undefined
-                && terminalDelivery.finalView !== undefined;
-              const effectiveRefresh = retainsLocalFinalView
-                ? { ...refreshed, finalView: terminalDelivery.finalView }
-                : refreshed;
-              if (effectiveRefresh && !(await replaceFullTerminalDelivery(effectiveRefresh))) {
-                throw new Error("Failed to retain terminal delivery");
-              }
-              const display = effectiveRefresh ?? terminalDelivery;
-              void acknowledgeFullTerminalDelivery(
-                reconnectSession.serverUrl,
-                display.deliveryId,
-                display.credential,
-              ).then((acknowledged) => {
-                if (acknowledged && !cancelled) clearWsSession(reconnectSession);
-              }).catch(() => {});
-              onWsEventRef.current?.({
-                type: "terminalDelivery",
-                delivery: display,
-              });
-            } catch (error) {
-              if (!cancelled) {
-                useMultiplayerStore.getState().setConnectionStatus("disconnected");
-                onWsEventRef.current?.({
-                  type: "terminalUnavailable",
-                  message: error instanceof Error ? error.message : "Terminal result is unavailable",
-                });
-              }
-            }
-            return;
-          }
-
-          let bootstrap: FullTerminalDelivery | null;
-          try {
-            bootstrap = await bootstrapFullTerminalDelivery(
-              reconnectSession.serverUrl,
-              reconnectSession.fullKey,
-              reconnectSession.playerToken,
-              crypto.randomUUID(),
-            );
-          } catch (error) {
-            if (!cancelled) {
-              useMultiplayerStore.getState().setConnectionStatus("disconnected");
-              onWsEventRef.current?.({
-                type: "terminalUnavailable",
-                message: error instanceof Error ? error.message : "Terminal result is unavailable",
-              });
-            }
-            return;
-          }
-          if (cancelled) return;
-          if (bootstrap) {
-            if (!(await commitFullTerminalDelivery(bootstrap))) {
-              useMultiplayerStore.getState().setConnectionStatus("disconnected");
-              onWsEventRef.current?.({
-                type: "terminalUnavailable",
-                message: "Failed to retain terminal delivery",
-              });
-              return;
-            }
-            saveWsSession({ ...reconnectSession, terminalOnly: true }, reconnectSession);
-            void acknowledgeFullTerminalDelivery(
-              reconnectSession.serverUrl,
-              bootstrap.deliveryId,
-              bootstrap.credential,
-            ).then((acknowledged) => {
-              if (acknowledged && !cancelled) clearWsSession(reconnectSession);
-            }).catch(() => {});
-            onWsEventRef.current?.({ type: "terminalDelivery", delivery: bootstrap });
-            return;
-          }
+          // A legacy save predates the recorded player id. It is not seat 0: the
+          // only authority for this client's seat is the wire, so leave the seat
+          // unknown until `playerIdentity` delivers it (a terminal-only recovery
+          // never does).
+          useMultiplayerStore.getState().setActivePlayerId(reconnectSession.playerId ?? null);
+          const outcome = await recoverFullTerminal(
+            {
+              serverUrl: reconnectSession.serverUrl,
+              fullKey: reconnectSession.fullKey,
+              playerToken: reconnectSession.playerToken,
+              terminalOnly: reconnectSession.terminalOnly === true,
+            },
+            {
+              isCancelled: () => cancelled,
+              emit: (event) => onWsEventRef.current?.(event),
+              onFailure: () => useMultiplayerStore.getState().setConnectionStatus("disconnected"),
+              unreadableMessage: tRef.current("gameProvider.toasts.retainedTerminalUnreadable"),
+              retainTerminalRoute: () =>
+                saveWsSession({ ...reconnectSession, terminalOnly: true }, reconnectSession),
+              releaseTerminalRoute: () => clearOnlineSession(gameId, reconnectSession),
+            },
+          );
+          if (outcome === "settled") return;
         }
         // Origin precedence: an explicit build override wins; then the
         // server a resumable session was recorded on (that server holds the
@@ -1447,6 +1644,14 @@ export function GameProvider({
           ?? reconnectSession?.serverUrl
           ?? originUrl
           ?? await detectServerUrl();
+        if (cancelled) return;
+        const deck = parsedDeck
+          ? {
+              ...await submitParsedDeck(parsedDeck, undefined, presentation),
+              bracket_tier: bracketToEngineTier(playerBracket),
+              combo_declaration: combo,
+            }
+          : { ...emptySeatDeck(), ...presentation };
         if (cancelled) return;
 
         wsAdapter = new WebSocketAdapter(
@@ -1459,10 +1664,30 @@ export function GameProvider({
           useMultiplayerStore.getState().displayName || "Player",
         );
 
-        let adapterSession: ReturnType<typeof loadWsSession> = null;
+        // The identity this online game's pointer holds. The adapter decides
+        // when the session becomes terminal-only and when it ends; this listener
+        // is owned by the adapter's persistent session lifecycle and survives
+        // unmount while terminal cleanup is pending.
+        let adapterSession: ReturnType<typeof loadWsSession> = reconnectSession ?? null;
+        wsAdapter.onEvent((event) => {
+          if (event.type === "sessionChanged") {
+            if (event.session) {
+              bindFreshJoinSleeve(event.session.playerId);
+              const previousSession = adapterSession;
+              adapterSession = event.session;
+              saveWsSession(event.session, event.session.terminalOnly
+                ? previousSession ?? event.session : undefined);
+            } else if (adapterSession) {
+              clearOnlineSession(gameId, adapterSession);
+              adapterSession = null;
+            }
+          }
+        });
+
         wsUnsubscribe = wsAdapter.onEvent((event) => {
           if (event.type === "playerIdentity") {
             useMultiplayerStore.getState().setActivePlayerId(event.playerId);
+            bindFreshJoinSleeve(event.playerId);
             if (isSpectate || event.playerId === SPECTATOR_PLAYER_ID) {
               useMultiplayerStore.getState().setIsSpectator(true);
             }
@@ -1481,17 +1706,6 @@ export function GameProvider({
           }
           if (event.type === "latencyChanged") {
             useMultiplayerStore.getState().setLatency(event.latencyMs);
-          }
-          if (event.type === "sessionChanged") {
-            if (event.session) {
-              const previousSession = adapterSession;
-              adapterSession = event.session;
-              saveWsSession(event.session, event.session.terminalOnly
-                ? previousSession ?? event.session : undefined);
-            } else if (adapterSession) {
-              clearWsSession(adapterSession);
-              adapterSession = null;
-            }
           }
           if (event.type === "stateChanged") {
             // Ensure adapter is set before animating so state updates land correctly
@@ -1624,12 +1838,46 @@ export function GameProvider({
       };
     }
 
+    const activeDeckName = launchDeck ? launchDeck.name : localStorage.getItem(ACTIVE_DECK_KEY);
+    const randomPlayerDeck = isRandomDeckSelection(activeDeckName);
+    const suppliesDeck = formatConfig ? formatSuppliesDeck(formatConfig.format) : false;
+    const suppliedPile = pileSourceFromParam(pile);
+    const localSelection = launchDeck ?? (suppliesDeck
+      ? captureLaunchDeck(suppliedPile.type === "SavedDeck" ? suppliedPile.name : null, null)
+      : {
+          name: activeDeckName,
+          parsedDeck: randomPlayerDeck ? null : loadActiveDeck(),
+          bracket: loadActiveDeckBracket(),
+          combo: loadActiveDeckComboDeclaration(),
+          ...captureSeatSleeve(randomPlayerDeck ? null : activeDeckName),
+        });
+    activateGameSleeve(gameId);
+    const buildLocalDeckList = async () => {
+      const localSleeves: GameSleeveBindings = { 0: localSelection.localSleeve };
+      const list = await buildLocalAiDeckList(
+        tRef.current,
+        randomPlayerDeck ? null : (localSelection.parsedDeck ?? EMPTY_PARSED_DECK),
+        playerCount ?? 2,
+        formatConfig,
+        matchConfig?.match_type,
+        localSelection.bracket,
+        localSelection.combo,
+        suppliedPile,
+        resolveLocalAiSeatPlan(gameId, playerCount ?? 2),
+        localSelection,
+        localSleeves,
+      );
+      if (!cancelled) activateGameSleeve(gameId, localSleeves);
+      return list;
+    };
+
     // AI or local mode — async setup (loadGame is async due to IndexedDB)
     //
     // Uses the shared singleton adapter so the WASM worker (and its V8 TurboFan-
     // optimized code, card database, and AI worker pool) persist across game sessions.
     // On cleanup, we clear the WASM game state but keep the worker alive.
-    const setupLocal = async () => {
+    const localSetup: LocalGameSetup = {};
+    const setupLocal = async (preparedDeckList?: DeckListPayload) => {
       if (cancelled) return;
       const adapter = getSharedAdapter();
       const soloDraft = source === "draft" && !!draftId;
@@ -1649,25 +1897,37 @@ export function GameProvider({
         }
         return run;
       };
+      // CR 100.2b + CR 702.139b: the draft match runs under the session's own
+      // minimum deck size, recorded on the run at launch.
+      const draftMatchFormatConfig = (run: DraftRunState | null) =>
+        formatConfig && run
+          ? draftSessionFormatConfig(formatConfig, run.min_deck_size)
+          : formatConfig;
       const startDraftDeck = async (raw: string) => {
+        const { presentation, localSleeve } = captureSeatSleeve();
+        activateOwnGameSleeve(gameId, 0, localSleeve);
         try {
           const deckList = JSON.parse(raw) as DeckListPayload;
+          let run: DraftRunState | null = null;
           if (soloDraft) {
-            const run = await loadExactDraftRun();
+            run = await loadExactDraftRun();
             if (cancelled) return;
             if (!matchesPublishedDraftPayload(deckList, run)) throw unavailableDraftStage();
           }
-          await initGame(
+          const submission = await submitLocalHandoff(deckList, presentation, run);
+          if (cancelled) return;
+          const outcome = await initGame(
             gameId,
             adapter,
-            deckList,
-            formatConfig,
+            submission,
+            draftMatchFormatConfig(run),
             playerCount,
             matchConfig,
             firstPlayer,
             soloDraft ? "strict" : "best-effort",
+            localSetup,
           );
-          if (cancelled) return;
+          if (cancelled || outcome !== "installed") return;
           controller = createGameLoopController({
             mode: mode === "local" ? "local" : "ai", difficulty,
             aiSeats: resolveAiSeatBindings(gameId, playerCount, difficulty), playerCount,
@@ -1689,17 +1949,17 @@ export function GameProvider({
         }
       };
       const startExactDraftStage = async () => {
+        const { presentation, localSleeve } = captureSeatSleeve();
+        activateOwnGameSleeve(gameId, 0, localSleeve);
         try {
           const run = await loadExactDraftRun();
           if (cancelled) return;
-          const deckList = {
-            booster_pack_pool: run.booster_pack_pool,
-            player: { main_deck: run.playerDeck, sideboard: [], commander: [] },
-            opponent: { main_deck: run.opponentDeck, sideboard: [], commander: [] },
-            ai_decks: [],
-          };
-          await initGame(gameId, adapter, deckList, formatConfig, playerCount, matchConfig, firstPlayer, "strict");
+          const submission = await submitLocalHandoff(matchPayload(run), presentation, run);
           if (cancelled) return;
+          const outcome = await initGame(
+            gameId, adapter, submission, draftMatchFormatConfig(run), playerCount, matchConfig, firstPlayer, "strict", localSetup,
+          );
+          if (cancelled || outcome !== "installed") return;
           controller = createGameLoopController({
             mode: mode === "local" ? "local" : "ai", difficulty,
             aiSeats: resolveAiSeatBindings(gameId, playerCount, difficulty), playerCount,
@@ -1722,6 +1982,16 @@ export function GameProvider({
       }
       if (cancelled) return;
 
+      // Horde: the archenemy (Horde) seat is an AI, never the local human (who
+      // is always seat 0 in solo Play-vs-AI). Remap the registry default
+      // (archenemy_player: 0) onto the first AI seat (seat 1) so
+      // `load_horde_library` injects the challenge deck under the AI, not the
+      // player — otherwise the human is dealt the Cyberman library (the
+      // seat-inversion bug). Mirrors the P2PHostAdapter remap on the host path.
+      const initFormatConfig =
+        formatConfig?.format === "Horde"
+          ? { ...formatConfig, archenemy_player: 1 }
+          : formatConfig;
       if (soloDraft) {
         try {
           draftDeckRaw = sessionStorage.getItem(draftDeckKey);
@@ -1748,7 +2018,8 @@ export function GameProvider({
           return;
         }
         try {
-          await resumeGame(gameId, adapter, savedState);
+          const outcome = await resumeGame(gameId, adapter, savedState, localSetup);
+          if (outcome !== "installed") return;
         } catch (error) {
           if (cancelled) return;
           console.warn("Failed to resume saved draft game:", error);
@@ -1786,8 +2057,8 @@ export function GameProvider({
           // before rehydrating. Do not also initialize the main-thread runtime:
           // that duplicates both the WASM module and full card corpus, which can
           // exceed the WebContent memory budget on iOS.
-          await resumeGame(gameId, adapter, savedState);
-          if (cancelled) return;
+          const outcome = await resumeGame(gameId, adapter, savedState, localSetup);
+          if (cancelled || outcome !== "installed") return;
           // Derive player count from the restored state — the URL param may be
           // absent on resume (e.g. navigating directly to a saved game URL).
           const resumedPlayerCount = persistedGameStateView(savedState).players.length;
@@ -1800,9 +2071,15 @@ export function GameProvider({
           controller.start();
           audioManager.setContext("battlefield");
         } catch (err) {
-          // Saved state is incompatible (e.g. engine type changes) — clear it
-          // and fall through to start a fresh game.
+          // Occupancy is not evidence of an incompatible save. Other failures
+          // retain the existing fresh-game fallback below.
           if (cancelled) return;
+          if (err instanceof AdapterError && err.code === AdapterErrorCode.ENGINE_OCCUPIED) {
+            // An occupied engine has not inspected the save. Keep it and its
+            // checkpoints intact so the same URL can resume after host exit.
+            onNoDeckRef.current?.(err.message);
+            return;
+          }
           console.warn("Failed to resume saved game, starting fresh:", err);
           const wasAutoUpdate = consumeRecentAutoUpdateMarker();
           const reason = wasAutoUpdate
@@ -1812,33 +2089,21 @@ export function GameProvider({
               });
           onResumeResetRef.current?.(reason);
           clearGame(gameId);
-          const activeDeckName = localStorage.getItem(ACTIVE_DECK_KEY);
-          const randomPlayerDeck = isRandomDeckSelection(activeDeckName);
-          const parsedDeck = randomPlayerDeck ? null : loadActiveDeck();
-          const suppliesDeck = formatConfig ? formatSuppliesDeck(formatConfig.format) : false;
-          if (!parsedDeck && !suppliesDeck && !randomPlayerDeck) {
+          if (!localSelection.parsedDeck && !suppliesDeck && !randomPlayerDeck) {
             onNoDeckRef.current?.();
             return;
           }
           let deckList: DeckListPayload;
           try {
-            deckList = await buildLocalAiDeckList(
-              tRef.current,
-              randomPlayerDeck ? null : (parsedDeck ?? EMPTY_PARSED_DECK),
-              playerCount ?? 2,
-              formatConfig,
-              matchConfig?.match_type,
-              loadActiveDeckBracket(),
-              pileSourceFromParam(pile),
-              resolveLocalAiSeatPlan(gameId, playerCount ?? 2),
-            );
+            deckList = preparedDeckList ?? await buildLocalDeckList();
           } catch (deckErr) {
             onNoDeckRef.current?.(deckErr instanceof Error ? deckErr.message : String(deckErr));
             return;
           }
+          if (cancelled) return;
           try {
-            await initGame(gameId, adapter, deckList, formatConfig, playerCount, matchConfig, firstPlayer);
-            if (cancelled) return;
+            const outcome = await initGame(gameId, adapter, deckList, initFormatConfig, playerCount, matchConfig, firstPlayer, "best-effort", localSetup);
+            if (cancelled || outcome !== "installed") return;
             if (!adapter.cardDbLoaded) {
               onCardDataMissingRef.current?.();
             }
@@ -1882,42 +2147,32 @@ export function GameProvider({
         return;
       }
 
-      const activeDeckName = localStorage.getItem(ACTIVE_DECK_KEY);
-      const randomPlayerDeck = isRandomDeckSelection(activeDeckName);
-      const parsedDeck = randomPlayerDeck ? null : loadActiveDeck();
-      const suppliesDeck = formatConfig ? formatSuppliesDeck(formatConfig.format) : false;
-      if (!parsedDeck && !suppliesDeck && !randomPlayerDeck) {
+      if (!localSelection.parsedDeck && !suppliesDeck && !randomPlayerDeck) {
         onNoDeckRef.current?.();
         return;
       }
 
       let deckList: DeckListPayload;
       try {
-        deckList = await buildLocalAiDeckList(
-          tRef.current,
-          randomPlayerDeck ? null : (parsedDeck ?? EMPTY_PARSED_DECK),
-          playerCount ?? 2,
-          formatConfig,
-          matchConfig?.match_type,
-          loadActiveDeckBracket(),
-          pileSourceFromParam(pile),
-          resolveLocalAiSeatPlan(gameId, playerCount ?? 2),
-        );
+        deckList = preparedDeckList ?? await buildLocalDeckList();
       } catch (deckErr) {
         onNoDeckRef.current?.(deckErr instanceof Error ? deckErr.message : String(deckErr));
         return;
       }
+      if (cancelled) return;
       try {
-        await initGame(
+        const outcome = await initGame(
           gameId,
           adapter,
           deckList,
-          formatConfig,
+          initFormatConfig,
           playerCount,
           matchConfig,
           firstPlayer,
+          "best-effort",
+          localSetup,
         );
-        if (cancelled) return;
+        if (cancelled || outcome !== "installed") return;
         if (!adapter.cardDbLoaded) {
           onCardDataMissingRef.current?.();
         }
@@ -1941,6 +2196,77 @@ export function GameProvider({
           );
         }
       }
+    };
+
+    const resetLocalStore = () => {
+      // Clear store state but keep the shared WASM worker alive — its V8
+      // TurboFan-compiled code, card database, and AI pool persist for reuse.
+      const retirement = retireLocalInstallation(localSetup);
+      if (retirement?.kind === "superseded") return;
+      if (retirement?.kind === "unpublished") {
+        const backend = retirement.backend;
+        if (!backend) return;
+        const stillRetiring = () => providerSetup === latestProviderSetup && backend.isCurrent();
+        void backend.ready.then(async (execution) => {
+          if (execution.kind !== "installed" || !stillRetiring()) return;
+          if (await execution.clearIfCurrent() && stillRetiring()) backend.finish();
+        }).catch((error: unknown) => {
+          if (stillRetiring()) console.warn("Could not clear the unpublished saved game", error);
+        });
+        return;
+      }
+      if (!retirement && hasLocalInstallation()) return;
+      const owner = useGameStore.getState();
+      const adapter = retirement?.adapter ?? owner.adapter;
+      if (retirement?.kind === "published" && (providerSetup !== latestProviderSetup
+        || owner.adapter !== adapter || owner.gameId !== retirement.gameId)) return;
+      if (adapter instanceof WasmAdapter) {
+        // Not awaited (cleanup can't be async), but safe: resetGame is posted
+        // to the same worker's FIFO message queue, so it executes before any
+        // subsequent initializeGame call from the next game session.
+        // Claims the engine too, so a recovery still reading its save cannot
+        // restore the old game into the worker just cleared.
+        if (retirement) releaseEngineOnLeave(adapter);
+        else void adapter.resetGameState();
+        const cleanupClaim = currentEngineClaim();
+        // Defer the store clear so a StrictMode remount or dep-change re-run
+        // can cancel it before it fires. On real unmount (user navigates
+        // away), the timeout fires on the next macrotask and clears the store.
+        scheduleStoreReset(() => {
+          if (hasLocalInstallation()) return;
+          if (retirement?.kind === "published") {
+            const current = useGameStore.getState();
+            if (providerSetup !== latestProviderSetup || currentEngineClaim() !== cleanupClaim
+              || current.adapter !== adapter || current.gameId !== retirement.gameId
+              || current.gameSessionGeneration !== owner.gameSessionGeneration) return;
+          }
+          useGameStore.setState({
+            gameId: null,
+            gameState: null,
+            events: [],
+            eventHistory: [],
+            logHistory: [],
+            nextLogSeq: 0,
+            adapter: null,
+            gameSessionGeneration: nextGameSessionGeneration(),
+            waitingFor: null,
+            legalActions: [],
+            autoPassRecommended: false,
+            endContinuousEffectOffers: [],
+            manaPaymentShortcutActions: [],
+            spellCosts: {},
+            stateHistory: [],
+            turnCheckpoints: [],
+            localPosition: undefined,
+          });
+        });
+      } else {
+        scheduleStoreReset(reset);
+      }
+      if (shouldUseNativeAi) useMultiplayerStore.getState().setStateWithheld(null);
+      // Issue #2369: the next mount can cancel the timer, so clear the
+      // departing owner's prompt overlays synchronously.
+      clearPromptOverlayState();
     };
 
     if (shouldUseNativeAi && nativeEngineKey) {
@@ -1971,26 +2297,13 @@ export function GameProvider({
           if (cancelled) return;
 
           if (!nativeResume) {
-            const activeDeckName = localStorage.getItem(ACTIVE_DECK_KEY);
-            const randomPlayerDeck = isRandomDeckSelection(activeDeckName);
-            const parsedDeck = randomPlayerDeck ? null : loadActiveDeck();
-            const suppliesDeck = formatConfig ? formatSuppliesDeck(formatConfig.format) : false;
-            if (!parsedDeck && !suppliesDeck && !randomPlayerDeck) {
+            if (!localSelection.parsedDeck && !suppliesDeck && !randomPlayerDeck) {
               onNoDeckRef.current?.();
               return;
             }
 
             try {
-              deckList = await buildLocalAiDeckList(
-                tRef.current,
-                randomPlayerDeck ? null : (parsedDeck ?? EMPTY_PARSED_DECK),
-                playerCount ?? 2,
-                formatConfig,
-                matchConfig?.match_type,
-                loadActiveDeckBracket(),
-                pileSourceFromParam(pile),
-                resolveLocalAiSeatPlan(gameId, playerCount ?? 2),
-              );
+              deckList = await buildLocalDeckList();
             } catch (deckErr) {
               if (!cancelled) {
                 onNoDeckRef.current?.(deckErr instanceof Error ? deckErr.message : String(deckErr));
@@ -2003,10 +2316,38 @@ export function GameProvider({
           await ensureNativeEngine(nativeEngineKey);
           if (cancelled) return;
 
+          // The pointer is this game's only link to a result the server has
+          // retained, and a finished game's key no longer reconnects. Recover
+          // that result through the same terminal-only flow as online seats;
+          // only a seat the server reports as live resumes play.
+          if (nativeResume) {
+            useMultiplayerStore.getState().setActivePlayerId(nativeResume.playerId ?? 0);
+            const outcome = await recoverFullTerminal(
+              {
+                serverUrl: NATIVE_ENGINE_SERVER_URL,
+                fullKey: nativeResume.fullKey,
+                playerToken: nativeResume.playerToken,
+                terminalOnly: nativeResume.terminalOnly === true,
+                socketFactory: () => new NativeEngineSocket(),
+              },
+              {
+                isCancelled: () => cancelled,
+                emit: (event) => onWsEventRef.current?.(event),
+                unreadableMessage: tRef.current("gameProvider.toasts.retainedTerminalUnreadable"),
+                retainTerminalRoute: () => markNativeSoloSessionTerminal(gameId, nativeResume),
+                releaseTerminalRoute: () => clearNativeSoloSession(gameId, nativeResume),
+              },
+            );
+            if (outcome === "settled") {
+              if (!cancelled) setEngineMode("native");
+              return;
+            }
+          }
+
           const expectedServerVersion =
             "release" in nativeEngineKey ? nativeEngineKey.release.version : undefined;
           nativeAdapter = new WebSocketAdapter(
-            "native-engine",
+            NATIVE_ENGINE_SERVER_URL,
             "host",
             deckList?.player ?? emptySeatDeck(),
             undefined,
@@ -2037,6 +2378,25 @@ export function GameProvider({
                 },
           );
 
+          // The identity this game's pointer holds. The adapter decides when
+          // the session becomes terminal-only and when it ends; the pointer is
+          // the durable copy of that decision, so a result whose ACK never
+          // completed is recovered on the next open. This listener is owned by
+          // the adapter's persistent session lifecycle and survives unmount
+          // while terminal cleanup is pending.
+          let pointerSession: NativeSoloSessionIdentity | null = nativeResume ?? null;
+          nativeAdapter.onEvent((event: WsAdapterEvent) => {
+            if (event.type === "sessionChanged") {
+              if (event.session) {
+                pointerSession = event.session;
+                if (event.session.terminalOnly) markNativeSoloSessionTerminal(gameId, event.session);
+              } else if (pointerSession) {
+                clearNativeSoloSession(gameId, pointerSession);
+                pointerSession = null;
+              }
+            }
+          });
+
           const handleNativeEvent = (event: WsAdapterEvent) => {
             if (event.type === "stateDelivery") {
               useMultiplayerStore.getState().setStateWithheld(event.withheld);
@@ -2055,6 +2415,21 @@ export function GameProvider({
               useGameStore.setState({
                 waitingFor: { type: "GameOver", data: { winner: event.winner } },
               });
+              controller?.dispose();
+              controller = null;
+              if (nativeSessionLive) onWsEventRef.current?.(event);
+            }
+            if (event.type === "terminalDelivery") {
+              useGameStore.setState({
+                waitingFor: { type: "GameOver", data: { winner: event.delivery.display.winner } },
+                ...(event.delivery.finalView ? { gameState: event.delivery.finalView } : {}),
+              });
+              controller?.dispose();
+              controller = null;
+              if (nativeSessionLive) onWsEventRef.current?.(event);
+            }
+            if (event.type === "terminalUnavailable") {
+              if (nativeSessionLive) onWsEventRef.current?.(event);
             }
             if (event.type === "requestRejected" || event.type === "operationFailed") {
               // Application failures leave transport and adapter ownership intact.
@@ -2119,9 +2494,11 @@ export function GameProvider({
           nativeSessionLive = true;
           // Persist the resume pointer only now that the session is live — an
           // earlier write would strand a Resume button if setup failed midway.
-          // Suspending (navigating away) keeps this pointer; only an explicit
-          // Concede (useConcedeHandler → clearGame) removes it. The player token
-          // lives only here — it is the reconnect credential.
+          // Suspending (navigating away) keeps this pointer. It is released
+          // only through the `sessionChanged` listener above, once the game has
+          // ended and its terminal result is acknowledged (a Concede ends the
+          // game the same way). The player token lives only here — it is the
+          // reconnect credential.
           const session = nativeAdapter.nativeSession;
           if (session) {
             saveActiveGame(
@@ -2178,7 +2555,7 @@ export function GameProvider({
             ),
           );
           saveWasmAiResumePointer(gameId, difficulty, playerCount, formatConfig);
-          await setupLocal();
+          await setupLocal(deckList);
         }
       };
 
@@ -2193,10 +2570,8 @@ export function GameProvider({
         // explicit Concede (useConcedeHandler) ends the game. `dispose()` still
         // tears down the socket/loop; it just omits the concede frame.
         nativeAdapter?.dispose();
-        useMultiplayerStore.getState().setStateWithheld(null);
         audioManager.setContext("menu");
-        clearPromptOverlayState();
-        scheduleStoreReset(reset);
+        resetLocalStore();
       };
     }
 
@@ -2206,45 +2581,104 @@ export function GameProvider({
       cancelled = true;
       if (controller) controller.dispose();
       audioManager.setContext("menu");
-      // Issue #2369: drop prompt overlays synchronously so the next mount's
-      // `cancelPendingStoreReset` cannot resurrect convoke payment UI.
-      clearPromptOverlayState();
-      // Clear store state but keep the shared WASM worker alive — its V8
-      // TurboFan-compiled code, card database, and AI pool persist for reuse.
-      const adapter = useGameStore.getState().adapter;
-      if (adapter instanceof WasmAdapter) {
-        // Not awaited (cleanup can't be async), but safe: resetGame is posted
-        // to the same worker's FIFO message queue, so it executes before any
-        // subsequent initializeGame call from the next game session.
-        adapter.resetGameState();
-        // Defer the store clear so a StrictMode remount or dep-change re-run
-        // can cancel it before it fires. On real unmount (user navigates
-        // away), the timeout fires on the next macrotask and clears the store.
-        scheduleStoreReset(() => {
-          useGameStore.setState({
-            gameId: null,
-            gameState: null,
-            events: [],
-            eventHistory: [],
-            logHistory: [],
-            nextLogSeq: 0,
-            adapter: null,
-            gameSessionGeneration: nextGameSessionGeneration(),
-            waitingFor: null,
-            legalActions: [],
-            autoPassRecommended: false,
-            endContinuousEffectOffers: [],
-            manaPaymentShortcutActions: [],
-            spellCosts: {},
-            stateHistory: [],
-            turnCheckpoints: [],
-          });
-        });
-      } else {
-        scheduleStoreReset(reset);
-      }
+      resetLocalStore();
     };
-  }, [gameId, mode, difficulty, joinCode, formatConfig, playerCount, matchConfig, firstPlayer, useBroker, roomName, source, draftId, originUrl, pile]);
+  }, [gameId, mode, difficulty, joinCode, formatConfig, playerCount, matchConfig, firstPlayer, useBroker, roomName, source, draftId, originUrl, pile, launchDeck]);
+
+  // Seat identities derive AFTER the setup effect above: setup re-seeds the
+  // random fallback on every mount, so a derivation placed before it would
+  // lose on a remount with loaded state (and the Horde continuity key would
+  // then suppress every later snapshot as "unchanged"). Deriving last, the
+  // mount run wins over the seed and continuous play and a remount agree.
+  useEffect(() => {
+    if (mode !== "ai") return;
+    // Horde games with themed seats take Horde identities; everything else
+    // falls through to the commander derivation. The commander branch is
+    // one-shot per session — it applies as soon as the state carries a
+    // commander, in whatever zone it is in (see `setupCommanderAvatars`
+    // for why the command zone is the wrong gate). The Horde branch is
+    // continuous: a stage clear replaces the deployed Boss under the same
+    // session, so the seat must re-derive whenever the engine's projected
+    // identity changes. Neither branch unsubscribes: a debug import can
+    // replace the session under this same route (bumping only the session
+    // generation), and a Turtle→Cyberman or Commander→Turtle replacement
+    // must reselect identities instead of keeping the previous game's.
+    let commanderDone = false;
+    let lastHordeKey: string | null = null;
+    let lastGeneration = useGameStore.getState().gameSessionGeneration;
+    // A generation change is a session replacement, never continuous play
+    // (engine snapshots commit without bumping it — only init, resume,
+    // and import do). Reset both branches and reseed the random fallback
+    // for the replacement snapshot's seats, so a replacement neither
+    // branch claims sheds the previous game's themed maps instead of
+    // keeping them.
+    const reselectOnReplace = (state: ReturnType<typeof useGameStore.getState>) => {
+      if (state.gameId !== gameId || state.gameSessionGeneration === lastGeneration) return;
+      lastGeneration = state.gameSessionGeneration;
+      commanderDone = false;
+      lastHordeKey = null;
+      // The count comes from the INSTALLED replacement snapshot, never the
+      // mounted route: a debug import replaces the session under the same
+      // route id without navigating, and the replacement game can seat more
+      // players than the route's count — reseeding from the route would
+      // leave the extra seats with generic labels instead of identities.
+      const replacementSeats = state.gameState ? getSeatCount(state.gameState) : 0;
+      setupRandomAvatars(replacementSeats > 0 ? replacementSeats : (playerCount ?? 2), gameId);
+    };
+    // The projected Horde identity this snapshot themes, or null when no
+    // themed seats apply (non-Horde format, other challenge deck, or no
+    // Boss deployed yet). Bound to the game id and the session generation
+    // as well as the projection: a debug import replaces the session under
+    // the same route id and can reuse the same object ids, so an id-only
+    // key would match a different game and keep its stale names.
+    const hordeKeyFor = (
+      gameState: NonNullable<ReturnType<typeof useGameStore.getState>["gameState"]>,
+      generation: number,
+    ): string | null => {
+      if (gameState.format_config?.format !== "Horde") return null;
+      if (gameState.format_config?.horde_ruleset?.challenge_deck !== "TurtleTeamUpHorde") {
+        return null;
+      }
+      const horde = gameState.derived?.horde;
+      if (!horde || (horde.deployed_boss_ids?.length ?? 0) === 0) return null;
+      return JSON.stringify([
+        gameId,
+        generation,
+        horde.horde_seat_ids ?? [],
+        horde.hero_player_ids ?? [],
+        horde.deployed_boss_ids ?? [],
+      ]);
+    };
+    const applyCommanderAvatars = (state: ReturnType<typeof useGameStore.getState>) => {
+      if (commanderDone || state.gameId !== gameId || !state.gameState) return false;
+      return setupCommanderAvatars(state.gameState);
+    };
+    const applyHordeAvatars = (state: ReturnType<typeof useGameStore.getState>) => {
+      if (state.gameId !== gameId || !state.gameState) return false;
+      const key = hordeKeyFor(state.gameState, state.gameSessionGeneration);
+      if (key === null) return false;
+      // Identity unchanged: themed seats are already active, so neither a
+      // rewrite (which would clobber a user rename) nor a refetch is due.
+      // Returning true keeps the commander fallback short-circuited.
+      if (key === lastHordeKey) return true;
+      if (!setupHordeAvatars(state.gameState, gameId)) return false;
+      lastHordeKey = key;
+      return true;
+    };
+    const unsub = useGameStore.subscribe((state) => {
+      reselectOnReplace(state);
+      if (applyHordeAvatars(state)) return;
+      if (applyCommanderAvatars(state)) {
+        commanderDone = true;
+      }
+    });
+    const state = useGameStore.getState();
+    reselectOnReplace(state);
+    if (!applyHordeAvatars(state) && applyCommanderAvatars(state)) {
+      commanderDone = true;
+    }
+    return unsub;
+  }, [mode, gameId, playerCount]);
 
   return (
     <GameDispatchContext.Provider value={dispatchAction}>

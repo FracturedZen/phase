@@ -20,6 +20,7 @@ impl PackSource for Source {
                     name: format!("Card {suffix}"),
                     set_code: "TST".into(),
                     collector_number: i.to_string(),
+                    printing: None,
                     rarity: if i == 1 { "rare" } else { "common" }.into(),
                     colors: vec![],
                     cmc: 0,
@@ -47,6 +48,7 @@ impl PackSource for MixedRoundSource {
                     name: format!("Mixed {seat}-{round}-{card}"),
                     set_code: MIXED_CODES[round_index].into(),
                     collector_number: card.to_string(),
+                    printing: None,
                     rarity: "common".into(),
                     colors: vec![],
                     cmc: 0,
@@ -73,6 +75,7 @@ impl PackSource for UnequalChaosSource {
                     set_code: MIXED_CODES[(usize::from(seat) + round_index) % MIXED_CODES.len()]
                         .into(),
                     collector_number: card.to_string(),
+                    printing: None,
                     rarity: "common".into(),
                     colors: vec![],
                     cmc: 0,
@@ -599,6 +602,300 @@ fn fifo_selection_accepted_reports_returned_and_discarded_ids() {
     assert_eq!(
         serde_json::from_str::<Vec<DraftDelta>>(&encoded).unwrap(),
         events
+    );
+}
+
+/// The pass and round-outcome deltas among `events`, in order.
+fn pass_and_round_deltas(events: &[DraftDelta]) -> Vec<DraftDelta> {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                DraftDelta::PackPassed
+                    | DraftDelta::PackExhausted { .. }
+                    | DraftDelta::TransitionedTo { .. }
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn fifo_selection_that_passes_its_remainder_reports_pack_passed() {
+    let mut session = fixture(DraftKind::Premier, 6, 0, 0, 0, None);
+    let prompt_id = prompt(&session, 0);
+    let action = select(&session, 0, ids(0, &["z"]), vec![], vec![]);
+    let events = apply_at(&mut session, action, None, 1100).unwrap();
+    // Reach: the remainder joined the next seat's queue, behind its own pack.
+    let queue = &session.fifo.as_ref().unwrap().seats[1].queue;
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue.back().unwrap().pack_id, DraftPackId(0));
+    assert_eq!(
+        card_ids(&queue.back().unwrap().pack.0),
+        ids(0, &["a", "y", "b", "x", "c"])
+    );
+    assert_eq!(pass_and_round_deltas(&events), vec![DraftDelta::PackPassed]);
+    assert_eq!(
+        events,
+        vec![
+            DraftDelta::CardPicked {
+                seat: 0,
+                card_instance_id: "s0-r0-z".into(),
+            },
+            DraftDelta::PackPassed,
+            expected(prompt_id, ids(0, &["z"]), vec![], vec![], vec![]),
+        ]
+    );
+
+    // The picks take every card of the head, and the returned draft-effect
+    // card is the remainder that moves on.
+    let mut session = fixture(DraftKind::Premier, 3, 0, 0, 0, Some(1));
+    choose(&mut session, 1, 1100);
+    choose(&mut session, 0, 1100);
+    assert_eq!(
+        card_ids(&session.head_pack(1).unwrap().0),
+        ids(0, &["a", "y"])
+    );
+    let prompt_id = prompt(&session, 1);
+    let action = select(
+        &session,
+        1,
+        ids(0, &["a", "y"]),
+        vec![],
+        vec!["s1-r0-z".into()],
+    );
+    let events = apply_at(&mut session, action, None, 1100).unwrap();
+    // Reach: the returned card is the pack the next seat now holds last.
+    let queue = &session.fifo.as_ref().unwrap().seats[2].queue;
+    assert_eq!(queue.back().unwrap().pack_id, DraftPackId(0));
+    assert_eq!(card_ids(&queue.back().unwrap().pack.0), vec!["s1-r0-z"]);
+    assert_eq!(pass_and_round_deltas(&events), vec![DraftDelta::PackPassed]);
+    assert_eq!(
+        events,
+        vec![
+            DraftDelta::CardPicked {
+                seat: 1,
+                card_instance_id: "s0-r0-a".into(),
+            },
+            DraftDelta::CardPicked {
+                seat: 1,
+                card_instance_id: "s0-r0-y".into(),
+            },
+            DraftDelta::PackPassed,
+            expected(
+                prompt_id,
+                ids(0, &["a", "y"]),
+                vec![],
+                vec!["s1-r0-z".into()],
+                vec![]
+            ),
+        ]
+    );
+}
+
+#[test]
+fn fifo_selection_that_empties_its_head_reports_no_pack_passed() {
+    // The last card of a pack passed on by the previous seat.
+    let mut session = fixture(DraftKind::Premier, 2, 0, 0, 0, None);
+    choose(&mut session, 0, 1100);
+    choose(&mut session, 1, 1100);
+    assert_eq!(card_ids(&session.head_pack(1).unwrap().0), ids(0, &["a"]));
+    let prompt_id = prompt(&session, 1);
+    let action = select(&session, 1, ids(0, &["a"]), vec![], vec![]);
+    let events = apply_at(&mut session, action, None, 1100).unwrap();
+    // Reach: the selection was accepted, its head is gone, and the round goes
+    // on while the next seat still holds two packs.
+    assert_eq!(
+        accepted(&events),
+        vec![expected(
+            prompt_id.clone(),
+            ids(0, &["a"]),
+            vec![],
+            vec![],
+            vec![]
+        )]
+    );
+    assert!(session.head_pack(1).is_none());
+    assert_eq!(session.status, Drafting);
+    assert_eq!(session.current_pack_number, 0);
+    assert_eq!(session.fifo.as_ref().unwrap().seats[2].queue.len(), 2);
+    assert_eq!(pass_and_round_deltas(&events), Vec::<DraftDelta>::new());
+    assert_eq!(
+        events,
+        vec![
+            DraftDelta::CardPicked {
+                seat: 1,
+                card_instance_id: "s0-r0-a".into(),
+            },
+            expected(prompt_id, ids(0, &["a"]), vec![], vec![], vec![]),
+        ]
+    );
+
+    // A pick and a burn that take the whole head.
+    let mut session = fixture(DraftKind::Premier, 2, 1, 0, 0, None);
+    let prompt_id = prompt(&session, 0);
+    let action = select(&session, 0, ids(0, &["z"]), ids(0, &["a"]), vec![]);
+    let events = apply_at(&mut session, action, None, 1100).unwrap();
+    assert_eq!(
+        accepted(&events),
+        vec![expected(
+            prompt_id.clone(),
+            ids(0, &["z"]),
+            ids(0, &["a"]),
+            vec![],
+            vec![]
+        )]
+    );
+    assert!(session.head_pack(0).is_none());
+    assert_eq!(session.status, Drafting);
+    assert_eq!(session.fifo.as_ref().unwrap().seats[1].queue.len(), 1);
+    assert_eq!(pass_and_round_deltas(&events), Vec::<DraftDelta>::new());
+    assert_eq!(
+        events,
+        vec![
+            DraftDelta::CardPicked {
+                seat: 0,
+                card_instance_id: "s0-r0-z".into(),
+            },
+            expected(prompt_id, ids(0, &["z"]), ids(0, &["a"]), vec![], vec![]),
+        ]
+    );
+}
+
+#[test]
+fn fifo_selection_that_discards_its_remainder_reports_no_pack_passed() {
+    let mut session = fixture(DraftKind::Premier, 4, 0, 3, 0, None);
+    let prompt_id = prompt(&session, 0);
+    let action = select(&session, 0, ids(0, &["z"]), vec![], vec![]);
+    let events = apply_at(&mut session, action, None, 1100).unwrap();
+    // Reach: the three remaining cards were discarded at the threshold, and
+    // the next seat still holds only its own pack.
+    let discarded = ids(0, &["a", "y", "b"]);
+    assert_eq!(
+        accepted(&events),
+        vec![expected(
+            prompt_id.clone(),
+            ids(0, &["z"]),
+            vec![],
+            vec![],
+            discarded.clone()
+        )]
+    );
+    assert!(session.head_pack(0).is_none());
+    assert_eq!(session.status, Drafting);
+    assert_eq!(session.current_pack_number, 0);
+    let queue = &session.fifo.as_ref().unwrap().seats[1].queue;
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue.front().unwrap().pack_id, DraftPackId(1));
+    assert_eq!(pass_and_round_deltas(&events), Vec::<DraftDelta>::new());
+    assert_eq!(
+        events,
+        vec![
+            DraftDelta::CardPicked {
+                seat: 0,
+                card_instance_id: "s0-r0-z".into(),
+            },
+            expected(prompt_id, ids(0, &["z"]), vec![], vec![], discarded),
+        ]
+    );
+}
+
+#[test]
+fn fifo_expiry_that_empties_its_head_reports_no_pack_passed() {
+    let mut session = fixture(DraftKind::Premier, 2, 0, 0, 0, None);
+    // Seat 3's remainder becomes seat 0's only pack at 1200, so seat 0's
+    // prompt falls due at 2200. Seats 1 and 2 move on at 1300, so their next
+    // prompts fall due at 2300.
+    choose(&mut session, 0, 1100);
+    choose(&mut session, 3, 1200);
+    choose(&mut session, 1, 1300);
+    choose(&mut session, 2, 1300);
+    assert_eq!(card_ids(&session.head_pack(0).unwrap().0), ids(3, &["a"]));
+    let expiring = prompt(&session, 0);
+    let events = apply_at(&mut session, DraftAction::AdvanceClock, None, 2200).unwrap();
+    // Reach: only seat 0's expiry selection ran and it took the head's last
+    // card; the round goes on with every other seat holding a pack.
+    assert_eq!(
+        accepted(&events),
+        vec![expected(
+            expiring.clone(),
+            ids(3, &["a"]),
+            vec![],
+            vec![],
+            vec![]
+        )]
+    );
+    assert!(session.head_pack(0).is_none());
+    assert_eq!(session.status, Drafting);
+    assert_eq!(session.current_pack_number, 0);
+    assert!((1..4).all(|seat| session.head_pack(seat).is_some()));
+    assert_eq!(pass_and_round_deltas(&events), Vec::<DraftDelta>::new());
+    assert_eq!(
+        events,
+        vec![
+            DraftDelta::CardPicked {
+                seat: 0,
+                card_instance_id: "s3-r0-a".into(),
+            },
+            expected(expiring, ids(3, &["a"]), vec![], vec![], vec![]),
+        ]
+    );
+}
+
+#[test]
+fn fifo_round_ending_selection_keeps_its_round_outcome() {
+    // One card per pack: the fourth selection of a round empties the last
+    // queue, so it ends the round.
+    for (review, outcome) in [
+        (0, DraftDelta::PackExhausted { new_pack_number: 1 }),
+        (1000, DraftDelta::TransitionedTo { status: Review }),
+    ] {
+        let mut session = fixture(DraftKind::Premier, 1, 0, 0, review, None);
+        for seat in 0..3 {
+            choose(&mut session, seat, 1100);
+        }
+        assert_eq!(session.status, Drafting);
+        assert_eq!(session.current_pack_number, 0);
+        let prompt_id = prompt(&session, 3);
+        let events = choose(&mut session, 3, 1100);
+        assert_eq!(pass_and_round_deltas(&events), vec![outcome.clone()]);
+        assert_eq!(
+            events,
+            vec![
+                DraftDelta::CardPicked {
+                    seat: 3,
+                    card_instance_id: "s3-r0-z".into(),
+                },
+                outcome,
+                expected(prompt_id, ids(3, &["z"]), vec![], vec![], vec![]),
+            ]
+        );
+    }
+
+    // The last round's last selection moves the draft to deckbuilding.
+    let mut session = fixture(DraftKind::Premier, 1, 0, 0, 0, None);
+    drain_round(&mut session, 1100);
+    for seat in 0..3 {
+        choose(&mut session, seat, 1100);
+    }
+    let prompt_id = prompt(&session, 3);
+    let events = choose(&mut session, 3, 1100);
+    assert_eq!(session.status, Deckbuilding);
+    let outcome = DraftDelta::TransitionedTo {
+        status: Deckbuilding,
+    };
+    assert_eq!(pass_and_round_deltas(&events), vec![outcome.clone()]);
+    assert_eq!(
+        events,
+        vec![
+            DraftDelta::CardPicked {
+                seat: 3,
+                card_instance_id: "s3-r1-z".into(),
+            },
+            outcome,
+            expected(prompt_id, vec!["s3-r1-z".into()], vec![], vec![], vec![]),
+        ]
     );
 }
 
@@ -1252,6 +1549,72 @@ fn fifo_deadlines_are_prompt_scoped() {
             .is_empty()
     );
     assert_eq!(session, before);
+}
+
+#[test]
+fn fifo_next_running_deadline_is_the_deadline_expiry_acts_on() {
+    let mut session = fixture(DraftKind::Premier, 6, 0, 0, 0, None);
+    let due = crate::clock::next_running_deadline(&session).expect("a running clock");
+    choose(&mut session, 0, 1500);
+    assert_eq!(crate::clock::next_running_deadline(&session), Some(due));
+    let mut early = session.clone();
+    let events = apply_at(&mut early, DraftAction::AdvanceClock, None, due - 1).unwrap();
+    assert!(accepted(&events).is_empty());
+    let events = apply_at(&mut session, DraftAction::AdvanceClock, None, due).unwrap();
+    assert!(!accepted(&events).is_empty());
+    assert!(crate::clock::next_running_deadline(&session).is_some_and(|next| next > due));
+
+    let mut untimed_config = config(DraftKind::Premier, 6, 0, 0, 0);
+    untimed_config.clock_policy.pick = PickClockPolicy::Off;
+    let mut untimed = lobby(untimed_config);
+    apply_at(
+        &mut untimed,
+        DraftAction::StartDraft,
+        Some(&Source {
+            size: 6,
+            effect_seat: None,
+        }),
+        1000,
+    )
+    .unwrap();
+    assert_eq!(untimed.status, Drafting);
+    assert_eq!(crate::clock::next_running_deadline(&untimed), None);
+
+    let legacy = legacy_mixed_fixture(DraftKind::Premier);
+    assert_eq!(crate::clock::next_running_deadline(&legacy), None);
+}
+
+#[test]
+fn fifo_next_running_deadline_follows_pause_resume_and_review() {
+    let mut session = fixture(DraftKind::Premier, 2, 0, 0, 1000, None);
+    drain_round(&mut session, 1100);
+    assert_eq!(session.status, Review);
+    assert_eq!(crate::clock::next_running_deadline(&session), Some(2100));
+    apply_at(
+        &mut session,
+        DraftAction::Control {
+            control: DraftControl::Pause {
+                reason: DraftPauseReason::PausedByHost,
+            },
+        },
+        None,
+        1600,
+    )
+    .unwrap();
+    assert_eq!(crate::clock::next_running_deadline(&session), None);
+    apply_at(
+        &mut session,
+        DraftAction::Control {
+            control: DraftControl::Resume,
+        },
+        None,
+        9000,
+    )
+    .unwrap();
+    assert_eq!(crate::clock::next_running_deadline(&session), Some(9500));
+    apply_at(&mut session, DraftAction::AdvanceClock, None, 9500).unwrap();
+    assert_eq!(session.status, Drafting);
+    assert_eq!(crate::clock::next_running_deadline(&session), Some(10500));
 }
 
 #[test]
@@ -2093,6 +2456,9 @@ fn fifo_snapshots_continue_through_review_and_tournament() {
                 seat,
                 main_deck: vec!["Forest".into(); 40],
                 commanders: Vec::new(),
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
             2700,
@@ -2838,6 +3204,9 @@ fn legacy_upgrade_preserves_retained_clocks_and_known_missing_fields() {
                 seat,
                 main_deck: vec!["Forest".into(); 40],
                 commanders: Vec::new(),
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             None,
         )
@@ -3405,7 +3774,10 @@ fn legacy_draft_wire_shapes_remain_unchanged() {
         serde_json::to_string(&DraftAction::SubmitDeck {
             seat: 1,
             main_deck: vec!["Forest".into()],
-            commanders: Vec::new()
+            commanders: Vec::new(),
+            companion: None,
+            copy_selection: None,
+            printings: Vec::new()
         })
         .unwrap(),
         r#"{"type":"SubmitDeck","data":{"seat":1,"main_deck":["Forest"],"commanders":[]}}"#
@@ -4404,6 +4776,9 @@ fn fifo_only_actions_are_classified_once() {
                 seat: 0,
                 main_deck: vec![],
                 commanders: vec![],
+                companion: None,
+                copy_selection: None,
+                printings: Vec::new(),
             },
             false,
         ),
@@ -4742,6 +5117,7 @@ fn fifo_commander_draft_effect_takes_the_step_plus_one_card() {
                         name: format!("Card {index}"),
                         set_code: "TST".into(),
                         collector_number: index.to_string(),
+                        printing: None,
                         rarity: "common".into(),
                         colors: vec![],
                         cmc: 0,
@@ -5767,4 +6143,635 @@ fn fifo_own_admission_checks_keep_their_order() {
         Ok(sealed.clone()),
         "a legacy Sealed session is returned before the upgrade's FIFO check"
     );
+}
+
+fn shared_fifo_legacy_admission() -> serde_json::Value {
+    serde_json::from_str(include_str!(
+        "../../../fixtures/draft-contract/fifo_legacy_admission.json"
+    ))
+    .unwrap()
+}
+
+/// Each field the client's legacy view check or the guest decoder's seat bound
+/// reads, with its presence and value.
+fn view_verdict_fields(view: &serde_json::Value) -> Vec<(String, Option<serde_json::Value>)> {
+    let seats = view["seats"]
+        .as_array()
+        .expect("a player view publishes its seats");
+    let mut fields = vec![
+        ("flow".to_string(), view.get("flow").cloned()),
+        ("status".to_string(), view.get("status").cloned()),
+        (
+            "fifo present".to_string(),
+            Some(serde_json::Value::Bool(view.get("fifo").is_some())),
+        ),
+        (
+            "seat count".to_string(),
+            Some(serde_json::Value::from(seats.len())),
+        ),
+    ];
+    fields.extend(seats.iter().enumerate().map(|(index, seat)| {
+        (
+            format!("seats[{index}].active_pack_count"),
+            seat.get("active_pack_count").cloned(),
+        )
+    }));
+    fields
+}
+
+/// A selection passes its remainder, so that seat 1 holds its own pack and the
+/// passed one.
+fn queued_fifo_session() -> DraftSession {
+    let mut session = fixture(DraftKind::Premier, 2, 0, 0, 0, None);
+    let action = select(&session, 0, ids(0, &["z"]), vec![], vec![]);
+    apply_at(&mut session, action, None, 1100).unwrap();
+    assert_eq!(session.fifo.as_ref().unwrap().seats[1].queue.len(), 2);
+    session
+}
+
+#[test]
+fn shared_fixture_views_carry_the_engine_projection_fields() {
+    let shared = shared_fifo_legacy_admission();
+    let queued = queued_fifo_session();
+    // Every seat drafts its one-card pack, and the Review delay opens Review.
+    let mut review = fixture(DraftKind::Premier, 1, 0, 0, 1000, None);
+    for seat in 0..4 {
+        choose(&mut review, seat, 1100);
+    }
+    assert_eq!(review.status, Review);
+    let queued_view = serde_json::to_value(filter_for_player(&queued, 2)).unwrap();
+    let review_view = serde_json::to_value(filter_for_player(&review, 2)).unwrap();
+    assert!(queued_view["seats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|seat| seat["active_pack_count"]
+            .as_u64()
+            .is_some_and(|count| count >= 2)));
+    assert_eq!(review_view["status"], "Review");
+    assert!(review_view["seats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|seat| seat["active_pack_count"].as_u64() == Some(0)));
+    assert_eq!(
+        view_verdict_fields(&shared["queued_view"]),
+        view_verdict_fields(&queued_view)
+    );
+    assert_eq!(
+        view_verdict_fields(&shared["review_view"]),
+        view_verdict_fields(&review_view)
+    );
+}
+
+// Reduced to the two ISD sheet entries that can open the same Walking Corpse.
+fn walking_corpse_boosters() -> crate::pack_generator::PackGenerator {
+    let pool = crate::extraction::extract_set_pool(
+        r#"{"data":{
+            "code":"ISD","name":"Innistrad",
+            "cards":[{
+                "uuid":"2ec59d3a-daa3-587e-a102-cb25ad5a8b60",
+                "name":"Walking Corpse","setCode":"ISD","number":"126",
+                "rarity":"common","frameVersion":"2003","finishes":["foil","nonfoil"],
+                "type":"Creature — Zombie","manaValue":2,"colors":["B"]
+            }],
+            "booster":{"draft":{
+                "boostersTotalWeight":9,
+                "boosters":[{"weight":9,"contents":{"foil":1,"sfcCommon":1}}],
+                "sheets":{
+                    "foil":{"foil":true,"totalWeight":804,"cards":{"2ec59d3a-daa3-587e-a102-cb25ad5a8b60":804}},
+                    "sfcCommon":{"totalWeight":1,"cards":{"2ec59d3a-daa3-587e-a102-cb25ad5a8b60":1}}
+                }
+            }}
+        }}"#,
+    )
+    .unwrap()
+    .unwrap();
+    crate::pack_generator::PackGenerator::new(pool)
+}
+
+fn opened_printing_config(kind: DraftKind) -> DraftConfig {
+    let mut cfg = config(kind, 2, 0, 0, 0);
+    cfg.source = DraftSource::single_set("ISD");
+    cfg.set_code = "ISD".into();
+    cfg
+}
+
+#[test]
+fn passed_opened_printing_survives_pick_view_and_snapshot() {
+    let source = walking_corpse_boosters();
+    for first_is_foil in [false, true] {
+        let mut session = lobby(opened_printing_config(DraftKind::Premier));
+        apply_at(&mut session, DraftAction::StartDraft, Some(&source), 1000).unwrap();
+
+        let pack = filter_for_player(&session, 0).current_pack.unwrap();
+        assert_eq!(pack.len(), 2);
+        let foil = &pack[0];
+        let ordinary = &pack[1];
+        assert_eq!(foil.name, "Walking Corpse");
+        assert_eq!(ordinary.name, foil.name);
+        assert_ne!(foil.instance_id, ordinary.instance_id);
+        let foil_printing = foil.printing.as_ref().unwrap();
+        assert_eq!(foil_printing.set_code, "ISD");
+        assert_eq!(foil_printing.collector_number, "126");
+        assert_eq!(
+            foil_printing.finish,
+            Some(serde_json::json!({"foil":"standard"}))
+        );
+        let ordinary_printing = ordinary.printing.as_ref().unwrap();
+        assert_eq!(ordinary_printing.collector_number, "126");
+        assert_eq!(ordinary_printing.finish, None);
+
+        let (first, passed) = if first_is_foil {
+            (foil, ordinary)
+        } else {
+            (ordinary, foil)
+        };
+        let action = select(&session, 0, vec![first.instance_id.clone()], vec![], vec![]);
+        apply_at(&mut session, action, None, 1100).unwrap();
+        // Clear seat 1's opening pack so its head is the pack passed by seat 0.
+        choose(&mut session, 1, 1101);
+        let receiving_view = filter_for_player(&session, 1);
+        assert_eq!(receiving_view.fifo.unwrap().head.unwrap().opening_seat, 0);
+        assert_eq!(receiving_view.current_pack.unwrap(), vec![passed.clone()]);
+        let action = select(
+            &session,
+            1,
+            vec![passed.instance_id.clone()],
+            vec![],
+            vec![],
+        );
+        apply_at(&mut session, action, None, 1102).unwrap();
+
+        let encoded = serde_json::to_string(&session).unwrap();
+        let restored: DraftSession = serde_json::from_str(&encoded).unwrap();
+        restored.validate_persisted_snapshot().unwrap();
+        assert_eq!(filter_for_player(&restored, 0).pool, vec![first.clone()]);
+        let owner = filter_for_player(&restored, 1);
+        assert_eq!(owner.pool.last(), Some(passed));
+        let wire = serde_json::to_value(&owner).unwrap();
+        let expected = if first_is_foil {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!({"foil":"standard"})
+        };
+        assert_eq!(wire["pool"][1]["printing"]["resolved_finish"], expected);
+        let opponent = filter_for_player(&restored, 0);
+        assert!(!opponent
+            .pool
+            .iter()
+            .any(|card| card.instance_id == passed.instance_id));
+        let spectator = filter_for_spectator(&restored, SpectatorVisibility::Public);
+        assert_eq!(spectator.status, Drafting);
+        assert!(spectator.pools.is_none());
+        let omniscient = filter_for_spectator(&restored, SpectatorVisibility::Omniscient);
+        assert_eq!(omniscient.pools.unwrap()[1].last(), Some(passed));
+
+        let mut historical = serde_json::to_value(&restored).unwrap();
+        historical["pools"][1][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("printing");
+        historical["fifo"]["cards"][passed.instance_id.as_str()]["card"]
+            .as_object_mut()
+            .unwrap()
+            .remove("printing");
+        let historical: DraftSession = serde_json::from_value(historical).unwrap();
+        historical.validate_persisted_snapshot().unwrap();
+        let owner = filter_for_player(&historical, 1);
+        assert_eq!(owner.pool[1].instance_id, passed.instance_id);
+        assert_eq!(owner.pool[1].printing, None);
+    }
+}
+
+#[test]
+fn sealed_owner_receives_opened_finish_in_all_six_boosters() {
+    let source = walking_corpse_boosters();
+    let mut cfg = opened_printing_config(DraftKind::Sealed);
+    cfg.pack_count = 6;
+    cfg.clock_policy = DraftClockPolicy::default();
+    let mut session = lobby(cfg);
+    apply_at(&mut session, DraftAction::StartDraft, Some(&source), 1000).unwrap();
+
+    let owner = filter_for_player(&session, 0);
+    assert_eq!(owner.status, Deckbuilding);
+    assert_eq!(owner.pool.len(), 12);
+    let packs = owner.sealed_packs.unwrap();
+    assert_eq!(packs.len(), 6);
+    for pack in packs {
+        assert_eq!(pack.len(), 2);
+        let foil = pack[0].printing.as_ref().unwrap();
+        assert_eq!(foil.collector_number, "126");
+        assert_eq!(foil.finish, Some(serde_json::json!({"foil":"standard"})));
+        assert_eq!(pack[1].printing.as_ref().unwrap().finish, None);
+    }
+    let spectator = filter_for_spectator(&session, SpectatorVisibility::Public);
+    assert_eq!(spectator.status, Deckbuilding);
+    assert!(spectator.pools.is_none());
+}
+
+#[test]
+fn winston_set_boosters_keep_the_revealed_copy_and_hide_other_piles() {
+    let source = walking_corpse_boosters();
+    let mut cfg = opened_printing_config(DraftKind::Winston);
+    cfg.flow = DraftFlow::LegacyBarrier;
+    cfg.pod_size = 2;
+    cfg.pack_count = DraftKind::Winston.procedure().packs_per_player;
+    cfg.clock_policy = DraftClockPolicy::default();
+    let mut session = DraftSession::new(cfg, human_seats(2), "winston-printings".into());
+    apply(&mut session, DraftAction::StartDraft, Some(&source)).unwrap();
+
+    for _ in 0..7 {
+        let active = session.shared_stack.as_ref().unwrap().active_seat;
+        let view = filter_for_player(&session, active).shared_stack.unwrap();
+        let pile = &view.piles[usize::from(view.active_pile)];
+        assert!(!pile.revealed.is_empty());
+        let hidden = filter_for_player(&session, 1 - active)
+            .shared_stack
+            .unwrap();
+        assert_eq!(
+            hidden.piles[usize::from(view.active_pile)].total,
+            pile.total
+        );
+        assert!(hidden.piles.iter().all(|pile| pile.revealed.is_empty()));
+        let expected = pile.revealed.clone();
+        apply(
+            &mut session,
+            DraftAction::SharedStackDecision {
+                seat: active,
+                pile: view.active_pile,
+                decision: SharedStackPileDecision::Take,
+            },
+            None,
+        )
+        .unwrap();
+        let owner = filter_for_player(&session, active);
+        assert!(owner.pool.ends_with(&expected));
+        if let Some(foil) = expected
+            .iter()
+            .find(|card| card.instance_id.ends_with("-0"))
+        {
+            let printing = foil.printing.as_ref().unwrap();
+            assert_eq!(printing.collector_number, "126");
+            assert_eq!(
+                printing.finish,
+                Some(serde_json::json!({"foil":"standard"}))
+            );
+            return;
+        }
+    }
+    panic!("expected a revealed foil from the set-backed Winston stack");
+}
+
+#[test]
+fn explicit_main_deck_copies_replace_atomically_and_stay_owner_only() {
+    use engine::types::card_printing::{CardPrinting, DeckPrinting, DeckSection};
+
+    struct WithUnannotatedCorpse(crate::pack_generator::PackGenerator);
+    impl PackSource for WithUnannotatedCorpse {
+        fn generate_pack(&self, rng: &mut dyn rand::RngCore, seat: u8, round: u8) -> DraftPack {
+            let mut pack = self.0.generate_pack(rng, seat, round);
+            if seat == 0 && round == 5 {
+                pack.0[0].printing = None;
+            }
+            pack
+        }
+    }
+
+    let source = WithUnannotatedCorpse(walking_corpse_boosters());
+    let mut cfg = opened_printing_config(DraftKind::Sealed);
+    cfg.pod_size = 2;
+    cfg.pack_count = 6;
+    cfg.clock_policy = DraftClockPolicy::default();
+    let mut session = lobby(cfg);
+    apply_at(&mut session, DraftAction::StartDraft, Some(&source), 1000).unwrap();
+    let [foil, ordinary, another_foil, another_ordinary, extra_foil, ..] = &session.pools[0][..]
+    else {
+        panic!("the real ISD sheets must supply both twins");
+    };
+    let (foil, ordinary, another_foil, another_ordinary, extra_foil) = (
+        foil.clone(),
+        ordinary.clone(),
+        another_foil.clone(),
+        another_ordinary.clone(),
+        extra_foil.clone(),
+    );
+    let foreign = session.pools[1][0].instance_id.clone();
+    let unannotated = session.pools[0]
+        .iter()
+        .find(|card| card.printing.is_none())
+        .expect("one opened corpse has no printing annotation")
+        .clone();
+    let slots = |ids: &[&str]| {
+        let mut slots: Vec<_> = ids.iter().map(|id| Some((*id).to_owned())).collect();
+        slots.resize(40, None);
+        slots
+    };
+    let action = |seat, copies, count| {
+        let mut main_deck = vec!["Walking Corpse".to_owned(); count];
+        main_deck.resize(40, "Swamp".into());
+        DraftAction::SubmitDeck {
+            seat,
+            main_deck,
+            commanders: vec![],
+            companion: None,
+            copy_selection: copies,
+            printings: vec![
+                DeckPrinting {
+                    section: DeckSection::MainDeck,
+                    name: "Walking Corpse".into(),
+                    count: 1,
+                    printing: foil.printing.clone().unwrap(),
+                },
+                DeckPrinting {
+                    section: DeckSection::MainDeck,
+                    name: "Swamp".into(),
+                    count: 40,
+                    printing: CardPrinting::owner("isd", "258"),
+                },
+            ],
+        }
+    };
+    for (now, selected) in [(1200, &foil), (1201, &ordinary)] {
+        let mut submit = action(
+            0,
+            Some(slots(&[&selected.instance_id, &unannotated.instance_id])),
+            2,
+        );
+        let DraftAction::SubmitDeck {
+            main_deck,
+            copy_selection: Some(selection),
+            ..
+        } = &mut submit
+        else {
+            unreachable!();
+        };
+        main_deck.swap(1, 2);
+        selection.swap(1, 2);
+        let deltas = apply_at(&mut session, submit, None, now).unwrap();
+        assert!(deltas.contains(&DraftDelta::DeckSubmitted { seat: 0 }));
+        let partition = session.submitted_decks[&PlayerId(0)]
+            .accepted_copy_partition
+            .as_ref()
+            .unwrap();
+        assert_eq!(partition.main_slots.len(), 40);
+        assert_eq!(
+            partition.main_slots[0],
+            Some(AcceptedPhysicalCopy::from(selected))
+        );
+        assert!(partition.main_slots[1].is_none());
+        assert_eq!(
+            partition.main_slots[2],
+            Some(AcceptedPhysicalCopy {
+                instance_id: unannotated.instance_id.clone(),
+                name: "Walking Corpse".into(),
+                printing: None,
+            })
+        );
+        assert!(partition.main_slots[3..].iter().all(Option::is_none));
+        assert_eq!(
+            partition.sideboard,
+            session.pools[0]
+                .iter()
+                .filter(|card| {
+                    card.instance_id != selected.instance_id
+                        && card.instance_id != unannotated.instance_id
+                })
+                .map(AcceptedPhysicalCopy::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(partition.companion_index, None);
+        let owner = filter_for_player(&session, 0);
+        let names = owner.submitted_main_deck.unwrap();
+        assert_eq!(names[0], "Walking Corpse");
+        assert_eq!(names.len(), 40);
+        assert_eq!(
+            owner.submitted_main_printings.unwrap(),
+            vec![DeckPrinting {
+                section: DeckSection::MainDeck,
+                name: selected.name.clone(),
+                count: 1,
+                printing: selected.printing.clone().unwrap(),
+            }]
+        );
+        let legacy_rows = &session.submitted_decks[&PlayerId(0)].printings;
+        assert_eq!(legacy_rows.len(), 2);
+        assert_eq!(legacy_rows[0].name, "Walking Corpse");
+        assert_eq!(legacy_rows[0].count, 1);
+        assert_eq!(legacy_rows[0].printing.finish, None);
+        assert_eq!(legacy_rows[1].name, "Swamp");
+        assert_eq!(legacy_rows[1].count, 38);
+    }
+
+    let before = session.clone();
+    for (selection, count, reason) in [
+        (
+            slots(&[&foil.instance_id, &foil.instance_id]),
+            2,
+            "already used",
+        ),
+        (slots(&[&foreign]), 1, "missing from the seat"),
+        (slots(&[&foil.instance_id]), 0, "does not match"),
+        (
+            vec![Some(foil.instance_id.clone())],
+            1,
+            "every main-deck slot",
+        ),
+        (slots(&[]), 1, "not an addable card"),
+    ] {
+        let error =
+            apply_at(&mut session, action(0, Some(selection), count), None, 1202).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(session, before);
+    }
+
+    apply_at(
+        &mut session,
+        action(
+            0,
+            Some(slots(&[
+                &foil.instance_id,
+                &another_foil.instance_id,
+                &ordinary.instance_id,
+                &another_ordinary.instance_id,
+                &extra_foil.instance_id,
+            ])),
+            5,
+        ),
+        None,
+        1203,
+    )
+    .unwrap();
+    let rows = filter_for_player(&session, 0)
+        .submitted_main_printings
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.count).collect::<Vec<_>>(),
+        [2, 2, 1]
+    );
+    assert_eq!(rows[0].printing.finish, rows[2].printing.finish);
+    assert_ne!(rows[0].printing.finish, rows[1].printing.finish);
+
+    let saved = serde_json::to_string(&session).unwrap();
+    let restored: DraftSession = serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored.submitted_decks, session.submitted_decks);
+    let owner = serde_json::to_value(filter_for_player(&restored, 0)).unwrap();
+    assert!(!owner.to_string().contains("accepted_copy_partition"));
+    let mut historical = serde_json::to_value(&session).unwrap();
+    let old_row = historical["submitted_decks"]["0"].as_object_mut().unwrap();
+    assert!(old_row.remove("accepted_copy_partition").is_some());
+    let historical: DraftSession = serde_json::from_value(historical).unwrap();
+    assert!(historical.submitted_decks[&PlayerId(0)]
+        .accepted_copy_partition
+        .is_none());
+    assert_eq!(
+        filter_for_player(&historical, 0).submitted_main_printings,
+        Some(rows.clone())
+    );
+    assert_eq!(
+        filter_for_player(&restored, 0).submitted_main_printings,
+        Some(rows)
+    );
+    let other = serde_json::to_value(filter_for_player(&restored, 1)).unwrap();
+    assert_eq!(other["seats"][0]["has_submitted_deck"], true);
+    assert!(other.get("submitted_main_deck").is_none());
+    assert!(other.get("submitted_main_printings").is_none());
+    assert!(!other.to_string().contains("accepted_copy_partition"));
+    for visibility in [SpectatorVisibility::Public, SpectatorVisibility::Omniscient] {
+        let spectator = serde_json::to_value(filter_for_spectator(&restored, visibility)).unwrap();
+        assert_eq!(spectator["seats"][0]["has_submitted_deck"], true);
+        assert!(spectator.get("submitted_main_deck").is_none());
+        assert!(spectator.get("submitted_main_printings").is_none());
+        assert!(!spectator.to_string().contains("accepted_copy_partition"));
+    }
+
+    apply_at(&mut session, action(0, None, 1), None, 1204).unwrap();
+    let owner = filter_for_player(&session, 0);
+    assert_eq!(owner.submitted_main_deck.unwrap()[0], "Walking Corpse");
+    assert!(owner.submitted_main_printings.is_none());
+    let row = &session.submitted_decks[&PlayerId(0)];
+    assert!(row.accepted_copy_partition.is_none());
+    assert!(serde_json::to_value(row)
+        .unwrap()
+        .get("accepted_copy_partition")
+        .is_none());
+    assert_eq!(
+        session.submitted_decks[&PlayerId(0)].printings[0]
+            .printing
+            .finish,
+        None
+    );
+}
+
+#[test]
+fn exact_partition_keeps_virtual_forest_and_binds_outside_gyruda() {
+    use engine::types::card_printing::{CardFinish, CardPrinting, FoilTreatment};
+
+    const GYRUDA: &str = "Gyruda, Doom of Depths";
+    const FOIL: CardFinish = CardFinish::Foil(FoilTreatment::Standard);
+    struct MixedBoosters {
+        corpses: crate::pack_generator::PackGenerator,
+        gyruda_finishes: [CardFinish; 2],
+    }
+    impl PackSource for MixedBoosters {
+        fn generate_pack(&self, rng: &mut dyn rand::RngCore, seat: u8, round: u8) -> DraftPack {
+            let card = |name: &str, set: &str, number: &str, finish: CardFinish| {
+                let mut printing = CardPrinting::owner(set, number);
+                printing.finish = Some(serde_json::json!(finish));
+                DraftCardInstance {
+                    instance_id: format!("{seat}-{round}-{finish:?}"),
+                    name: name.into(),
+                    set_code: set.into(),
+                    collector_number: number.into(),
+                    rarity: if name == GYRUDA { "rare" } else { "common" }.into(),
+                    printing: Some(printing),
+                    colors: if name == GYRUDA {
+                        vec!["U".into(), "B".into()]
+                    } else {
+                        vec![]
+                    },
+                    cmc: if name == GYRUDA { 6 } else { 0 },
+                    type_line: if name == GYRUDA {
+                        "Legendary Creature — Demon Kraken"
+                    } else {
+                        "Basic Land — Forest"
+                    }
+                    .into(),
+                    draft_effect: None,
+                }
+            };
+            match round {
+                0 => DraftPack(vec![card("Forest", "OTJ", "276", FOIL)]),
+                1 => DraftPack(
+                    self.gyruda_finishes
+                        .into_iter()
+                        .map(|finish| card(GYRUDA, "IKO", "221", finish))
+                        .collect(),
+                ),
+                _ => self.corpses.generate_pack(rng, seat, round),
+            }
+        }
+    }
+
+    for gyruda_finishes in [[FOIL, CardFinish::Nonfoil], [CardFinish::Nonfoil, FOIL]] {
+        let source = MixedBoosters {
+            corpses: walking_corpse_boosters(),
+            gyruda_finishes,
+        };
+        let mut cfg = opened_printing_config(DraftKind::Sealed);
+        cfg.pack_count = SEALED_PACK_COUNT;
+        cfg.clock_policy = DraftClockPolicy::default();
+        cfg.source = DraftSource::Set {
+            layout: SetLayout::UniformByRound {
+                codes: vec!["OTJ".into(), "IKO".into(), "ISD".into()],
+            },
+        };
+        cfg.set_code = cfg.source.set_code();
+        let mut session = lobby(cfg);
+        apply_at(&mut session, DraftAction::StartDraft, Some(&source), 1000).unwrap();
+
+        let pool = session.pools[0].clone();
+        let [forest, first, second, corpse, ..] = &pool[..] else {
+            panic!("expected Forest, Gyruda twins, and Walking Corpse");
+        };
+        assert_eq!(forest.name, "Forest");
+        assert_eq!(first.name, GYRUDA);
+        assert_eq!(second.name, GYRUDA);
+        assert_ne!(first.printing, second.printing);
+        assert_eq!(corpse.name, "Walking Corpse");
+        let mut names = vec!["Forest".to_owned(); 40];
+        names[1] = corpse.name.clone();
+        let mut slots = vec![None; 40];
+        slots[1] = Some(corpse.instance_id.clone());
+        let deltas = apply_at(
+            &mut session,
+            DraftAction::SubmitDeck {
+                seat: 0,
+                main_deck: names,
+                commanders: vec![],
+                companion: Some(GYRUDA.into()),
+                copy_selection: Some(slots),
+                printings: vec![],
+            },
+            None,
+            1200,
+        )
+        .unwrap();
+        assert!(deltas.contains(&DraftDelta::DeckSubmitted { seat: 0 }));
+        let row = &session.submitted_decks[&PlayerId(0)];
+        assert_eq!(row.companion.as_deref(), Some(GYRUDA));
+        let partition = row.accepted_copy_partition.as_ref().unwrap();
+        assert_eq!(partition.main_slots[0], None);
+        assert_eq!(
+            partition.main_slots[1],
+            Some(AcceptedPhysicalCopy::from(corpse))
+        );
+        assert_eq!(partition.sideboard[0], AcceptedPhysicalCopy::from(forest));
+        assert_eq!(partition.sideboard[1], AcceptedPhysicalCopy::from(first));
+        assert_eq!(partition.sideboard[2], AcceptedPhysicalCopy::from(second));
+        assert_eq!(partition.companion_index, Some(1));
+        let designated = &partition.sideboard[partition.companion_index.unwrap()];
+        assert_eq!(designated.instance_id, first.instance_id);
+        assert_eq!(designated.printing, first.printing);
+    }
 }

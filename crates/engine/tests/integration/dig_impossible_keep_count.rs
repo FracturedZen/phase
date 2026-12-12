@@ -42,16 +42,22 @@ fn filtered_dig_runner() -> (engine::game::scenario::GameRunner, Vec<ObjectId>) 
         library_owner: P0,
         cards: looked_at.clone(),
         keep_count: 2,
+        public_keep_count: Some(2),
         up_to: false,
         // The filter matched exactly one of the three looked-at cards.
         selectable_cards: vec![looked_at[0]],
         kept_destination: Some(Zone::Hand),
         rest_destination: Some(Zone::Graveyard),
+        rest_remainder: engine::types::ability::DigRestRemainder::Route,
         rest_split_top_count: None,
         rest_order: engine::types::ability::DigRestOrder::Preserve,
         source_id: None,
         enter_tapped: false,
         enters_attacking: false,
+        enter_with_counters: vec![],
+        second_keep: None,
+        prior_kept: vec![],
+        constraint: None,
     };
     (runner, looked_at)
 }

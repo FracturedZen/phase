@@ -782,7 +782,7 @@ fn lazav_copying_krav_sacrificing_itself_as_x_does_not_use_up_magus() {
                 if krav.iter().any(|cost| matches!(
                     cost,
                     AbilityCost::Sacrifice(sacrifice)
-                        if sacrifice.requirement == SacrificeRequirement::Count { count: u32::MAX }
+                        if sacrifice.requirement == SacrificeRequirement::Variable
                 ))
         ) && costs.get(1).is_some_and(is_x_mana),
         "fixture: Lazav is Krav with its own {{X}} ability second: {costs:?}"
@@ -954,7 +954,7 @@ fn wizards_rockets_x_mana_ability_uses_up_magus_and_copies_nothing() {
         matches!(
             &runner.state().waiting_for,
             WaitingFor::PayAmountChoice {
-                resource: PayableResource::ManaGeneric { .. },
+                resource: PayableResource::Mana { .. },
                 source_id,
                 pending_mana_ability: Some(_),
                 ..

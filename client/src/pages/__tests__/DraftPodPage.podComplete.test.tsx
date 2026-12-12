@@ -245,7 +245,7 @@ vi.mock("../../network/connection", async (importOriginal) => ({
 // Partial, deliberately: only the two IndexedDB functions. See seam 4 above.
 vi.mock("../../services/draftPersistence", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../services/draftPersistence")>()),
-  loadDraftHostSession: vi.fn(async () => null),
+  loadDraftHostSession: vi.fn(async () => ({ type: "absent" })),
   saveDraftHostSession: vi.fn(async () => {}),
   clearDraftHostSession: vi.fn(async () => {}),
 }));
@@ -353,7 +353,7 @@ describe("DraftPodPage — a completed pod reaches its launch screen", () => {
     localStorage.clear();
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => ({ ok: true, text: async () => "{}" })),
+      vi.fn(async () => new Response("{}", { status: 200 })),
     );
   });
 

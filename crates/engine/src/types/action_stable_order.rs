@@ -265,6 +265,12 @@ fn cmp_payload(a: &GameAction, b: &GameAction) -> Ordering {
                 cmp_val(a0, b0)
             }
         }
+        GameAction::ArrangeLibraryTop { arrangements: a0 } => {
+            let GameAction::ArrangeLibraryTop { arrangements: b0 } = b else {
+                unreachable!()
+            };
+            a0.cmp(b0)
+        }
         GameAction::SelectCards { cards: a0 } => {
             let GameAction::SelectCards { cards: b0 } = b else {
                 unreachable!("cmp_payload: same-variant invariant");
@@ -476,6 +482,18 @@ fn cmp_payload(a: &GameAction, b: &GameAction) -> Ordering {
             };
             cmp_val(a0, b0)
         }
+        GameAction::ChooseStartingPlayer { player: a0 } => {
+            let GameAction::ChooseStartingPlayer { player: b0 } = b else {
+                unreachable!("cmp_payload: same-variant invariant");
+            };
+            cmp_val(a0, b0)
+        }
+        GameAction::ChooseDrawStepPlayer { player: a0 } => {
+            let GameAction::ChooseDrawStepPlayer { player: b0 } = b else {
+                unreachable!("cmp_payload: same-variant invariant");
+            };
+            cmp_val(a0, b0)
+        }
         GameAction::ChooseOption { choice: a0 } => {
             let GameAction::ChooseOption { choice: b0 } = b else {
                 unreachable!("cmp_payload: same-variant invariant");
@@ -543,8 +561,8 @@ fn cmp_payload(a: &GameAction, b: &GameAction) -> Ordering {
                 cmp_val(a0, b0)
             }
         }
-        GameAction::DecideOptionalCost { pay: a0 } => {
-            let GameAction::DecideOptionalCost { pay: b0 } = b else {
+        GameAction::DecideOptionalCost { index: a0 } => {
+            let GameAction::DecideOptionalCost { index: b0 } = b else {
                 unreachable!("cmp_payload: same-variant invariant");
             };
             cmp_val(a0, b0)
@@ -834,6 +852,12 @@ fn cmp_payload(a: &GameAction, b: &GameAction) -> Ordering {
             };
             cmp_val(a0, b0)
         }
+        GameAction::ChooseSecretAgendaNames { names: a0 } => {
+            let GameAction::ChooseSecretAgendaNames { names: b0 } = b else {
+                unreachable!("cmp_payload: same-variant invariant");
+            };
+            cmp_val(a0, b0)
+        }
         GameAction::DeclareCompanion { choice: a0 } => {
             let GameAction::DeclareCompanion { choice: b0 } = b else {
                 unreachable!("cmp_payload: same-variant invariant");
@@ -1013,6 +1037,12 @@ fn cmp_payload(a: &GameAction, b: &GameAction) -> Ordering {
         }
         GameAction::SetMayTriggerAutoChoice { op: a0 } => {
             let GameAction::SetMayTriggerAutoChoice { op: b0 } = b else {
+                unreachable!("cmp_payload: same-variant invariant");
+            };
+            cmp_val(a0, b0)
+        }
+        GameAction::UnAction { action: a0 } => {
+            let GameAction::UnAction { action: b0 } = b else {
                 unreachable!("cmp_payload: same-variant invariant");
             };
             cmp_val(a0, b0)

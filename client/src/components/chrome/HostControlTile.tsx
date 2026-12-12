@@ -1,21 +1,29 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useLocation } from "react-router";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 
 import {
+  hostedAiDeckSelection,
   useMultiplayerStore,
   type DeckChoice,
   type PlayerSlot,
   type SeatMutation,
   type SeatKind,
 } from "../../stores/multiplayerStore";
-import { useAiDeckCatalog } from "../../services/aiDeckCatalog";
+import {
+  candidateSeatDeck,
+  submitCandidateSeatDeck,
+  useAiDeckCatalog,
+  type AiDeckCandidate,
+} from "../../services/aiDeckCatalog";
 import { applyPoolSelection, withCatalogSavedNames } from "../../services/randomPoolSelection";
 import { usePoolFolderIndex } from "../../hooks/usePoolFolderIndex";
+import { useHordeSeating } from "../../hooks/useHordeSeating";
 import { usePreferencesStore } from "../../stores/preferencesStore";
 import { formatJoinShare } from "../../services/serverDetection";
 import { expandParsedDeck } from "../../services/deckParser";
+import { captureSubmissionArtPreferences } from "../../services/deckSubmission";
 import { deckListIdentityKey } from "../../multiplayer/deckListData";
 import { formatSuppliesDeck } from "../../data/formatRegistry";
 import { suppliedAiDeckChoice } from "../../services/pileSource";
@@ -25,7 +33,13 @@ import { copyText } from "../../services/copyText";
 const AI_DIFFICULTIES = ["Easy", "Medium", "Hard", "VeryHard"] as const;
 const RANDOM_DECK: DeckChoice = { type: "Random" };
 
-function deckChoiceKey(choice: DeckChoice): string {
+type DeckOption = { id: string; label: string; choice: DeckChoice; source?: AiDeckCandidate };
+/** `expectedKind` is the seat kind the server must still find when the assignment lands (upstream #10448):
+ *  set for the host's Add AI and Fill With AI so a human who joined while the deck was prepared is kept. */
+type AiAssignment = { slot: PlayerSlot; option: DeckOption; difficulty: string; expectedKind?: SeatKind; requestedDeckId?: string };
+
+/** Public deck identity for matching catalog options against the published seat. */
+export function deckChoiceKey(choice: DeckChoice): string {
   switch (choice.type) {
     case "Random":
       return "Random";
@@ -67,25 +81,37 @@ function SeatRow({
   minPlayers,
   seatCount,
   canEdit,
+  busy,
   deckChoices,
   pickRandomAiDeck,
   hideDeckPicker,
   mutate,
+  assign,
+  isHordeSeat,
 }: {
   slot: PlayerSlot;
   minPlayers: number;
   seatCount: number;
   canEdit: boolean;
-  deckChoices: Array<{ id: string; label: string; choice: DeckChoice }>;
-  pickRandomAiDeck: () => DeckChoice | null;
+  busy: boolean;
+  deckChoices: DeckOption[];
+  pickRandomAiDeck: () => DeckOption | null;
   hideDeckPicker: boolean;
   mutate: (mutation: SeatMutation) => void;
+  assign: (assignments: AiAssignment[]) => void;
+  /** True when Start would designate this seat as the self-piloting Horde. */
+  isHordeSeat: boolean;
 }) {
   const { t } = useTranslation(["common", "menu"]);
   const isOpen = slot.kind.type === "WaitingHuman";
   const kickLabel = slot.name || t("hostControl.fallbackPlayerName", { number: slot.playerId + 1 });
   const aiSeat = slot.kind.type === "Ai" ? slot.kind : null;
   const selectedDeckKey = aiSeat ? deckChoiceKey(aiSeat.data.deck) : "";
+  const selectedId = useMultiplayerStore((state) => hostedAiDeckSelection(state.hostSession, slot));
+  const matches = deckChoices.filter((option) => deckChoiceKey(option.choice) === selectedDeckKey);
+  const selectedOption = selectedId === undefined
+    ? (matches.length === 1 ? matches[0] : undefined)
+    : matches.find((option) => option.id === selectedId);
   const teamLabel = slot.teamInfo
     ? t("hostControl.teamLabel", { number: slot.teamInfo.teamIndex + 1 })
     : null;
@@ -101,32 +127,27 @@ function SeatRow({
               {teamLabel}
             </span>
           )}
+          {isHordeSeat && (
+            <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[0.65rem] font-semibold text-amber-300">
+              {t("hostControl.hordeSeat")}
+            </span>
+          )}
           <span className={`text-xs font-medium ${seatColor(slot.kind)}`}>
             {seatLabel(slot.kind, t)}
           </span>
         </span>
       </div>
       {canEdit && slot.playerId !== 0 && (
-        <div className="mt-1 flex flex-wrap gap-1">
+        <fieldset disabled={busy} className="mt-1 flex flex-wrap gap-1">
           {slot.kind.type === "WaitingHuman" && (
             <>
               <button
                 type="button"
                 disabled={deckChoices.length === 0}
                 onClick={() => {
-                  const deck = pickRandomAiDeck();
-                  if (!deck) return;
-                  mutate({
-                    type: "SetKind",
-                    data: {
-                      seatIndex: slot.playerId,
-                      expectedKind: { type: "WaitingHuman" },
-                      kind: {
-                        type: "Ai",
-                        data: { difficulty: "Medium", deck },
-                      },
-                    },
-                  });
+                  if (busy) return;
+                  const option = pickRandomAiDeck();
+                  if (option) assign([{ slot, option, difficulty: "Medium", expectedKind: { type: "WaitingHuman" } }]);
                 }}
                 className="rounded border border-cyan-500/20 px-2 py-0.5 text-xs text-cyan-300 disabled:cursor-not-allowed disabled:opacity-50"
               >
@@ -173,47 +194,41 @@ function SeatRow({
               </SelectField>
               {!hideDeckPicker && <SelectField
                 chevronSize="sm"
-                value={selectedDeckKey}
-                onChange={(e) =>
-                  mutate({
-                    type: "SetKind",
-                    data: {
-                      seatIndex: slot.playerId,
-                      kind: {
-                        type: "Ai",
-                        data: {
-                          difficulty: aiSeat?.data.difficulty ?? "Medium",
-                          deck: deckChoices.find(({ choice }) => deckChoiceKey(choice) === e.target.value)
-                            ?.choice ?? aiSeat?.data.deck ?? RANDOM_DECK,
-                        },
-                      },
-                    },
-                  })
-                }
+                value={selectedOption?.id ?? ""}
+                onChange={(e) => {
+                  const option = deckChoices.find(({ id }) => id === e.target.value);
+                  if (!option || busy) return;
+                  assign([{ slot, option, difficulty: aiSeat?.data.difficulty ?? "Medium", requestedDeckId: option.id }]);
+                }}
                 className="rounded border border-white/10 bg-slate-950 px-1 py-0.5 text-xs text-slate-200"
               >
-                {deckChoices.map(({ id, label, choice }) => (
+                {!selectedOption && <option value="" disabled>{t("hostControl.chooseDeck")}</option>}
+                {deckChoices.map(({ id, label }) => (
                   <option
                     key={id}
-                    value={deckChoiceKey(choice)}
+                    value={id}
                   >
                     {label}
                   </option>
                 ))}
               </SelectField>}
-              <button
-                type="button"
-                onClick={() =>
-                  mutate({
-                    type: "SetKind",
-                    data: { seatIndex: slot.playerId, kind: { type: "WaitingHuman" } },
-                  })
-                }
-                className="rounded border border-white/10 px-2 py-0.5 text-xs text-slate-300"
-              >
-                {t("hostControl.human")}
-              </button>
-              {seatCount > minPlayers && (
+              {/* Both starts refuse a Horde table with no AI run, so the seat
+                  the engine designates as the Horde stays AI and stays put. */}
+              {!isHordeSeat && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    mutate({
+                      type: "SetKind",
+                      data: { seatIndex: slot.playerId, kind: { type: "WaitingHuman" } },
+                    })
+                  }
+                  className="rounded border border-white/10 px-2 py-0.5 text-xs text-slate-300"
+                >
+                  {t("hostControl.human")}
+                </button>
+              )}
+              {!isHordeSeat && seatCount > minPlayers && (
                 <button
                   type="button"
                   onClick={() => mutate({ type: "Remove", data: { seatIndex: slot.playerId } })}
@@ -229,6 +244,7 @@ function SeatRow({
               <button
                 type="button"
                 onClick={() => {
+                  if (busy) return;
                   if (!window.confirm(t("hostControl.kickConfirm", { name: kickLabel }))) return;
                   mutate({
                     type: "SetKind",
@@ -243,21 +259,12 @@ function SeatRow({
                 type="button"
                 disabled={deckChoices.length === 0}
                 onClick={() => {
+                  if (busy) return;
                   if (!window.confirm(t("hostControl.replaceConfirm", { name: kickLabel }))) {
                     return;
                   }
-                  const deck = pickRandomAiDeck();
-                  if (!deck) return;
-                  mutate({
-                    type: "SetKind",
-                    data: {
-                      seatIndex: slot.playerId,
-                      kind: {
-                        type: "Ai",
-                        data: { difficulty: "Medium", deck },
-                      },
-                    },
-                  });
+                  const option = pickRandomAiDeck();
+                  if (option) assign([{ slot, option, difficulty: "Medium" }]);
                 }}
                 className="rounded border border-cyan-500/20 px-2 py-0.5 text-xs text-cyan-300 disabled:cursor-not-allowed disabled:opacity-50"
               >
@@ -265,7 +272,7 @@ function SeatRow({
               </button>
             </>
           )}
-        </div>
+        </fieldset>
       )}
     </div>
   );
@@ -285,13 +292,33 @@ function StatusDot({ connecting }: { connecting: boolean }) {
   );
 }
 
+/** Sends of one unchanged publication's AI promotion: the first plus one retry after a rejection. */
+const MAX_PROMOTION_ATTEMPTS = 2;
+
 export function HostControlTile() {
   const [collapsed, setCollapsed] = useState(false);
+  const [preparing, setPreparing] = useState(false);
+  const removalPending = useMultiplayerStore((s) => (s.hostSession?.sleeveRemovals?.length ?? 0) > 0);
+  const busy = preparing || removalPending;
+  // Rejection completion is its own reactive signal: `setPreparing(false)` can batch
+  // with the send's `setPreparing(true)` into no committed change, so the promotion
+  // effect must not depend on the latch alone to see a rejected send.
+  const [rejections, setRejections] = useState(0);
+  const busyRef = useRef(false);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const hostGameCode = useMultiplayerStore((s) => s.hostGameCode);
   const hostingStatus = useMultiplayerStore((s) => s.hostingStatus);
   const cancelHosting = useMultiplayerStore((s) => s.cancelHosting);
   const playerSlots = useMultiplayerStore((s) => s.playerSlots);
   const hostSession = useMultiplayerStore((s) => s.hostSession);
+  const promotedPublication = useRef<{
+    room: typeof hostSession; code: typeof hostGameCode; slots: typeof playerSlots;
+    attempts: number; outcome: "pending" | "rejected";
+  } | null>(null);
   const seatMutate = useMultiplayerStore((s) => s.seatMutate);
   const seatMutateAsync = useMultiplayerStore((s) => s.seatMutateAsync);
   const startLobbyWithCurrentPlayers = useMultiplayerStore(
@@ -323,14 +350,18 @@ export function HostControlTile() {
   const minPlayers = hostSession?.formatConfig.min_players ?? 2;
   // A supplied-deck format's AI seats submit nothing; the one empty entry feeds every deck consumer below.
   const suppliedFormat = hostSession ? formatSuppliesDeck(hostSession.formatConfig.format) : false;
-  const deckChoices = useMemo(
+  const deckChoices = useMemo<DeckOption[]>(
     () =>
       suppliedFormat
         ? [suppliedAiDeckChoice()]
         : aiDeckCatalog.candidates.map((candidate) => ({
             id: candidate.id,
             label: candidate.name,
-            choice: { type: "DeckList" as const, data: expandParsedDeck(candidate.deck) },
+            choice: {
+              type: "DeckList" as const,
+              data: candidateSeatDeck(candidate, expandParsedDeck(candidate.deck)),
+            },
+            source: candidate,
           })),
     [suppliedFormat, aiDeckCatalog.candidates],
   );
@@ -359,10 +390,10 @@ export function HostControlTile() {
   // illegal deck for any non-Standard format. `aiDeckCatalog.candidates` is
   // already filtered by `selectedFormat`, so picking from it gives a random
   // format-legal deck, further narrowed by the AI pool curation.
-  const pickRandomAiDeck = (): DeckChoice | null => {
+  const pickRandomAiDeck = (): DeckOption | null => {
     if (poolChoices.length === 0) return null;
     const idx = Math.floor(Math.random() * poolChoices.length);
-    return poolChoices[idx].choice;
+    return poolChoices[idx];
   };
   // Used only for the dropdown's fallback/disabled state — buttons that
   // assign a deck call `pickRandomAiDeck()` per-seat instead.
@@ -370,62 +401,139 @@ export function HostControlTile() {
   const waitingSeats = playerSlots.filter((slot) => slot.kind.type === "WaitingHuman");
   const occupiedSeats = playerSlots.length - waitingSeats.length;
   const canEditSeats = hostingStatus === "waiting";
+  // Horde Magic: the roster must sit on one contiguous run of AI seats, and
+  // both start paths refuse a table with no such run rather than reassigning
+  // a human seat. The host form reserves those seats, but a Discord-seeded
+  // room, an older client, or flipping a Horde seat back to human can still
+  // land here, so warn instead of letting Start fail unexplained. The engine
+  // resolves which seats Start would designate under the live layout
+  // (`FormatConfig::horde_seating`); `null` outside Horde or while pending.
+  const { seating: hordeSeating } = useHordeSeating(
+    hostSession?.formatConfig,
+    playerSlots.map((slot) => slot.kind.type === "Ai"),
+  );
+  // The designated seats as player ids — the per-row Horde badge, so the
+  // occupied Horde seats read as taken rather than as filler AI. The engine
+  // reports seat positions; each maps to its slot's player id.
+  const hordeSeatIds: ReadonlySet<number> = new Set(
+    (hordeSeating?.designated_seats ?? []).flatMap((seat) => {
+      const slot = playerSlots[seat];
+      return slot ? [slot.playerId] : [];
+    }),
+  );
+  const hordeNeedsAiRun = hordeSeating !== null && hordeSeating.anchor === null;
   // Live room with open seats → glow the panel to advertise it's waiting for the
   // table to fill. Drops the moment the room is full (or while still connecting).
   const awaitingPlayers = hostingStatus === "waiting" && waitingSeats.length > 0;
   const glow = awaitingPlayers ? " host-awaiting-glow" : "";
 
+  // Preparation is fenced once against the published room. The transport's
+  // subsequent mutation sequence retains its existing non-atomic semantics.
+  const assignAi = (assignments: AiAssignment[], start = false, onRejected?: () => void) => {
+    if (busyRef.current || removalPending || !canEditSeats || assignments.length === 0) return;
+    busyRef.current = true;
+    setPreparing(true);
+    const room = hostSession;
+    const code = hostGameCode;
+    const topology = playerSlots.map((slot) => slot.playerId);
+    const targets = assignments.map(({ slot }) => ({
+      playerId: slot.playerId, name: slot.name, kind: JSON.stringify(slot.kind),
+    }));
+    void (async () => {
+      try {
+        const snapshot = captureSubmissionArtPreferences();
+        const prepared = await Promise.all(assignments.map(async ({ slot, option, difficulty, expectedKind, requestedDeckId }) => {
+          let localSleeve: string[] = [];
+          const deck: DeckChoice = option.source
+            ? {
+                type: "DeckList",
+                data: await submitCandidateSeatDeck(option.source, snapshot, requestedDeckId, (hashes) => {
+                  localSleeve = hashes;
+                }),
+              }
+            : option.choice;
+          const mutation: SeatMutation = {
+            type: "SetKind",
+            data: {
+              seatIndex: slot.playerId,
+              ...(expectedKind ? { expectedKind } : {}),
+              kind: { type: "Ai", data: { difficulty, deck } },
+            },
+          };
+          return { mutation, localSleeve, requestedDeckId };
+        }));
+        const live = useMultiplayerStore.getState();
+        if (!mounted.current || live.hostingStatus !== "waiting"
+          || live.hostGameCode !== code || live.hostSession !== room
+          || live.playerSlots.length !== topology.length
+          || live.playerSlots.some((slot, index) => slot.playerId !== topology[index])
+          || targets.some((expected) => {
+            const target = live.playerSlots.find((candidate) => candidate.playerId === expected.playerId);
+            return !target || JSON.stringify(target.kind) !== expected.kind || target.name !== expected.name;
+          })) return;
+        for (const { mutation, localSleeve, requestedDeckId } of prepared) {
+          if (requestedDeckId === undefined) await seatMutateAsync(mutation, localSleeve);
+          else await seatMutateAsync(mutation, localSleeve, requestedDeckId);
+        }
+        if (start) await seatMutateAsync({ type: "Start" });
+      } catch (err) {
+        onRejected?.();
+        if (mounted.current) showToast(err instanceof Error ? err.message : String(err));
+      } finally {
+        busyRef.current = false;
+        if (mounted.current) setPreparing(false);
+      }
+    })();
+  };
+
+  const mutate = (mutation: SeatMutation) => {
+    if (!busyRef.current && !removalPending) seatMutate(mutation);
+  };
+
   useEffect(() => {
-    if (!canEditSeats || !haveAnyDeck) return;
+    if (!canEditSeats || !haveAnyDeck || removalPending || busyRef.current) return;
+    // Latch release wakes skipped publications. A sent promotion is not
+    // resubmitted while transport has yet to publish its concrete decks; a
+    // rejected one publishes nothing, so it is retried once with a fresh pick
+    // and then waits for the next publication.
+    const previous = promotedPublication.current;
+    const attempts = previous?.room === hostSession && previous.code === hostGameCode
+      && previous.slots === playerSlots ? previous.attempts : 0;
+    if (attempts > 0 && (previous?.outcome === "pending" || attempts >= MAX_PROMOTION_ATTEMPTS)) return;
+    const assignments: AiAssignment[] = [];
     for (const slot of playerSlots) {
       if (slot.kind.type !== "Ai" || slot.kind.data.deck.type === "DeckList") continue;
-      // Each "promote non-DeckList AI seat to a real deck" decision gets a
-      // fresh random pick from the format-legal catalog.
-      const deck = pickRandomAiDeck();
-      if (!deck) continue;
-      seatMutate({
-        type: "SetKind",
-        data: {
-          seatIndex: slot.playerId,
-          kind: {
-            type: "Ai",
-            data: {
-              difficulty: slot.kind.data.difficulty,
-              deck,
-            },
-          },
-        },
-      });
+      const option = pickRandomAiDeck();
+      if (option) assignments.push({ slot, option, difficulty: slot.kind.data.difficulty });
     }
+    if (assignments.length === 0) return;
+    const record: NonNullable<typeof promotedPublication.current> = {
+      room: hostSession, code: hostGameCode, slots: playerSlots, attempts: attempts + 1, outcome: "pending",
+    };
+    promotedPublication.current = record;
+    assignAi(assignments, false, () => {
+      record.outcome = "rejected";
+      if (mounted.current) setRejections((count) => count + 1);
+    });
     // `pickRandomAiDeck` is intentionally omitted from deps — it closes over
     // `deckChoices` which is already a dep (via `haveAnyDeck`), and including
     // the function would cause an effect storm on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [canEditSeats, haveAnyDeck, playerSlots, seatMutate]);
+  }, [busy, rejections, canEditSeats, haveAnyDeck, hostGameCode, hostSession, playerSlots, seatMutate]);
 
   if (hostingStatus === "idle") {
     return null;
   }
 
   const fillWithAiAndStart = () => {
-    if (!haveAnyDeck) return;
-    void (async () => {
-      for (const slot of waitingSeats) {
-        const deck = pickRandomAiDeck();
-        if (!deck) return;
-        await seatMutateAsync({
-          type: "SetKind",
-          data: {
-            seatIndex: slot.playerId,
-            expectedKind: { type: "WaitingHuman" },
-            kind: { type: "Ai", data: { difficulty: "Medium", deck } },
-          },
-        });
-      }
-      await seatMutateAsync({ type: "Start" });
-    })().catch((err) => {
-      showToast(err instanceof Error ? err.message : String(err));
-    });
+    if (busyRef.current || removalPending || !haveAnyDeck) return;
+    const assignments: AiAssignment[] = [];
+    for (const slot of waitingSeats) {
+      const option = pickRandomAiDeck();
+      if (!option) return;
+      assignments.push({ slot, option, difficulty: "Medium", expectedKind: { type: "WaitingHuman" } });
+    }
+    assignAi(assignments, true);
   };
 
   // Position depends on surface. In-game (/game/:id is full-screen, no shell)
@@ -550,10 +658,13 @@ export function HostControlTile() {
                 minPlayers={minPlayers}
                 seatCount={playerSlots.length}
                 canEdit={canEditSeats}
+                busy={busy}
                 deckChoices={deckChoices}
                 pickRandomAiDeck={pickRandomAiDeck}
                 hideDeckPicker={suppliedFormat}
-                mutate={seatMutate}
+                mutate={mutate}
+                assign={assignAi}
+                isHordeSeat={hordeSeatIds.has(slot.playerId)}
               />
             ))}
           </div>
@@ -571,11 +682,20 @@ export function HostControlTile() {
                 {t("menu:randomPool.emptyWarning", { total: deckChoices.length })}
               </div>
             )}
+            {hordeNeedsAiRun && (
+              <div
+                role="status"
+                className="mb-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200"
+              >
+                {t("hostControl.hordeNeedsAiSeat")}
+              </div>
+            )}
             <div className="flex flex-wrap gap-2">
               {waitingSeats.length === 0 ? (
                 <button
                   type="button"
-                  onClick={() => seatMutate({ type: "Start" })}
+                  disabled={busy}
+                  onClick={() => mutate({ type: "Start" })}
                   className="rounded border border-emerald-500/20 px-2 py-1 text-xs font-medium text-emerald-300"
                 >
                   {t("hostControl.startGame")}
@@ -585,7 +705,9 @@ export function HostControlTile() {
                   {occupiedSeats >= minPlayers && (
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={() => {
+                        if (busyRef.current || removalPending) return;
                         void startLobbyWithCurrentPlayers().catch((err) => {
                           showToast(err instanceof Error ? err.message : String(err));
                         });
@@ -598,7 +720,7 @@ export function HostControlTile() {
                   <button
                     type="button"
                     onClick={fillWithAiAndStart}
-                    disabled={!haveAnyDeck}
+                    disabled={busy || !haveAnyDeck}
                     className="rounded border border-cyan-500/20 px-2 py-1 text-xs font-medium text-cyan-300 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {t("hostControl.fillWithAi")}

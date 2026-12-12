@@ -5,6 +5,44 @@ import { usePreferencesStore } from "../preferencesStore";
 import { emptyPoolSelection } from "../../services/randomPoolSelection";
 
 describe("preferencesStore", () => {
+  it("persists a profile sleeve and viewer preference and ignores unknown gallery IDs", async () => {
+    const store = usePreferencesStore;
+    const initial = store.getState();
+    const key = "phase-preferences";
+    const previous = localStorage.getItem(key);
+    try {
+      expect(store.getInitialState().showOpponentsSleeves).toBe(true);
+      initial.setDefaultSleeve({ pattern: "Orbit", color: "#1b183e" });
+      initial.setShowOpponentsSleeves(false);
+      const saved = JSON.parse(localStorage.getItem(key)!);
+      expect(saved.state).toMatchObject({ defaultSleeve: { pattern: "Orbit", color: "#1b183e" }, showOpponentsSleeves: false });
+
+      store.setState(store.getInitialState());
+      localStorage.setItem(key, JSON.stringify(saved));
+      await store.persist.rehydrate();
+      expect(store.getState()).toMatchObject({ defaultSleeve: { pattern: "Orbit", color: "#1b183e" }, showOpponentsSleeves: false });
+
+      expect(saved.version).toBe(42);
+      localStorage.setItem(key, JSON.stringify({ version: 41, state: { defaultSleeve: "moss" } }));
+      await store.persist.rehydrate();
+      expect(store.getState().defaultSleeve).toEqual({ pattern: "Panel", color: "#213626" });
+
+      const custom = "a".repeat(64);
+      localStorage.setItem(key, JSON.stringify({ version: 41, state: { defaultSleeve: { custom } } }));
+      await store.persist.rehydrate();
+      expect(store.getState().defaultSleeve).toEqual({ pattern: "Panel", color: "#171e2a", custom });
+
+      saved.state.defaultSleeve = "future";
+      localStorage.setItem(key, JSON.stringify(saved));
+      await store.persist.rehydrate();
+      expect(store.getState().defaultSleeve).toBeNull();
+    } finally {
+      store.setState(initial);
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+  });
+
   it.each([
     ["water_frozen_aurora", "water_moonlit_ocean_temple"],
     ["shadow_haunted_graveyard", "shadow_moon_coven_sanctum"],
@@ -101,11 +139,14 @@ describe("preferencesStore", () => {
     it("keeps a phone's webgl choice made after the migration", () => {
       useUserAgent(IPHONE_UA);
       localStorage.setItem("phase-preferences", JSON.stringify({
-        state: { cardAnimationStyle: "webgl" },
+        state: { cardAnimationStyle: "webgl", showOwnerPrintings: false },
         version: 40,
       }));
       usePreferencesStore.persist.rehydrate();
-      expect(usePreferencesStore.getState().cardAnimationStyle).toBe("webgl");
+      expect(usePreferencesStore.getState()).toMatchObject({
+        cardAnimationStyle: "webgl",
+        showOwnerPrintings: false,
+      });
     });
 
     it.each([
@@ -123,6 +164,7 @@ describe("preferencesStore", () => {
     // Reset store state between tests
     act(() => {
       usePreferencesStore.setState({
+        ...usePreferencesStore.getInitialState(),
         cardSize: "medium",
         hudLayout: "inline",
         followActiveOpponent: false,
@@ -353,6 +395,109 @@ describe("preferencesStore", () => {
     expect(usePreferencesStore.getState().showCardPreviewFooter).toBe(false);
     const stored = JSON.parse(localStorage.getItem("phase-preferences")!);
     expect(stored.state.showCardPreviewFooter).toBe(false);
+  });
+
+  it("defaults foil effects on, persists an opt-out and normalizes malformed settings", async () => {
+    const store = usePreferencesStore;
+    const key = "phase-preferences";
+    const previous = localStorage.getItem(key);
+    const initial = store.getState();
+    try {
+      expect(store.getInitialState().showFoilEffects).toBe(true);
+      store.getState().setShowFoilEffects(false);
+      const saved = JSON.parse(localStorage.getItem(key)!);
+      expect(saved.state.showFoilEffects).toBe(false);
+
+      store.setState(store.getInitialState());
+      localStorage.setItem(key, JSON.stringify(saved));
+      await store.persist.rehydrate();
+      expect(store.getState().showFoilEffects).toBe(false);
+
+      for (const invalid of [undefined, "false", null, 0]) {
+        localStorage.setItem(key, JSON.stringify({
+          version: saved.version,
+          state: { showFoilEffects: invalid, showOwnerPrintings: false },
+        }));
+        await store.persist.rehydrate();
+        expect(store.getState().showFoilEffects).toBe(true);
+        expect(store.getState().showOwnerPrintings).toBe(false);
+      }
+    } finally {
+      store.setState(initial);
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+  });
+
+  describe("owner printing preference", () => {
+    beforeEach(() => {
+      act(() => usePreferencesStore.setState(usePreferencesStore.getInitialState()));
+      localStorage.removeItem("phase-preferences");
+    });
+
+    afterEach(() => {
+      act(() => usePreferencesStore.setState(usePreferencesStore.getInitialState()));
+      localStorage.removeItem("phase-preferences");
+    });
+
+    it.each([false, true])("round-trips explicit %s through storage", async (show) => {
+      act(() => usePreferencesStore.getState().setShowOwnerPrintings(show));
+      expect(usePreferencesStore.getState().showOwnerPrintings).toBe(show);
+      const saved = localStorage.getItem("phase-preferences")!;
+      expect(JSON.parse(saved)).toMatchObject({
+        state: { showOwnerPrintings: show },
+      });
+
+      act(() => usePreferencesStore.getState().setShowOwnerPrintings(!show));
+      expect(usePreferencesStore.getState().showOwnerPrintings).toBe(!show);
+      localStorage.setItem("phase-preferences", saved);
+      await act(async () => { await usePreferencesStore.persist.rehydrate(); });
+      expect(usePreferencesStore.getState().showOwnerPrintings).toBe(show);
+    });
+
+    it.each([
+      { version: 39, savedChoice: {}, expected: true },
+      { version: 39, savedChoice: { showOwnerPrintings: false }, expected: false },
+      { version: 40, savedChoice: {}, expected: true },
+      { version: 40, savedChoice: { showOwnerPrintings: false }, expected: false },
+    ])("migrates v$version $savedChoice without losing sibling choices", async ({ version, savedChoice, expected }) => {
+      localStorage.setItem("phase-preferences", JSON.stringify({
+        state: { cardSize: "large", showCardPreviewFooter: false, ...savedChoice },
+        version,
+      }));
+
+      await act(async () => { await usePreferencesStore.persist.rehydrate(); });
+
+      expect(usePreferencesStore.getState()).toMatchObject({
+        showOwnerPrintings: expected,
+        cardSize: "large",
+        showCardPreviewFooter: false,
+      });
+      expect(JSON.parse(localStorage.getItem("phase-preferences")!)).toMatchObject({
+        state: {
+          showOwnerPrintings: expected,
+          cardSize: "large",
+          showCardPreviewFooter: false,
+        },
+      });
+    });
+
+    it("resets an explicit off to on and rehydrates the reset value", async () => {
+      act(() => usePreferencesStore.getState().setShowOwnerPrintings(false));
+      expect(usePreferencesStore.getState().showOwnerPrintings).toBe(false);
+      expect(JSON.parse(localStorage.getItem("phase-preferences")!).state.showOwnerPrintings).toBe(false);
+
+      act(() => usePreferencesStore.getState().resetAllPreferences());
+      expect(usePreferencesStore.getState().showOwnerPrintings).toBe(true);
+      const reset = localStorage.getItem("phase-preferences")!;
+      expect(JSON.parse(reset).state.showOwnerPrintings).toBe(true);
+
+      act(() => usePreferencesStore.getState().setShowOwnerPrintings(false));
+      expect(usePreferencesStore.getState().showOwnerPrintings).toBe(false);
+      localStorage.setItem("phase-preferences", reset);
+      await act(async () => { await usePreferencesStore.persist.rehydrate(); });
+      expect(usePreferencesStore.getState().showOwnerPrintings).toBe(true);
+    });
   });
 
   it("setAnimationSpeedMultiplier updates the value", () => {
@@ -714,6 +859,27 @@ describe("preferencesStore", () => {
     localStorage.setItem(
       "phase-preferences",
       JSON.stringify({ state: { priorityPassingMode: "Aggressive" }, version: 25 }),
+    );
+    act(() => usePreferencesStore.persist.rehydrate());
+    expect(usePreferencesStore.getState().priorityPassingMode).toBe("Standard");
+  });
+
+  it.each(["FullControl", "AutoPass", "SkipLowUseWindows", "Standard"] as const)(
+    "keeps a saved %s priority mode at the current version",
+    (mode) => {
+      localStorage.setItem(
+        "phase-preferences",
+        JSON.stringify({ state: { priorityPassingMode: mode }, version: 42 }),
+      );
+      act(() => usePreferencesStore.persist.rehydrate());
+      expect(usePreferencesStore.getState().priorityPassingMode).toBe(mode);
+    },
+  );
+
+  it("falls back to Standard for an unknown saved priority mode at the current version", () => {
+    localStorage.setItem(
+      "phase-preferences",
+      JSON.stringify({ state: { priorityPassingMode: "Aggressive" }, version: 42 }),
     );
     act(() => usePreferencesStore.persist.rehydrate());
     expect(usePreferencesStore.getState().priorityPassingMode).toBe("Standard");
