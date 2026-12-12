@@ -425,6 +425,7 @@ mod through_the_forest_gate;
 mod resolution_progress_contract;
 mod reveal_hand_choose_single_prompt_9841;
 
+mod hot_pursuit_lost_game_combat_trigger;
 mod ignite_memories_random_reveal;
 mod issue_8115_temporal_extortion_extra_turn;
 mod niambi_granted_trigger_once_each_turn;
@@ -436,4 +437,3 @@ mod two_player_terminal_board_preserved_11477;
 mod unless_sacrifice_cant_be_sacrificed;
 mod venat_heros_sundering_transform_8071;
 mod xira_death_payload_draws_and_tokens;
-mod hot_pursuit_lost_game_combat_trigger;
