@@ -1,3 +1,4 @@
+import { CardFoilImage } from "../animation/cardVfx/CardFoilOverlay.tsx";
 import { memo, useRef } from "react";
 import { motion } from "framer-motion";
 import type { PanInfo } from "framer-motion";
@@ -30,7 +31,8 @@ interface CompanionFanCardProps {
 // hover lift + flick-up gesture) for visual continuity with the castable
 // graveyard/exile wings, but is standalone because a companion is not a battle-
 // field/zone object: it is a name-only `CompanionInfo` with no `ObjectId` and no
-// printed mana cost, so it images BY NAME, renders no mana pips, and carries no
+// printed mana cost, so it images by name unless the engine sends the owner's
+// printing (CR 702.139a), renders no mana pips, and carries no
 // `data-object-id`/`data-card-hover` (keeping it out of the reorder DOM sweep).
 // Both its click and flick-up dispatch the GLOBAL `CompanionToHand` special
 // action — its {3} activation cost is not the card's printed cost — and only
@@ -49,7 +51,13 @@ const CompanionFanCard = memo(function CompanionFanCard({
   const { t } = useTranslation("game");
   const setDragging = useUiStore((s) => s.setDragging);
   const cardName = companion.card.card.name;
-  const { src, rungs, advanceFailedSource } = useCardImage(cardName, { size: "normal" });
+  const { src, rungs, advanceFailedSource, ownerFace } = useCardImage(cardName, {
+    size: "normal",
+    // The hook admits an owner printing only with the face's Oracle id, so the
+    // name-only companion relies on the id the engine mirrored on the face.
+    oracleId: companion.card.card.scryfall_oracle_id ?? undefined,
+    ownerPrinting: companion.printing,
+  });
   // Suppress dragSnapToOrigin only when the flick actually activated, so a
   // short/sideways drag springs back into the fan instead of flying off.
   const playedRef = useRef(false);
@@ -86,6 +94,7 @@ const CompanionFanCard = memo(function CompanionFanCard({
         e.stopPropagation();
         if (canActivate) activate();
       }}
+      data-fan-edge=""
       className={`relative cursor-pointer leading-[0] select-none ${
         canActivate ? "" : "cursor-default"
       }`}
@@ -97,10 +106,11 @@ const CompanionFanCard = memo(function CompanionFanCard({
       }
     >
       <div
-        className={`relative overflow-hidden rounded-lg border ${theme.cardBorder}`}
+        className="relative overflow-hidden rounded-lg"
       >
         {src ? (
-          <img
+          <CardFoilImage
+            ownerFace={ownerFace}
             src={src}
             {...getCardImageSrcSetProps(src, rungs)}
             alt={cardName}
@@ -111,12 +121,13 @@ const CompanionFanCard = memo(function CompanionFanCard({
         ) : (
           <div className="h-[var(--hand-card-h)] w-[var(--hand-card-w)] bg-gray-700" />
         )}
-        {/* Translucent wash marking the companion affordance. */}
-        <div className={`pointer-events-none absolute inset-0 transition-colors ${theme.overlayCard}`} />
+        {/* Translucent wash marking the companion affordance, with the border
+            drawn over the face so the card keeps a hand card's width. */}
+        <div className={`pointer-events-none absolute inset-0 rounded-lg border transition-colors ${theme.cardBorder} ${theme.overlayCard}`} />
       </div>
       {/* Identity badge — required so the purple companion card never reads as
           just another purple exile wing. */}
-      <div className="absolute -top-1 left-1/2 z-10 -translate-x-1/2 rounded-sm bg-purple-700 px-1.5 py-px text-[8px] font-bold text-purple-100 shadow">
+      <div className="game-scaled-chrome absolute -top-1 left-1/2 z-10 -translate-x-1/2 rounded-sm bg-purple-700 px-1.5 py-px text-[8px] font-bold text-purple-100 shadow">
         {t("zone.companion")}
       </div>
       {/* Activatable glow ring (sibling of the clipped image so it isn't cropped). */}

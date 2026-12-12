@@ -775,7 +775,7 @@ fn peer_preserves_object_and_independent_splice_targets_and_rechecks_departed_ob
             assert_eq!(runner.state().objects[&host].zone, Zone::Graveyard);
             assert_eq!(runner.state().objects[&looked].zone, Zone::Library);
             assert!(events.iter().any(
-                |e| matches!(e, GameEvent::StackResolved { object_id } if *object_id == host)
+                |e| matches!(e, GameEvent::StackResolved { object_id, .. } if *object_id == host)
             ));
         } else {
             assert!(matches!(
@@ -882,6 +882,7 @@ fn direct_dig_action_preserves_own_target_and_binds_current_conditional_result()
                     filter: TargetFilter::Typed(TypedFilter::creature()),
                     use_lki: false,
                     subject_slot: None,
+                    subject: engine::types::ability::ObjectScope::Target,
                 })
             }
             .sub_ability(tail);
@@ -895,15 +896,21 @@ fn direct_dig_action_preserves_own_target_and_binds_current_conditional_result()
                 library_owner: P0,
                 cards: vec![chosen, rest],
                 keep_count: 1,
+                public_keep_count: Some(1),
                 up_to: true,
                 selectable_cards: vec![chosen],
                 kept_destination: None,
                 rest_destination: Some(Zone::Library),
+                rest_remainder: engine::types::ability::DigRestRemainder::Route,
                 rest_split_top_count: None,
                 rest_order: DigRestOrder::Preserve,
                 source_id: Some(source),
                 enter_tapped: false,
                 enters_attacking: false,
+                enter_with_counters: vec![],
+                second_keep: None,
+                prior_kept: vec![],
+                constraint: None,
             };
             let pending = runner.state().active_ability_continuation().unwrap();
             assert_eq!(pending.chain.targets, expected_targets);
@@ -916,7 +923,8 @@ fn direct_dig_action_preserves_own_target_and_binds_current_conditional_result()
                 }
             ));
             assert!(
-                matches!(&runner.state().waiting_for, WaitingFor::DigChoice { kept_destination: None, selectable_cards, .. } if selectable_cards == &vec![chosen])
+                matches!(&runner.state().waiting_for, WaitingFor::DigChoice { kept_destination: None, selectable_cards, ..
+} if selectable_cards == &vec![chosen])
             );
             let mut events = runner
                 .act(GameAction::SelectCards {
@@ -994,6 +1002,7 @@ fn paused_dig_action_preserves_own_target_and_binds_settled_result() {
                     filter: TargetFilter::Typed(TypedFilter::creature()),
                     use_lki: false,
                     subject_slot: None,
+                    subject: engine::types::ability::ObjectScope::Target,
                 })
             };
             head.capture_target_incarnations_recursive(runner.state());
@@ -1006,15 +1015,21 @@ fn paused_dig_action_preserves_own_target_and_binds_settled_result() {
                 library_owner: P0,
                 cards: vec![image, rest],
                 keep_count: 1,
+                public_keep_count: Some(1),
                 up_to: true,
                 selectable_cards: vec![image],
                 kept_destination: Some(Zone::Battlefield),
                 rest_destination: Some(Zone::Library),
+                rest_remainder: engine::types::ability::DigRestRemainder::Route,
                 rest_split_top_count: None,
                 rest_order: DigRestOrder::Preserve,
                 source_id: Some(source),
                 enter_tapped: false,
                 enters_attacking: false,
+                enter_with_counters: vec![],
+                second_keep: None,
+                prior_kept: vec![],
+                constraint: None,
             };
             let mut events = runner
                 .act(GameAction::SelectCards {

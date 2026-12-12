@@ -1,3 +1,4 @@
+import { CardFoilImage } from "../animation/cardVfx/CardFoilOverlay.tsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
@@ -10,14 +11,17 @@ import { useGameStore } from "../../stores/gameStore.ts";
 import { objectImageProps } from "../../services/cardImageLookup.ts";
 import {
   type CommanderDamageEntry,
+  commandZoneBosses,
+  commandZoneConspiracies,
   commandZoneLeaders,
   commanderDamageEntriesFor,
 } from "../../viewmodel/commanderColumn.ts";
 import { CommanderDamage } from "../board/CommanderDamage.tsx";
 import { CardArtFallback } from "../card/CardArtFallback.tsx";
 import { getCardImageSrcSetProps } from "../card/cardImageSrcSet.ts";
-import { CommanderCardZone } from "./CommanderCardZone.tsx";
+import { BossCardZone, CommanderCardZone, ConspiracyCardZone } from "./CommanderCardZone.tsx";
 import { CommandZone } from "./CommandZone.tsx";
+import { KEEP_TAP_SIZE } from "../board/useFitSeatZoom.ts";
 
 interface CommandDockProps {
   playerId: PlayerId;
@@ -60,6 +64,14 @@ export function CommandDock({ playerId, isMirrored, splitOverview = false }: Com
     () => (gameState ? commandZoneLeaders(gameState, playerId) : []),
     [gameState, playerId],
   );
+  const conspiraciesForPlayer = useMemo(
+    () => (gameState ? commandZoneConspiracies(gameState, playerId) : []),
+    [gameState, playerId],
+  );
+  const bossesForPlayer = useMemo(
+    () => (gameState ? commandZoneBosses(gameState, playerId) : []),
+    [gameState, playerId],
+  );
   const damageEntries = useMemo(
     () => (gameState ? commanderDamageEntriesFor(gameState, playerId) : []),
     [gameState, playerId],
@@ -77,7 +89,12 @@ export function CommandDock({ playerId, isMirrored, splitOverview = false }: Com
 
   // Same content gate PlayerArea used for `hasSupportExtras` — render nothing
   // when the command zone is empty so it reserves no corner space.
-  const hasContent = commandZoneLeadersForPlayer.length > 0 || emblemCount > 0 || damageEntries.length > 0;
+  const hasContent =
+    commandZoneLeadersForPlayer.length > 0 ||
+    conspiraciesForPlayer.length > 0 ||
+    bossesForPlayer.length > 0 ||
+    emblemCount > 0 ||
+    damageEntries.length > 0;
   if (!hasContent) return null;
 
   // The full cluster — rendered in exactly one place (inline body OR popover),
@@ -87,6 +104,8 @@ export function CommandDock({ playerId, isMirrored, splitOverview = false }: Com
   const fullContent = (split: boolean) => (
     <div className={split ? "flex flex-col items-end gap-0.5" : "flex flex-col items-end gap-1"}>
       <CommanderCardZone playerId={playerId} splitOverview={split} />
+      <ConspiracyCardZone playerId={playerId} splitOverview={split} />
+      <BossCardZone playerId={playerId} splitOverview={split} />
       <CommandZone playerId={playerId} />
       <CommanderDamage playerId={playerId} compact={split} />
     </div>
@@ -109,6 +128,8 @@ export function CommandDock({ playerId, isMirrored, splitOverview = false }: Com
     <CompactCommandDock
       isMirrored={isMirrored}
       commanders={commandZoneLeadersForPlayer}
+      conspiracies={conspiraciesForPlayer}
+      bosses={bossesForPlayer}
       emblemCount={emblemCount}
       damageEntries={damageEntries}
       label={t("zone.commandZone")}
@@ -123,6 +144,8 @@ interface CompactCommandDockProps {
   isMirrored: boolean;
   dockRole: "player" | "opponent";
   commanders: GameObject[];
+  conspiracies?: GameObject[];
+  bosses?: GameObject[];
   emblemCount: number;
   damageEntries: CommanderDamageEntry[];
   label: string;
@@ -133,6 +156,8 @@ function CompactCommandDock({
   isMirrored,
   dockRole,
   commanders,
+  conspiracies,
+  bosses,
   emblemCount,
   damageEntries,
   label,
@@ -143,10 +168,10 @@ function CompactCommandDock({
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const closeTimerRef = useRef<number | null>(null);
   const [popoverPos, setPopoverPos] = useState<{ left: number; top: number } | null>(null);
-  const firstCommander = commanders[0];
-  const displayName = useLocalizedCardName(firstCommander?.name ?? null) ?? firstCommander?.name ?? "";
-  const imageProps = firstCommander ? objectImageProps(firstCommander) : null;
-  const { src, isLoading, rungs, advanceFailedSource } = useCardImage(
+  const firstCard = commanders[0] ?? conspiracies?.[0] ?? bosses?.[0];
+  const displayName = useLocalizedCardName(firstCard?.name ?? null) ?? firstCard?.name ?? "";
+  const imageProps = firstCard ? objectImageProps(firstCard) : null;
+  const { src, isLoading, rungs, advanceFailedSource, ownerFace } = useCardImage(
     imageProps?.cardName ?? "",
     {
       size: "normal",
@@ -156,12 +181,14 @@ function CompactCommandDock({
       tokenImageRef: imageProps?.tokenImageRef,
       oracleId: imageProps?.oracleId,
       faceName: imageProps?.faceName,
+      ownerPrinting: imageProps?.ownerPrinting,
     },
   );
   const totalDamage = damageEntries.reduce(
     (sum, entry) => sum + entry.views.reduce((s, v) => s + v.damage, 0),
     0,
   );
+  const totalCards = commanders.length + (conspiracies?.length ?? 0) + (bosses?.length ?? 0);
 
   useEffect(() => {
     if (!open) return;
@@ -231,7 +258,7 @@ function CompactCommandDock({
   return (
     <div
       ref={anchorRef}
-      className="relative overflow-visible"
+      className="game-scaled-chrome relative overflow-visible"
       onMouseEnter={openDock}
       onMouseLeave={scheduleCloseDock}
       data-debug-label="Command"
@@ -241,14 +268,18 @@ function CompactCommandDock({
         type="button"
         onClick={openDock}
         className="relative flex h-12 w-12 items-center justify-center rounded-lg border border-amber-400/60 bg-stone-900 shadow-md transition-transform hover:scale-105"
+        // A split seat zoomed to fit its cards (useFitSeatZoom) must not shrink this touch target below its size.
+        style={KEEP_TAP_SIZE}
         title={label}
         aria-expanded={open}
       >
-        {firstCommander && isLoading ? (
+        {firstCard && isLoading ? (
           <span className="h-full w-full animate-pulse rounded-lg bg-gray-700" />
-        ) : firstCommander && src ? (
-          <span className="flex h-full w-full items-center justify-center overflow-hidden rounded-lg bg-black/70">
-            <img
+        ) : firstCard && src ? (
+          <span className="relative flex h-full w-full items-center justify-center overflow-hidden rounded-lg bg-black/70">
+            <CardFoilImage
+              ownerFace={ownerFace}
+              foilObjectId={firstCard?.id}
               src={src}
               {...getCardImageSrcSetProps(src, rungs)}
               alt={displayName}
@@ -257,19 +288,23 @@ function CompactCommandDock({
               onError={() => advanceFailedSource?.(src)}
             />
           </span>
-        ) : firstCommander ? (
-          <CardArtFallback
-            name={displayName}
-            variant="artCrop"
-            className="h-full w-full rounded-lg"
-          />
+        ) : firstCard ? (
+          // The dock's zoom already scales this tile; the fallback must not zoom
+          // its name a second time.
+          <span className="contents [--screen-scale:1]">
+            <CardArtFallback
+              name={displayName}
+              variant="artCrop"
+              className="h-full w-full rounded-lg"
+            />
+          </span>
         ) : (
           <span aria-hidden className="text-2xl leading-none text-amber-500/80">✦</span>
         )}
       </button>
-      {commanders.length > 1 && (
+      {totalCards > 1 && (
         <span className="pointer-events-none absolute left-0 top-0 rounded-br bg-amber-700 px-1 text-[9px] font-bold text-amber-100">
-          ×{commanders.length}
+          ×{totalCards}
         </span>
       )}
       {emblemCount > 0 && (
