@@ -1,12 +1,17 @@
+import { readProfileSleeve, type ProfileSleeve } from "../services/sleeves.ts";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
 import type {
+  ChallengeDeck,
   GameFormat,
+  LoopDetectionMode,
   MatchType,
   PhaseStop,
   PriorityPassingMode,
+  StandingPriorityMode,
 } from "../adapter/types";
+import { DEFAULT_CHALLENGE_DECK } from "../data/challengeDeckRegistry";
 import type { CommanderBracket } from "../types/bracket";
 import type { SortKey } from "../components/modal/cardChoice/gridSelection";
 import {
@@ -38,6 +43,30 @@ export const AI_DECK_RANDOM = "Random" as const;
 export type AiDeckSelection = typeof AI_DECK_RANDOM | string;
 export type AiArchetypeFilter = "Any" | DeckArchetype;
 export const DEFAULT_AI_COVERAGE_FLOOR = 90;
+
+/** The modes a player keeps as a preference; hydration rejects anything else. */
+const STANDING_PRIORITY_MODES: readonly StandingPriorityMode[] = [
+  "FullControl",
+  "Standard",
+  "SkipLowUseWindows",
+];
+
+/** Every priority-passing mode, in the order the Priority control shows them. */
+export const PRIORITY_PASSING_MODES: readonly PriorityPassingMode[] = [
+  ...STANDING_PRIORITY_MODES,
+  "AutoPass",
+];
+
+function isStandingPriorityMode(value: unknown): value is StandingPriorityMode {
+  return (STANDING_PRIORITY_MODES as readonly unknown[]).includes(value);
+}
+
+/** CR 117.1: Full Control is the standing refusal to let any priority window
+ *  pass, so the client's own auto-pass loop and attention cues stand down for it.
+ *  Pass the effective mode: a live Auto-pass outranks a saved Full Control. */
+export function holdsFullControl(mode: PriorityPassingMode): boolean {
+  return mode === "FullControl";
+}
 
 /** Per-seat AI preferences. Index 0 = first AI opponent. The `aiSeats` array
  *  grows to `playerCount - 1` via `ensureAiSeatCount` whenever the user changes
@@ -149,9 +178,9 @@ export const DEFAULT_MIDDLE_ROW_ORDER: readonly MiddleCell[] = ["lands", "suppor
 /** Table sizes the opponent HUD position is keyed by: 1v1 renders a single pill,
  *  multiplayer a tab strip, so a shared offset wouldn't fit both. */
 export type FlexTableSize = "oneVsOne" | "multiplayer";
-/** A board grid row capped at `min(pct%, pxCap px)` — mirrors today's
- *  `minmax(0,min(12%,100px))` track. The middle (battlefield) row is always
- *  `1fr` and absorbs the remainder, so only the top/bottom bands are stored. */
+/** Pixel caps are reference-viewport lengths: desktop rows paint
+ * `min(pct%, pxCap × screenScale px)`. Percentages remain viewport-relative;
+ * the battlefield's middle `1fr` absorbs the remainder. */
 export interface CappedTrack {
   pct: number;
   pxCap: number;
@@ -224,6 +253,19 @@ export function defaultFlexLayout(): FlexLayoutConfig {
     opponentHudByTableSize: {},
     activePreset: "default",
   };
+}
+
+function readableTrack(saved: unknown, fallback: CappedTrack): CappedTrack {
+  if (
+    saved !== null && typeof saved === "object" && !Array.isArray(saved) &&
+    "pct" in saved && typeof saved.pct === "number" &&
+    Number.isFinite(saved.pct) && saved.pct >= 0 && saved.pct <= 100 &&
+    "pxCap" in saved && typeof saved.pxCap === "number" &&
+    Number.isFinite(saved.pxCap) && saved.pxCap >= 0
+  ) {
+    return saved as CappedTrack;
+  }
+  return fallback;
 }
 
 /** Deep-clone a layout config so applying a preset constant can never let a
@@ -300,6 +342,7 @@ function buildDefaultPreferences(): PreferencesState {
     priorityAlertSound: true,
     priorityAlertTitle: true,
     unCardActionsEnabled: false,
+    confirmActivations: false,
     experimentalTournamentsEnabled: false,
     masterVolume: 100,
     sfxVolume: 70,
@@ -327,6 +370,9 @@ function buildDefaultPreferences(): PreferencesState {
     cardPreviewHoverDelayMs: 0,
     showCardPreviewFooter: true,
     showOwnerPrintings: true,
+    showFoilEffects: true,
+    showOpponentsSleeves: true,
+    defaultSleeve: null,
     stackDockSide: "right",
     logDockSide: "right",
     opponentHudDensity: "comfortable",
@@ -334,6 +380,7 @@ function buildDefaultPreferences(): PreferencesState {
     multiplayerSplitLayoutNudgeDismissed: true,
     aiSeats: [defaultAiSeat()],
     cedhMode: false,
+    hordeChallengeDeck: DEFAULT_CHALLENGE_DECK,
     draftPickEnhancements: false,
     aiArchetypeFilter: "Any",
     aiCoverageFloor: DEFAULT_AI_COVERAGE_FLOOR,
@@ -342,6 +389,7 @@ function buildDefaultPreferences(): PreferencesState {
     aiPoolSelection: emptyPoolSelection(),
     lastFormat: null,
     lastMatchType: "Bo1",
+    lastLoopDetection: { type: "Off" },
     lastPlayerCount: 2,
     dismissedFlowHelpNudge: false,
     dismissedSandboxToolsNudge: false,
@@ -377,9 +425,11 @@ interface PreferencesState {
    *  and the matching multiplier scales its base duration. */
   pacingMultipliers: Record<PacingCategory, number>;
   phaseStops: PhaseStop[];
-  priorityPassingMode: PriorityPassingMode;
+  priorityPassingMode: StandingPriorityMode;
   /** Glow the turn-status pill and pass button (stronger once unanswered) when
-   *  a meaningful priority window opens after you were waiting on someone else. */
+   *  a meaningful priority window opens after you were waiting on someone else,
+   *  and pulse the pill's border while the decision is yours (the border stays,
+   *  static, when this is off). */
   priorityAlertVisual: boolean;
   /** Play a short cue when a meaningful priority window opens. */
   priorityAlertSound: boolean;
@@ -390,6 +440,12 @@ interface PreferencesState {
    *  Gotcha! button and the Un-actions menu. Mirrored to the engine, which
    *  never prompts or offers anything to a player who has not opted in. */
   unCardActionsEnabled: boolean;
+  /** Ask before firing a lone non-mana activated ability: the ability chooser
+   *  opens so a second tap commits, and Esc/close pays nothing. Mana abilities
+   *  get no extra step (a land that must ask which mana to make still asks).
+   *  Off by default — with it off the lone-action
+   *  click auto-dispatches exactly as before. */
+  confirmActivations: boolean;
   /** Whether the in-progress tournament UI appears in app navigation. */
   experimentalTournamentsEnabled: boolean;
   masterVolume: number;
@@ -445,6 +501,9 @@ interface PreferencesState {
   showCardPreviewFooter: boolean;
   /** The viewer's display choice, not an owner's submitted printing. */
   showOwnerPrintings: boolean;
+  showFoilEffects: boolean;
+  showOpponentsSleeves: boolean;
+  defaultSleeve: ProfileSleeve;
   /** Screen edge the stack panel docks to and collapses toward. */
   stackDockSide: StackDockSide;
   /** Screen edge the game-log panel docks to. */
@@ -461,6 +520,10 @@ interface PreferencesState {
    *  pools are restricted to bracket-5 decks. cEDH is a table property, not a
    *  per-seat difficulty — see `effectiveAiDifficulty` in `services/cedhLock`. */
   cedhMode: boolean;
+  /** Which self-piloting Horde deck the survivors face in a `Horde` game. The
+   *  engine's `ChallengeDeck::registry()` (mirrored in `challengeDeckRegistry`)
+   *  is the source of truth for which decks exist; this only remembers the pick. */
+  hordeChallengeDeck: ChallengeDeck;
   /** Draft bots (Medium and above) apply the built-in per-format draft guides
    *  to their picks. Off by default; formats without a guide are unaffected. */
   draftPickEnhancements: boolean;
@@ -475,6 +538,7 @@ interface PreferencesState {
   aiPoolSelection: RandomPoolSelection;
   lastFormat: GameFormat | null;
   lastMatchType: MatchType;
+  lastLoopDetection: LoopDetectionMode;
   lastPlayerCount: number;
   dismissedFlowHelpNudge: boolean;
   dismissedSandboxToolsNudge: boolean;
@@ -518,11 +582,14 @@ interface PreferencesActions {
    *  reconnect state, which is owned by `multiplayerStore`. */
   resetAllPreferences: () => void;
   setPhaseStops: (stops: PhaseStop[]) => void;
-  setPriorityPassingMode: (mode: PriorityPassingMode) => void;
+  setPriorityPassingMode: (mode: StandingPriorityMode) => void;
+  /** Calls to `setPriorityPassingMode` this session. Not persisted. */
+  priorityPassingModePicks: number;
   setPriorityAlertVisual: (enabled: boolean) => void;
   setPriorityAlertSound: (enabled: boolean) => void;
   setPriorityAlertTitle: (enabled: boolean) => void;
   setUnCardActionsEnabled: (enabled: boolean) => void;
+  setConfirmActivations: (enabled: boolean) => void;
   setExperimentalTournamentsEnabled: (enabled: boolean) => void;
   setMasterVolume: (vol: number) => void;
   setSfxVolume: (vol: number) => void;
@@ -552,6 +619,9 @@ interface PreferencesActions {
   setCardPreviewHoverDelayMs: (ms: number) => void;
   setShowCardPreviewFooter: (show: boolean) => void;
   setShowOwnerPrintings: (show: boolean) => void;
+  setShowFoilEffects: (show: boolean) => void;
+  setShowOpponentsSleeves: (show: boolean) => void;
+  setDefaultSleeve: (design: ProfileSleeve) => void;
   setAiSeatDifficulty: (index: number, difficulty: AIDifficulty) => void;
   setAiSeatDeckId: (index: number, id: AiDeckSelection) => void;
   /** Grow or shrink `aiSeats` to `count` slots. New slots inherit defaults;
@@ -560,6 +630,8 @@ interface PreferencesActions {
   ensureAiSeatCount: (count: number) => void;
   /** Toggle the table-wide cEDH mode (all AI play cEDH, deck pools → bracket 5). */
   setCedhMode: (enabled: boolean) => void;
+  /** Remember which Horde challenge deck the survivors face. */
+  setHordeChallengeDeck: (deck: ChallengeDeck) => void;
   setDraftPickEnhancements: (enabled: boolean) => void;
   setAiArchetypeFilter: (filter: AiArchetypeFilter) => void;
   setAiCoverageFloor: (floor: number) => void;
@@ -568,6 +640,7 @@ interface PreferencesActions {
   setAiPoolSelection: (selection: RandomPoolSelection) => void;
   setLastFormat: (format: GameFormat) => void;
   setLastMatchType: (matchType: MatchType) => void;
+  setLastLoopDetection: (mode: LoopDetectionMode) => void;
   setLastPlayerCount: (count: number) => void;
   setDismissedFlowHelpNudge: (dismissed: boolean) => void;
   setDismissedSandboxToolsNudge: (dismissed: boolean) => void;
@@ -679,13 +752,32 @@ export const usePreferencesStore = create<PreferencesState & PreferencesActions>
           animationSpeedMultiplier: ANIMATION_SPEED_DEFAULT,
           pacingMultipliers: defaultPacingMultipliers(),
         }),
-      resetAllPreferences: () => set(buildDefaultPreferences()),
+      resetAllPreferences: () => {
+        // As for the priority mode below: a refused write throws after the values
+        // are reset, and Reset All still has a live Auto-pass to end.
+        try {
+          set(buildDefaultPreferences());
+        } catch (error) {
+          console.warn("[preferences] could not store the reset preferences", error);
+        }
+      },
       setPhaseStops: (stops) => set({ phaseStops: stops }),
-      setPriorityPassingMode: (mode) => set({ priorityPassingMode: mode }),
+      priorityPassingModePicks: 0,
+      setPriorityPassingMode: (mode) => {
+        // A full or blocked storage throws from the write, after the value is
+        // set. The pick stands for the session: the caller goes on, to end a live
+        // Auto-pass or to finish a load that would otherwise discard its save.
+        try {
+          set((state) => ({ priorityPassingMode: mode, priorityPassingModePicks: state.priorityPassingModePicks + 1 }));
+        } catch (error) {
+          console.warn("[preferences] could not store the priority mode", error);
+        }
+      },
       setPriorityAlertVisual: (enabled) => set({ priorityAlertVisual: enabled }),
       setPriorityAlertSound: (enabled) => set({ priorityAlertSound: enabled }),
       setPriorityAlertTitle: (enabled) => set({ priorityAlertTitle: enabled }),
       setUnCardActionsEnabled: (enabled) => set({ unCardActionsEnabled: enabled }),
+      setConfirmActivations: (enabled) => set({ confirmActivations: enabled }),
       setExperimentalTournamentsEnabled: (enabled) => set({ experimentalTournamentsEnabled: enabled }),
       setMasterVolume: (vol) => set({ masterVolume: vol }),
       setSfxVolume: (vol) => set({ sfxVolume: vol }),
@@ -733,7 +825,10 @@ export const usePreferencesStore = create<PreferencesState & PreferencesActions>
           ),
         }),
       setShowCardPreviewFooter: (show) => set({ showCardPreviewFooter: show }),
+      setShowOpponentsSleeves: (show) => set({ showOpponentsSleeves: show }),
+      setDefaultSleeve: (design) => set({ defaultSleeve: design }),
       setShowOwnerPrintings: (show) => set({ showOwnerPrintings: show }),
+      setShowFoilEffects: (show) => set({ showFoilEffects: show }),
       setAiSeatDifficulty: (index, difficulty) =>
         set((state) => {
           if (index < 0 || index >= state.aiSeats.length) return state;
@@ -763,6 +858,7 @@ export const usePreferencesStore = create<PreferencesState & PreferencesActions>
           return { aiSeats: grown };
         }),
       setCedhMode: (enabled) => set({ cedhMode: enabled }),
+      setHordeChallengeDeck: (deck) => set({ hordeChallengeDeck: deck }),
       setDraftPickEnhancements: (enabled) => set({ draftPickEnhancements: enabled }),
       setAiArchetypeFilter: (filter) => set({ aiArchetypeFilter: filter }),
       setAiCoverageFloor: (floor) => set({ aiCoverageFloor: floor }),
@@ -771,6 +867,7 @@ export const usePreferencesStore = create<PreferencesState & PreferencesActions>
       setAiPoolSelection: (selection) => set({ aiPoolSelection: selection }),
       setLastFormat: (format) => set({ lastFormat: format }),
       setLastMatchType: (matchType) => set({ lastMatchType: matchType }),
+      setLastLoopDetection: (mode) => set({ lastLoopDetection: mode }),
       setLastPlayerCount: (count) => set({ lastPlayerCount: count }),
       setDismissedFlowHelpNudge: (dismissed) => set({ dismissedFlowHelpNudge: dismissed }),
       setDismissedSandboxToolsNudge: (dismissed) => set({ dismissedSandboxToolsNudge: dismissed }),
@@ -886,7 +983,8 @@ export const usePreferencesStore = create<PreferencesState & PreferencesActions>
     }),
     {
       name: "phase-preferences",
-      version: 41,
+      version: 42,
+      partialize: ({ priorityPassingModePicks: _session, ...stored }) => stored,
       // v0 → v1: flat aiDifficulty + aiDeckName become aiSeats[0].
       // v1 → v2: discrete animationSpeed/combatPacing enums become numeric
       //          animationSpeedMultiplier/combatPacingMultiplier.
@@ -988,6 +1086,7 @@ export const usePreferencesStore = create<PreferencesState & PreferencesActions>
       //          picking New again afterwards sticks.
       // v40 → v41: Add showOwnerPrintings; absent fields default to true via
       //          the shallow merge, while a saved false remains authoritative.
+      // v41 → v42: Convert gallery IDs and local images to public patterns with optional overlays.
       migrate: (persisted: unknown, version: number) => {
         if (!persisted || typeof persisted !== "object") return persisted;
         let migrated = persisted as Record<string, unknown>;
@@ -1224,6 +1323,7 @@ export const usePreferencesStore = create<PreferencesState & PreferencesActions>
 
         return {
           ...migrated,
+          defaultSleeve: readProfileSleeve(migrated.defaultSleeve),
           language: normalizeSupportedLng(migrated.language, detectInitialLanguage()),
         };
       },
@@ -1234,13 +1334,44 @@ export const usePreferencesStore = create<PreferencesState & PreferencesActions>
         const saved = persisted && typeof persisted === "object"
           ? persisted as Partial<PreferencesState>
           : {};
+        const defaults = defaultFlexLayout();
+        const layout: unknown = saved.flexLayout;
+        const flexLayout = layout !== null && typeof layout === "object" && !Array.isArray(layout)
+          ? { ...defaults, ...layout }
+          : defaults;
+        const bands: unknown = flexLayout.gridBands;
+        const gridBands = bands !== null && typeof bands === "object" && !Array.isArray(bands)
+          ? bands
+          : {};
         return {
           ...current,
           ...saved,
+          // This session's count, never a stored one (an imported profile is
+          // external input).
+          priorityPassingModePicks: current.priorityPassingModePicks,
+          flexLayout: {
+            ...flexLayout,
+            gridBands: {
+              top: readableTrack("top" in gridBands ? gridBands.top : undefined, defaults.gridBands.top),
+              bottom: readableTrack("bottom" in gridBands ? gridBands.bottom : undefined, defaults.gridBands.bottom),
+            },
+          },
           language: normalizeSupportedLng(saved.language, current.language),
+          defaultSleeve: readProfileSleeve(saved.defaultSleeve),
+          showOpponentsSleeves: typeof saved.showOpponentsSleeves === "boolean"
+            ? saved.showOpponentsSleeves
+            : current.showOpponentsSleeves,
+          showFoilEffects: typeof saved.showFoilEffects === "boolean" ? saved.showFoilEffects : true,
           logDockSide: saved.logDockSide === "left" || saved.logDockSide === "right"
             ? saved.logDockSide
             : "right",
+          // Auto-pass used to be saved; it is now chosen per turn cycle, so a
+          // saved one loads as Normal.
+          priorityPassingMode: (saved.priorityPassingMode as unknown) === "AutoPass"
+            ? "Standard"
+            : isStandingPriorityMode(saved.priorityPassingMode)
+              ? saved.priorityPassingMode
+              : current.priorityPassingMode,
           humanPoolSelection: saved.humanPoolSelection === undefined
             ? current.humanPoolSelection
             : normalizePoolSelection(saved.humanPoolSelection),

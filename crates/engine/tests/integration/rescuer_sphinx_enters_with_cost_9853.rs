@@ -36,6 +36,8 @@ fn enter_via_change_zone(runner_state: &mut engine::types::game_state::GameState
             conditional_enter_with_counters: vec![],
             face_down_profile: None,
             enters_modified_if: None,
+            actor: engine::types::ability::LibraryInstructionActor::Controller,
+            library_shuffle: Default::default(),
         },
         vec![],
         ObjectId(9000),
