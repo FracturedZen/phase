@@ -1334,18 +1334,24 @@ mod test_den_bugbear {
             ),
         ];
         for (text, expected) in cases {
-            let (_, keywords) = split_animation_keyword_clause(text);
+            let (_, grants) = split_animation_keyword_clause(text);
             assert!(
-                keywords.contains(&expected),
-                "expected {expected:?} from {text:?}, got {keywords:?}"
+                grants.contains(&AnimationGrant::Keyword(expected.clone())),
+                "expected {expected:?} from {text:?}, got {grants:?}"
             );
         }
         // Comma-list control (Argothian Uprooting class) must still keep both.
-        let (_, keywords) = split_animation_keyword_clause(
+        let (_, grants) = split_animation_keyword_clause(
             r#"a 0/0 plant creature with reach, haste, and "Whenever this creature…""#,
         );
-        assert!(keywords.contains(&Keyword::Reach), "{keywords:?}");
-        assert!(keywords.contains(&Keyword::Haste), "{keywords:?}");
+        assert!(
+            grants.contains(&AnimationGrant::Keyword(Keyword::Reach)),
+            "{grants:?}"
+        );
+        assert!(
+            grants.contains(&AnimationGrant::Keyword(Keyword::Haste)),
+            "{grants:?}"
+        );
     }
 
     #[test]
