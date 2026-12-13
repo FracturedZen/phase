@@ -1285,6 +1285,12 @@ pub struct ParseContext {
     /// lowered through them). `None` on the first chunk of every chain and on
     /// every standalone parse. Never serialized.
     pub chain_declared_object_target: Option<TargetFilter>,
+    /// CR 608.2c + CR 115.1 (#10285): the chain's declared object target when it
+    /// is a non-player disjunction of Typed arms ("choose up to one target Mount
+    /// or Vehicle"). Kept apart from `chain_declared_object_target` (Typed-only,
+    /// which main's mid-ability gates rely on) and read only by the affected-object
+    /// anaphor consumers. Same lifecycle as `chain_declared_object_target`.
+    pub chain_declared_disjunctive_object_target: Option<TargetFilter>,
     /// CR 608.2c: the reference to the player slot an ENCLOSING effect chain
     /// already declared, for a nested `parse_effect_chain_ir` whose own builder
     /// starts empty (a conditional body re-parsed as its own chain: "If you do,

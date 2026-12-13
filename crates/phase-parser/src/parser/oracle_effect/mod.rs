@@ -34070,6 +34070,16 @@ fn chain_declared_object_target(clauses: &[ClauseIr]) -> Option<&TargetFilter> {
     chain_declared_object_target_clause(clauses).map(|(_, filter)| filter)
 }
 
+/// CR 608.2c + CR 115.1 (#10285): the same walk, additionally accepting a
+/// disjunctive declared object target ("choose up to one target Mount or
+/// Vehicle") — `None` unless the antecedent is such a disjunction. Feeds only
+/// `ParseContext::chain_declared_disjunctive_object_target`.
+fn chain_declared_disjunctive_object_target(clauses: &[ClauseIr]) -> Option<&TargetFilter> {
+    walk_declared_object_target_clauses(clauses, subject::declared_object_target_is_object)
+        .map(|(_, filter)| filter)
+        .filter(|filter| matches!(filter, TargetFilter::Or { .. }))
+}
+
 /// CR 608.2c + CR 109.4: an earlier object target described by its controller
 /// as an indefinite player ("target creature an opponent controls") introduces
 /// that player, so a later "that player" / "they" names the target's controller
@@ -35916,15 +35926,6 @@ fn walk_declared_object_target_clauses(
             Some(t @ TargetFilter::Or { .. }) if accepts_disjunction(t) => {
                 return extract_target_filter_from_effect(&prev.parsed.effect).map(|_| (index, t));
             }
-            // CR 608.2c + CR 115.1 (#10285): a disjunctive declared target
-            // ("choose … Mount or Vehicle") is still an announced object target.
-            Some(t @ (TargetFilter::Or { .. } | TargetFilter::And { .. }))
-                if !t.is_player_scope()
-                    && extract_target_filter_from_effect(&prev.parsed.effect).is_some()
-                    && subject::declared_object_target_is_object(t) =>
-            {
-                return Some((index, t));
-            }
             // CR 608.2c: an earlier anaphor already bound to the declared target
             // ("That land becomes a 0/0 Elemental creature") names the same object,
             // so the walk passes it on to that target.
@@ -35947,11 +35948,6 @@ fn walk_declared_object_target_clauses(
                 })
                 .filter_map(|def| match def.effect.target_filter() {
                     Some(t @ TargetFilter::Typed(_)) if !t.is_player_scope() => Some((index, t)),
-                    Some(t @ (TargetFilter::Or { .. } | TargetFilter::And { .. }))
-                        if !t.is_player_scope() && subject::declared_object_target_is_object(t) =>
-                    {
-                        Some((index, t))
-                    }
                     _ => None,
                 })
                 .last();
@@ -55004,6 +55000,8 @@ fn parse_effect_chain_ir_body(
     // an enclosing clause's announced object.
     let outer_prior_object_target = ctx.prior_trigger_body_object_target;
     let outer_declared_object_target = ctx.chain_declared_object_target.take();
+    let outer_declared_disjunctive_object_target =
+        ctx.chain_declared_disjunctive_object_target.take();
     let outer_declared_slots = std::mem::take(&mut ctx.chain_declared_slots);
     // CR 608.2c + CR 601.2c: the enclosing chunk's plural-demonstrative antecedent;
     // a nested chain takes it while its own builder is empty, restored after the loop.
@@ -55041,6 +55039,8 @@ fn parse_effect_chain_ir_body(
         // pushed so far, so none of the body's early `continue` paths can leave
         // a stale antecedent for the next chunk.
         ctx.chain_declared_object_target = chain_declared_object_target(builder.clauses()).cloned();
+        ctx.chain_declared_disjunctive_object_target =
+            chain_declared_disjunctive_object_target(builder.clauses()).cloned();
         ctx.chain_declared_slots = chain_declared_slot_registry(builder.clauses());
         if ctx.departure_subject_noun.is_some() {
             ctx.prior_trigger_body_object_target = if outer_prior_object_target
@@ -58625,6 +58625,9 @@ fn parse_effect_chain_ir_body(
             // head declared. Refreshed from the chunk after parse.
             declared_target_slots: chain_declared_target_slots.clone(),
             chain_declared_object_target: ctx.chain_declared_object_target.clone(),
+            chain_declared_disjunctive_object_target: ctx
+                .chain_declared_disjunctive_object_target
+                .clone(),
             // CR 601.2c + CR 608.2c: the typed declared-slot registry, published
             // with the same lifecycle as `chain_declared_object_target`.
             chain_declared_slots: ctx.chain_declared_slots.clone(),
@@ -62099,6 +62102,7 @@ fn parse_effect_chain_ir_body(
     // `take()` immediately above the loop; this line is the reason no chain's
     // declared-object-target fact can escape to its caller.
     ctx.chain_declared_object_target = outer_declared_object_target;
+    ctx.chain_declared_disjunctive_object_target = outer_declared_disjunctive_object_target;
     ctx.prior_trigger_body_object_target = outer_prior_object_target;
     ctx.chain_declared_slots = outer_declared_slots;
     // CR 608.2c + CR 601.2c: pairs with the `outer_plural_demonstrative` take above.

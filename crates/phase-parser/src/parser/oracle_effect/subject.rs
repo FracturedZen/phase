@@ -4918,6 +4918,7 @@ fn parse_subject_application_for(
             && ctx
                 .chain_declared_object_target
                 .as_ref()
+                .or(ctx.chain_declared_disjunctive_object_target.as_ref())
                 .is_some_and(declared_object_target_is_object)
             // CR 608.2c + CR 111.1 + CR 707.2: an object this chain created (a token, a
             // copy of the declared target included) is the nearer antecedent, so "it"
@@ -5102,6 +5103,7 @@ fn parse_subject_application_for(
             let names_declared_target = ctx
                 .chain_declared_object_target
                 .as_ref()
+                .or(ctx.chain_declared_disjunctive_object_target.as_ref())
                 .is_some_and(|declared| anaphor_names_declared_object_target(declared, &filter));
             let binds_declared_target =
                 consumer == AnaphorConsumer::AffectedObject && names_declared_target;
