@@ -8,7 +8,7 @@ import { gameButtonClass } from "../ui/buttonStyles.ts";
 import { AmountInput, parseAmount } from "./AmountInput.tsx";
 
 export function PayAmountChoiceUI() {
-  const { t } = useTranslation("game");
+  const { t } = useTranslation(["game", "common"]);
   const waitingFor = useGameStore((s) => s.waitingFor);
   const gameState = useGameStore((s) => s.gameState);
   const dispatch = useGameStore((s) => s.dispatch);
@@ -16,6 +16,8 @@ export function PayAmountChoiceUI() {
 
   const isPayAmount = waitingFor?.type === "PayAmountChoice";
   const data = isPayAmount ? waitingFor.data : null;
+  const turnFaceUp = data?.resource.type === "ManaGeneric" && data.resource.data.turn_face_up != null;
+  const announcesX = turnFaceUp || data?.resource.type === "TapCountX";
   const min = data?.min ?? 0;
   const max = data?.max ?? 0;
   // Prompt identity, not just bounds — a successor prompt with the same window would otherwise
@@ -60,6 +62,7 @@ export function PayAmountChoiceUI() {
         return t("mana.resourceCounters");
       case "Speed":
         return t("mana.resourceSpeed");
+      case "TapCountX":
       case "LoopCollapse":
         // Dead arm: LoopCollapse never reaches resourceLabel (the loopCollapseAxis
         // branch owns its title/button). Kept for switch exhaustiveness only.
@@ -88,7 +91,7 @@ export function PayAmountChoiceUI() {
   return (
     <AnimatePresence>
       <motion.div
-        className="pointer-events-none fixed inset-x-0 bottom-0 z-40 flex justify-center pb-4"
+        className="game-board-x pointer-events-none fixed bottom-0 z-40 flex justify-center pb-4"
         initial={{ y: 80, opacity: 0 }}
         animate={{ y: 0, opacity: 1 }}
         exit={{ y: 80, opacity: 0 }}
@@ -99,7 +102,9 @@ export function PayAmountChoiceUI() {
             {t(
               loopCollapseAxis
                 ? `mana.loopCollapseTitle${loopCollapseAxis}`
-                : "mana.chooseAmountTitle",
+                : announcesX
+                  ? "mana.chooseXTitle"
+                  : "mana.chooseAmountTitle",
             )}
             {sourceName && (
               <span className="ml-1 text-gray-400">&mdash; {sourceName}</span>
@@ -113,13 +118,13 @@ export function PayAmountChoiceUI() {
             max={max}
             onSubmit={handleCommit}
             labels={{
-              input: t("mana.chooseAmountAria"),
-              decrease: t("mana.decreaseAmount"),
-              increase: t("mana.increaseAmount"),
+              input: t(announcesX ? "mana.chooseXInputAria" : "mana.chooseAmountAria"),
+              decrease: t(announcesX ? "mana.decreaseX" : "mana.decreaseAmount"),
+              increase: t(announcesX ? "mana.increaseX" : "mana.increaseAmount"),
             }}
           />
 
-          <div className="flex justify-center">
+          <div className="flex justify-center gap-3">
             <button
               onClick={handleCommit}
               disabled={amount === null}
@@ -141,11 +146,21 @@ export function PayAmountChoiceUI() {
                       value: amount,
                       count: amount,
                     })
-                  : t("mana.payAmount", {
-                      value: amount,
-                      resource: resourceLabel,
-                    })}
+                  : announcesX
+                    ? t("mana.confirmX", { value: amount })
+                    : t("mana.payAmount", {
+                        value: amount,
+                        resource: resourceLabel,
+                      })}
             </button>
+            {turnFaceUp && (
+              <button
+                onClick={() => dispatch({ type: "CancelCast" })}
+                className="rounded-lg bg-gray-700 px-4 py-1.5 text-sm font-semibold text-gray-200 transition hover:bg-gray-600"
+              >
+                {t("common:actions.cancel")}
+              </button>
+            )}
           </div>
         </div>
       </motion.div>
