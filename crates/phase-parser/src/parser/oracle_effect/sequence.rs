@@ -15460,6 +15460,8 @@ mod tests {
             supertypes: vec![],
             static_abilities: vec![],
             enter_with_counters: vec![],
+            enters_blocking: None,
+            additional_members: Vec::new(),
         };
         assert_eq!(
             parse_followup_continuation_ast(
