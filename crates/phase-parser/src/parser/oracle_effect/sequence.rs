@@ -3803,6 +3803,11 @@ fn starts_clause_text_lower(s: &str) -> bool {
         value((), tag("those ")),
     )))
     .or(value((), tag("open ")))
+    // CR 701.60a (#8106): "suspect " as a clause starter so
+    // "create a … token and suspect it" splits at "and" and reaches the
+    // existing SuspectLastCreated continuation (Case of the Stashed Skeleton).
+    // Standalone `.or` because the alt groups are at nom's 21-tuple limit.
+    .or(value((), tag("suspect ")))
     .or(alt((
         value((), tag("conjure ")),
         value((), tag("target ")),
@@ -3817,10 +3822,6 @@ fn starts_clause_text_lower(s: &str) -> bool {
         value((), tag("copy ")),
         value((), tag("double ")),
         value((), tag("goad ")),
-        // CR 701.60a (#8106): "suspect " as a clause starter so
-        // "create a … token and suspect it" splits at "and" and reaches the
-        // existing SuspectLastCreated continuation (Case of the Stashed Skeleton).
-        value((), tag("suspect ")),
         value((), tag("manifest ")),
         value((), tag("populate")),
         // CR 608.2c (issue #534): "choose " as a clause starter so chains
