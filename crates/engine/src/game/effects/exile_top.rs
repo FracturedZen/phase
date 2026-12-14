@@ -127,15 +127,18 @@ pub fn resolve(
         // surface an ordering choice mid-loop; park the prompt (mirrors
         // `exile_from_top_until`'s NeedsChoice arm) and return rather than
         // continuing to mutate/classify the remaining cards past a parked prompt.
-        let mut request =
-            ZoneMoveRequest::effect(object_id, Zone::Exile, ability.source_id).performed_by(actor);
+        let mut request = ZoneMoveRequest::effect(object_id, Zone::Exile, ability.source_id)
+            .actors(crate::game::zone_pipeline::MoveActors::performer_and_owner(
+                actor,
+            ));
         if track_exiled_by_source {
             request = request.track_exiled_by_source();
         }
         let result = zone_pipeline::move_object(state, request, events);
         if let zone_pipeline::ZoneMoveResult::NeedsChoice(player) = result {
-            state.waiting_for =
-                crate::game::replacement::replacement_choice_waiting_for(player, state);
+            state.set_waiting_for(crate::game::replacement::replacement_choice_waiting_for(
+                player, state,
+            ));
             return Ok(());
         }
         // CR 406.3: The face-down mark stays in this caller's per-card epilogue —
@@ -714,6 +717,7 @@ mod tests {
         let recall_inner = crate::types::ability::AbilityDefinition::new(
             AbilityKind::Spell,
             Effect::ChangeZone {
+                actor: crate::types::ability::LibraryInstructionActor::Controller,
                 library_shuffle: Default::default(),
                 origin: Some(Zone::Exile),
                 destination: Zone::Hand,
