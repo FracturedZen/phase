@@ -1,12 +1,14 @@
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { DECK_METADATA_KEY } from "../../constants/storage";
 import { useMultiplayerStore } from "../../stores/multiplayerStore";
 import type { PhaseSocketTransport } from "../../services/openPhaseSocket";
 import { gameStateFactory } from "../../test/factories/gameStateFactory";
 import { detectAndParseDeck } from "../../services/deckParser";
 import type { ArtChainEntry, CardArtOverride } from "../../stores/preferencesStore";
 import type { PrintingEntry } from "../../services/scryfall";
+import type { ProfileSleeve } from "../../services/sleeves";
 import type { SubmissionDeck } from "../../services/deckSubmission";
 import type * as Scryfall from "../../services/scryfall";
 import type { DraftMatchLaunch } from "../../network/draftProtocol";
@@ -15,6 +17,7 @@ const artIo = vi.hoisted(() => ({ face: vi.fn(), printings: vi.fn(), bounds: vi.
 vi.mock("../../services/scryfall", async (original) => ({
   ...await original<typeof Scryfall>(),
   getCardPrintings: artIo.printings,
+  getCanonicalFinishPrinting: async () => undefined,
 }));
 
 type NativeAdapterEvent =
@@ -28,7 +31,11 @@ type NativeAdapterEvent =
   // Non-terminal: the server refused a fire-and-forget request. Listed here
   // alongside the two terminal events precisely because `handleNativeEvent`
   // must treat it differently from both.
-  | { type: "requestRejected"; reason: string };
+  | { type: "requestRejected"; reason: string }
+  // Terminal events from the native engine (mirrors WsAdapterEvent)
+  | { type: "terminalDelivery"; delivery: { key: { game_code: string; generation: number }; terminalRevision: number; deliveryId: string; credential: string; display: { winner: number | null; reason: string }; finalView?: unknown } }
+  | { type: "gameOver"; winner: number | null; reason: string }
+  | { type: "terminalUnavailable"; message: string };
 
 const {
   NativeEngineVersionMismatchError,
@@ -64,6 +71,7 @@ const {
   const nativeAdapterInitialize = vi.fn<() => Promise<void>>();
   const fetchAvatarArtUrl = vi.fn<() => Promise<string | null>>();
   const preferences = {
+    defaultSleeve: null as ProfileSleeve,
     artChain: [] as ArtChainEntry[],
     artOverrides: {} as Record<string, CardArtOverride>,
     aiArchetypeFilter: "Any",
@@ -83,7 +91,10 @@ const {
     private listener: ((event: NativeAdapterEvent) => void) | null = null;
     readonly nativeAiOptions:
       | {
-          aiSeats: Array<{ difficulty: string; deck: { main_deck: string[] } }>;
+          aiSeats: Array<{
+            difficulty: string;
+            deck: { main_deck: string[]; bracket_tier?: string | null; combo_declaration?: unknown };
+          }>;
           formatConfig?: { starting_life: number };
         }
       | undefined;
@@ -108,7 +119,10 @@ const {
       _displayName?: string,
       options?: {
         nativeAi?: {
-          aiSeats: Array<{ difficulty: string; deck: { main_deck: string[] } }>;
+          aiSeats: Array<{
+            difficulty: string;
+            deck: { main_deck: string[]; bracket_tier?: string | null; combo_declaration?: unknown };
+          }>;
           formatConfig?: { starting_life: number };
         };
         nativePregame?: NativePregameReconnect;
@@ -150,20 +164,18 @@ const {
     checkDeckPrintingsBounds = artIo.bounds;
   }
   const wasmAdapters: InstanceType<typeof WasmAdapter>[] = [];
-  const getSharedAdapter = vi.fn(() => {
-    const adapter = new WasmAdapter();
-    wasmAdapters.push(adapter);
-    return adapter;
-  });
+  const getSharedAdapter = vi.fn(() => (wasmAdapters[0] ??= new WasmAdapter()));
 
   const gameStoreState = {
     adapter: null as unknown,
     gameId: null as string | null,
     gameState: null,
+    waitingFor: null as unknown,
     initGame: vi.fn(async (gameId: string, adapter: { initialize: () => Promise<void> }, ..._payload: unknown[]) => {
       gameStoreState.gameId = gameId;
       gameStoreState.adapter = adapter;
       await adapter.initialize();
+      return "installed";
     }),
     resumeGame: vi.fn(),
     resumeP2PHost: vi.fn(),
@@ -255,6 +267,8 @@ vi.mock("../../stores/gameStore", () => ({
   clearP2PHostSession: vi.fn(),
   loadActiveGame,
   loadGame: vi.fn(async () => null),
+  hasLocalInstallation: vi.fn(() => false),
+  retireLocalInstallation: vi.fn(),
   loadP2PHostSession: vi.fn(),
   nextGameSessionGeneration: vi.fn(() => 1),
   saveActiveGame,
@@ -277,7 +291,8 @@ vi.mock("../../constants/storage", async (importOriginal) => ({
   loadSavedDeckBracket: () => null,
 }));
 
-vi.mock("../../services/aiDeckCatalog", () => ({
+vi.mock("../../services/aiDeckCatalog", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../services/aiDeckCatalog")>(),
   buildLegalAiDeckCatalog: vi.fn(async () => ({
     candidates: [{ id: "ai-deck", deck: { main: [{ count: 1, name: "Mountain" }], sideboard: [] }, bracket: null }],
   })),
@@ -342,9 +357,16 @@ vi.mock("../../pwa/updateMarker", () => ({
   consumeRecentAutoUpdateMarker: vi.fn(),
 }));
 
-vi.mock("../../services/quickDraftPersistence", () => ({
+vi.mock("../../services/quickDraftPersistence", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../services/quickDraftPersistence")>(),
   loadDraftRun,
   inspectActiveQuickDraftLifecycle,
+}));
+
+// Routing tests resume a live seat. The terminal recovery a resume runs first
+// is exercised end to end in GameProvider.nativeTerminalRecovery.test.tsx.
+vi.mock("../../services/fullTerminalRecovery", () => ({
+  recoverFullTerminal: vi.fn(async () => "reconnect"),
 }));
 
 vi.mock("../../services/serverDetection", () => ({
@@ -397,6 +419,8 @@ function aiCandidate(id: string, main: string[], bracket: CommanderBracket | nul
     coveragePct: 100,
     archetype: null,
     bracket,
+    declaredBracket: bracket,
+    comboDeclaration: { kind: "undeclared" },
   };
 }
 
@@ -409,6 +433,7 @@ const COMMANDER_FORMAT_CONFIG: FormatConfig = {
   singleton: true,
   command_zone: true,
   commander_damage_threshold: 21,
+  poison_counter_threshold: 10,
   range_of_influence: null,
   team_based: false,
   sideboard_policy: { type: "Forbidden" },
@@ -417,9 +442,14 @@ const COMMANDER_FORMAT_CONFIG: FormatConfig = {
   allow_debug_actions: false,
 };
 
-function publishedPayload(playerDeck = ["Player"], opponentDeck = ["Opponent"], pool?: string[] | null) {
+function publishedPayload(
+  playerDeck = ["Player"], opponentDeck = ["Opponent"], pool?: string[] | null, companion?: string[],
+) {
   return {
-    player: { main_deck: playerDeck, sideboard: [], commander: [] },
+    player: {
+      main_deck: playerDeck, sideboard: [], commander: [],
+      ...(companion === undefined ? {} : { companion }),
+    },
     opponent: { main_deck: opponentDeck, sideboard: [], commander: [] },
     ai_decks: [],
     ...(pool === undefined ? {} : { booster_pack_pool: pool }),
@@ -428,12 +458,13 @@ function publishedPayload(playerDeck = ["Player"], opponentDeck = ["Opponent"], 
 
 function seedSoloRun(draftId: string, gameId: string, options: {
   playerDeck?: string[]; opponentDeck?: string[]; pool?: string[] | null;
-  setCode?: string; phase?: string; currentGameId?: string;
+  setCode?: string; phase?: string; currentGameId?: string; companion?: string;
 } = {}) {
   const playerDeck = options.playerDeck ?? ["Player"];
   const opponentDeck = options.opponentDeck ?? ["Opponent"];
   const run = {
     format: "run", results: [], usedBotSeats: [1], playerDeck, opponentDeck,
+    ...(options.companion === undefined ? {} : { companion: options.companion }),
     ...(options.pool === undefined ? {} : { booster_pack_pool: options.pool }),
     activeMatch: { draftId, gameId, format: "run", resultCountAtLaunch: 0, botSeat: 1, opponentDeck },
   };
@@ -449,6 +480,7 @@ describe("GameProvider native AI routing", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     preferences.artChain = [];
+    preferences.defaultSleeve = null;
     preferences.artOverrides = {};
     preferences.nativeEngineEnabled = true;
     artIo.face.mockReset().mockImplementation(async (name: string) => ({ scryfall_oracle_id: name }));
@@ -460,7 +492,7 @@ describe("GameProvider native AI routing", () => {
     loadGameStrict.mockResolvedValue(null);
     vi.mocked(loadGame).mockReset();
     vi.mocked(loadGame).mockResolvedValue(null);
-    gameStoreState.resumeGame.mockReset();
+    gameStoreState.resumeGame.mockReset().mockResolvedValue("installed");
     sessionStorage.clear();
     loadDraftRun.mockReset();
     loadDraftRun.mockResolvedValue(null);
@@ -476,6 +508,7 @@ describe("GameProvider native AI routing", () => {
     loadActiveGame.mockReturnValue(null);
     gameStoreState.resumeNativeSolo.mockClear();
     gameStoreState.initGame.mockClear();
+    gameStoreState.waitingFor = null;
     nativeAdapters.splice(0);
     wasmAdapters.splice(0);
     multiplayerDraftGetState.mockReset();
@@ -638,6 +671,7 @@ describe("GameProvider native AI routing", () => {
   it.each(["quick-session", "exact-stage", "Commander"] as const)(
     "V5 %s decorates only consumed memory and retries with a fresh snapshot", async (family) => {
       preferences.artChain = [{ type: "oldest" }];
+      preferences.defaultSleeve = { pattern: "Panel", color: "#171e2a" };
       const payload = { ...publishedPayload(), ai_decks: family === "Commander" ? Array.from({ length: 5 }, () => ({ main_deck: ["Extra"], sideboard: [], commander: [] })) : [],
         ...(family === "Commander" ? { draft_set_codes: ["TST"], booster_pack_pool: ["Cube", "Cube"] } : {}) };
       const raw = JSON.stringify(payload);
@@ -661,9 +695,13 @@ describe("GameProvider native AI routing", () => {
       const first = mount();
       await waitFor(() => expect(artIo.printings).toHaveBeenCalled());
       preferences.artChain = [{ type: "set", setCode: "ccc", label: "C" }];
+      preferences.defaultSleeve = { pattern: "Panel", color: "#213626" };
       await act(async () => { release(); });
       await waitFor(() => expect(gameStoreState.initGame).toHaveBeenCalledOnce());
       expect(submittedLocal().player.printings).toEqual([artRow("Player", "bbb")]);
+      expect(submittedLocal().player.sleeve).toEqual({ type: "Pattern", pattern: "Panel", color: "#171e2a" });
+      expect(submittedLocal().opponent.sleeve).toBeUndefined();
+      expect(submittedLocal().ai_decks.every((deck) => !deck.sleeve)).toBe(true);
       expect(submittedLocal().opponent.printings).toEqual([artRow("Opponent", "bbb")]);
       for (const deck of submittedLocal().ai_decks) expect(deck.printings).toEqual([artRow("Extra", "bbb")]);
       expect(submittedLocal().ai_decks).toHaveLength(family === "Commander" ? 5 : 0);
@@ -676,6 +714,7 @@ describe("GameProvider native AI routing", () => {
       mount();
       await waitFor(() => expect(gameStoreState.initGame).toHaveBeenCalledTimes(2));
       expect(submittedLocal(1).player.printings).toEqual([artRow("Player", "ccc")]);
+      expect(submittedLocal(1).player.sleeve).toEqual({ type: "Pattern", pattern: "Panel", color: "#213626" });
       expect(submittedLocal(1).opponent.printings).toEqual([artRow("Opponent", "ccc")]);
       for (const deck of submittedLocal(1).ai_decks) expect(deck.printings).toEqual([artRow("Extra", "ccc")]);
       if (family === "Commander") expect(submittedLocal(1)).toMatchObject({ draft_set_codes: ["TST"], booster_pack_pool: ["Cube", "Cube"] });
@@ -760,7 +799,7 @@ describe("GameProvider native AI routing", () => {
     const raw = JSON.stringify(publishedPayload());
     sessionStorage.setItem(key, raw);
     let finish!: () => void;
-    gameStoreState.initGame.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    gameStoreState.initGame.mockImplementationOnce(() => new Promise<string>((resolve) => { finish = () => resolve("installed"); }));
     render(<GameProvider gameId="durable-raw" mode="ai" source="draft" draftId="run"><div /></GameProvider>);
     await waitFor(() => expect(gameStoreState.initGame).toHaveBeenCalledOnce());
     expect(gameStoreState.initGame.mock.calls[0][7]).toBe("strict");
@@ -795,7 +834,7 @@ describe("GameProvider native AI routing", () => {
   it("waits for strict durability in the run-only fallback and retries a failed write", async () => {
     seedSoloRun("run", "stage-write");
     let rejectWrite!: (error: Error) => void;
-    gameStoreState.initGame.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => { rejectWrite = reject; }));
+    gameStoreState.initGame.mockImplementationOnce(() => new Promise<string>((_resolve, reject) => { rejectWrite = reject; }));
     const onNoDeck = vi.fn();
     const first = render(<GameProvider gameId="stage-write" mode="ai" source="draft" draftId="run" onNoDeck={onNoDeck}><div /></GameProvider>);
     await waitFor(() => expect(gameStoreState.initGame).toHaveBeenCalledOnce());
@@ -841,7 +880,7 @@ describe("GameProvider native AI routing", () => {
     if (withRaw) sessionStorage.setItem(key, JSON.stringify(publishedPayload()));
     loadGameStrict.mockResolvedValue(savedState);
     const first = render(<GameProvider gameId="progressed" mode="ai" source="draft" draftId="run"><div /></GameProvider>);
-    await waitFor(() => expect(gameStoreState.resumeGame).toHaveBeenCalledWith("progressed", expect.anything(), savedState));
+    await waitFor(() => expect(gameStoreState.resumeGame).toHaveBeenCalledWith("progressed", expect.anything(), savedState, expect.anything()));
     const controllers = vi.mocked(createGameLoopController).mock.results;
     expect(controllers[controllers.length - 1]?.value.start).toHaveBeenCalled();
     expect(gameStoreState.initGame).not.toHaveBeenCalled();
@@ -926,7 +965,7 @@ describe("GameProvider native AI routing", () => {
     const savedState = { players: [{}, {}], turn: 12 } as never;
     loadGameStrict.mockResolvedValueOnce(savedState);
     const restored = render(<GameProvider gameId={gameId} mode="ai" source="draft" draftId="run"><div /></GameProvider>);
-    await waitFor(() => expect(gameStoreState.resumeGame).toHaveBeenCalledWith(gameId, expect.anything(), savedState));
+    await waitFor(() => expect(gameStoreState.resumeGame).toHaveBeenCalledWith(gameId, expect.anything(), savedState, expect.anything()));
     expect(gameStoreState.initGame).not.toHaveBeenCalled();
     restored.unmount();
 
@@ -1003,7 +1042,9 @@ describe("GameProvider native AI routing", () => {
     sessionStorage.setItem(key, oldRaw);
     loadGameStrict.mockResolvedValueOnce({ players: [{}, {}] } as never);
     let finishRestore!: () => void;
-    gameStoreState.resumeGame.mockImplementationOnce(() => new Promise<void>((resolve) => { finishRestore = resolve; }));
+    gameStoreState.resumeGame.mockImplementationOnce(() => new Promise<"installed">((resolve) => {
+      finishRestore = () => resolve("installed");
+    }));
     render(<GameProvider gameId="saved-replaced" mode="ai" source="draft" draftId="run"><div /></GameProvider>);
     await waitFor(() => expect(gameStoreState.resumeGame).toHaveBeenCalledOnce());
     expect(sessionStorage.getItem(key)).toBe(oldRaw);
@@ -1110,6 +1151,49 @@ describe("GameProvider native AI routing", () => {
     expect(sessionStorage.getItem(key)).toBe(raw);
   });
 
+  // CR 702.139a: the Quick Draft publisher always writes the seat's companion
+  // key (empty when none); the exact-run consumer must accept it, check it
+  // against the stored run, and carry it through reconstruction.
+  it.each([
+    ["no companion", undefined],
+    ["a companion", "Gyruda, Doom of Depths"],
+  ])("launches the real published Quick Draft payload with %s", async (_label, companion) => {
+    const run = seedSoloRun("run", "game", { companion });
+    const { matchPayload } = await import("../../stores/draftStore");
+    sessionStorage.setItem("phase:draft-deck:game", JSON.stringify(matchPayload(run as never)));
+    const onNoDeck = vi.fn();
+    render(<GameProvider gameId="game" mode="ai" source="draft" draftId="run" onNoDeck={onNoDeck}><div /></GameProvider>);
+    await waitFor(() => expect(gameStoreState.initGame).toHaveBeenCalledOnce());
+    expect(onNoDeck).not.toHaveBeenCalled();
+    expect((gameStoreState.initGame.mock.calls[0][2] as { player: { companion?: string[] } }).player.companion)
+      .toEqual(companion ? [companion] : []);
+  });
+
+  it.each([
+    ["a missing key for a stored companion", ["Gyruda, Doom of Depths"], undefined, "Gyruda, Doom of Depths"],
+    ["a different companion", ["Gyruda, Doom of Depths"], ["Lurrus of the Dream-Den"], undefined],
+    ["a companion the run never designated", ["Gyruda, Doom of Depths"], ["Gyruda, Doom of Depths"], undefined],
+  ] as const)("rejects a published payload with %s", async (_label, _stored, published, stored) => {
+    seedSoloRun("run", "game", { companion: stored });
+    sessionStorage.setItem(
+      "phase:draft-deck:game",
+      JSON.stringify(publishedPayload(["Player"], ["Opponent"], undefined, published as string[] | undefined)),
+    );
+    const onNoDeck = vi.fn();
+    render(<GameProvider gameId="game" mode="ai" source="draft" draftId="run" onNoDeck={onNoDeck}><div /></GameProvider>);
+    await waitFor(() => expect(onNoDeck).toHaveBeenCalledWith(UNAVAILABLE));
+    expect(gameStoreState.initGame).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, "Gyruda, Doom of Depths"])(
+    "carries the stored companion (%s) through reconstruction when the handoff key is absent", async (companion) => {
+      seedSoloRun("run", "game", { companion });
+      render(<GameProvider gameId="game" mode="ai" source="draft" draftId="run"><div /></GameProvider>);
+      await waitFor(() => expect(gameStoreState.initGame).toHaveBeenCalledOnce());
+      expect((gameStoreState.initGame.mock.calls[0][2] as { player: { companion?: string[] } }).player.companion)
+        .toEqual(companion ? [companion] : []);
+    });
+
   it("accepts a published null booster source on an ordinary run", async () => {
     seedSoloRun("run", "game", { pool: null });
     sessionStorage.setItem("phase:draft-deck:game", JSON.stringify(publishedPayload(["Player"], ["Opponent"], null)));
@@ -1166,7 +1250,7 @@ describe("GameProvider native AI routing", () => {
 
     render(<GameProvider gameId="game" mode="ai" source="draft" draftId="run"><div /></GameProvider>);
     if (entry === "saved") {
-      await waitFor(() => expect(gameStoreState.resumeGame).toHaveBeenCalledWith("game", expect.anything(), savedState));
+      await waitFor(() => expect(gameStoreState.resumeGame).toHaveBeenCalledWith("game", expect.anything(), savedState, expect.anything()));
     } else {
       await waitFor(() => expect(gameStoreState.initGame).toHaveBeenCalledOnce());
     }
@@ -1228,7 +1312,7 @@ describe("GameProvider native AI routing", () => {
     const onNoDeck = vi.fn();
     try {
       render(<GameProvider gameId="saved-unreadable" mode="ai" source="draft" draftId="run" onNoDeck={onNoDeck}><div /></GameProvider>);
-      await waitFor(() => expect(gameStoreState.resumeGame).toHaveBeenCalledWith("saved-unreadable", expect.anything(), savedState));
+      await waitFor(() => expect(gameStoreState.resumeGame).toHaveBeenCalledWith("saved-unreadable", expect.anything(), savedState, expect.anything()));
       await waitFor(() => expect(createGameLoopController).toHaveBeenCalledOnce());
       expect(vi.mocked(createGameLoopController).mock.results[0]?.value.start).toHaveBeenCalled();
       expect(loadGameStrict).toHaveBeenCalledWith("saved-unreadable");
@@ -1296,7 +1380,7 @@ describe("GameProvider native AI routing", () => {
     });
     const onNoDeck = vi.fn();
     render(<GameProvider gameId="saved-local" mode={mode} source={source} onNoDeck={onNoDeck}><div /></GameProvider>);
-    await waitFor(() => expect(gameStoreState.resumeGame).toHaveBeenCalledWith("saved-local", expect.anything(), savedState));
+    await waitFor(() => expect(gameStoreState.resumeGame).toHaveBeenCalledWith("saved-local", expect.anything(), savedState, expect.anything()));
     const controllers = vi.mocked(createGameLoopController).mock.results;
     expect(controllers[controllers.length - 1]?.value.start).toHaveBeenCalled();
     expect(onNoDeck).not.toHaveBeenCalled();
@@ -1313,7 +1397,7 @@ describe("GameProvider native AI routing", () => {
     sessionStorage.setItem(key, oldRaw);
     let finish!: () => void;
     const pending = new Promise<void>((resolve) => { finish = resolve; });
-    gameStoreState.initGame.mockImplementationOnce(async () => { await pending; });
+    gameStoreState.initGame.mockImplementationOnce(async () => { await pending; return "installed"; });
     render(<GameProvider gameId="in-flight" mode="ai" source="draft" draftId="run"><div /></GameProvider>);
     await waitFor(() => expect(gameStoreState.initGame).toHaveBeenCalledOnce());
     sessionStorage.setItem(key, newRaw);
@@ -1329,7 +1413,7 @@ describe("GameProvider native AI routing", () => {
     sessionStorage.setItem(key, raw);
     let finish!: () => void;
     const pending = new Promise<void>((resolve) => { finish = resolve; });
-    gameStoreState.initGame.mockImplementationOnce(async () => { await pending; });
+    gameStoreState.initGame.mockImplementationOnce(async () => { await pending; return "installed"; });
     const onNoDeck = vi.fn();
     const mounted = render(<GameProvider gameId="cancelled" mode="ai" source="draft" draftId="run" onNoDeck={onNoDeck}><div /></GameProvider>);
     await waitFor(() => expect(gameStoreState.initGame).toHaveBeenCalledOnce());
@@ -1410,7 +1494,7 @@ describe("GameProvider native AI routing", () => {
     await waitFor(() => expect(onNoDeck).toHaveBeenCalledWith(message));
     expect(loadGameStrict).toHaveBeenCalledWith(gameId);
     expect(gameStoreState.resumeGame).toHaveBeenCalledOnce();
-    expect(gameStoreState.resumeGame).toHaveBeenCalledWith(gameId, expect.anything(), savedState);
+    expect(gameStoreState.resumeGame).toHaveBeenCalledWith(gameId, expect.anything(), savedState, expect.anything());
     expect(onResumeReset).not.toHaveBeenCalled();
     expect(clearGameStrict).not.toHaveBeenCalled();
     expect(gameStoreState.initGame).not.toHaveBeenCalled();
@@ -1422,7 +1506,7 @@ describe("GameProvider native AI routing", () => {
     await waitFor(() => expect(createGameLoopController).toHaveBeenCalledOnce());
     expect(loadGameStrict).toHaveBeenCalledTimes(2);
     expect(gameStoreState.resumeGame).toHaveBeenCalledTimes(2);
-    expect(gameStoreState.resumeGame).toHaveBeenNthCalledWith(2, gameId, expect.anything(), savedState);
+    expect(gameStoreState.resumeGame).toHaveBeenNthCalledWith(2, gameId, expect.anything(), savedState, expect.anything());
     expect(vi.mocked(createGameLoopController).mock.results[0]?.value.start).toHaveBeenCalledOnce();
     expect(onNoDeck).toHaveBeenCalledTimes(1);
     expect(onResumeReset).not.toHaveBeenCalled();
@@ -1448,7 +1532,7 @@ describe("GameProvider native AI routing", () => {
     try {
       render(<GameProvider gameId={gameId} mode="ai" source="draft" draftId="run" onNoDeck={onNoDeck}><div /></GameProvider>);
       await waitFor(() => expect(onNoDeck).toHaveBeenCalledWith(error.message));
-      expect(gameStoreState.resumeGame).toHaveBeenCalledWith(gameId, expect.anything(), savedState);
+      expect(gameStoreState.resumeGame).toHaveBeenCalledWith(gameId, expect.anything(), savedState, expect.anything());
       expect(clearGameStrict).not.toHaveBeenCalled();
       expect(gameStoreState.initGame).not.toHaveBeenCalled();
       expect(createGameLoopController).not.toHaveBeenCalled();
@@ -1496,7 +1580,7 @@ describe("GameProvider native AI routing", () => {
     first.unmount();
     render(<GameProvider gameId="controller-restore" mode="ai" source="draft" draftId="run"><div /></GameProvider>);
     await waitFor(() => expect(gameStoreState.resumeGame).toHaveBeenCalledTimes(2));
-    expect(gameStoreState.resumeGame).toHaveBeenLastCalledWith("controller-restore", expect.anything(), savedState);
+    expect(gameStoreState.resumeGame).toHaveBeenLastCalledWith("controller-restore", expect.anything(), savedState, expect.anything());
     expect(gameStoreState.initGame).not.toHaveBeenCalled();
   });
 
@@ -1523,7 +1607,7 @@ describe("GameProvider native AI routing", () => {
     sessionStorage.setItem(key, JSON.stringify(payload));
     gameStoreState.initGame.mockImplementationOnce((...args: unknown[]) => {
       if (args[7] === "strict") return Promise.reject(new Error("strict write rejected"));
-      return Promise.resolve();
+      return Promise.resolve("installed");
     });
     render(<GameProvider gameId={`commander-${playerCount}`} mode="ai" source="multiplayer" playerCount={playerCount}><div /></GameProvider>);
     await waitFor(() => expect(gameStoreState.initGame).toHaveBeenCalledOnce());
@@ -1558,6 +1642,7 @@ describe("GameProvider native AI routing", () => {
       expect.objectContaining({ id: "native-parity", mode: "ai" }),
     );
     expect(wasmAdapters).toHaveLength(1);
+    expect(gameStoreState.adapter).toBe(wasmAdapters[0]);
     // The fallback is otherwise silent, and a version mismatch is a different
     // user problem than an engine that could not start at all.
     expect(multiplayerState.showToast).toHaveBeenCalledWith(
@@ -1806,6 +1891,36 @@ describe("GameProvider native AI routing", () => {
     ]);
   });
 
+  it("submits a pinned saved deck sleeve and leaves a random seat on the default back", async () => {
+    const saved = { ...aiCandidate("saved:Pick", ["Forest"], null), name: "Pick" };
+    const previous = localStorage.getItem(DECK_METADATA_KEY);
+    localStorage.setItem(DECK_METADATA_KEY, JSON.stringify({
+      Pick: { addedAt: 1, sleeve: { choice: { gallery: "coral" }, updatedAt: 1 } },
+    }));
+    preferences.defaultSleeve = { pattern: "Panel", color: "#171e2a" };
+    preferences.aiSeats = [
+      { difficulty: "Medium", deckId: saved.id },
+      { difficulty: "Medium", deckId: "Random" },
+    ];
+    vi.mocked(buildLegalAiDeckCatalog).mockResolvedValue({ candidates: [saved], allCandidates: [saved] });
+
+    try {
+      render(<GameProvider gameId="native-ai-sleeves" mode="ai" playerCount={3}><div /></GameProvider>);
+      await waitFor(() => expect(nativeAdapters).toHaveLength(1));
+      const adapter = nativeAdapters[0]!;
+      expect(adapter.deck).toHaveProperty("sleeve", { type: "Pattern", pattern: "Panel", color: "#171e2a" });
+      const seats = adapter.nativeAiOptions!.aiSeats;
+      expect(seats[0].deck).toMatchObject({
+        main_deck: ["Forest"], sleeve: { type: "Pattern", pattern: "Slash", color: "#763137" },
+      });
+      expect(seats[1].deck.main_deck).toEqual(["Forest"]);
+      expect(seats[1].deck).not.toHaveProperty("sleeve");
+    } finally {
+      if (previous === null) localStorage.removeItem(DECK_METADATA_KEY);
+      else localStorage.setItem(DECK_METADATA_KEY, previous);
+    }
+  });
+
   it("restricts AI random draws to the selected brackets at game start", async () => {
     preferences.aiSeats = [{ difficulty: "Medium", deckId: "Random" }];
     preferences.aiBracketFilter = [2];
@@ -1834,6 +1949,55 @@ describe("GameProvider native AI routing", () => {
     // pickRandomDeckCandidate is mocked to take the first candidate, so an
     // unfiltered draw would hand the AI the bracket-4 deck listed first.
     expect(nativeAdapters[0]!.nativeAiOptions?.aiSeats[0]?.deck.main_deck).toEqual(["B2-Card"]);
+  });
+
+  it.each([
+    ["an untagged deck the pool filtered on its estimate", null, null],
+    ["a declared deck", 4, "optimized"],
+  ] as const)("sends %s to the engine as its declaration only", async (_label, declaredBracket, sentTier) => {
+    preferences.aiSeats = [{ difficulty: "Medium", deckId: "Random" }];
+    // `bracket` is the value the pool filters on; for an untagged deck it is the estimate.
+    const pick = { ...aiCandidate("saved:Pick", ["Pick-Card"], 3), declaredBracket };
+    vi.mocked(buildLegalAiDeckCatalog).mockResolvedValue({ candidates: [pick], allCandidates: [pick] });
+
+    render(
+      <GameProvider gameId={`declared-tier-${sentTier}`} mode="ai" formatConfig={COMMANDER_FORMAT_CONFIG}>
+        <div />
+      </GameProvider>,
+    );
+
+    await waitFor(() => {
+      expect(nativeAdapters).toHaveLength(1);
+    });
+    expect(nativeAdapters[0]!.nativeAiOptions?.aiSeats[0]?.deck.main_deck).toEqual(["Pick-Card"]);
+    expect(nativeAdapters[0]!.nativeAiOptions?.aiSeats[0]?.deck.bracket_tier).toBe(sentTier);
+  });
+
+  it("sends each AI seat its own combo answer on the native path", async () => {
+    const early = { kind: "intended", window: "early_game" } as const;
+    preferences.aiSeats = [
+      { difficulty: "Medium", deckId: "saved:Early" },
+      { difficulty: "Medium", deckId: "saved:Plain" },
+    ];
+    const picks = [
+      { ...aiCandidate("saved:Early", ["Early-Card"], null), comboDeclaration: early },
+      aiCandidate("saved:Plain", ["Plain-Card"], null),
+    ];
+    vi.mocked(buildLegalAiDeckCatalog).mockResolvedValue({ candidates: picks, allCandidates: picks });
+
+    render(
+      <GameProvider gameId="native-combo-answers" mode="ai" playerCount={3} formatConfig={COMMANDER_FORMAT_CONFIG}>
+        <div />
+      </GameProvider>,
+    );
+
+    await waitFor(() => {
+      expect(nativeAdapters).toHaveLength(1);
+    });
+    expect(nativeAdapters[0]!.nativeAiOptions?.aiSeats.map((seat) => seat.deck.combo_declaration)).toEqual([
+      early,
+      { kind: "undeclared" },
+    ]);
   });
 
   it("starts each AI seat from the game's seat snapshot instead of single-player preferences", async () => {
@@ -2052,6 +2216,7 @@ describe("GameProvider native AI routing", () => {
       singleton: true,
       command_zone: true,
       commander_damage_threshold: 21,
+      poison_counter_threshold: 10,
       range_of_influence: null,
       team_based: false,
       sideboard_policy: { type: "Forbidden" },
@@ -2275,6 +2440,99 @@ describe("GameProvider native AI routing", () => {
     await expectNativeTerminalEvent({ type: "error", message: "WebSocket connection failed" });
   });
 
+  it("forwards terminalDelivery, updates waitingFor to GameOver, and disposes the controller", async () => {
+    const onWsEvent = vi.fn();
+    render(
+      <GameProvider gameId="native-terminal-delivery" mode="ai" onWsEvent={onWsEvent}>
+        <div />
+      </GameProvider>,
+    );
+
+    await waitFor(() => {
+      expect(gameStoreState.setGameMode).toHaveBeenCalledWith("native-ai");
+      expect(nativeAdapters).toHaveLength(1);
+    });
+
+    const nativeAdapter = nativeAdapters[0]!;
+    const delivery = {
+      key: { game_code: "GAME01", generation: 1 },
+      terminalRevision: 5,
+      deliveryId: "del-1",
+      credential: "cred-1",
+      display: { winner: 0, reason: "Victory" },
+    };
+    const event = { type: "terminalDelivery" as const, delivery };
+    const controllers = vi.mocked(createGameLoopController).mock.results;
+    const latestController = controllers[controllers.length - 1]?.value;
+
+    act(() => {
+      nativeAdapter.emit(event);
+    });
+
+    expect(onWsEvent).toHaveBeenCalledWith(event);
+    expect(gameStoreState.waitingFor).toEqual({
+      type: "GameOver",
+      data: { winner: 0 },
+    });
+    expect(latestController?.dispose).toHaveBeenCalled();
+    expect(nativeAdapter.dispose).not.toHaveBeenCalled();
+  });
+
+  it("forwards gameOver, updates waitingFor to GameOver, and disposes the controller", async () => {
+    const onWsEvent = vi.fn();
+    render(
+      <GameProvider gameId="native-game-over" mode="ai" onWsEvent={onWsEvent}>
+        <div />
+      </GameProvider>,
+    );
+
+    await waitFor(() => {
+      expect(gameStoreState.setGameMode).toHaveBeenCalledWith("native-ai");
+      expect(nativeAdapters).toHaveLength(1);
+    });
+
+    const nativeAdapter = nativeAdapters[0]!;
+    const event = { type: "gameOver" as const, winner: 1, reason: "opponentConceded" };
+    const controllers = vi.mocked(createGameLoopController).mock.results;
+    const latestController = controllers[controllers.length - 1]?.value;
+
+    act(() => {
+      nativeAdapter.emit(event);
+    });
+
+    expect(onWsEvent).toHaveBeenCalledWith(event);
+    expect(gameStoreState.waitingFor).toEqual({
+      type: "GameOver",
+      data: { winner: 1 },
+    });
+    expect(latestController?.dispose).toHaveBeenCalled();
+    expect(nativeAdapter.dispose).not.toHaveBeenCalled();
+  });
+
+  it("forwards terminalUnavailable without disposing the native session", async () => {
+    const onWsEvent = vi.fn();
+    render(
+      <GameProvider gameId="native-terminal-unavailable" mode="ai" onWsEvent={onWsEvent}>
+        <div />
+      </GameProvider>,
+    );
+
+    await waitFor(() => {
+      expect(gameStoreState.setGameMode).toHaveBeenCalledWith("native-ai");
+      expect(nativeAdapters).toHaveLength(1);
+    });
+
+    const nativeAdapter = nativeAdapters[0]!;
+    const event = { type: "terminalUnavailable" as const, message: "Storage error" };
+
+    act(() => {
+      nativeAdapter.emit(event);
+    });
+
+    expect(onWsEvent).toHaveBeenCalledWith(event);
+    expect(nativeAdapter.dispose).not.toHaveBeenCalled();
+  });
+
   it("keeps a native setup failure off the terminal connection surface", async () => {
     // The socket dying during the native handshake emits a terminal event and
     // then rejects initialization. The rejection is handled by falling back to
@@ -2296,6 +2554,7 @@ describe("GameProvider native AI routing", () => {
       expect(gameStoreState.setEngineMode).toHaveBeenCalledWith("wasm", expect.anything());
     });
     expect(wasmAdapters).toHaveLength(1);
+    expect(gameStoreState.adapter).toBe(wasmAdapters[0]);
     expect(onWsEvent).not.toHaveBeenCalled();
     // Silent to the banner, but not silent to the player.
     expect(multiplayerState.showToast).toHaveBeenCalledWith(

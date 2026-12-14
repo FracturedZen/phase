@@ -76,6 +76,13 @@ pub struct CompanionInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Player {
     pub id: PlayerId,
+    /// Seat presentation selected at setup. Assign through the display-only carrier.
+    #[serde(
+        default,
+        skip_serializing_if = "DisplayOnly::is_none",
+        deserialize_with = "super::sleeve::deserialize_display"
+    )]
+    pub sleeve: DisplayOnly<Option<super::sleeve::SleeveRef>>,
     pub life: i32,
     /// This seat has NO life total, so `life` is meaningless for it and must not
     /// be presented as a resource. Damage and life loss it would take are
@@ -134,6 +141,14 @@ pub struct Player {
     /// Used by "if an opponent lost life during their last turn" intervening-if conditions.
     #[serde(default)]
     pub life_lost_last_turn: u32,
+    /// CR 601.2i + CR 603.4: Number of spells this player cast during the
+    /// previous turn, latched at the turn boundary from that turn's per-player
+    /// cast journal (`GameState::spells_cast_this_turn_by_player`) before the
+    /// journal is cleared. Read by `QuantityRef::SpellsCast { window: LastTurn }`
+    /// ("a player cast two or more spells last turn", the werewolf transform
+    /// clause). A player who has left the game keeps their snapshot (CR 800.4i).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub spells_cast_last_turn: u32,
     #[serde(default)]
     pub descended_this_turn: bool,
     #[serde(default)]
@@ -179,6 +194,29 @@ pub struct Player {
     /// Used by "your Nth turn of the game" Oracle conditions (QuantityRef::TurnsTaken).
     #[serde(default)]
     pub turns_taken: u32,
+
+    /// CR 103.2a: Card count of this player's submitted starting deck
+    /// (library + command-zone decklist cards, single-counted; sideboard and
+    /// companion excluded per CR 103.2a / CR 702.139b). Latched once at deck
+    /// load by `load_deck_into_state` and never mutated mid-game — the rules
+    /// past tense in Whtz, the Bibliophile's "if you had 200 or more cards in
+    /// your starting deck" reads this snapshot, not the live library.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub starting_deck_size: u32,
+
+    /// How many times this seat's standing `PriorityPassingMode::AutoPass` has
+    /// been given its expiry boundary, whether or not the seat held Auto-pass:
+    /// it advances for every seat on the side whose turn begins, when the opening
+    /// mulligans or the begin-game abilities finish for the starting side, and for
+    /// every seat when a game of a match ends (the count carries into the next
+    /// game). An Auto-pass pick names the count of the board it was made on, so a
+    /// pick that crossed a boundary on its way to the engine is recognised and
+    /// dropped (`GameAction::SetPriorityPassingMode::boundary`). A rewind keeps the
+    /// larger count of the live game and the restored one. Kept on the seat,
+    /// not in a `GameState` map, so the stack-budget ceiling in `game_state_size`
+    /// holds. Product state, not a rules count.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub auto_pass_boundary: u32,
 
     // Elimination tracking (N-player support)
     #[serde(default)]
@@ -227,6 +265,15 @@ pub struct Player {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chosen_attributes: Vec<crate::types::ability::ChosenAttribute>,
 
+    /// CR 601.2g-h + CR 118.3: the cards this player owns, in a hand or a
+    /// graveyard, that a payment probe holds for another leg of the cost it is
+    /// judging (`casting::CardHoldScratch`). A held card stays in its zone and
+    /// can't be chosen to pay a cost (`casting::is_held_by_payment_probe`). Set
+    /// only on a probe's scratch state, so it is empty on every live state;
+    /// never serialized.
+    #[serde(skip)]
+    pub(crate) probe_held_cards: Vec<ObjectId>,
+
     // Derived fields (computed in WASM bridge, not persisted)
     #[serde(skip_deserializing, default)]
     pub can_look_at_top_of_library: bool,
@@ -245,8 +292,10 @@ impl Default for Player {
     fn default() -> Self {
         Player {
             id: PlayerId(0),
+            sleeve: DisplayOnly::default(),
             life: 20,
             has_no_life_total: false,
+            probe_held_cards: Vec::new(),
             mana_pool: ManaPool::default(),
             library: im::Vector::new(),
             hand: im::Vector::new(),
@@ -263,6 +312,7 @@ impl Default for Player {
             life_lost_this_turn: 0,
             energy_paid_or_lost_this_turn: 0,
             life_lost_last_turn: 0,
+            spells_cast_last_turn: 0,
             descended_this_turn: false,
             cards_drawn_this_turn: 0,
             cards_drawn_last_turn: 0,
@@ -282,6 +332,8 @@ impl Default for Player {
             can_look_at_top_of_library: false,
             commander_color_identity: Vec::new(),
             status: PlayerStatus::Active,
+            starting_deck_size: 0,
+            auto_pass_boundary: 0,
         }
     }
 }
@@ -291,6 +343,23 @@ fn default_contraption_crank_sprocket() -> u8 {
 }
 
 impl Player {
+    /// Assign a display sleeve during seat setup. Existing games carry it on the seat.
+    pub fn set_setup_sleeve(&mut self, sleeve: Option<super::sleeve::SleeveRef>) {
+        self.sleeve = DisplayOnly::new(sleeve);
+    }
+
+    /// CR 402.3: arrangement may change, but every hand occurrence must remain unique.
+    pub(crate) fn hand_matches(&self, cards: &[ObjectId]) -> bool {
+        if self.hand.len() != cards.len() {
+            return false;
+        }
+        if self.hand.iter().eq(cards) {
+            return true;
+        }
+        let mut remaining: HashSet<_> = self.hand.iter().copied().collect();
+        remaining.len() == cards.len() && cards.iter().all(|id| remaining.remove(id))
+    }
+
     /// CR 101.4 + CR 608.2d: The number this player most recently chose for a
     /// per-player `Effect::Choose { ChoiceType::NumberRange }` ("each player
     /// secretly chooses a number 0 or greater"). `None` when this player has
@@ -406,5 +475,51 @@ mod tests {
         let json = serde_json::to_value(&live).expect("serialize");
         assert_eq!(json["cards_drawn_last_turn"], 3);
         assert_eq!(json["opponent_spells_cast_since_own_last_turn"], 1);
+    }
+
+    /// CR 103.2a: the latched starting-deck count omits the default zero on
+    /// the wire (old saves without the key load as 0), while a live nonzero
+    /// latch round-trips. Whtz, the Bibliophile's "if you had 200 or more
+    /// cards in your starting deck" reads this snapshot.
+    #[test]
+    fn starting_deck_size_latch_skips_zero_on_the_wire() {
+        let rest = Player::default();
+        let json = serde_json::to_value(&rest).expect("serialize");
+        let object = json.as_object().expect("object");
+        assert!(!object.contains_key("starting_deck_size"));
+        let back: Player = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(back.starting_deck_size, 0);
+
+        let live = Player {
+            starting_deck_size: 200,
+            ..Player::default()
+        };
+        let json = serde_json::to_value(&live).expect("serialize");
+        assert_eq!(json["starting_deck_size"], 200);
+        let back: Player = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(back.starting_deck_size, 200);
+    }
+
+    /// The Auto-pass expiry count omits its default zero on the wire (a save
+    /// from before it existed loads as 0), and a live count round-trips.
+    #[test]
+    fn auto_pass_boundary_skips_zero_on_the_wire() {
+        let rest = Player::default();
+        let json = serde_json::to_value(&rest).expect("serialize");
+        assert!(!json
+            .as_object()
+            .expect("object")
+            .contains_key("auto_pass_boundary"));
+        let back: Player = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(back.auto_pass_boundary, 0);
+
+        let live = Player {
+            auto_pass_boundary: 3,
+            ..Player::default()
+        };
+        let json = serde_json::to_value(&live).expect("serialize");
+        assert_eq!(json["auto_pass_boundary"], 3);
+        let back: Player = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(back.auto_pass_boundary, 3);
     }
 }
