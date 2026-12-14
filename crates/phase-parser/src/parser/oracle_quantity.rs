@@ -5616,11 +5616,15 @@ mod tests {
                 assert_eq!(qty, expected, "{phrase:?}");
             }
         }
-        // Reach-guard: object-set "this way" clauses stay on TrackedSetSize.
-        assert_eq!(
-            parse_for_each_clause("card put into a graveyard this way"),
-            Some(QuantityRef::TrackedSetSize)
-        );
+        // Reach-guard: object-set "this way" clauses stay on the tracked-set
+        // axis (CR 614.6 landing-zone count with its graveyard destination),
+        // never the life/damage amount channel.
+        let Some(QuantityRef::FilteredTrackedSetSize { destination, .. }) =
+            parse_for_each_clause("card put into a graveyard this way")
+        else {
+            panic!("object-set \"this way\" clause must stay a tracked-set count");
+        };
+        assert_eq!(destination, Some(Zone::Graveyard));
     }
 
     /// Every counter-removed for-each phrase lowers to the same
