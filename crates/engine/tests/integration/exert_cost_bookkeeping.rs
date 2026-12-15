@@ -769,6 +769,7 @@ fn triggered_only_grant_of_linked_exert_paragraph_confers_no_exert() {
         exiled_id: provider,
         source_id: koh,
         kind: ExileLinkKind::TrackedBySource,
+        supplier: None,
     });
     runner.state_mut().layers_dirty.mark_full();
     engine::game::layers::evaluate_layers(runner.state_mut());
