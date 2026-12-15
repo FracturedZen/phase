@@ -16,13 +16,14 @@
  * WASM adapter, deckCompatibility, useBracketEstimate) are mocked so the
  * test only exercises the warning-chip render condition.
  */
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 
 import { ACTIVE_DECK_KEY, STORAGE_KEY_PREFIX } from "../../constants/storage";
+import { loadActiveGame } from "../../services/gamePersistence";
 import { usePreferencesStore } from "../../stores/preferencesStore";
 import { deckSupplyForFormat } from "../../services/engineRuntime";
 import { GameSetupPage } from "../GameSetupPage";
@@ -156,6 +157,7 @@ beforeEach(() => {
       lastFormat: null,
       lastPlayerCount: 2,
       lastMatchType: "Bo1",
+      lastLoopDetection: { type: "Off" },
     });
   });
 });
@@ -315,6 +317,47 @@ describe("GameSetupPage — cEDH bracket warning chip", () => {
     });
   });
 
+  describe("combo detector preference", () => {
+    async function comboDetectorSegments() {
+      const label = (await screen.findByText("Combo Detector (experimental)")).closest("label");
+      if (!label) throw new Error("the combo detector segments sit inside a label");
+      return {
+        off: within(label).getByText("Off", { selector: "button" }),
+        interactive: within(label).getByText("Interactive", { selector: "button" }),
+      };
+    }
+
+    it("seeds from the remembered choice and carries it into the game URL", async () => {
+      act(() => {
+        usePreferencesStore.setState({
+          lastFormat: "Momir",
+          lastPlayerCount: 2,
+          lastLoopDetection: { type: "Interactive" },
+        });
+      });
+      renderGameSetupPage();
+
+      const { off, interactive } = await comboDetectorSegments();
+      expect(interactive).toHaveClass("bg-indigo-600");
+      expect(off).not.toHaveClass("bg-indigo-600");
+
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole("button", { name: /^Start Match/ }));
+      expect((await screen.findByTestId("game-route")).textContent ?? "").toContain("loop=interactive");
+    });
+
+    it("persists each toggle, the last one written winning", async () => {
+      renderGameSetupPage();
+      const user = userEvent.setup();
+
+      await user.click((await comboDetectorSegments()).interactive);
+      expect(usePreferencesStore.getState().lastLoopDetection).toEqual({ type: "Interactive" });
+
+      await user.click((await comboDetectorSegments()).off);
+      expect(usePreferencesStore.getState().lastLoopDetection).toEqual({ type: "Off" });
+    });
+  });
+
   describe("host-supplied pile", () => {
     async function start(): Promise<string> {
       const user = userEvent.setup();
@@ -361,6 +404,18 @@ describe("GameSetupPage — cEDH bracket warning chip", () => {
       await userEvent.setup().selectOptions(await screen.findByRole("combobox", { name: "Pile" }), "Pile A");
       await waitFor(() => expect(screen.getByRole("button", { name: /^Start Match/ })).toBeEnabled());
       expect(await start()).toContain("pile=Pile%20A");
+      expect(loadActiveGame()).toMatchObject({ pile: "Pile A" });
+      expect(loadActiveGame()?.first).toBeUndefined();
+    });
+
+    it("a play/draw choice rides the URL and the resume pointer", async () => {
+      renderGameSetupPage("/game-setup?format=Dandan");
+      const label = (await screen.findByText("Who Goes First")).closest("label");
+      if (!label) throw new Error("the play/draw segments sit inside a label");
+      await userEvent.setup().click(within(label).getByText("Draw", { selector: "button" }));
+      expect(await start()).toContain("first=draw");
+      expect(loadActiveGame()).toMatchObject({ first: "draw" });
+      expect(loadActiveGame()?.pile).toBeUndefined();
     });
 
     it("changing format drops a named pile", async () => {

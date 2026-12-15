@@ -265,6 +265,12 @@ fn cmp_payload(a: &GameAction, b: &GameAction) -> Ordering {
                 cmp_val(a0, b0)
             }
         }
+        GameAction::ArrangeLibraryTop { arrangements: a0 } => {
+            let GameAction::ArrangeLibraryTop { arrangements: b0 } = b else {
+                unreachable!()
+            };
+            a0.cmp(b0)
+        }
         GameAction::SelectCards { cards: a0 } => {
             let GameAction::SelectCards { cards: b0 } = b else {
                 unreachable!("cmp_payload: same-variant invariant");
@@ -476,6 +482,18 @@ fn cmp_payload(a: &GameAction, b: &GameAction) -> Ordering {
             };
             cmp_val(a0, b0)
         }
+        GameAction::ChooseStartingPlayer { player: a0 } => {
+            let GameAction::ChooseStartingPlayer { player: b0 } = b else {
+                unreachable!("cmp_payload: same-variant invariant");
+            };
+            cmp_val(a0, b0)
+        }
+        GameAction::ChooseDrawStepPlayer { player: a0 } => {
+            let GameAction::ChooseDrawStepPlayer { player: b0 } = b else {
+                unreachable!("cmp_payload: same-variant invariant");
+            };
+            cmp_val(a0, b0)
+        }
         GameAction::ChooseOption { choice: a0 } => {
             let GameAction::ChooseOption { choice: b0 } = b else {
                 unreachable!("cmp_payload: same-variant invariant");
@@ -543,8 +561,8 @@ fn cmp_payload(a: &GameAction, b: &GameAction) -> Ordering {
                 cmp_val(a0, b0)
             }
         }
-        GameAction::DecideOptionalCost { pay: a0 } => {
-            let GameAction::DecideOptionalCost { pay: b0 } = b else {
+        GameAction::DecideOptionalCost { index: a0 } => {
+            let GameAction::DecideOptionalCost { index: b0 } = b else {
                 unreachable!("cmp_payload: same-variant invariant");
             };
             cmp_val(a0, b0)
@@ -1005,11 +1023,18 @@ fn cmp_payload(a: &GameAction, b: &GameAction) -> Ordering {
                 cmp_val(a0, b0)
             }
         }
-        GameAction::SetPriorityPassingMode { mode: a0 } => {
-            let GameAction::SetPriorityPassingMode { mode: b0 } = b else {
+        GameAction::SetPriorityPassingMode {
+            mode: a0,
+            boundary: a1,
+        } => {
+            let GameAction::SetPriorityPassingMode {
+                mode: b0,
+                boundary: b1,
+            } = b
+            else {
                 unreachable!("cmp_payload: same-variant invariant");
             };
-            cmp_val(a0, b0)
+            cmp_val(a0, b0).then_with(|| cmp_val(a1, b1))
         }
         GameAction::SetPriorityYield { op: a0 } => {
             let GameAction::SetPriorityYield { op: b0 } = b else {
@@ -1073,8 +1098,8 @@ fn cmp_payload(a: &GameAction, b: &GameAction) -> Ordering {
             };
             cmp_val(a0, b0)
         }
-        GameAction::ChooseCountersToRemove { selections: a0 } => {
-            let GameAction::ChooseCountersToRemove { selections: b0 } = b else {
+        GameAction::ChooseCountersToRemove { response: a0 } => {
+            let GameAction::ChooseCountersToRemove { response: b0 } = b else {
                 unreachable!("cmp_payload: same-variant invariant");
             };
             cmp_val(a0, b0)
