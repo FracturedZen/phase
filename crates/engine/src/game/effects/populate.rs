@@ -49,11 +49,11 @@ pub fn resolve(
         }
         // Multiple → player chooses which token to copy.
         _ => {
-            state.waiting_for = WaitingFor::PopulateChoice {
+            state.set_waiting_for(WaitingFor::PopulateChoice {
                 player: ability.controller,
                 source_id: ability.source_id,
                 valid_tokens,
-            };
+            });
         }
     }
 
@@ -217,7 +217,7 @@ mod tests {
                 }
             ),
             "anaphor should rewrite to GenericEffect LastCreated, got {:?}",
-            &*gains.effect
+            *gains.effect
         );
         let delayed = gains.sub_ability.as_ref().expect("delayed trigger sub");
         let (inner_target,) = match &*delayed.effect {

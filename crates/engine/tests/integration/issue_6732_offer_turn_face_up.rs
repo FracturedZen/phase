@@ -14,9 +14,11 @@
 //! held six casts, four land plays and a pass.
 
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
+use engine::game::visibility::{filter_state_for_viewer, HIDDEN_CARD_NAME};
 use engine::types::ability::{
-    AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, Effect, ManaContribution,
-    ManaProduction, ReplacementDefinition, TargetFilter,
+    AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction, ContinuousModification,
+    ControllerRef, Duration, Effect, ManaContribution, ManaProduction, ReplacementDefinition,
+    TargetFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::game_state::{
@@ -28,6 +30,7 @@ use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaType, ManaUnit
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::replacements::ReplacementEvent;
+use engine::types::statics::StaticMode;
 use engine::types::zones::{EtbTapState, Zone};
 
 fn morph_cost() -> ManaCost {
@@ -96,7 +99,7 @@ fn a_face_down_morph_permanent_is_offered_and_flips() {
     runner
         .act(GameAction::TurnFaceUp {
             object_id: id,
-            x: 0,
+            x: Some(0),
         })
         .expect("the offered action must be accepted");
 
@@ -142,6 +145,7 @@ fn redirect_exile_to_graveyard() -> ReplacementDefinition {
         .execute(AbilityDefinition::new(
             AbilityKind::Spell,
             Effect::ChangeZone {
+                actor: engine::types::ability::LibraryInstructionActor::Controller,
                 library_shuffle: Default::default(),
                 destination: Zone::Graveyard,
                 origin: None,
@@ -197,12 +201,23 @@ fn check_warbreak_morph_x() {
             .id();
         let mut runner = scenario.build();
         let card_id = runner.state().objects[&trumpet].card_id;
+        for _ in 0..3 {
+            runner.state_mut().players[P0.0 as usize]
+                .mana_pool
+                .add(ManaUnit::new(
+                    ManaType::Colorless,
+                    ObjectId(0),
+                    false,
+                    vec![],
+                ));
+        }
         runner
             .act(GameAction::PlayFaceDown {
                 object_id: trumpet,
                 card_id,
             })
             .expect("Warbreak is played face down");
+        runner.advance_until_stack_empty();
         runner.state_mut().players[P0.0 as usize]
             .mana_pool
             .add(ManaUnit::new(ManaType::Red, ObjectId(0), false, vec![]));
@@ -222,7 +237,7 @@ fn check_warbreak_morph_x() {
     assert!(restricted
         .act(GameAction::TurnFaceUp {
             object_id: trumpet,
-            x: 1
+            x: Some(1)
         })
         .is_err());
     assert!(restricted.state().objects[&trumpet].face_down);
@@ -238,7 +253,7 @@ fn check_warbreak_morph_x() {
     zero_x
         .act(GameAction::TurnFaceUp {
             object_id: trumpet,
-            x: 0,
+            x: Some(0),
         })
         .expect("pre-floated red mana permits X=0");
     assert!(!zero_x.state().objects[&trumpet].face_down);
@@ -247,7 +262,7 @@ fn check_warbreak_morph_x() {
     unrestricted
         .act(GameAction::TurnFaceUp {
             object_id: trumpet,
-            x: 1,
+            x: Some(1),
         })
         .expect("unrestricted two-mana source pays {2}{R}");
     assert!(!unrestricted.state().objects[&trumpet].face_down);
@@ -330,16 +345,37 @@ fn a_paused_mana_source_resumes_the_locked_turn_face_up() {
             .as_enchantment()
             .with_replacement_definition(redirect_exile_to_graveyard());
     }
+    let foreign_top = scenario.add_land_to_library_top(P1, "Island").id();
     let mut runner = scenario.build();
 
     let mut events = Vec::new();
     engine::game::morph::play_face_down(runner.state_mut(), P0, id, &mut events)
         .expect("the card is played face down");
 
+    runner
+        .state_mut()
+        .add_transient_continuous_effect(
+            id,
+            P0,
+            Duration::UntilEndOfTurn,
+            TargetFilter::SpecificPlayer { id: P0 },
+            vec![ContinuousModification::AddStaticMode {
+                mode: StaticMode::MayLookAtTopOfLibrary {
+                    library: ControllerRef::SpecificPlayer { id: P1 },
+                },
+            }],
+            None,
+        )
+        .expect("grant a foreign library look");
+    assert_ne!(
+        filter_state_for_viewer(runner.state(), P0).objects[&foreign_top].name,
+        HIDDEN_CARD_NAME
+    );
+
     let paused = runner
         .act(GameAction::TurnFaceUp {
             object_id: id,
-            x: 0,
+            x: Some(0),
         })
         .expect("the source's own cost pauses the payment rather than failing it");
     assert!(
@@ -368,9 +404,20 @@ fn a_paused_mana_source_resumes_the_locked_turn_face_up() {
         "nothing is committed while the payment is open"
     );
 
+    // CR 401.5: the outer turn-up owns the snapshot even while the mana
+    // source's replacement choice owns the prompt.
+    let state = serde_json::to_value(runner.state()).expect("serialize the paused authority");
+    assert_eq!(
+        state["foreign_library_look_snapshot"]["tops"],
+        serde_json::json!([[P1, foreign_top]])
+    );
+
     runner
         .act(GameAction::ChooseReplacement { index: 0 })
         .expect("the replacement choice is answered");
+
+    let state = serde_json::to_value(runner.state()).expect("serialize the completed authority");
+    assert!(state.get("foreign_library_look_snapshot").is_none());
 
     let obj = &runner.state().objects[&id];
     assert!(
@@ -471,7 +518,7 @@ fn an_interactive_turn_up_replacement_keeps_its_choice_live() {
         let paused = runner
             .act(GameAction::TurnFaceUp {
                 object_id: id,
-                x: 0,
+                x: Some(0),
             })
             .expect("the special action succeeds up to the replacement's own choice");
         let WaitingFor::ReplacementChoice { candidates, .. } = &paused.waiting_for else {
@@ -636,7 +683,7 @@ fn a_resumed_payment_still_surfaces_the_turn_up_replacement_choice() {
         let paused = runner
             .act(GameAction::TurnFaceUp {
                 object_id: id,
-                x: 0,
+                x: Some(0),
             })
             .expect("the source's own cost pauses the payment rather than failing it");
         assert!(

@@ -89,6 +89,7 @@
   },
   "pickTimer": {
     "label": "Pick-Timer",
+    "review": "Überprüfungszeit",
     "seconds": "{{count}}s"
   },
   "pickStatus": {
@@ -175,6 +176,10 @@
     "cardsInPack_few": "{{count}} Karten im Booster",
     "cardsInPack_many": "{{count}} Karten im Booster",
     "cardsInPack_other": "{{count}} Karten im Booster",
+    "queuedPacks_one": "{{count}} Booster in deiner Warteschlange",
+    "queuedPacks_few": "{{count}} Booster in deiner Warteschlange",
+    "queuedPacks_many": "{{count}} Booster in deiner Warteschlange",
+    "queuedPacks_other": "{{count}} Booster in deiner Warteschlange",
     "currentPick": "Booster {{pack}} Pick {{pick}}",
     "picking": "Wird ausgewählt…",
     "autoPick": "Auto-Pick",
@@ -372,6 +377,9 @@
     "moreNeeded": "{{count}} weitere benötigt",
     "commanderRequired": "Bestimme einen Kommandeur aus deinem Pool, um abzugeben.",
     "commanderUnavailable": "Die Kommandeur-Bestimmung ist derzeit nicht verfügbar — die Kartendatenbank konnte nicht geladen werden.",
+    "companionMet": "Gefährten-Bedingung erfüllt",
+    "companionUnmet": "Gefährten-Bedingung nicht erfüllt",
+    "setCompanion": "Als Gefährten festlegen",
     "compatibilityPending": "Deckkompatibilität wird geprüft...",
     "compatibilityUnavailable": "Die Deckkompatibilität ist derzeit nicht verfügbar — versuche es vor dem Einreichen erneut.",
     "grantedFiller": "Dein Pool enthält außerdem bis zu {{maximum}} × {{name}}, nur als Kommandeur verwendbar."
@@ -409,6 +417,8 @@
     "guestPodInProgress": "Beigetretener Pod bereit zum Wiederverbinden",
     "podLabel": "{{kind}}-Pod",
     "guestPodLabel": "Draft-Pod",
+    "serverPodInProgress": "Server-Draft läuft",
+    "serverPodLabel": "Server-Pod",
     "seatCount_one": "{{count}} Platz",
     "seatCount_few": "{{count}} Plätze",
     "seatCount_many": "{{count}} Plätze",
@@ -568,8 +578,10 @@
     "podPolicy": "Pod-Richtlinie",
     "policyCompetitive": "Kompetitiv",
     "policyCompetitiveDesc": "Getimte Picks, automatische Picks bei Zeitablauf und automatisches Vorrücken der Runden. Eingereichte Decks sind endgültig; du kannst nur zwischen den Spielen eines Matches sideboarden.",
+    "policyCompetitiveNoRoundsDesc": "Getimte Picks und automatische Picks bei Zeitablauf.",
     "policyCasual": "Locker",
     "policyCasualDesc": "Ungetimte Picks, manuelles Vorrücken der Runden, Host-Steuerung zum Lösen von Problemen und Deckänderungen zwischen den Runden.",
+    "policyCasualNoRoundsDesc": "Ungetimte Picks und Host-Steuerung zum Lösen von Problemen.",
     "podSize": "Pod-Größe",
     "podSizeDesc": "{{count}} Plätze insgesamt. Leere Plätze können vor dem Draft-Start aus der Lobby mit Bots gefüllt werden.",
     "playerCount": "{{count}} Spieler",
@@ -665,6 +677,11 @@
     "hostLeft": "Der Host hat den Draft verlassen",
     "connection": "Verbindungsfehler",
     "incompatible": "Dieser Draft ist mit deiner Protokollversion nicht kompatibel.",
+    "unreadable": "Dieser gespeicherte Draft kann nicht gelesen und daher nicht fortgesetzt werden.",
+    "recoverySave": "Die Wiederherstellungsdaten des Drafts konnten nicht gespeichert werden",
+    "selectSetFirst": "Wähle zuerst ein Set aus.",
+    "displayNameRequired": "Gib einen Anzeigenamen ein.",
+    "roomCodeRequired": "Gib einen Raumcode ein.",
     "retry": "Erneut verbinden"
   },
   "winston": {

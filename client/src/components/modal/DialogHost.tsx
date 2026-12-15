@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { GameObject, ObjectId, WaitingFor } from "../../adapter/types.ts";
+import { keepActivationKeysLocal } from "../../hooks/useKeyboardShortcuts.ts";
 import { useCanActForWaitingState } from "../../hooks/usePlayerId.ts";
 import { useGameStore } from "../../stores/gameStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
@@ -30,6 +31,7 @@ const NON_DIALOG_WAITING_FOR_TYPES: ReadonlySet<WaitingFor["type"]> = new Set<Wa
   "OpeningHandBottomCards",
   "BetweenGamesSideboard",
   "BetweenGamesChoosePlayDraw",
+  "ChooseStartingPlayer",
   "GameOver",
   // Eye to Eye / Mouth to Mouth render their own full-screen ContestOverlay.
   "PhysicalContest",
@@ -132,6 +134,9 @@ export function DialogHost({ children }: { children: ReactNode }) {
   const hasUiDialog = useUiStore(
     (s) => s.pendingAbilityChoice != null || s.enchantmentsDialogPlayer != null,
   );
+  // Each opened chooser is a new prompt, even when it names the same object and
+  // `hasUiDialog` stays true; the peek must reset for it too.
+  const abilityChoicePromptSeq = useUiStore((s) => s.abilityChoicePromptSeq);
   const [peeked, setPeeked] = useState(false);
   const shouldReduceMotion = useReducedMotion();
 
@@ -140,7 +145,15 @@ export function DialogHost({ children }: { children: ReactNode }) {
   // engine update), reset peek so the player isn't shown a hidden dialog.
   useEffect(() => {
     setPeeked(false);
-  }, [waitingFor, hasUiDialog]);
+  }, [waitingFor, hasUiDialog, abilityChoicePromptSeq]);
+
+  // The keyboard hook must know when the chooser is slid away.
+  const choicePending = useUiStore((s) => s.pendingAbilityChoice != null);
+  const setAbilityChoicePeeked = useUiStore((s) => s.setAbilityChoicePeeked);
+  useEffect(() => {
+    setAbilityChoicePeeked(peeked && choicePending);
+    return () => setAbilityChoicePeeked(false);
+  }, [peeked, choicePending, setAbilityChoicePeeked]);
 
   const dialogVisible =
     (isDialogVisibleFor(waitingFor) && canActForWaitingState) || hasUiDialog;
@@ -260,7 +273,9 @@ export function PeekRestoreTab({
   return (
     <motion.button
       type="button"
+      data-peek-restore=""
       onClick={onClick}
+      onKeyDown={keepActivationKeysLocal}
       aria-label={t("dialogShell.restoreDialog")}
       title={t("dialogShell.restoreDialog")}
       initial={{ opacity: 0, scale: 0.9 }}
@@ -278,7 +293,7 @@ export function PeekRestoreTab({
         scale: { delay: 0.1, duration: 0.2 },
         boxShadow: { duration: 2.4, repeat: Infinity, ease: "easeInOut" },
       }}
-      className={`fixed ${GAME_Z_LAYER.floatingOverlay} flex items-center justify-center border border-cyan-400/40 bg-[#0b1020]/96 text-cyan-200 backdrop-blur-md transition-colors hover:bg-cyan-500/20 hover:text-white ${positionClass}`}
+      className={`${direction === "bottom" ? "phone-hit " : ""}fixed ${GAME_Z_LAYER.floatingOverlay} flex items-center justify-center border border-cyan-400/40 bg-[#0b1020]/96 text-cyan-200 backdrop-blur-md transition-colors hover:bg-cyan-500/20 hover:text-white ${positionClass}`}
     >
       <svg
         xmlns="http://www.w3.org/2000/svg"

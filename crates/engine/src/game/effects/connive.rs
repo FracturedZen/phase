@@ -8,7 +8,9 @@ use crate::types::counter::CounterType;
 use crate::types::events::GameEvent;
 use crate::types::game_state::{ConniveSubject, GameState, WaitingFor};
 use crate::types::identifiers::{ObjectId, ObjectIncarnationRef};
-use crate::types::proposed_event::{AppliedReplacementKey, CounterPlacement, ProposedEvent};
+use crate::types::proposed_event::{
+    AppliedReplacementKey, CounterCause, CounterPlacement, ProposedEvent,
+};
 use crate::types::zones::Zone;
 
 /// CR 701.50a: Connive — draw N cards, then discard N cards. For each nonland
@@ -22,6 +24,20 @@ pub fn resolve(
     ability: &ResolvedAbility,
     events: &mut Vec<GameEvent>,
 ) -> Result<(), EffectError> {
+    let object_target = ability.targets.iter().find_map(|target| {
+        if let TargetRef::Object(id) = target {
+            Some(*id)
+        } else {
+            None
+        }
+    });
+    // CR 115.6 + CR 608.2b: an independent conniver slot that was declined
+    // or emptied as illegal names no creature, not the resolving source.
+    if object_target.is_none() && super::sub_has_independent_object_target_slot(ability) {
+        return Ok(());
+    }
+    let conniver_id = object_target.unwrap_or(ability.source_id);
+
     // CR 701.50d + CR 107.3i: Dynamic connive counts (e.g. creatures that died
     // this turn) resolve at ability resolution via the shared quantity pipeline.
     let count = match &ability.effect {
@@ -31,18 +47,6 @@ pub fn resolve(
         _ => 1,
     };
 
-    // Determine conniving creature: first object target, or source
-    let conniver_id = ability
-        .targets
-        .iter()
-        .find_map(|t| {
-            if let TargetRef::Object(id) = t {
-                Some(*id)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(ability.source_id);
     // CR 701.50b + CR 400.7: "~ connives" whose source left the battlefield
     // before resolution (and may have returned as a new object). The connive
     // uses the DEPARTED permanent's last known information — the subject is
@@ -109,7 +113,7 @@ pub(crate) fn propose_connive(
             Ok(())
         }
         ReplacementResult::NeedsChoice(player) => {
-            state.waiting_for = replacement::replacement_choice_waiting_for(player, state);
+            state.set_waiting_for(replacement::replacement_choice_waiting_for(player, state));
             Ok(())
         }
     }
@@ -196,7 +200,7 @@ pub(crate) fn apply_connive_tail(
     } else {
         // Player must choose which cards to discard
         let source_id = conniver.object_id();
-        state.waiting_for = WaitingFor::ConniveDiscard {
+        state.set_waiting_for(WaitingFor::ConniveDiscard {
             player: controller,
             conniver,
             // CR 701.50b: metadata only (the discard handler ignores this field);
@@ -204,7 +208,7 @@ pub(crate) fn apply_connive_tail(
             source_id,
             cards: hand_cards,
             count: discard_count,
-        };
+        });
         // Don't emit EffectResolved yet — it will be emitted when the choice is made
         return;
     }
@@ -236,8 +240,10 @@ pub(crate) fn discard_all_and_count_nonlands(
                 state, card_id, player, None, events,
             )
         {
-            state.waiting_for =
-                crate::game::replacement::replacement_choice_waiting_for(choice_player, state);
+            state.set_waiting_for(crate::game::replacement::replacement_choice_waiting_for(
+                choice_player,
+                state,
+            ));
             return None;
         }
         if is_nonland {
@@ -283,6 +289,8 @@ pub(crate) fn add_connive_counters(
             actor: conniver_object.controller,
             object_id: conniver.object_id(),
             counter_type: CounterType::Plus1Plus1,
+            // CR 614.16: connive's counter is placed by a resolving ability.
+            cause: CounterCause::ResolvingEffect,
         },
         count,
         applied: HashSet::new(),
@@ -293,6 +301,7 @@ pub(crate) fn add_connive_counters(
                 actor,
                 object_id,
                 counter_type,
+                ..
             },
         count: final_count,
         ..
