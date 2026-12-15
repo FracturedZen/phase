@@ -274,9 +274,15 @@ fn parse_library_owner_phrase<'a>(
         ),
         ("target player's library", TargetFilter::Player),
         // CR 508.5 + CR 401.1 (#8526): the player being attacked by the source
-        // (Coral Fighters). `TargetFilter::DefendingPlayer` is already reachable
-        // for hand/look surfaces; the library-owner table was the missing arm.
-        ("defending player's library", TargetFilter::DefendingPlayer),
+        // (Coral Fighters). The printed "defending player" is the live
+        // `AttackRelationReading::Current` relation, matching the hand/look
+        // surfaces; the library-owner table was the missing arm.
+        (
+            "defending player's library",
+            TargetFilter::DefendingPlayer {
+                reading: AttackRelationReading::Current,
+            },
+        ),
         // CR 401.1: each player's deck becomes their library, so "each player's
         // library" names ONE library per player — the per-player scope sentinel.
         ("each player's library", TargetFilter::ScopedPlayer),
@@ -36281,11 +36287,15 @@ mod tests {
             // CR 508.5 (#8526): Coral Fighters — both dig word orders.
             (
                 "look at the top card of defending player's library",
-                TargetFilter::DefendingPlayer,
+                TargetFilter::DefendingPlayer {
+                    reading: AttackRelationReading::Current,
+                },
             ),
             (
                 "look at one card from the top of defending player's library",
-                TargetFilter::DefendingPlayer,
+                TargetFilter::DefendingPlayer {
+                    reading: AttackRelationReading::Current,
+                },
             ),
         ] {
             assert_eq!(
