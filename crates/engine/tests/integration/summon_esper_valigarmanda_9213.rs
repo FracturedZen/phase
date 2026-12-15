@@ -748,7 +748,9 @@ fn warped_space_reaches_the_opponents_linked_card() {
             runner.state().waiting_for
         );
         runner
-            .act(GameAction::DecideOptionalCost { pay: pay_zero })
+            .act(GameAction::DecideOptionalCost {
+                index: if pay_zero { 0 } else { 1 },
+            })
             .expect("decide the alternative");
         for _ in 0..8 {
             if !matches!(runner.state().waiting_for, WaitingFor::ManaPayment { .. }) {
@@ -816,7 +818,9 @@ fn warped_space_keeps_casualty_for_a_card_with_no_mana_cost() {
             runner.state().waiting_for
         );
         runner
-            .act(GameAction::DecideOptionalCost { pay: sacrifice })
+            .act(GameAction::DecideOptionalCost {
+                index: if sacrifice { 0 } else { 1 },
+            })
             .expect("decide casualty");
         if sacrifice && runner.state().objects[&fodder].zone == Zone::Battlefield {
             runner
@@ -904,7 +908,7 @@ fn warped_space_follows_a_casualty_decision_for_a_card_with_no_mana_cost() {
         runner.state().waiting_for
     );
     runner
-        .act(GameAction::DecideOptionalCost { pay: false })
+        .act(GameAction::DecideOptionalCost { index: 1 })
         .expect("decline casualty");
     runner
         .act(GameAction::SelectTargets {
@@ -974,7 +978,7 @@ fn warped_space_keeps_casualty_for_a_card_with_a_printed_cost() {
                     });
                     runner
                         .act(GameAction::DecideOptionalCost {
-                            pay: !alternative || pay_zero,
+                            index: if !alternative || pay_zero { 0 } else { 1 },
                         })
                         .expect("decide a cost");
                 }
@@ -1056,7 +1060,7 @@ fn warped_space_keeps_replicate_for_a_card_with_a_printed_cost() {
                     prompts.push((alternative, origin));
                     runner
                         .act(GameAction::DecideOptionalCost {
-                            pay: alternative && pay_zero,
+                            index: if alternative && pay_zero { 0 } else { 1 },
                         })
                         .expect("decide a cost");
                 }
@@ -1153,7 +1157,9 @@ fn cast_linked_fling(
                 });
                 let pay = if alternative { pay_zero } else { casualty };
                 runner
-                    .act(GameAction::DecideOptionalCost { pay })
+                    .act(GameAction::DecideOptionalCost {
+                        index: if pay { 0 } else { 1 },
+                    })
                     .expect("decide a cost");
             }
             WaitingFor::PayCost { choices, .. } => {
@@ -1371,7 +1377,7 @@ fn warped_space_is_elected_before_casualty_and_targets_for_a_targeted_card() {
                     });
                     runner
                         .act(GameAction::DecideOptionalCost {
-                            pay: !alternative || pay_zero,
+                            index: if !alternative || pay_zero { 0 } else { 1 },
                         })
                         .expect("decide a cost");
                 }
@@ -1480,7 +1486,7 @@ fn a_linked_card_with_no_mana_cost_retains_the_alternative_when_its_source_is_sa
             let result = match runner.state().waiting_for.clone() {
                 WaitingFor::OptionalCostChoice { origin, .. } => {
                     assert_eq!(origin, AdditionalCostOrigin::Casualty);
-                    runner.act(GameAction::DecideOptionalCost { pay: true })
+                    runner.act(GameAction::DecideOptionalCost { index: 0 })
                 }
                 WaitingFor::PayCost { .. } => {
                     let result = runner.act(GameAction::SelectCards {
@@ -1637,7 +1643,7 @@ fn an_illegal_linked_cast_reverses_its_declaration_and_resumes_its_parent() {
             })
             .expect("pick Fling");
         runner
-            .act(GameAction::DecideOptionalCost { pay: true })
+            .act(GameAction::DecideOptionalCost { index: 0 })
             .inspect(|result| {
                 events.extend(result.events.clone());
             })
@@ -1713,7 +1719,12 @@ fn legacy_pending_save(state: &engine::types::game_state::GameState) -> serde_js
         match value {
             serde_json::Value::Object(fields) => {
                 let own = usize::from(fields.remove("alternative_cost_election").is_some());
-                own + fields.values_mut().map(omit_election).sum::<usize>()
+                // A pre-election journal held no prompt commands, so its copies stay current.
+                own + fields
+                    .iter_mut()
+                    .filter(|(key, _)| *key != "resolved_rules_journal")
+                    .map(|(_, child)| omit_election(child))
+                    .sum::<usize>()
             }
             serde_json::Value::Array(values) => values.iter_mut().map(omit_election).sum(),
             _ => 0,
@@ -1810,13 +1821,13 @@ fn canceling_a_linked_cast_restores_prior_life_or_discard_and_settles_the_chapte
                 ));
             }
             runner
-                .act(GameAction::DecideOptionalCost { pay: true })
+                .act(GameAction::DecideOptionalCost { index: 0 })
                 .inspect(|result| {
                     events.extend(result.events.clone());
                 })
                 .expect("elect zero");
             runner
-                .act(GameAction::DecideOptionalCost { pay: true })
+                .act(GameAction::DecideOptionalCost { index: 0 })
                 .inspect(|result| {
                     events.extend(result.events.clone());
                 })
@@ -1838,7 +1849,9 @@ fn canceling_a_linked_cast_restores_prior_life_or_discard_and_settles_the_chapte
                 })
                 .expect("target creature");
             runner
-                .act(GameAction::DecideOptionalCost { pay: discard })
+                .act(GameAction::DecideOptionalCost {
+                    index: if discard { 0 } else { 1 },
+                })
                 .inspect(|result| {
                     events.extend(result.events.clone());
                 })
@@ -1896,6 +1909,7 @@ fn canceling_a_linked_cast_restores_prior_life_or_discard_and_settles_the_chapte
             runner
                 .act(GameAction::SetPriorityPassingMode {
                     mode: engine::types::game_state::PriorityPassingMode::FullControl,
+                    boundary: None,
                 })
                 .expect("change an independent preference during payment");
             let order: Vec<_> = runner.state().players[0]
@@ -2102,7 +2116,9 @@ fn linked_alternative_costs_preserve_printed_choice_and_kicker() {
                     }
                 ));
                 runner
-                    .act(GameAction::DecideOptionalCost { pay: pay_zero })
+                    .act(GameAction::DecideOptionalCost {
+                        index: if pay_zero { 0 } else { 1 },
+                    })
                     .expect("elect alternative");
                 assert!(
                     matches!(
@@ -2112,7 +2128,9 @@ fn linked_alternative_costs_preserve_printed_choice_and_kicker() {
                     "reach guard: printed additional obligation still offered"
                 );
                 runner
-                    .act(GameAction::DecideOptionalCost { pay: pay_extra })
+                    .act(GameAction::DecideOptionalCost {
+                        index: if pay_extra { 0 } else { 1 },
+                    })
                     .expect("elect printed extra");
                 if !kicker && pay_extra {
                     runner
@@ -2271,10 +2289,10 @@ fn a_linked_kicker_cast_locks_its_floor_before_replacement_ordering_sacrifices()
             })
             .expect("pick Vines");
         runner
-            .act(GameAction::DecideOptionalCost { pay: true })
+            .act(GameAction::DecideOptionalCost { index: 0 })
             .expect("elect Room zero");
         runner
-            .act(GameAction::DecideOptionalCost { pay: true })
+            .act(GameAction::DecideOptionalCost { index: 0 })
             .expect("elect casualty");
         runner
             .act(GameAction::SelectCards {
@@ -2292,7 +2310,7 @@ fn a_linked_kicker_cast_locks_its_floor_before_replacement_ordering_sacrifices()
             })
             .expect("target the other creature");
         runner
-            .act(GameAction::DecideOptionalCost { pay: true })
+            .act(GameAction::DecideOptionalCost { index: 0 })
             .expect("elect kicker");
         assert!(matches!(
             runner.state().waiting_for,
@@ -2420,7 +2438,7 @@ fn canceling_a_paid_cast_preserves_another_players_concession() {
             vec![TargetRef::Object(target)]
         );
         runner
-            .act(GameAction::DecideOptionalCost { pay: false })
+            .act(GameAction::DecideOptionalCost { index: 1 })
             .expect("pay three life");
         assert_eq!(
             runner.life(P0),
@@ -2493,15 +2511,15 @@ fn canceling_a_linked_cast_refunds_prior_life_and_a_later_mana_sacrifice() {
             GameAction::SelectCards {
                 cards: vec![linked],
             },
-            GameAction::DecideOptionalCost { pay: true },
-            GameAction::DecideOptionalCost { pay: true },
+            GameAction::DecideOptionalCost { index: 0 },
+            GameAction::DecideOptionalCost { index: 0 },
             GameAction::SelectCards {
                 cards: vec![reserved],
             },
             GameAction::SelectTargets {
                 targets: vec![TargetRef::Object(target)],
             },
-            GameAction::DecideOptionalCost { pay: false },
+            GameAction::DecideOptionalCost { index: 1 },
         ] {
             events.extend(
                 runner
@@ -2728,6 +2746,10 @@ fn canceling_a_linked_cast_preserves_its_parent_when_the_first_input_pays_life()
         engine::game::perf_counters::cast_undo_record_snapshot().cast_start_reference_checks > 0,
         "reach: the selecting input folded its cast-start boundary"
     );
+    assert!(
+        engine::game::perf_counters::cast_undo_record_snapshot().cast_start_boundary_checks > 0,
+        "the cast-start boundary was checked against the complete-state boundary"
+    );
 }
 
 /// Verbatim Oracle text (MTGJSON `text`): U+2014 row separators, U+2212 minus signs.
@@ -2750,7 +2772,6 @@ fn force_next_d6(runner: &mut GameRunner, face: u8) {
         .expect("a seed exists for every face");
     let state = runner.state_mut();
     state.rng_seed = seed;
-    state.rng_word_pos = 0;
     state.rng = GameRng::seed_from_u64(seed);
 }
 
@@ -2857,7 +2878,7 @@ fn canceling_a_paid_cast_keeps_an_independent_loyalty_activation() {
             })
             .expect("select the creature through the announcement prompt");
         runner
-            .act(GameAction::DecideOptionalCost { pay: false })
+            .act(GameAction::DecideOptionalCost { index: 1 })
             .expect("pay three life");
         assert_eq!(runner.life(P0), 17);
         assert!(matches!(
@@ -2950,9 +2971,15 @@ fn check_linked_paid_cast_mana_boundary(route: &str) {
                 let text = format!(
                     "{{0}}: Exile target instant or sorcery card from a graveyard.\n{body}"
                 );
+                let keywords: &[&str] = if route == "station" {
+                    &["Station"]
+                } else {
+                    &[]
+                };
                 let source = scenario
-                    .add_artifact_from_oracle(P0, "Linked cast boundary", &text)
+                    .add_artifact_from_oracle(P0, "Linked cast boundary", "")
                     .with_subtypes(vec!["Spacecraft"])
+                    .from_oracle_text_with_keywords(keywords, &text)
                     .id();
                 let child = scenario
                     .add_spell_to_graveyard(P0, "Linked child", true)
@@ -3148,4 +3175,88 @@ fn linked_paid_casts_refuse_mana_triggers_but_preserve_ordinary_triggers() {
             ));
         }
     }
+}
+
+/// Bring to Light, verbatim (`client/public/card-data.json`).
+const BRING_TO_LIGHT: &str = "Converge \u{2014} Search your library for a creature, instant, \
+or sorcery card with mana value less than or equal to the number of colors of mana spent to cast \
+this spell, exile that card, then shuffle. You may cast that card without paying its mana cost.";
+
+/// Opt, verbatim (`client/public/card-data.json`).
+const OPT: &str = "Scry 1. (Look at the top card of your library. You may put that card on the \
+bottom.)\nDraw a card.";
+
+/// CR 601.2a + CR 608.2d: the search answer exiles Opt and then tests that its
+/// offered cast is possible by starting it, so that cast start differs from the
+/// action boundary in listed members and the journal.
+#[test]
+fn a_cast_start_after_an_exile_in_the_same_action_matches_the_complete_boundary() {
+    let _reference = engine::game::CastUndoReferenceCheck::enable();
+    engine::game::perf_counters::reset();
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    for color in [
+        engine::types::mana::ManaColor::Green,
+        engine::types::mana::ManaColor::Blue,
+        engine::types::mana::ManaColor::Green,
+        engine::types::mana::ManaColor::Green,
+        engine::types::mana::ManaColor::Green,
+    ] {
+        scenario.add_basic_land(P0, color);
+    }
+    let bring = scenario
+        .add_spell_to_hand_from_oracle(P0, "Bring to Light", false, BRING_TO_LIGHT)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Green, ManaCostShard::Blue],
+            generic: 3,
+        })
+        .id();
+    let opt = scenario
+        .add_spell_to_library_top(P0, "Opt", true)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue],
+            generic: 0,
+        })
+        .from_oracle_text(OPT)
+        .id();
+    let mut runner = scenario.build();
+    let card_id = runner.state().objects[&bring].card_id;
+    runner
+        .act(GameAction::CastSpell {
+            object_id: bring,
+            card_id,
+            targets: vec![],
+            payment_mode: engine::types::game_state::CastPaymentMode::Auto,
+        })
+        .expect("cast Bring to Light with two colors");
+    runner.act(GameAction::PassPriority).expect("P0 passes");
+    runner.act(GameAction::PassPriority).expect("P1 passes");
+    assert!(
+        matches!(runner.state().waiting_for, WaitingFor::SearchChoice { .. }),
+        "{:?}",
+        runner.state().waiting_for
+    );
+    let checks =
+        || engine::game::perf_counters::cast_undo_record_snapshot().cast_start_boundary_checks;
+    assert_eq!(checks(), 0);
+    runner
+        .act(GameAction::SelectCards { cards: vec![opt] })
+        .expect("find Opt");
+    assert_eq!(runner.state().objects[&opt].zone, Zone::Exile);
+    assert!(
+        checks() > 0,
+        "the search answer's cast start was checked against the complete-state boundary"
+    );
+    assert!(
+        matches!(
+            runner.state().waiting_for,
+            WaitingFor::OptionalEffectChoice { .. }
+        ),
+        "{:?}",
+        runner.state().waiting_for
+    );
+    runner
+        .act(GameAction::DecideOptionalEffect { accept: true })
+        .expect("cast Opt without paying its mana cost");
+    assert_eq!(runner.state().objects[&opt].zone, Zone::Stack);
 }

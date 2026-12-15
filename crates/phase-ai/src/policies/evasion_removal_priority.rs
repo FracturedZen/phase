@@ -1095,6 +1095,7 @@ mod tests {
             description: None,
             may_trigger_origin: None,
             subject_match_count: None,
+            damage_total: None,
             die_result: None,
             provenance: None,
         }));
@@ -1147,6 +1148,7 @@ mod tests {
                 picks: None,
                 can_keep_rest: true,
                 announcer_election: None,
+                announcement_repair: None,
             },
             candidates: vec![candidate_for(high)],
         };

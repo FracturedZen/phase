@@ -1,4 +1,4 @@
-import { createStore, del, get, keys, set } from "idb-keyval";
+import { createStore, del, get, keys, promisifyRequest, set, setMany, update } from "idb-keyval";
 
 import type {
   EngineAdapter,
@@ -11,9 +11,17 @@ import type {
 import { isCustomGameFormat } from "../adapter/types";
 import { formatMetadata } from "../data/formatRegistry";
 import type { SeatState } from "../multiplayer/seatTypes";
-import type { FullSessionKey } from "./multiplayerSession";
+import {
+  clearWsSession,
+  matchesStoredWsSession,
+  type FullSessionKey,
+  type WsSessionIdentity,
+} from "./multiplayerSession";
+import { sameFullSessionKey } from "./fullSessionKey";
+import { ACTIVE_GAME_CHANGED_EVENT, notifyActiveGameChange } from "./activeGameChange";
 import type { P2PSessionKey } from "./p2pSession";
-import { isValidP2PTerminalResult, type P2PTerminalResult } from "./p2pTerminalResult";
+import type { DraftRoomHostAdmission } from "../network/draftProtocol";
+import { isValidP2PTerminalResult, loadP2PTerminalResult, type P2PTerminalResult } from "./p2pTerminalResult";
 import { ACTIVE_GAME_KEY, GAME_CHECKPOINTS_PREFIX, GAME_KEY_PREFIX } from "../constants/storage";
 
 /** Snapshot of an AI seat's configuration at game-start time. `deckId` is read
@@ -43,7 +51,14 @@ export interface NativeSoloSession {
   playerId: PlayerId;
   playerToken: string;
   fullKey: FullSessionKey;
+  /** Set once this game's terminal delivery is committed locally. The pointer
+   *  then recovers only that result (re-display and ACK retry) and never
+   *  reconnects to gameplay; it is removed when the server acknowledges. */
+  terminalOnly?: true;
 }
+
+/** The server-issued identity a native solo pointer was saved for. */
+export type NativeSoloSessionIdentity = Pick<NativeSoloSession, "gameCode" | "playerToken" | "fullKey">;
 
 export interface ActiveGameMeta {
   id: string;
@@ -66,6 +81,10 @@ export interface ActiveGameMeta {
    *  resume the client reconnects to the server session rather than loading a
    *  local snapshot. Absent for in-browser (WASM) AI games. */
   nativeSession?: NativeSoloSession;
+  /** The launch URL's `pile` param; absent = the default pile. */
+  pile?: string;
+  /** The launch URL's `first` param; absent = random. */
+  first?: "play" | "draw";
 }
 
 /**
@@ -115,6 +134,12 @@ export interface PersistedP2PHostSession {
   /** True once `initializeGame` has run; false while still in lobby. */
   gameStarted: boolean;
   seatState?: SeatState;
+  draftRoom?: {
+    admission: DraftRoomHostAdmission;
+    recoverUntil: number;
+    tokenAuthenticated?: true;
+    closed?: true;
+  };
   /**
    * Native AI driver failure retained so reconnecting guests receive the same
    * terminal fault after the resumed host has restored their state snapshot.
@@ -346,6 +371,29 @@ export async function saveGame(gameId: string, state: PersistedGameState): Promi
   }
 }
 
+/** Write already-captured trusted bytes only while their local session owns the save. */
+export async function saveOwnedLocalGame(
+  gameId: string,
+  state: PersistedGameState,
+  ownsWrite: () => boolean,
+  prunedCheckpoints?: PersistedGameState[],
+): Promise<boolean> {
+  if (isTerminalPersistedState(state)) return false;
+  return withGameWriteLock(gameId, async () => {
+    if (!ownsWrite() || await hasTerminalCleanup(gameId) || !ownsWrite()) return false;
+    const store = getGameStore();
+    if (prunedCheckpoints === undefined) {
+      await set(GAME_KEY_PREFIX + gameId, state, store);
+    } else {
+      await setMany([
+        [GAME_KEY_PREFIX + gameId, state],
+        [GAME_CHECKPOINTS_PREFIX + gameId, prunedCheckpoints],
+      ], store);
+    }
+    return true;
+  });
+}
+
 /**
  * Writes a known-resumable authority snapshot. Resume initialization uses this
  * strict boundary before a host may publish or accept a reconnect: swallowing
@@ -425,6 +473,7 @@ export async function loadGameStrict(gameId: string): Promise<PersistedGameState
 }
 
 export async function clearGame(gameId: string): Promise<void> {
+  const pointer = activeGamePointerToken();
   try {
     await withGameWriteLock(gameId, async () => {
       await del(GAME_KEY_PREFIX + gameId, getGameStore());
@@ -435,24 +484,23 @@ export async function clearGame(gameId: string): Promise<void> {
       await del(P2P_HOST_KEY_PREFIX + gameId, getGameStore());
     });
   } catch { /* best effort */ }
-  const active = loadActiveGame();
-  if (active?.id === gameId && !(await hasTerminalCleanup(gameId).catch(() => true))) {
-    clearActiveGame();
-  }
+  if (!ownsActiveGame(gameId, pointer)) return;
+  if (await hasTerminalCleanup(gameId).catch(() => true)) return;
+  if (ownsActiveGame(gameId, pointer)) clearActiveGame();
 }
 
 /** Remove every game-scoped record before reusing a game ID for a fresh start. */
 export async function clearGameStrict(gameId: string): Promise<void> {
+  const pointer = activeGamePointerToken();
   await withGameWriteLock(gameId, async () => {
     const store = getGameStore();
     await del(GAME_CHECKPOINTS_PREFIX + gameId, store);
     await del(P2P_HOST_KEY_PREFIX + gameId, store);
     await del(GAME_KEY_PREFIX + gameId, store);
   });
-  const active = loadActiveGame();
-  if (active?.id === gameId && !(await hasTerminalCleanup(gameId))) {
-    clearActiveGame();
-  }
+  if (!ownsActiveGame(gameId, pointer)) return;
+  if (await hasTerminalCleanup(gameId)) return;
+  if (ownsActiveGame(gameId, pointer)) clearActiveGame();
 }
 
 export async function saveFullTerminalCleanupStrict(
@@ -511,6 +559,139 @@ export async function clearFullTerminalCleanupStrict(gameId: string): Promise<vo
 
 // ── P2P Host Session (IndexedDB) ────────────────────────────────────────
 
+function draftRoomClosureKey(gameId: string, lifetime: string): string {
+  return `phase-draft-room-close:${JSON.stringify([gameId, lifetime])}`;
+}
+
+export function retainDraftRoomClosure(gameId: string, lifetime: string, recoverUntil: number): void {
+  const key = draftRoomClosureKey(gameId, lifetime);
+  if (localStorage.getItem(key) === null) localStorage.setItem(key, String(recoverUntil));
+}
+
+function readDraftRoomClosure(gameId: string, lifetime: string): number | null | undefined {
+  try {
+    const stored = localStorage.getItem(draftRoomClosureKey(gameId, lifetime));
+    if (stored === "closed") return null; // Legacy fence without a deadline.
+    if (!stored) return undefined;
+    const recoverUntil = Number(stored);
+    return Number.isSafeInteger(recoverUntil) ? recoverUntil : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function hasRetainedDraftRoomClosure(gameId: string, lifetime: string): boolean {
+  return readDraftRoomClosure(gameId, lifetime) !== undefined;
+}
+
+export function loadDraftRoomHostSessionStrict(gameId: string): Promise<PersistedP2PHostSession | null> {
+  return withGameWriteLock(gameId, () => loadP2PHostSessionStrict(gameId));
+}
+
+export function assertDraftRoomHostBinding(
+  saved: PersistedP2PHostSession,
+  room: DraftRoomHostAdmission,
+  roomCode: string,
+): void {
+  if (saved.draftRoom?.admission.guestVerifier !== room.guestVerifier
+    || saved.draftRoom?.admission.binding.lifetime !== room.binding.lifetime
+    || saved.draftRoom?.admission.binding.hostEndpoint?.roomId !== room.binding.hostEndpoint?.roomId
+    || saved.draftRoom?.admission.binding.hostEndpoint?.proofKey !== room.binding.hostEndpoint?.proofKey
+    || saved.roomCode !== roomCode) {
+    throw new Error("Retained game host does not match the draft room");
+  }
+}
+
+type DraftRoomHostStart =
+  | { type: "fresh" }
+  | { type: "unavailable" }
+  | { type: "closed"; session: PersistedP2PHostSession | null; recoverUntil: number | null }
+  | { type: "resume"; session: PersistedP2PHostSession; state: PersistedGameState | null };
+
+export function loadDraftRoomHostStartStrict(
+  gameId: string,
+  room: DraftRoomHostAdmission,
+  roomCode: string,
+  ownsLease: () => boolean,
+): Promise<DraftRoomHostStart> {
+  return withGameWriteLock(gameId, async () => {
+    const assertLease = () => {
+      if (!ownsLease()) throw new Error("Draft room authority is no longer current");
+    };
+    assertLease();
+    const session = await loadP2PHostSessionStrict(gameId);
+    if (session) assertDraftRoomHostBinding(session, room, roomCode);
+    const closedDecision = (): DraftRoomHostStart | undefined => {
+      const retained = readDraftRoomClosure(gameId, room.binding.lifetime);
+      if (session?.draftRoom?.closed || retained !== undefined) {
+        return { type: "closed", session, recoverUntil: session?.draftRoom?.recoverUntil ?? retained ?? null };
+      }
+      return undefined;
+    };
+    assertLease();
+    const closed = closedDecision();
+    if (closed) return closed;
+    if (!session) return { type: "fresh" };
+
+    const state = session.gameStarted ? await loadGameStrict(gameId) : null;
+    const terminal = await loadP2PTerminalResult(session.sessionKey);
+    assertLease();
+    const closedAfterRead = closedDecision();
+    if (closedAfterRead) return closedAfterRead;
+    if (terminal) return { type: "unavailable" };
+    if (session.gameStarted && !state) throw new Error("Draft room is missing its game checkpoint");
+    return { type: "resume", session, state };
+  });
+}
+
+export async function saveDraftRoomHostStrict(
+  session: PersistedP2PHostSession,
+  ownsWrite: () => boolean,
+  state?: PersistedGameState,
+): Promise<void> {
+  const { gameId } = session;
+  await withGameWriteLock(gameId, () => getGameStore()("readwrite", (store) => {
+    const committed = promisifyRequest(store.transaction);
+    const checked = new Promise<void>((resolve, reject) => {
+      const key = P2P_HOST_KEY_PREFIX + gameId;
+      const cleanup = store.get(cleanupKey(gameId));
+      const previous = store.get(key);
+      previous.onsuccess = () => {
+        const retained = previous.result as PersistedP2PHostSession | undefined;
+        // A new session must never displace a room that appeared before this
+        // transaction, even if its own session lease is still current.
+        if (cleanup.result !== undefined || !ownsWrite()
+          || (retained !== undefined && retained?.sessionKey !== session.sessionKey)) {
+          reject(new Error("Draft room authority is no longer current"));
+          store.transaction.abort();
+          return;
+        }
+        const room = session.draftRoom;
+        const lifetime = room?.admission?.binding?.lifetime;
+        const priorRoom = lifetime && retained?.draftRoom?.admission?.binding?.lifetime === lifetime
+          ? retained.draftRoom : undefined;
+        const next = room ? {
+          ...session,
+          draftRoom: {
+            ...room,
+            ...(priorRoom?.tokenAuthenticated ? { tokenAuthenticated: true } : {}),
+            ...(priorRoom?.closed || (lifetime && hasRetainedDraftRoomClosure(gameId, lifetime)) ? { closed: true } : {}),
+          },
+        } : session;
+        try {
+          store.put(next, key);
+          if (state !== undefined) store.put(state, GAME_KEY_PREFIX + gameId);
+          resolve();
+        } catch (error) {
+          reject(error);
+          store.transaction.abort();
+        }
+      };
+    });
+    return Promise.all([checked, committed]).then(() => undefined);
+  }));
+}
+
 export async function saveP2PHostSession(
   gameId: string,
   session: PersistedP2PHostSession,
@@ -529,15 +710,32 @@ export async function loadP2PHostSession(
   gameId: string,
 ): Promise<PersistedP2PHostSession | null> {
   try {
-    const s = await get<PersistedP2PHostSession>(
-      P2P_HOST_KEY_PREFIX + gameId,
-      getGameStore(),
-    );
-    if (!s || typeof s.sessionKey !== "string" || s.sessionKey.length === 0) return null;
-    return s;
+    return await loadP2PHostSessionStrict(gameId);
   } catch {
     return null;
   }
+}
+
+export async function loadP2PHostSessionStrict(gameId: string): Promise<PersistedP2PHostSession | null> {
+  const session = await get<PersistedP2PHostSession>(P2P_HOST_KEY_PREFIX + gameId, getGameStore());
+  if (session === undefined) return null;
+  if (!session || typeof session.sessionKey !== "string" || session.sessionKey.length === 0) {
+    throw new Error("Stored P2P host authority is invalid");
+  }
+  const lifetime = session.draftRoom?.admission?.binding?.lifetime;
+  if (session.draftRoom && !session.draftRoom.closed && lifetime && hasRetainedDraftRoomClosure(gameId, lifetime)) {
+    // Retry only the close latch. The transaction retains the latest contents
+    // and the obligation can never close a replacement room's lifetime.
+    await update<PersistedP2PHostSession | undefined>(
+      P2P_HOST_KEY_PREFIX + gameId,
+      (current) => current?.draftRoom?.admission?.binding?.lifetime === lifetime
+        ? { ...current, draftRoom: { ...current.draftRoom, closed: true } }
+        : current,
+      getGameStore(),
+    ).catch(() => {});
+    return { ...session, draftRoom: { ...session.draftRoom, closed: true } };
+  }
+  return session;
 }
 
 export async function clearP2PHostSession(gameId: string): Promise<void> {
@@ -570,8 +768,15 @@ export async function loadCheckpoints(gameId: string): Promise<PersistedGameStat
 
 // ── Active Game Meta (localStorage — tiny, synchronous) ─────────────────
 
+export { ACTIVE_GAME_CHANGED_EVENT, notifyActiveGameChange };
+
 export function saveActiveGame(meta: ActiveGameMeta): void {
-  localStorage.setItem(ACTIVE_GAME_KEY, JSON.stringify(meta));
+  try {
+    localStorage.setItem(ACTIVE_GAME_KEY, JSON.stringify(meta));
+    notifyActiveGameChange();
+  } catch {
+    /* storage denied */
+  }
 }
 
 export function loadActiveGame(): ActiveGameMeta | null {
@@ -585,5 +790,98 @@ export function loadActiveGame(): ActiveGameMeta | null {
 }
 
 export function clearActiveGame(): void {
-  localStorage.removeItem(ACTIVE_GAME_KEY);
+  try {
+    localStorage.removeItem(ACTIVE_GAME_KEY);
+    notifyActiveGameChange();
+  } catch {
+    /* storage denied */
+  }
+}
+
+/**
+ * Clears the active pointer only while it is still the one a consumer read.
+ * A pointer written while an async validation was in flight — another game, or
+ * this game with a new session — is newer authority and survives. A denied
+ * read yields a null token: ownership is then unknown, so nothing is cleared.
+ */
+export function clearActiveGameIfUnchanged(token: string | null): void {
+  if (token === null || activeGamePointerToken() !== token) return;
+  clearActiveGame();
+}
+
+/** The stored pointer exactly as written: a compare-and-delete token. */
+export function activeGamePointerToken(): string | null {
+  try {
+    return localStorage.getItem(ACTIVE_GAME_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether game cleanup may release the stored pointer: a compare-and-delete
+ * against the pointer the cleanup started with. Any pointer written while the
+ * cleanup awaited storage — for another game, or for this game ID with a new
+ * session — is a replacement and survives. A native pointer is owned solely by
+ * native terminal persistence and is released only by `clearNativeSoloSession`,
+ * with its session identity checked, once its session has ended. An online
+ * pointer is owned solely by online session persistence and is released only by
+ * `clearOnlineSession`, with its session identity checked, once its session has
+ * ended.
+ */
+function ownsActiveGame(gameId: string, startedWith: string | null): boolean {
+  if (startedWith === null || activeGamePointerToken() !== startedWith) return false;
+  const active = loadActiveGame();
+  return active?.id === gameId && active.mode !== "online" && active.nativeSession === undefined;
+}
+
+function holdsNativeSoloSession(
+  meta: ActiveGameMeta | null,
+  gameId: string,
+  expected: NativeSoloSessionIdentity,
+): meta is ActiveGameMeta & { nativeSession: NativeSoloSession } {
+  const session = meta?.nativeSession;
+  return meta?.id === gameId
+    && session !== undefined
+    && session.gameCode === expected.gameCode
+    && session.playerToken === expected.playerToken
+    && sameFullSessionKey(session.fullKey, expected.fullKey);
+}
+
+/** Marks this game's native pointer terminal-only. A pointer for any other
+ *  game or session is a replacement and is left untouched. */
+export function markNativeSoloSessionTerminal(
+  gameId: string,
+  expected: NativeSoloSessionIdentity,
+): void {
+  try {
+    const active = loadActiveGame();
+    if (!holdsNativeSoloSession(active, gameId, expected)) return;
+    saveActiveGame({ ...active, nativeSession: { ...active.nativeSession, terminalOnly: true } });
+  } catch {
+    /* storage denied */
+  }
+}
+
+/** Removes this game's native pointer after its session has ended. A pointer
+ *  for any other game or session is a replacement and is kept. */
+export function clearNativeSoloSession(gameId: string, expected: NativeSoloSessionIdentity): void {
+  try {
+    if (holdsNativeSoloSession(loadActiveGame(), gameId, expected)) clearActiveGame();
+  } catch {
+    /* storage denied */
+  }
+}
+
+/** Removes this game's online pointer after its session has ended. A pointer
+ *  for any other game or session is a replacement and is kept. */
+export function clearOnlineSession(gameId: string, expected?: WsSessionIdentity): void {
+  try {
+    if (expected && !matchesStoredWsSession(expected)) return;
+    clearWsSession(expected);
+    const active = loadActiveGame();
+    if (active?.id === gameId && active.mode === "online") clearActiveGame();
+  } catch {
+    /* storage denied */
+  }
 }

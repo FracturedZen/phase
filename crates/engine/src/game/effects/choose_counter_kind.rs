@@ -137,6 +137,7 @@ pub fn resolve(
             &drawn,
             source.as_mut(),
             persist_player,
+            None,
         );
         events.push(resolved());
         return Ok(());
@@ -151,6 +152,7 @@ pub fn resolve(
             &only,
             source.as_mut(),
             persist_player,
+            None,
         );
         events.push(resolved());
         return Ok(());
@@ -158,14 +160,15 @@ pub fn resolve(
 
     // CR 608.2d: two or more kinds → surface the shared interactive choice seam.
     let options: Vec<String> = kinds.iter().map(|k| k.as_str().into_owned()).collect();
-    state.waiting_for = WaitingFor::NamedChoice {
+    state.set_waiting_for(WaitingFor::NamedChoice {
+        decision_subject_id: None,
         player: ability.controller,
         free_entry: choice_type.free_entry(),
         choice_type,
         options,
         source,
         persist_player,
-    };
+    });
     events.push(resolved());
     Ok(())
 }
