@@ -13,13 +13,17 @@ import {
   type ActiveQuickDraftMeta,
 } from "../services/quickDraftPersistence";
 import {
+  inspectActiveNativeDraft,
   loadActiveDraftGuest,
   loadActiveDraftPod,
   type ActiveDraftGuestMeta,
   type ActiveDraftPodMeta,
+  type ActiveDraftPodPhase,
+  type ActiveNativeDraftPointer,
 } from "../services/draftPersistence";
 import { loadGame } from "../services/gamePersistence";
 import { useEffectiveOffline } from "../stores/connectivityStore";
+import { assertNever } from "../utils/assertNever";
 
 const SET_LABELS: Record<string, string> = {
   otj: "Outlaws of Thunder Junction",
@@ -71,6 +75,26 @@ function formatRelativeTime(timestamp: number, t: TFunction<"draft">): string {
   return t("relativeTime.days", { count: Math.floor(hours / 24) });
 }
 
+/**
+ * The tab's server-hosted seat, current or lapsed, or `null` when it holds
+ * none. A lapsed pointer still names a record the server may hold, and the
+ * route's seat recovery resumes it. Reads only: the route clears what it
+ * cannot use.
+ */
+function activeNativeDraftPointer(): ActiveNativeDraftPointer | null {
+  const active = inspectActiveNativeDraft();
+  switch (active.type) {
+    case "present":
+    case "lapsed":
+      return active.pointer;
+    case "absent":
+    case "invalid":
+      return null;
+    default:
+      return assertNever(active);
+  }
+}
+
 export function DraftLandingPage() {
   const { t } = useTranslation("draft");
   // The shared bento tile's "Enter" CTA lives in the menu namespace; reuse it
@@ -81,11 +105,13 @@ export function DraftLandingPage() {
   const [activeDraft, setActiveDraft] = useState<ActiveQuickDraftMeta | null>(null);
   const [activePod, setActivePod] = useState<ActiveDraftPodMeta | null>(null);
   const [activeGuestPod, setActiveGuestPod] = useState<ActiveDraftGuestMeta | null>(null);
+  const [activeNativePod, setActiveNativePod] = useState<ActiveNativeDraftPointer | null>(null);
 
   useEffect(() => {
     setActiveDraft(loadActiveQuickDraft());
     setActivePod(loadActiveDraftPod());
     setActiveGuestPod(loadActiveDraftGuest());
+    setActiveNativePod(activeNativeDraftPointer());
   }, []);
 
   return (
@@ -105,6 +131,7 @@ export function DraftLandingPage() {
           {activeDraft && <ActiveDraftCard meta={activeDraft} />}
           {activePod && <ActivePodCard meta={activePod} />}
           {activeGuestPod && <ActiveGuestPodCard meta={activeGuestPod} />}
+          {activeNativePod && <ActiveNativePodCard pointer={activeNativePod} />}
 
           <div className="flex flex-col gap-3">
             <h2 className="text-[0.68rem] font-semibold uppercase tracking-[0.22em] text-fg-meta">
@@ -185,6 +212,27 @@ export function DraftLandingPage() {
   );
 }
 
+/**
+ * What the hosted pod card shows for its saved `phase`. A Review is the drafting
+ * workspace between rounds, so it reads as drafting: label and pick count alike.
+ * The count is the host's own drafted cards.
+ */
+function activePodCardPresentation(
+  phase: ActiveDraftPodPhase,
+  t: TFunction<"draft">,
+): { label: string; showsPickCount: boolean } {
+  switch (phase) {
+    case "lobby": return { label: t("podPhase.lobby"), showsPickCount: false };
+    case "drafting":
+    case "review":
+      return { label: t("podPhase.drafting"), showsPickCount: true };
+    case "deckbuilding": return { label: t("podPhase.deckbuilding"), showsPickCount: false };
+    case "pairing": return { label: t("podPhase.pairing"), showsPickCount: false };
+    case "matchInProgress": return { label: t("podPhase.matchInProgress"), showsPickCount: false };
+    case "complete": return { label: t("podPhase.complete"), showsPickCount: false };
+  }
+}
+
 function ActivePodCard({ meta }: { meta: ActiveDraftPodMeta }) {
   const { t } = useTranslation("draft");
   const navigate = useNavigate();
@@ -192,20 +240,7 @@ function ActivePodCard({ meta }: { meta: ActiveDraftPodMeta }) {
   // "CommanderDraft Pod". `draftKindLabels` is the single authority for that
   // rendering, shared with the pod lobby header.
   const kindLabel = draftKindLabels(t);
-
-  function getPhaseLabel(): string {
-    switch (meta.phase) {
-      case "lobby": return t("podPhase.lobby");
-      case "drafting": return t("podPhase.drafting");
-      // Review remains on the existing drafting workspace, so use its existing
-      // localized label rather than adding a locale surface here.
-      case "review": return t("podPhase.drafting");
-      case "deckbuilding": return t("podPhase.deckbuilding");
-      case "pairing": return t("podPhase.pairing");
-      case "matchInProgress": return t("podPhase.matchInProgress");
-      case "complete": return t("podPhase.complete");
-    }
-  }
+  const presentation = activePodCardPresentation(meta.phase, t);
 
   return (
     <div className="mb-8">
@@ -227,11 +262,11 @@ function ActivePodCard({ meta }: { meta: ActiveDraftPodMeta }) {
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-white/45">
             <span className="rounded-md border border-cyan-300/20 bg-cyan-400/10 px-2 py-0.5 text-xs font-medium text-cyan-100">
-              {getPhaseLabel()}
+              {presentation.label}
             </span>
             <span>{t("landing.seatCount", { count: meta.podSize })}</span>
             {meta.roomCode && <span>{t("landing.roomLabel", { code: meta.roomCode })}</span>}
-            {meta.phase === "drafting" && meta.pickCount > 0 && (
+            {presentation.showsPickCount && meta.pickCount > 0 && (
               <span>{t("landing.cardsPicked", { count: meta.pickCount })}</span>
             )}
             <span>{formatRelativeTime(meta.updatedAt, t)}</span>
@@ -274,6 +309,41 @@ function ActiveGuestPodCard({ meta }: { meta: ActiveDraftGuestMeta }) {
         </div>
         <div className="flex items-center self-stretch pl-2">
           <div className="rounded-full border border-violet-300/15 bg-violet-400/10 px-4 py-2 text-sm font-medium text-violet-100 transition-colors group-hover:border-violet-300/30 group-hover:bg-violet-400/18">
+            {t("landing.reconnect")}
+          </div>
+        </div>
+      </button>
+    </div>
+  );
+}
+
+/** The tab's server-hosted seat; the native route's seat recovery reopens it. */
+function ActiveNativePodCard({ pointer }: { pointer: ActiveNativeDraftPointer }) {
+  const { t } = useTranslation("draft");
+  const navigate = useNavigate();
+
+  return (
+    <div className="mb-8">
+      <h2 className="mb-3 text-[0.68rem] font-semibold uppercase tracking-[0.22em] text-fg-meta">
+        {t("landing.serverPodInProgress")}
+      </h2>
+      <button
+        type="button"
+        onClick={() => navigate("/draft-pod?entry=native")}
+        className="group flex w-full cursor-pointer items-center gap-5 rounded-[20px] border border-emerald-300/20 bg-emerald-400/[0.06] p-5 text-left transition-colors hover:border-emerald-300/35 hover:bg-emerald-400/[0.10]"
+      >
+        <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-white/8 bg-black/24">
+          <PodIcon />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="text-lg font-semibold text-white">{t("landing.serverPodLabel")}</div>
+          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-white/45">
+            <span>{t("landing.roomLabel", { code: pointer.draftCode })}</span>
+            <span>{formatRelativeTime(pointer.timestamp, t)}</span>
+          </div>
+        </div>
+        <div className="flex items-center self-stretch pl-2">
+          <div className="rounded-full border border-emerald-300/15 bg-emerald-400/10 px-4 py-2 text-sm font-medium text-emerald-100 transition-colors group-hover:border-emerald-300/30 group-hover:bg-emerald-400/18">
             {t("landing.reconnect")}
           </div>
         </div>

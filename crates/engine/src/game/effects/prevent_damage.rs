@@ -105,10 +105,14 @@ pub(crate) fn resolve_source_filter(
             }
         }
         TargetFilter::Typed(tf) => {
-            let has_chosen_ref = tf
-                .properties
-                .iter()
-                .any(|p| matches!(p, FilterProp::IsChosenColor));
+            let has_chosen_ref = tf.properties.iter().any(|p| {
+                matches!(
+                    p,
+                    FilterProp::IsChosenColor {
+                        chosen_by: crate::types::ability::ChosenColorBy::Source
+                    }
+                )
+            });
             if !has_chosen_ref {
                 return filter.clone();
             }
@@ -122,9 +126,14 @@ pub(crate) fn resolve_source_filter(
                 .get(&source_id)
                 .and_then(|obj| obj.current_chosen_color());
             let mut resolved = tf.clone();
-            resolved
-                .properties
-                .retain(|p| !matches!(p, FilterProp::IsChosenColor));
+            resolved.properties.retain(|p| {
+                !matches!(
+                    p,
+                    FilterProp::IsChosenColor {
+                        chosen_by: crate::types::ability::ChosenColorBy::Source
+                    }
+                )
+            });
             if let Some(color) = chosen_color {
                 resolved.properties.push(FilterProp::HasColor { color });
             }
@@ -552,11 +561,11 @@ pub fn resolve(
                         Box::new(ability.clone()),
                         state,
                     ));
-                    state.waiting_for = WaitingFor::DamageSourceChoice {
+                    state.set_waiting_for(WaitingFor::DamageSourceChoice {
                         player: ability.controller,
                         source_filter: prompt_filter,
                         options,
-                    };
+                    });
                     events.push(GameEvent::EffectResolved {
                         kind: EffectKind::PreventDamage,
                         source_id: ability.source_id,
@@ -599,9 +608,9 @@ pub fn resolve(
     // resolves context refs to their controller, which would mis-scope an
     // object-shield as a player-shield. Skip the player-filter inference in those cases.
     let event_context_target = if matches!(target, TargetFilter::EventTarget) {
-        crate::game::targeting::resolve_event_referent_permanents(state, &target, ability.source_id)
+        crate::game::targeting::resolve_event_referent_permanents_for(state, ability, &target)
             .into_iter()
-            .find(|&id| ability.target_pin_is_current(id, state))
+            .next()
             .map(TargetRef::Object)
     } else {
         None
@@ -1671,6 +1680,7 @@ mod tests {
 
         let mut token = ResolvedAbility::new(
             Effect::Token {
+                enters_blocking: None,
                 name: "Inkling".to_string(),
                 power: PtValue::Fixed(2),
                 toughness: PtValue::Fixed(1),
@@ -1687,6 +1697,7 @@ mod tests {
                 supertypes: vec![],
                 static_abilities: vec![],
                 enter_with_counters: vec![],
+                additional_members: Vec::new(),
             },
             vec![],
             shield_source,
@@ -1714,26 +1725,51 @@ mod tests {
             target: TargetRef::Player(PlayerId(0)),
             amount: 3,
             is_combat: true,
+            source_name: None,
+            source_incarnation: None,
             applied: std::collections::HashSet::new(),
         };
-        let (survivors, tally) = crate::game::replacement::replace_combat_damage_batch(
+        let mut pass =
+            crate::game::replacement::CombatDamageReplacementPass::new(&state, [proposed]);
+        let outcome = crate::game::replacement::replace_combat_damage_batch(
             &mut state,
             &mut events,
-            vec![proposed],
+            &mut pass,
+            None,
         );
-        assert_eq!(survivors, vec![None], "all 3 combat damage prevented");
+        assert!(matches!(
+            outcome,
+            crate::game::replacement::CombatDamageReplacementOutcome::Complete
+        ));
+        let tally = pass.tally;
+        assert_eq!(
+            crate::game::replacement::settled_survivors(pass.resolved),
+            vec![None],
+            "all 3 combat damage prevented"
+        );
         // CR 615.7: the shield aggregated 3 prevented damage.
-        let total: i32 = tally.values().sum();
+        let total: i32 = tally.values().map(|prevented| prevented.amount).sum();
         assert_eq!(total, 3);
 
+        // CR 615.13: the aggregate is keyed by (shield, recipient), and this
+        // batch has exactly one of each, so it is a single entry. Pin that
+        // structurally: the tally is a `HashMap`, so were a regression ever to
+        // split this across several entries, the `.next()` below would silently
+        // pick a nondeterministic one instead of failing.
+        assert_eq!(tally.len(), 1, "one shield, one recipient, one entry");
         // CR 615.5: fire the rider once against the aggregate prevented amount.
-        let (rid, &prevented) = tally.iter().next().unwrap();
+        let ((rid, recipient), prevented) = tally.iter().next().unwrap();
+        // CR 120.3: the aggregate names the recipient it was prevented for.
+        assert_eq!(*recipient, TargetRef::Player(PlayerId(0)));
         let runtime = state
-            .replacement_rider(&state.pending_damage_replacements[rid.index()])
+            .replacement_rider(
+                &state.pending_damage_replacements
+                    [usize::try_from(rid.index()).expect("test shield index fits usize")],
+            )
             .cloned()
             .map(Box::new)
             .unwrap();
-        state.last_effect_count = Some(prevented);
+        state.last_effect_count = Some(prevented.amount);
         state.install_ready_continuation(
             crate::types::ability::PostReplacementContinuation::Resolved(runtime),
         );
@@ -3662,7 +3698,7 @@ mod tests {
         let sacrifice_rider = ResolvedAbility::new(
             Effect::Sacrifice {
                 target: TargetFilter::ParentTarget,
-                count: crate::types::ability::QuantityExpr::Fixed { value: 1 },
+                count: crate::types::ability::QuantityExpr::Fixed { value: 1 }.into(),
                 min_count: 0,
             },
             vec![],

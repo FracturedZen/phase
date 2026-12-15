@@ -1,13 +1,12 @@
-use crate::game::ability_utils::append_to_sub_chain;
-use crate::game::effects::deal_damage::{apply_damage_to_target, DamageContext, DamageResult};
-use crate::game::effects::{append_to_pending_continuation, mark_pending_continuation_parent};
+use crate::game::effects::deal_damage::{run_object_damage_batch, DamageContext, DamageTail};
+use crate::game::game_object::ObjectIncarnationRefExt;
 use crate::types::ability::{
-    Effect, EffectError, EffectKind, QuantityExpr, ResolvedAbility, TargetFilter, TargetRef,
+    DamageBatchSchedule, Effect, EffectError, EffectKind, ResolvedAbility, TargetFilter, TargetRef,
 };
 use crate::types::card_type::CoreType;
 use crate::types::events::GameEvent;
 use crate::types::game_state::GameState;
-use crate::types::identifiers::ObjectId;
+use crate::types::identifiers::{ObjectId, ObjectIncarnationRef};
 use crate::types::zones::Zone;
 
 /// CR 701.14a: Resolve the subject creature for a fight effect.
@@ -23,15 +22,18 @@ fn resolve_fight_subject(
         _ => return Ok(ability.source_id),
     };
     if refers_to_attached(subject) {
+        // CR 303.4b + CR 301.5f + CR 701.14a: "enchanted/equipped creature fights"
+        // names the creature the source is attached to. CR 608.2h: a source that
+        // left the battlefield is answered by its last known information, so the
+        // creature it was last attached to fights; CR 400.7 + CR 701.14b: a host
+        // that has itself left the battlefield since is gone and nothing fights.
+        // Single authority: `targeting::source_attachment_host` (live hosts only).
         // CR 303.4 + CR 701.14a: "Enchanted creature fights" requires an Object
         // host (a creature). If the source is attached to a player (CR 303.4 +
         // CR 702.5d, Curse cycle), there's no creature subject — surface the
         // same MissingParam error as the unattached case.
-        state
-            .objects
-            .get(&ability.source_id)
-            .and_then(|obj| obj.attached_to)
-            .and_then(|t| t.as_object())
+        crate::game::targeting::source_attachment_host(state, ability)
+            .map(|host| host.object_id)
             .ok_or_else(|| {
                 EffectError::MissingParam("Fight subject: source not attached to anything".into())
             })
@@ -158,11 +160,37 @@ fn fight_eligible(state: &GameState, id: ObjectId) -> bool {
 }
 
 /// CR 701.14a: Fight — each creature deals damage equal to its power to the other.
+///
+/// CR 701.14a + CR 608.2f: both directions are one simultaneous damage event, so they
+/// resolve as one batch: a printed "while" guard on a prevention shield is read once and
+/// every portion meets that reading, even one a redirection brings to the guarded host
+/// (Undergrowth Champion behind two Nomads en-Kor, then Pit Fight between the Nomads).
 pub fn resolve(
     state: &mut GameState,
     ability: &ResolvedAbility,
     events: &mut Vec<GameEvent>,
 ) -> Result<(), EffectError> {
+    resolve_fight_damage(state, ability, events).map(|_| ())
+}
+
+/// CR 701.14a + CR 608.2f + CR 608.2c: a fight's two directions as one damage batch, reporting
+/// who places its tail.
+pub(crate) fn resolve_fight_damage(
+    state: &mut GameState,
+    ability: &ResolvedAbility,
+    events: &mut Vec<GameEvent>,
+) -> Result<DamageTail, EffectError> {
+    crate::game::replacement::with_damage_batch(state, ability, |state| {
+        resolve_fight(state, ability, events)
+    })
+}
+
+/// The body of [`resolve_fight_damage`], run inside the fight's damage batch.
+fn resolve_fight(
+    state: &mut GameState,
+    ability: &ResolvedAbility,
+    events: &mut Vec<GameEvent>,
+) -> Result<DamageTail, EffectError> {
     // CR 701.14a: Resolve the two fighters.
     // - "~ fights target creature" / "it fights target …": one chosen object target;
     //   the subject (~ / enchanted creature) is the other fighter.
@@ -180,18 +208,34 @@ pub fn resolve(
                 source_id: ability.source_id,
                 subject: None,
             });
-            return Ok(());
+            return Ok(DamageTail::Caller);
         }
     };
 
-    // CR 701.14b: If either fighter left the battlefield or is no longer a creature, no damage.
+    // CR 701.14b + CR 702.26b: if either fighter left the battlefield, is no
+    // longer a creature, or phased out (treated as though it does not exist),
+    // neither of them fights or deals damage. No fight happened, so no fight
+    // event is published and "whenever a creature fights" observers do not
+    // trigger.
     if !fight_eligible(state, source_id) || !fight_eligible(state, target_id) {
-        events.push(GameEvent::EffectResolved {
-            kind: EffectKind::from(&ability.effect),
-            source_id: ability.source_id,
-            subject: None,
-        });
-        return Ok(());
+        return Ok(DamageTail::Caller);
+    }
+
+    // CR 701.14a + CR 120.8: past the CR 701.14b checks both creatures fight,
+    // even one that deals no damage.
+    for id in [source_id, target_id] {
+        if let Some(obj) = state.objects.get(&id) {
+            let fighter = ObjectIncarnationRef::from_object(obj);
+            // A fighter already recorded (a second fight, or CR 701.14c's
+            // self-fight) changes nothing, so it records no edit.
+            if !state.creatures_fought_this_turn.contains(&fighter) {
+                crate::game::ledger::resolve_and_apply_ledger_edit(
+                    state,
+                    crate::types::resolved_commands::ResolvedLedgerEdit::CreatureFought { fighter },
+                )
+                .expect("the fighter is absent from the live ledger");
+            }
+        }
     }
 
     // Read power and controller for both creatures before mutable damage phase.
@@ -210,136 +254,56 @@ pub fn resolve(
         (obj.power.unwrap_or(0), obj.controller)
     };
 
-    // CR 701.14c: Self-fight deals twice the creature's power as a single damage instance.
+    // CR 701.14a + CR 608.2f + CR 700.1: "Each of those creatures deals damage equal to its
+    // power to the other creature": both directions are one simultaneous damage event, so the
+    // batch owner applies every replacement to both before dealing either, and asks their
+    // CR 616.1 choices in APNAP order, and the fight completes once, after both. CR 701.14c: a
+    // creature fighting itself deals twice its power to itself as a single damage instance.
+    // CR 701.14d + CR 120.2b: fight damage is not combat damage.
+    let portion = |state: &GameState, dealer: ObjectId, controller, recipient: ObjectId, amount| {
+        let ctx = DamageContext::from_source(state, dealer)
+            .unwrap_or_else(|| DamageContext::fallback(dealer, controller));
+        (ctx, TargetRef::Object(recipient), amount)
+    };
+    let mut portions = Vec::new();
     if source_id == target_id {
         if source_power > 0 {
             let amount = (source_power as u32).saturating_mul(2);
-            let source_ctx = DamageContext::from_source(state, source_id)
-                .unwrap_or_else(|| DamageContext::fallback(source_id, source_controller));
-            if let DamageResult::NeedsChoice = apply_damage_to_target(
+            portions.push(portion(
                 state,
-                &source_ctx,
-                TargetRef::Object(source_id),
+                source_id,
+                source_controller,
+                source_id,
                 amount,
-                false,
-                events,
-            )? {
-                if let Some(sub) = ability.sub_ability.as_ref() {
-                    append_to_pending_continuation(state, Some(Box::new(sub.as_ref().clone())));
-                }
-                mark_pending_continuation_parent(state, EffectKind::Fight);
-                return Ok(());
-            }
+            ));
         }
-        events.push(GameEvent::EffectResolved {
-            kind: EffectKind::from(&ability.effect),
-            source_id: ability.source_id,
-            subject: None,
-        });
-        return Ok(());
-    }
-
-    // CR 701.14a + CR 120.2b: Fight damage is not combat damage.
-    // Source deals damage to target (power of source → target's damage)
-    if source_power > 0 {
-        let source_ctx = DamageContext::from_source(state, source_id)
-            .unwrap_or_else(|| DamageContext::fallback(source_id, source_controller));
-        if let DamageResult::NeedsChoice = apply_damage_to_target(
-            state,
-            &source_ctx,
-            TargetRef::Object(target_id),
-            source_power as u32,
-            false,
-            events,
-        )? {
-            // CR 701.14a: First direction is waiting on a replacement choice.
-            // Stash a continuation so the second direction (target → source) resumes
-            // after the choice resolves. The parent's sub_ability (if any) is appended
-            // to the continuation's tail so downstream effects still fire.
-            if target_power > 0 {
-                // Second direction: target_id (the fight target) deals damage equal
-                // to its power to source_id (the fighter).
-                let mut second = build_fight_damage_node(
-                    target_id,
-                    source_id,
-                    target_power as u32,
-                    target_controller,
-                );
-                if let Some(sub) = ability.sub_ability.as_ref() {
-                    append_to_sub_chain(&mut second, sub.as_ref().clone());
-                }
-                append_to_pending_continuation(state, Some(Box::new(second)));
-            } else if let Some(sub) = ability.sub_ability.as_ref() {
-                append_to_pending_continuation(state, Some(Box::new(sub.as_ref().clone())));
-            }
-            // CR 701.14a: Tag the stashed chain with the parent `EffectKind::Fight`
-            // so the drain re-emits the parent `EffectResolved` that the non-pause
-            // tail (line ~154) fires. "When a creature fights" triggers in
-            // `trigger_matchers.rs::match_fight` key on this event.
-            mark_pending_continuation_parent(state, EffectKind::Fight);
-            return Ok(());
+    } else {
+        if source_power > 0 {
+            portions.push(portion(
+                state,
+                source_id,
+                source_controller,
+                target_id,
+                source_power as u32,
+            ));
+        }
+        if target_power > 0 {
+            portions.push(portion(
+                state,
+                target_id,
+                target_controller,
+                source_id,
+                target_power as u32,
+            ));
         }
     }
-
-    // Target deals damage to source (power of target → source's damage)
-    if target_power > 0 {
-        let target_ctx = DamageContext::from_source(state, target_id)
-            .unwrap_or_else(|| DamageContext::fallback(target_id, target_controller));
-        if let DamageResult::NeedsChoice = apply_damage_to_target(
-            state,
-            &target_ctx,
-            TargetRef::Object(source_id),
-            target_power as u32,
-            false,
-            events,
-        )? {
-            // CR 701.14a: Second direction is waiting on a replacement choice — no more
-            // damage to deal, but propagate the parent's sub_ability if present.
-            if let Some(sub) = ability.sub_ability.as_ref() {
-                append_to_pending_continuation(state, Some(Box::new(sub.as_ref().clone())));
-            }
-            // CR 701.14a: Tag the stashed chain (the sub_ability, if any) with the
-            // parent `EffectKind::Fight` so the drain re-emits the parent event the
-            // non-pause tail (line ~154) fires. If there is no sub_ability the chain
-            // is absent and the parent event cannot ride anything out — the replacement
-            // delivery still resolves the fight's second direction, but fight triggers
-            // are lost in that corner case (a 0-power fighter with no follow-up sub).
-            mark_pending_continuation_parent(state, EffectKind::Fight);
-            return Ok(());
-        }
-    }
-
-    events.push(GameEvent::EffectResolved {
-        kind: EffectKind::from(&ability.effect),
-        source_id: ability.source_id,
-        subject: None,
-    });
-
-    Ok(())
-}
-
-/// CR 701.14a: Build a one-shot, single-target non-combat `DealDamage` node representing
-/// one direction of a fight. `source_id` deals `amount` damage to `target_id`.
-/// Used as a continuation when the first direction of fight damage pauses for a
-/// replacement choice.
-fn build_fight_damage_node(
-    source_id: ObjectId,
-    target_id: ObjectId,
-    amount: u32,
-    controller: crate::types::player::PlayerId,
-) -> ResolvedAbility {
-    ResolvedAbility::new(
-        Effect::DealDamage {
-            amount: QuantityExpr::Fixed {
-                value: amount as i32,
-            },
-            target: TargetFilter::Any,
-            damage_source: None,
-            excess: None,
-        },
-        vec![TargetRef::Object(target_id)],
-        source_id,
-        controller,
+    run_object_damage_batch(
+        state,
+        ability,
+        EffectKind::Fight,
+        DamageBatchSchedule::default(),
+        portions,
+        events,
     )
 }
 
@@ -378,6 +342,22 @@ mod tests {
         obj.base_toughness = Some(toughness);
         obj.card_types.core_types.push(CoreType::Creature);
         id
+    }
+
+    /// Count of published `EffectKind::Fight` completion events.
+    fn fight_events(events: &[GameEvent]) -> usize {
+        events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    GameEvent::EffectResolved {
+                        kind: EffectKind::Fight,
+                        ..
+                    }
+                )
+            })
+            .count()
     }
 
     fn make_fight_ability(source: ObjectId, target: ObjectId) -> ResolvedAbility {
@@ -453,6 +433,7 @@ mod tests {
             .filter(|e| matches!(e, GameEvent::DamageDealt { .. }))
             .collect();
         assert_eq!(damage_events.len(), 2);
+        assert_eq!(fight_events(&events), 1, "a real fight publishes one event");
     }
 
     #[test]
@@ -720,33 +701,48 @@ mod tests {
             state.waiting_for,
             WaitingFor::ReplacementChoice { .. }
         ));
-        // A continuation was stashed for the second direction — previously this
+        // The rest of the fight was parked for the second direction — previously this
         // branch silently returned Ok(()) and the second direction was dropped.
         let cont = state
             .active_ability_continuation()
             .expect("expected pending_continuation for second-direction fight damage");
-        // Continuation is a single-target DealDamage from wolf to bear.
+        // CR 701.14a + CR 616.1 + CR 101.4: both directions are one batch, carried to their
+        // choices before either is asked. The active player P0's bear is affected first (the
+        // wolf's 2), so that choice is asked; the bear's 3 to the wolf waits, and the parked
+        // fight completes itself once both are dealt.
         match &cont.chain.effect {
-            Effect::DealDamage {
-                amount: QuantityExpr::Fixed { value },
+            Effect::ResumeDamageBatch {
+                kind,
+                remaining,
+                awaiting,
                 ..
             } => {
-                assert_eq!(*value, 2, "wolf.power = 2 should drive second direction");
+                assert_eq!(*kind, EffectKind::Fight);
+                assert!(remaining.is_empty());
+                assert_eq!(awaiting.as_ref().map(|portion| portion.source), Some(wolf));
+                let waiting: Vec<(ObjectId, u32)> = cont
+                    .chain
+                    .context
+                    .parked_damage_batch
+                    .iter()
+                    .flat_map(|parked| {
+                        parked
+                            .deferred
+                            .iter()
+                            .map(|choice| (choice.source, choice.amount))
+                    })
+                    .collect();
+                assert_eq!(
+                    waiting,
+                    vec![(bear, 3)],
+                    "bear.power = 3 drives the other direction"
+                );
             }
-            other => panic!("expected DealDamage continuation, got {other:?}"),
+            other => panic!("expected the parked fight, got {other:?}"),
         }
-        assert_eq!(
-            cont.chain.source_id, wolf,
-            "wolf deals the second-direction damage"
-        );
-        assert_eq!(cont.chain.targets, vec![TargetRef::Object(bear)]);
-        assert_eq!(
-            cont.parent_kind,
-            Some(EffectKind::Fight),
-            "fight pause must record parent kind so the drain re-emits the Fight event",
-        );
-        // Bear hasn't taken damage yet — second direction is still pending.
+        // Nothing is dealt before every replacement is chosen (CR 120.4b).
         assert_eq!(state.objects[&bear].damage_marked, 0);
+        assert_eq!(state.objects[&wolf].damage_marked, 0);
     }
 
     /// CR 120.3 + CR 616.1e: End-to-end fight+replacement accept delivery.
@@ -816,23 +812,47 @@ mod tests {
             .expect("accept replacement");
         let mut all_events = result.events;
 
-        // First direction must have landed (previously this was silently dropped).
-        assert_eq!(
-            state.objects[&wolf].damage_marked, 3,
-            "first direction (bear → wolf, 3 damage) must apply on accept"
-        );
+        // CR 120.4b: nothing is dealt until both directions' replacements are chosen.
+        assert_eq!(state.objects[&wolf].damage_marked, 0);
 
-        // The continuation (wolf → bear) also triggers the Optional Shield replacement.
-        // Accept it so the second direction lands.
+        // The other direction (wolf → bear) also meets the Optional Shield replacement.
+        // Accept it, and both directions land.
         if matches!(state.waiting_for, WaitingFor::ReplacementChoice { .. }) {
             let result = apply_as_current(&mut state, GameAction::ChooseReplacement { index: 0 })
                 .expect("accept second-direction replacement");
             all_events.extend(result.events);
         }
 
+        // CR 120.1 + CR 704.5g: the events record both directions before
+        // state-based actions move the lethal-damaged Wolf to its graveyard
+        // (CR 400.7: its marked damage does not follow it there).
+        let dealt = |source: ObjectId, target: ObjectId, dealt_amount: u32| {
+            all_events.iter().any(|event| {
+                matches!(
+                    event,
+                    GameEvent::DamageDealt {
+                        source_id,
+                        target: TargetRef::Object(recipient),
+                        amount,
+                        is_combat: false,
+                        ..
+                    } if *source_id == source && *recipient == target && *amount == dealt_amount
+                )
+            })
+        };
+        assert!(
+            dealt(bear, wolf, 3),
+            "first direction (bear → wolf, 3 damage) must apply"
+        );
+        assert!(
+            dealt(wolf, bear, 2),
+            "second direction (wolf → bear, 2 damage) must apply"
+        );
+        assert_eq!(state.objects[&wolf].zone, Zone::Graveyard);
+        assert_eq!(state.objects[&bear].zone, Zone::Battlefield);
         assert_eq!(
             state.objects[&bear].damage_marked, 2,
-            "second direction (wolf → bear, 2 damage) must apply via pending_continuation + accept"
+            "second direction (wolf → bear, 2 damage) must apply"
         );
         assert!(
             state.active_ability_continuation().is_none(),
@@ -879,6 +899,7 @@ mod tests {
 
         assert_eq!(state.objects[&wolf].damage_marked, 0);
         assert_eq!(state.objects[&bear].damage_marked, 0);
+        assert_eq!(fight_events(&events), 0, "CR 701.14b: no fight, no event");
     }
 
     #[test]
@@ -908,6 +929,7 @@ mod tests {
 
         assert_eq!(state.objects[&wolf].damage_marked, 0);
         assert_eq!(state.objects[&bear].damage_marked, 0);
+        assert_eq!(fight_events(&events), 0, "CR 701.14b: no fight, no event");
     }
 
     #[test]
@@ -926,6 +948,7 @@ mod tests {
 
         assert_eq!(state.objects[&wolf].damage_marked, 0);
         assert_eq!(state.objects[&bear].damage_marked, 0);
+        assert_eq!(fight_events(&events), 0, "CR 701.14b: no fight, no event");
     }
 
     /// CR 701.14b + CR 702.26b: a fighter that phased out in response to the
@@ -959,6 +982,7 @@ mod tests {
             state.objects[&bear].damage_marked, 0,
             "phased-out bear deals no damage"
         );
+        assert_eq!(fight_events(&events), 0, "CR 701.14b: no fight, no event");
     }
 
     /// CR 701.14a + CR 608.2c: the b2 dual-fight divert must fire ONLY when the

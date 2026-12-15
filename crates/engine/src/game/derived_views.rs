@@ -19,37 +19,44 @@ use std::num::NonZeroUsize;
 
 use crate::analysis::resource::ResourceAxis;
 use crate::game::ability_utils::{declared_targets_in_chain, flatten_targets_in_chain};
-use crate::game::combat::{active_attack_target, AttackTarget};
-use crate::game::combat_damage::combat_damage_to_defender;
+use crate::game::combat::{active_attack_target, AttackTarget, TrampleKind};
+use crate::game::combat_damage::{
+    combat_damage_to_defender, compute_pw_loyalty_threshold, lethal_first_split,
+    normal_assignment_total, ExcessRoute,
+};
 use crate::game::effects::deal_damage::DamageContext;
 use crate::game::filter::{matches_target_filter, FilterContext};
 use crate::game::game_object::{AttachTarget, DisplaySource, GameObject};
+use crate::game::players::{poison_loss_measure, PoisonLossScope};
 use crate::game::stack::{
-    effective_stack_ability, stack_display_groups, stack_display_groups_revealing,
-    stack_revealed_card_names, StackDisplayGroup,
+    effective_stack_ability, stack_display_controller, stack_display_groups,
+    stack_display_groups_revealing, stack_revealed_card_names, StackDisplayGroup,
 };
-use crate::game::topology::Side;
+use crate::game::topology::{self, Side};
+use crate::game::turn_control::DecisionBinding;
 use crate::types::ability::{
-    ContinuousModification, Duration, GameRestriction, KeywordAction, ProhibitedActivity,
-    RestrictionExpiry, RestrictionPlayerScope, TargetFilter, TargetRef,
+    AbilityCost, ContinuousModification, CounterCostSelection, Duration, Effect, GameRestriction,
+    KeywordAction, ProhibitedActivity, RestrictionPlayerScope, TargetFilter, TargetRef,
 };
+use crate::types::actions::GameAction;
 use crate::types::attribution::EffectRef;
 use crate::types::card::{PrintedCardRef, TokenImageRef};
 use crate::types::card_printing::SharedPrinting;
 use crate::types::card_type::CoreType;
 use crate::types::counter::{positive_counter_entries, CounterType};
 use crate::types::display_only::{CanonicalDigest, DisplayOnly};
-use crate::types::events::GameEvent;
-use crate::types::format::TurnStructure;
+use crate::types::events::{GameEvent, LifeProjection};
+use crate::types::format::{GameFormat, TurnStructure};
 use crate::types::game_state::{
-    CastingVariant, CombatDamageSubStep, GameState, StackEntry, StackEntryKind, StackPaidSnapshot,
-    SyntheticTriggerProvenance, TriggerSourceRead, WaitingFor,
+    CastingVariant, CombatDamageSplit, CombatDamageSubStep, CounterRemovalBudget,
+    DepartedStackSpell, GameState, MemberOrderPurpose, PayCostKind, PendingManaAbility, StackEntry,
+    StackEntryKind, StackPaidSnapshot, SyntheticTriggerProvenance, TriggerSourceRead, WaitingFor,
 };
 use crate::types::identifiers::ObjectId;
-use crate::types::interaction::InteractionId;
+use crate::types::interaction::{InteractionId, InteractionSubmission};
 use crate::types::keywords::Keyword;
 use crate::types::layers::Layer;
-use crate::types::mana::ManaCost;
+use crate::types::mana::{ManaCost, ManaPipId, ManaPool, PaymentContext};
 use crate::types::player::PlayerId;
 use crate::types::statics::{StaticMode, StaticModeKind};
 use crate::types::zones::Zone;
@@ -139,6 +146,14 @@ pub struct StackEntryDisplay {
     pub controller: PlayerId,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DepartedCopyOrderDisplay {
+    pub source_name: String,
+    pub kind_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ability_description: Option<String>,
+}
+
 /// Presentation-only discriminant for the ability template `kind_label` names,
 /// published beside it so a localized display layer formats the label from
 /// typed data instead of parsing the English string.
@@ -225,12 +240,12 @@ pub struct PlayerStatusView {
 /// the engine attributes the badge to `player` (the HUD it attaches to). `axis` is the
 /// engine-provided identity, and the engine also owns the display family it groups into
 /// ([`family_of`], published per seat as [`UnboundedFamilyView`]) — the display layer decides
-/// neither attribution, nor which axes are unbounded, nor whether a collapse is coming.
+/// neither attribution nor which axes are unbounded.
 ///
 /// `player` is computed by [`attribution_player`] (NOT the raw producing
-/// controller): a payload-keyed axis (`Life(p)`/`DamageDealt(p)`/`LibraryDelta(p)`)
-/// routes to the player it names (the drain/mill victim or the lifegain/self-mill
-/// beneficiary), while aggregate axes route to the loop's controller.
+/// controller): a payload-keyed axis (each one [`payload_seat`] lists) routes to the player
+/// it names (the drain/mill victim, the lifegain/self-mill beneficiary, or the energy
+/// holder), while aggregate axes route to the loop's controller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnboundedResourceView {
     pub player: PlayerId,
@@ -245,7 +260,7 @@ pub struct UnboundedResourceView {
 ///
 /// `rename_all` so the wire strings ARE the client's family literals — one type, no mirror map.
 /// Pinned against the client's `Record<ResourceAxisTag, UnboundedFamily>` by the
-/// `unbounded-family-tags.json` golden, which carries all 17 axis-tag→family pairs.
+/// `unbounded-family-tags.json` golden, which carries all 18 axis-tag→family pairs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UnboundedFamily {
@@ -262,124 +277,11 @@ pub enum UnboundedFamily {
     Triggers,
 }
 
-/// This family's collapse coverage. `Scheduled` displays
-/// `GameState::pending_unbounded_materialization` — growth whose count was fixed at accept and
-/// which is in flight along CR 732.2c's advance to the proposal's ending point, that point being a
-/// priority window per CR 732.2a and not the CR 500.5 boundary the stash is cashed out at
-/// (`types/game_state.rs`'s `scheduled_collapse_axes` doc, and this file's
-/// `THE WINDOW'S TIMING IS CR 732.2c'S ADVANCE` block). An earlier version of this doc called that
-/// stash unlicensed; it is not — see `scheduled_collapse_axes` for the four-position reading.
-/// `Mixed` is a join result.
-///
-/// `Unscheduled` is the one variant a CR describes, and only in the SHAPED sense the rest of this
-/// crate uses (this file's `IS AN ENGINE-STATE ARGUMENT, NOT A RULES ONE` block): CR 732.1b's
-/// antecedent is a state "in which a set of actions could be repeated indefinitely", and an ∞ axis
-/// with nothing staged is exactly that — a legal, ordinary game state, pre-proposal. The rule's
-/// PERMISSION clause is not what is cited and is never authority for engine conduct.
-///
-/// NOTE — distinct from `types/game_state.rs`'s `LoopCollapseAxis::Mixed`, which means "the stash
-/// spans ≥2 axis KINDS" and only labels the finite-count prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "data")]
-pub enum FamilyCollapseState {
-    Unscheduled,
-    Mixed,
-    Scheduled {
-        /// CR 732.2a: the seat that will be asked to name the "specified number of times" when
-        /// this collapse cashes out — the loop's CONTROLLER, emitted because it is NOT
-        /// recoverable from [`UnboundedFamilyView::player`] (the ATTRIBUTION seat, which for
-        /// `Life`/`DamageDealt`/`LibraryDelta`/`Poison` is the VICTIM, who is never asked).
-        ///
-        /// `None` means the family's scheduled axes name TWO OR MORE distinct seats — never
-        /// "nobody", which this variant makes unrepresentable. One glyph cannot address two
-        /// players, so the badge falls back to the seat-neutral voice rather than picking a
-        /// winner. Witnessed by `two_controllers_draining_one_victim_do_not_cross_schedule`.
-        ///
-        /// SCOPE: `game::turns` raises ONE `PayAmountChoice` for the controller's WHOLE stash, so
-        /// a multi-family collapse names one count across several badges. The shipped copy says
-        /// "you'll name the count", which is true of each family that count collapses.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prompted: Option<PlayerId>,
-    },
-}
-
-impl FamilyCollapseState {
-    /// Join: `Scheduled ⊔ Scheduled = Scheduled(met seat)`,
-    /// `Unscheduled ⊔ Scheduled { .. } = Mixed`, `Mixed` is top. Commutative + associative +
-    /// idempotent because it IS a join — load-bearing: the FE fold it replaces documented a
-    /// last-wins order hazard, and its open question ("what would make the over-report
-    /// reachable") is settled here rather than avoided: `Mixed` is REPRESENTABLE, so a mixed
-    /// family renders a bare `∞` instead of a wrong `∞→N`. Witnessed by
-    /// `mixed_family_is_not_scheduled` and
-    /// `two_controllers_draining_one_victim_do_not_cross_schedule`.
-    ///
-    /// The seat meet is the flat-lattice meet on `Option<PlayerId>` (⊥ = `None`): equal seats
-    /// agree, distinct seats fall to `None`. Idempotent, commutative and associative, so the fold
-    /// over a family's axes is order-independent for any number of members. The two
-    /// `Unscheduled × Scheduled` arms drop the seat STRUCTURALLY — a `Mixed` family names none.
-    ///
-    /// No CR governs this — it is a join over a display projection, not a rules behavior
-    /// (cf. `game/filter.rs`'s `context_free_prop_matches_face` Kleene `AnyOf` arm).
-    fn merge(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Mixed, _) | (_, Self::Mixed) => Self::Mixed,
-            (Self::Unscheduled, Self::Unscheduled) => Self::Unscheduled,
-            (Self::Unscheduled, Self::Scheduled { .. })
-            | (Self::Scheduled { .. }, Self::Unscheduled) => Self::Mixed,
-            (Self::Scheduled { prompted: p }, Self::Scheduled { prompted: q }) => Self::Scheduled {
-                prompted: if p == q { p } else { None },
-            },
-        }
-    }
-}
-
-/// One HUD badge's engine-owned collapse state, keyed per seat and per display family.
-///
-/// COMPUTED HERE, AT THE PRODUCING CONTROLLER KEY, and never by joining two channels downstream.
-/// The primary reason is layering — a join is a computation over game state, which the display
-/// layer does not perform (see `CLAUDE.md`). The supporting reason is that a downstream join is not
-/// even well-defined: the row channel keys on [`attribution_player`], so a victim-attributed axis
-/// (`Life(p)`/`DamageDealt(p)`/`LibraryDelta(p)`/`Poison(p)`) names its VICTIM; two controllers
-/// draining the same victim would collide on `(victim, Life(victim))` and any `(player, axis)` join
-/// would mark the wrong controller's row scheduled. The controller key is not recoverable after
-/// attribution, so only the producing loop can answer it. That is exactly why the state below is
-/// resolved on the controller key, BEFORE attribution runs.
-///
-/// WHY `(player, FAMILY)` AND NOT `(player, axis)`: the badge is per family, so a single glyph
-/// would have to say two things when two same-family axes disagree. It says the true weaker one
-/// instead — `Scheduled(_) ⊔ Unscheduled = Mixed`, which renders a bare `∞`. Witnessed by
-/// `two_controllers_draining_one_victim_do_not_cross_schedule`.
-///
-/// `GameState::pending_unbounded_materialization` remains THE authority for the accepted-collapse
-/// contract, and it is what the boundary reads to cash the collapse out. It holds an accepted
-/// shortcut's results in flight along CR 732.2c's advance to the proposal's ending point — a
-/// priority window per CR 732.2a, not the CR 500.5 boundary itself
-/// (`types/game_state.rs`'s `scheduled_collapse_axes` doc). It is still not a GUARANTEE of the
-/// final amount: the boundary's growth re-check and the controller's CR 732.2a count choice can
-/// both reduce what lands, which is why the display carries no number. A second channel mirroring
-/// the stash is no longer "a contract with no reader", which it genuinely was when that objection
-/// was written:
-/// THIS is the reader — `usePlayerDesignations` → `UnboundedBadge`, pinned on the wire by
-/// `unbounded-declined-wire.json`.
-///
-/// SAME-FRAME ASYMMETRY — UNCHANGED AND LIVE. Carried forward from the `scheduled` flag this
-/// channel replaced, because retyping the flag as [`FamilyCollapseState`] did not answer the
-/// objection, and a reader still sees it on screen. Only THIS channel carries a collapse state.
-/// `unbounded_pile` (card groups) and `counter_display` (counter pills) are `ObjectId`-keyed and
-/// carry no collapse projection at all, so during the accept→boundary window one loop can show
-/// a scheduled badge and a plain `∞` on its own token group and counter pill in the SAME frame.
-///
-/// THE ANSWER, not a disclosure: this is not the `Mana(_)` false-promise case. The collapse really
-/// IS scheduled for that axis, so the quiet surfaces under-announce; none of them promises a bound
-/// it will not keep. Announcing it on the object-keyed channels would require a
-/// `(player, family)` → `ObjectId` join that the engine does not put on the wire, and computing
-/// that join downstream is precisely the display-layer computation this channel exists to remove
-/// (see `CLAUDE.md`).
+/// One `∞` HUD badge: a display family some loop pumps, on the seat it is attributed to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnboundedFamilyView {
     pub player: PlayerId,
     pub family: UnboundedFamily,
-    pub state: FamilyCollapseState,
 }
 
 /// CR 732.2a: whether a displayed quantity — a counter row's count (CR 122.1) or a player's life
@@ -403,10 +305,7 @@ fn is_finite(magnitude: &DisplayMagnitude) -> bool {
 ///
 /// `count` is the object's LIVE count; the `unwrap_or(0)` at the projection site is the
 /// PRODUCER/PROJECTOR convention mirroring `analysis::resource::grown_beneficial_counter_deltas`,
-/// so both ends share one definition of "absent". An `Unbounded` row with `count: 0` is real, not
-/// a placeholder: the pair is derived by diffing a SIMULATED one-period frame against a clone of
-/// the LIVE state (`game::engine::drive_one_period_frames`), so a pair growing `0 -> 1` across
-/// that period is registered while the live object carries NONE of that counter.
+/// so both ends share one definition of "absent".
 ///
 /// DISPLAY-only — never written back to `GameState`.
 ///
@@ -446,7 +345,9 @@ pub fn family_of(axis: ResourceAxis) -> UnboundedFamily {
         ResourceAxis::Life(_) => UnboundedFamily::Life,
         ResourceAxis::DamageDealt(_) => UnboundedFamily::Damage,
         ResourceAxis::LibraryDelta(_) => UnboundedFamily::Mill,
-        ResourceAxis::Counter(_, _) | ResourceAxis::Poison(_) => UnboundedFamily::Counters,
+        ResourceAxis::Counter(_, _) | ResourceAxis::Poison(_) | ResourceAxis::Energy(_) => {
+            UnboundedFamily::Counters
+        }
         ResourceAxis::TokensCreated => UnboundedFamily::Tokens,
         ResourceAxis::CardsDrawn => UnboundedFamily::Cards,
         ResourceAxis::Casts => UnboundedFamily::Casts,
@@ -459,6 +360,15 @@ pub fn family_of(axis: ResourceAxis) -> UnboundedFamily {
         | ResourceAxis::LtbTriggers
         | ResourceAxis::SacTriggers => UnboundedFamily::Triggers,
     }
+}
+
+/// CR 601.2g + CR 605.3a: display data for a manual mana ability's payment
+/// window: the ability's source, its mana sub-cost and the pinned pool units.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManaAbilityPaymentView {
+    pub source_id: ObjectId,
+    pub cost: ManaCost,
+    pub pinned_pool_units: Vec<ManaPipId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -480,6 +390,39 @@ pub struct ArchenemyView {
     pub active_scheme_ids: Vec<ObjectId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hero_player_ids: Vec<PlayerId>,
+}
+
+/// Engine-authored Horde presentation state: which seats are the Horde, which
+/// are survivors, and which Bosses are currently deployed. The frontend renders
+/// this directly instead of selecting a Boss from command-zone objects or
+/// classifying seats from the raw seat vector.
+///
+/// Every list is the game-state authority's answer, not a client re-derivation:
+/// seats via `horde::horde_seats` (stored designation plus the archenemy
+/// fallback, so a snapshot omitting the seat vector still resolves), survivors
+/// as the remaining `seat_order` seats in seat order, Bosses via
+/// `boss::bosses_in_command_zone` (face-up Boss cards in command-zone order —
+/// the face-down Boss pile is excluded by construction, so no hidden identity
+/// can leak through this view). Bosses have no CR section of their own (the
+/// Turtle Team-Up product booklet is the rules authority); the representative
+/// Boss a seat identity names is `deployed_boss_ids[0]`, the first in
+/// command-zone order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HordeView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub horde_seat_ids: Vec<PlayerId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hero_player_ids: Vec<PlayerId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deployed_boss_ids: Vec<ObjectId>,
+    /// Per-Horde-seat census of phased-in creatures that seat controls
+    /// (`horde::horde_creature_counts`): the creature clause of the defeat
+    /// condition, which the defeat-clock renders. Sparse — a Horde seat with
+    /// no phased-in creatures has no entry, and the key is omitted entirely
+    /// when no Horde seat controls one. An older server/peer that omits this
+    /// key deserializes to empty, which reads as zero everywhere.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub creature_counts: BTreeMap<PlayerId, u32>,
 }
 
 /// Display-only turn-order chip row. `turns_from_now == 0` is the current
@@ -548,7 +491,7 @@ pub enum LegendCandidateIdentity {
 /// offer is a representable value rather than a case that falls through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 // Adjacently tagged, matching every other payload-carrying tagged enum in this
-// module (`StackPaidFactView`, `PlayerConditionKind`, `FamilyCollapseState`)
+// module (`StackPaidFactView`, `PlayerConditionKind`)
 // and the hand-written client mirrors that already read `data` for them. The
 // mirror for this enum is hand-written too, with no generated binding to force
 // agreement, so the representation a reader would assume from its neighbours
@@ -582,6 +525,49 @@ pub enum TargetObjectCategory {
     /// a graveyard/exile/library/hand, an ability on the stack (CR 113.7a), a
     /// mixed-zone offer, or an object this projection cannot resolve.
     Object,
+}
+
+/// A copy-target keep control with its label and reducer action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyRetargetKeepControl {
+    pub label: CopyRetargetKeepLabel,
+    pub action: CopyRetargetKeepAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopyRetargetKeepLabel {
+    Remaining,
+    CurrentAndContinue,
+    Current,
+}
+
+/// A copy-target keep intent encoded as its reducer action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "GameAction", try_from = "GameAction")]
+pub enum CopyRetargetKeepAction {
+    KeepCurrentTarget,
+    KeepRemainingTargets,
+}
+
+impl From<CopyRetargetKeepAction> for GameAction {
+    fn from(action: CopyRetargetKeepAction) -> Self {
+        match action {
+            CopyRetargetKeepAction::KeepCurrentTarget => Self::ChooseTarget { target: None },
+            CopyRetargetKeepAction::KeepRemainingTargets => Self::KeepAllCopyTargets,
+        }
+    }
+}
+
+impl TryFrom<GameAction> for CopyRetargetKeepAction {
+    type Error = &'static str;
+
+    fn try_from(action: GameAction) -> Result<Self, Self::Error> {
+        match action {
+            GameAction::ChooseTarget { target: None } => Ok(Self::KeepCurrentTarget),
+            GameAction::KeepAllCopyTargets => Ok(Self::KeepRemainingTargets),
+            _ => Err("expected ChooseTarget with a null target or KeepAllCopyTargets"),
+        }
+    }
 }
 
 /// CR 309.4a-c: Where one player's venture marker currently sits, named.
@@ -635,6 +621,30 @@ pub struct SharedPilesView {
     pub graveyard: Option<PlayerId>,
 }
 
+/// CR 121.1 + CR 702.24a: the resolved draw an unless-payment prompt asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlessDrawCostView {
+    /// Cards one printed instruction draws (CR 107.1b: a negative count is 0).
+    pub cards: u32,
+    /// Printed instructions the payment performs, each drawing `cards`.
+    pub instructions: u32,
+    /// Whether the payer may still decline.
+    pub stage: UnlessDrawPaymentStage,
+}
+
+/// CR 702.24a: where a draw unless-payment prompt stands. "Either the entire set
+/// of costs is paid, or none of them is paid": once part of a repeated payment
+/// is performed, the prompt only continues it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnlessDrawPaymentStage {
+    /// The payer chooses whether to pay.
+    #[default]
+    Offered,
+    /// The payer chose to pay and part of the payment is performed; the prompt
+    /// continues the instructions still owed and cannot be declined.
+    Continuing,
+}
+
 /// CR 510.1a + CR 702.4b + CR 120.3a/b: display-only projection, at the current
 /// state, of what a creature that may attack would do to a player if it attacks
 /// and is not blocked. Computed before replacement and prevention effects
@@ -648,16 +658,136 @@ pub struct UnblockedAttackPreview {
     pub life_loss: u32,
 }
 
+/// CR 117.4: what consecutive passes would do, not a promise that the
+/// viewer's individual pass resolves anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data")]
+pub enum PassDestination {
+    Resolve,
+    Step(crate::types::phase::Phase),
+    NextTurn,
+    /// Passing is legal, but a choice or cleanup settlement can intervene.
+    Unknown,
+}
+
+/// CR 117.1 + CR 117.4: why the viewer's own Resolve All run is waiting on
+/// the viewer's explicit pass at a window the viewer answers. The run's
+/// overlay stays up, so the display offers the pass beside the run's cancel.
+/// Whether that pass can be sent now is `DerivedViews::pass_destination`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StackRunPause {
+    /// CR 117.1: the viewer holds Full Control, which no session passes for
+    /// them, so each window they answer in the run takes their own pass.
+    FullControl,
+}
+
+/// Why the viewer cannot arm an end-of-turn auto-pass from the published frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutoPassRefusal {
+    /// CR 732.2c: a shortened shortcut obliges the window's holder to act
+    /// differently before passing, so the reducer rejects the request.
+    ShortenedShortcut,
+    /// The frame is an intermediate snapshot that carries no decision to answer.
+    /// Set by a transport, never by the rules.
+    NoDecision,
+}
+
+/// CR 810.9 + CR 810.9a: one displayed pool, retaining individual event attribution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedLifeView {
+    pub current: i32,
+    /// `GameState::starting_life_total` for a pooled side: the team's whole
+    /// configured total (CR 810.9a), also for a game dealt before the exact odd
+    /// deal. The per-seat dealt share is not what a pooled side reads.
+    pub starting: i32,
+    /// Living seats in seat order. Clients never reconstruct this membership.
+    pub members: Vec<PlayerId>,
+}
+
+/// The semantic owner of an established individual or shared-team turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data")]
+pub enum TurnOwner {
+    /// CR 102.1: the active player is the player whose turn it is.
+    Individual(PlayerId),
+    /// CR 805.4a: the active team is the team whose turn it is.
+    Team(Vec<PlayerId>),
+}
+
+/// CR 800.4j: a present turn can continue without an active player.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnView {
+    /// Required nullable field; absent pregame turn is a different state.
+    pub owner: Option<TurnOwner>,
+}
+
 /// Engine-authored projections used by the display layer. Keep this struct
 /// small — every field becomes mandatory payload on every state snapshot
 /// the client receives. Add a new field only when the frontend would
 /// otherwise have to compute game logic (a CLAUDE.md violation).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedViews {
+    /// Where the viewer's next pass leads. Serialized as an explicit `null` when
+    /// the engine withholds it, so a display can tell "withheld" apart from an
+    /// older writer that never carried the field.
+    #[serde(default)]
+    pub pass_destination: Option<PassDestination>,
+    /// The same opaque pass as the exact choice, even if that list was omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_submission: Option<InteractionSubmission>,
+    /// The viewer's engine-authored reaction-aware "Pass turn" install, bound by
+    /// the engine to the semantic seat the reducer would store it under. It does
+    /// not depend on the manual pass: a teammate who already passed has no pass
+    /// left and may still arm the request. Omitted unless the live prompt admits
+    /// the install for this viewer specifically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_turn_submission: Option<InteractionSubmission>,
+    /// The viewer's own Resolve All run is paused at a window the viewer
+    /// answers (their own seat, or a seat they control under CR 723.5) and
+    /// waits on their explicit pass. Visibility only: whether the pass is
+    /// offered now is `pass_destination`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_run_pause: Option<StackRunPause>,
+    /// Why this viewer cannot arm an end-of-turn `SetAutoPass` on this frame. It
+    /// is not the manual pass: a teammate who already passed has no pass left
+    /// and may still arm the preference, so nothing is published for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_pass_refusal: Option<AutoPassRefusal>,
+    /// Library pile keys for spells whose announcement starts before the card moves.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stack_library_pile_seats: BTreeMap<ObjectId, PlayerId>,
+    /// Chooser-private ranking for an unrestricted creature-type prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_choice_suggestions: Vec<String>,
     /// The sole player currently authorized to answer the live prompt. Omitted
     /// when there is no actor or multiple distinct authorized submitters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unique_authorized_submitter: Option<PlayerId>,
+    /// CR 805.5a + CR 723.5: each living seat entitled to answer the live
+    /// priority window that has not passed it yet — the parked representative
+    /// plus every unpassed teammate on a shared-team window — paired with its
+    /// authorized actor. Omitted on any non-priority window and whenever the
+    /// owners would name only the holder (always so for individual seats),
+    /// where consumers fall back to `WaitingFor::Priority`'s player. The
+    /// browser AI scheduler drives the AI actors in this list so a teammate
+    /// stays eligible while the window sits on its representative, and so an
+    /// AI controller of humans is scheduled while a human controller of AI
+    /// stays manual; it mirrors the headless driver's owner filter minus the
+    /// AI membership check, which only the client knows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub priority_decision_bindings: Vec<DecisionBinding>,
+    /// CR 805.10b + CR 723.5: each living seat entitled to submit the combined
+    /// attack declaration — the parked representative plus every living
+    /// teammate on a shared-turn window — paired with its authorized actor.
+    /// Omitted on any non-declaration window and whenever the owners would
+    /// name only the holder (always so for individual seats), where consumers
+    /// fall back to `WaitingFor::DeclareAttackers`'s player. The client gates
+    /// the attack-confirm controls off this list so a teammate stays eligible
+    /// while the window sits on its representative; it mirrors the headless
+    /// driver's owner filter minus the AI membership check, which only the
+    /// client knows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declare_attackers_decision_bindings: Vec<DecisionBinding>,
     /// The authorized viewer's Scry identity, retained when the bounded
     /// interaction projection omits its opportunities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -667,6 +797,23 @@ pub struct DerivedViews {
     /// Serialization failure omits this field, selecting the client's legacy fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for_identity: Option<CanonicalDigest>,
+    /// Identity of the current ordinary Priority window: one increment per applied boundary that
+    /// opens a new ordinary Priority decision (a private write such as SetAutoPass counts only
+    /// through the pass it causes; a fresh game state starts at 0; an auto-pass boundary that
+    /// crosses several windows increments once), published only while
+    /// `waiting_for` is ordinary Priority, identical for every viewer and spectator. Discloses
+    /// only that a new Priority window opened, which every seat observes; never an interaction
+    /// id, session, serial, action kind or actor, and nothing about prompts that are not
+    /// Priority (a hidden-information prompt advances nothing; the window that follows it
+    /// counts once). Unlike `state_revision` (which also bumps on preference writes) it stays
+    /// put for display preferences and for boundaries that applied nothing, so a client can key
+    /// its priority pause on it. Runtime-only: restarts at 0 for a restored game; clients key
+    /// it with their session generation. Accepted disclosure: arming Auto-pass from the holder's
+    /// own window (its pass moves the decision), a Priority-time TouchObject and a Debug action
+    /// are observable as "a window opened"; a teammate's Auto-pass write while the holder keeps
+    /// the window (Full Control) stays private.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_window_identity: Option<u64>,
     /// Existing authoritative transition count, for equality comparisons only.
     /// Includes accepted state-changing actions and internal repairs, disclosing their
     /// occurrence/count, never contents. Fresh-engine restores may lower the value.
@@ -686,6 +833,13 @@ pub struct DerivedViews {
     /// seat whose `Player` container stores each shared pile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_piles: Option<SharedPilesView>,
+    /// CR 121.1 + CR 702.24a: the draw an open unless-payment prompt asks the
+    /// payer to perform — the resolved card count of one printed draw
+    /// instruction and how many times it repeats (one per age counter for
+    /// cumulative upkeep). Present only while that prompt is a draw cost, so
+    /// the client renders these numbers instead of decoding the cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unless_draw_cost: Option<UnlessDrawCostView>,
     /// The live (post-layer) keyword badges each battlefield permanent should
     /// display. The engine classifies the complete keyword list so the client
     /// can render the compact strip without reinterpreting keyword timing.
@@ -758,6 +912,10 @@ pub struct DerivedViews {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copied_permanents: Vec<ObjectId>,
 
+    /// CR 601.2h + CR 101.2: Only removable counters are offered for a distribution cost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counter_removal_cost_budgets: Vec<CounterRemovalBudget>,
+
     /// The engine-classified identity for every current legend-rule candidate.
     /// This is intentionally scoped to the active choice so the client can
     /// label each option without deriving copy status from raw object fields.
@@ -781,6 +939,11 @@ pub struct DerivedViews {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_target_kind: Option<TargetChoiceKind>,
 
+    /// Ordered keep controls and their reducer actions for the copy-target
+    /// prompt's authorized submitter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_retarget_keep_controls: Vec<CopyRetargetKeepControl>,
+
     /// Commander damage grouped by the attacking commander's current
     /// controller. Each inner entry preserves per-commander identity so
     /// partner commanders under one controller render as separate badges.
@@ -800,6 +963,14 @@ pub struct DerivedViews {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dungeon_rooms: BTreeMap<PlayerId, DungeonRoomView>,
 
+    /// CR 704.5c / CR 704.6b + CR 810.8d / CR 904.13c: the poison-loss rule each
+    /// player with a nonzero poison-loss count is measured against, so the HUD
+    /// states the threshold the SBA actually uses (a house-rule dial, or the
+    /// shared fifteen) instead of a client literal. Keyed by PlayerId; omitted
+    /// when nobody is poisoned. Poison counters and the format are public.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub poison_loss: BTreeMap<PlayerId, PoisonLossView>,
+
     /// Engine-authored coalesced view of the stack. Adjacent entries with
     /// the same (source, kind, description, targets) signature collapse
     /// into one `StackDisplayGroup` with a `count`. Empty when the stack
@@ -813,6 +984,10 @@ pub struct DerivedViews {
     /// paid cast facts, and public trigger context. Empty when the stack is empty.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub stack_entry_details: HashMap<ObjectId, StackEntryDisplay>,
+
+    /// Display rows for offered copy-order spells that have left the stack.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub departed_copy_order_details: HashMap<ObjectId, DepartedCopyOrderDisplay>,
 
     /// CR 701.20a: the cards each stack entry keeps revealed ("If revealing a
     /// card causes a triggered ability to trigger, the card remains revealed
@@ -911,14 +1086,33 @@ pub struct DerivedViews {
     pub player_status: Vec<PlayerStatusView>,
 
     /// CR 118.3a + CR 601.2g: during the viewer's own manual mana payment for a
-    /// spell, the portion of the locked cost still UNPAID by the pool units they
-    /// have pinned (selected) so far — the cost reduced against a pool of ONLY
-    /// those pinned units. Lets the payment UI show the cost shrinking as the
-    /// player picks mana, and "covered" (`NoCost`) when their selection alone
-    /// pays the whole cost. `None` outside a non-convoke spell `ManaPayment` the
+    /// spell or a manual mana ability, the portion of the locked cost still
+    /// UNPAID by the pool units they have pinned (selected) so far — the cost
+    /// reduced against a pool of ONLY those pinned units. Lets the payment UI
+    /// show the cost shrinking as the player picks mana, and "covered"
+    /// (`NoCost`) when their selection alone pays the whole cost. `None` outside
+    /// a non-convoke spell `ManaPayment` or a manual `ManaAbilityManaPayment` the
     /// viewer controls. Viewer-scoped — one caster's private in-progress choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_payment_remaining: Option<ManaCost>,
+
+    /// CR 601.2g + CR 602.2b + CR 605.3a: the viewer's own manual payment of a
+    /// mana ability's mana cost — its source, the mana it costs (X announced)
+    /// and the pool units they've directed. `None` outside that window.
+    /// Viewer-scoped, like `pending_payment_remaining`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mana_ability_payment: Option<ManaAbilityPaymentView>,
+
+    /// CR 605.3b + CR 723.5: the recorded manual mana taps the live prompt
+    /// lets the viewer undo (`GameAction::UntapLandForMana`) — each seat's
+    /// taps, published to that seat's authorized submitter (so a player
+    /// controlling another player sees the controlled player's undos), and
+    /// each passes the reducer's own check
+    /// (`mana_sources::check_mana_tap_undoable`), so a land whose mana was
+    /// already spent is not offered. The board renders its undo affordance
+    /// from this list alone. Viewer-scoped, like `pending_payment_remaining`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undoable_mana_taps: Vec<ObjectId>,
 
     /// CR 901: Engine-authored Planechase presentation state. The frontend
     /// renders this directly instead of deriving the active plane from command
@@ -931,6 +1125,13 @@ pub struct DerivedViews {
     /// zone objects or recomputing side membership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archenemy: Option<ArchenemyView>,
+
+    /// Engine-authored Horde presentation state. The frontend renders this
+    /// directly instead of selecting a deployed Boss from command-zone objects
+    /// or classifying Horde and survivor seats itself. Present in every Horde
+    /// game; the Boss list is empty before the first stage deploys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horde: Option<HordeView>,
 
     /// CR 101.4 + CR 103.1 + CR 500.7 + CR 614.10 + CR 805.4: Compact
     /// multiplayer turn-order slots. Empty for one-on-one games because the
@@ -963,30 +1164,11 @@ pub struct DerivedViews {
     /// ([`attribution_player`]) and the display family ([`family_of`], published as
     /// `unbounded_families` below); the frontend renders what it is handed.
     /// Empty (and omitted) in the dominant case where no loop is active.
-    ///
-    /// NOT a straight projection of the mark: an object-backed row (TOKEN axis, or a COUNTER axis
-    /// with registered targets) is withheld on TWO conjuncts, and both must hold —
-    ///
-    /// 1. the controller has NO accepted collapse for that axis ([`accepted_collapse_axes`]), and
-    /// 2. the axis' entire registered board backing has left the battlefield
-    ///    ([`object_growth_backing`] answering `Some(false)`).
-    ///
-    /// so this can carry FEWER axes than `GameState::unbounded_resources` marks. Conjunct 1 is
-    /// CR 732.2c: once the last player accepts, the shortcut is TAKEN, so an agreed collapse is not
-    /// cancelled by its board backing dying afterwards — the growth still lands at the boundary and
-    /// the row keeps saying so. Conjunct 2 alone is a display decision, never a cancellation of
-    /// agreed growth. A withheld row therefore does NOT mean the collapse was cancelled;
-    /// `pending_unbounded_materialization` still carries it and the boundary still applies it,
-    /// which `combo_infinite_pile::accepted_object_growth_row_survives_losing_its_entire_pile`
-    /// asserts at the store level.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unbounded_resources: Vec<UnboundedResourceView>,
 
-    /// The engine-owned per-seat, per-display-family collapse state behind each `∞` badge —
-    /// the channel that replaced the client's row-flag OR-fold. One row per
-    /// `(attributed player, family)` actually rendered; see [`UnboundedFamilyView`] for why the
-    /// state is resolved on the PRODUCING CONTROLLER key and joined at family granularity.
-    /// Empty (and omitted) whenever `unbounded_resources` is.
+    /// The `∞` badges: one row per `(attributed player, family)` of `unbounded_resources`
+    /// ([`UnboundedFamilyView`]). Empty (and omitted) whenever `unbounded_resources` is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unbounded_families: Vec<UnboundedFamilyView>,
 
@@ -1044,10 +1226,35 @@ pub struct DerivedViews {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub counter_display: HashMap<ObjectId, ObjectCounterDisplay>,
 
-    /// CR 119.3 + CR 732.2a: per-player life-readout magnitude — `Unbounded` while some marked
-    /// `Life` axis for that seat is rising; only non-`Finite` entries are emitted.
+    /// CR 119.3 + CR 732.2a: per-player life-readout magnitude — `Unbounded`
+    /// while some marked `Life` axis for that seat is rising. CR 810.9a: a rising
+    /// shared-life side marks every living member, because every member's plate
+    /// reads the side's total. Only non-`Finite` entries are emitted.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub life_magnitude: BTreeMap<PlayerId, DisplayMagnitude>,
+
+    /// The starting total the engine publishes for each individual seat —
+    /// `GameState::starting_life_total` for a seat whose life is its own: the share
+    /// it was dealt (config/roster plus the optional dealt-remainder receipt; no
+    /// receipt means the deal carried no nonzero remainder, so the share is the
+    /// floor value the seat received). Pooled and no-life seats are omitted; a
+    /// pooled side's baseline is `shared_life[..].starting`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub starting_life: BTreeMap<PlayerId, i32>,
+    /// Current exact field sums and `GameState::starting_life_total` baselines. A
+    /// pooled side's baseline is the team's whole configured total (CR 810.9a), also
+    /// for a game dealt before the exact odd deal, which read that same total.
+    /// Members are collected once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_life: Vec<SharedLifeView>,
+    /// Per-seat life projection (tier and bar numbers). Shared sides repeat the
+    /// side's projection on each living member. Seats with no life total are
+    /// absent; an unbounded seat, and a departed seat of a shared side, carries
+    /// the tier and no bar.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub life_projections: BTreeMap<PlayerId, LifeProjection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnView>,
 
     /// CR 508.1a + CR 510.1a + CR 120.3a/b: per-candidate-attacker projection of unblocked
     /// damage, published only while the attack declaration prompt is open; keyed by attacker
@@ -1060,6 +1267,38 @@ pub struct DerivedViews {
     /// is not attacking any player, planeswalker, or battle.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub attack_targets: HashMap<ObjectId, AttackTarget>,
+
+    /// CR 510.1c + CR 702.19b: the lethal-first default for the open
+    /// `WaitingFor::AssignCombatDamage` prompt — lethal damage to each blocker in order, then
+    /// the excess to whatever can currently receive it (CR 702.19c, CR 702.19e, CR 506.4c).
+    /// Derived from live combat state on every delivery, so it follows a recipient that leaves
+    /// while the prompt stays open. Advisory only: action validation never reads it. Absent
+    /// outside that prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combat_damage_suggestion: Option<CombatDamageSplit>,
+
+    /// CR 510.1c + CR 702.19b: the total for normal assignment on the open
+    /// `WaitingFor::AssignCombatDamage` prompt, including zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combat_damage_normal_total: Option<u32>,
+
+    /// CR 102.3 + CR 805.1: teammate membership per seat — the other seats on
+    /// the seat's side of the team grouping (`topology::sides`), in side
+    /// order. Departed seats stay listed (sides are stable across
+    /// elimination); Eliminated display stays owned by existing `eliminated`
+    /// styling. Seats with no mates are omitted, so formats without teams
+    /// omit the field entirely. Computed for every snapshot,
+    /// viewer-independent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub teammates: BTreeMap<PlayerId, Vec<PlayerId>>,
+
+    /// CR 104.2c + CR 810.8a: every player who won the ended game
+    /// (`elimination::game_winners`), in side order — the whole winning team in a
+    /// game between teams, including members who left earlier; the winner alone in
+    /// an individual format. Empty, and omitted, while the game is in progress, on a
+    /// draw, and between games of a match. Viewer-independent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub game_winners: Vec<PlayerId>,
 }
 
 /// Serialize-only wrapper. The wire shape is
@@ -1102,6 +1341,10 @@ impl Serialize for ClientGameStateRef<'_> {
 fn client_state_wire_value(state: &GameState) -> serde_json::Result<serde_json::Value> {
     let mut projected_state = crate::game::visibility::project_paid_cast_cleanup_authority(state);
     crate::game::visibility::redact_waiting_for_iteration_members(&mut projected_state.waiting_for);
+    crate::game::visibility::redact_mana_recipient_prompt_authority(&mut projected_state);
+    if let Some(pending) = projected_state.pending_replacement.as_mut() {
+        pending.redact_terminal_spell_report();
+    }
     let mut value = serde_json::to_value(&projected_state)?;
     let Some(root) = value.as_object_mut() else {
         return Ok(value);
@@ -1116,12 +1359,20 @@ fn client_state_wire_value(state: &GameState) -> serde_json::Result<serde_json::
 
     root.remove("next_delayed_trigger_token");
     root.remove("next_delayed_trigger_instance");
+    root.remove("loop_decision_tally");
     root.remove("next_resolution_cast_offer_id");
+    root.remove("next_damage_delivery_owner_id");
+    root.remove("next_attach_operation_id");
     root.remove("pending_trigger_firing");
     root.remove("stack_trigger_firings");
     root.remove("resolving_trigger_firing");
+    root.remove("resolving_stack_outcome");
+    root.remove("resolving_stack_metadata");
     root.remove("resolved_rules_journal");
     root.remove("stack_resolution_session");
+    // The client never reads the reaction-aware Pass turn record; the engine
+    // publishes only the derived `passTurnResponseTo` field.
+    root.remove("pass_turn_shortcuts");
     // CR 605.4a + CR 117.3c: Defense in depth. Both are trusted persistence
     // authorities, never client schema.
     root.remove("pending_triggered_mana_resume");
@@ -1143,8 +1394,11 @@ fn redact_private_trigger_firing(value: &mut serde_json::Value) {
         serde_json::Value::Object(object) => {
             for key in [
                 "provenance",
+                "linked_exile",
                 "firing",
                 "firing_classification",
+                "damage_delivery_owner",
+                "revealed_cards_by_player",
                 "trigger_firing",
                 "stack_trigger_firings",
                 "resolving_trigger_firing",
@@ -1246,20 +1500,40 @@ pub struct ClientGameState {
 }
 
 /// CR 118.3a + CR 601.2g: the cost still unpaid by `viewer`'s pinned pool units
-/// during their own manual mana payment for a spell. Reduces the locked spell
-/// cost against a pool containing ONLY the pinned units (so the residual is
-/// exactly what the player has chosen to spend), under the same spend-restriction
-/// context (`PaymentContext::Spell`) the finalize spend uses. Returns `None`
+/// during their own manual mana payment for a spell or a manual mana ability.
+/// Reduces the locked cost against a pool containing ONLY the pinned units (so
+/// the residual is exactly what the player has chosen to spend), under the same
+/// spend-restriction context the finalize spend uses (`PaymentContext::Spell`
+/// for a spell, the activation's context for a mana ability). Returns `None`
 /// unless the viewer is mid (non-convoke) spell `ManaPayment` with a pending
-/// cast — activated-ability mana payment keeps its full-cost display, and
-/// convoke/improvise/delve pay via board taps tracked by their own staged UI.
+/// cast, or mid their own manual `ManaAbilityManaPayment` — activated-ability
+/// mana payment keeps its full-cost display, and convoke/improvise/delve pay
+/// via board taps tracked by their own staged UI.
 ///
-/// Uses the current spell's typed mana-spend permission when matching pinned
-/// units to colored or colorless requirements. This projection subtracts only
-/// pinned mana units; it does not subtract life payments.
-fn pending_payment_remaining(state: &GameState, viewer: PlayerId) -> Option<ManaCost> {
-    use crate::types::game_state::WaitingFor;
-    use crate::types::mana::{ManaPool, PaymentContext};
+/// Uses the payment's typed mana-spend permission when matching pinned units to
+/// colored or colorless requirements. This projection subtracts only pinned
+/// mana units; it does not subtract life payments.
+fn pending_payment_remaining(
+    state: &GameState,
+    authority: &GameState,
+    viewer: PlayerId,
+) -> Option<ManaCost> {
+    if let Some(pending) = manual_mana_ability_payment(authority, viewer) {
+        let cost =
+            crate::game::mana_abilities::pending_mana_sub_cost(authority, pending).ok()??;
+        // CR 602.2a + CR 609.4b: use the announced grant for the residual,
+        // just as confirmation does. Viewer filtering clears that snapshot.
+        let activation_context =
+            crate::game::casting::pending_mana_ability_payment_context(authority, pending);
+        return remaining_after_pins(
+            authority,
+            viewer,
+            pending.source_id,
+            &pending.pinned_pool_units,
+            &cost,
+            Some(&activation_context.as_payment_context()),
+        );
+    }
 
     let WaitingFor::ManaPayment {
         player,
@@ -1279,33 +1553,89 @@ fn pending_payment_remaining(state: &GameState, viewer: PlayerId) -> Option<Mana
     if pending.activation_ability_index.is_some() {
         return None;
     }
-    let cost = pending.cost.clone();
-
-    // Scratch pool of ONLY the pinned units = the player's current selection.
-    let player_obj = state.players.iter().find(|p| p.id == viewer)?;
-    let selected = ManaPool::from_units(
-        player_obj
-            .mana_pool
-            .units()
-            .filter(|unit| pending.pinned_pool_units.contains(&unit.pip_id)),
-    );
 
     // CR 106.6: reduce under the SAME spend-restriction context the finalize
     // spend uses, so restricted mana the spell can't accept stays in the residual.
     let spell_meta = crate::game::casting::build_spell_meta(state, viewer, pending.object_id);
     let ctx = spell_meta.as_ref().map(PaymentContext::Spell);
+    remaining_after_pins(
+        state,
+        viewer,
+        pending.object_id,
+        &pending.pinned_pool_units,
+        &pending.cost,
+        ctx.as_ref(),
+    )
+}
+
+/// CR 118.3a + CR 106.6: `cost` reduced against a scratch pool of ONLY
+/// `viewer`'s pinned units (their current selection), under `ctx` and the
+/// payment's mana-spend permission for `source`.
+fn remaining_after_pins(
+    state: &GameState,
+    viewer: PlayerId,
+    source: ObjectId,
+    pins: &[ManaPipId],
+    cost: &ManaCost,
+    ctx: Option<&PaymentContext<'_>>,
+) -> Option<ManaCost> {
+    let player_obj = state.players.iter().find(|p| p.id == viewer)?;
+    let selected = ManaPool::from_units(
+        player_obj
+            .mana_pool
+            .units()
+            .filter(|unit| pins.contains(&unit.pip_id)),
+    );
     Some(crate::game::mana_payment::reduce_cost_by_pool(
         &selected,
-        &cost,
-        ctx.as_ref(),
+        cost,
+        ctx,
         crate::game::casting::player_mana_spend_permission_for_payment(
             state,
             viewer,
-            Some(pending.object_id),
-            ctx.as_ref(),
+            Some(source),
+            ctx,
         ),
         None,
     ))
+}
+
+/// CR 601.2g + CR 605.3a: the mana ability `viewer` is paying for by hand in
+/// its own `ManaAbilityManaPayment` window. An automatic window is paid by
+/// activating mana abilities alone, so it has nothing to display here.
+fn manual_mana_ability_payment(state: &GameState, viewer: PlayerId) -> Option<&PendingManaAbility> {
+    let WaitingFor::ManaAbilityManaPayment {
+        player,
+        pending_mana_ability,
+    } = &state.waiting_for
+    else {
+        return None;
+    };
+    (*player == viewer
+        && crate::game::casting::payment_mode_pays_mana_manually(pending_mana_ability.payment_mode))
+    .then_some(pending_mana_ability.as_ref())
+}
+
+/// CR 601.2g + CR 602.2b + CR 605.3a: the viewer's own manual mana-ability
+/// payment window — the source, its mana sub-cost (X announced) and the pins
+/// still naming a unit in their pool.
+fn mana_ability_payment_view(
+    state: &GameState,
+    viewer: PlayerId,
+) -> Option<ManaAbilityPaymentView> {
+    let pending = manual_mana_ability_payment(state, viewer)?;
+    let cost = crate::game::mana_abilities::pending_mana_sub_cost(state, pending).ok()??;
+    let pool = &state.players.iter().find(|p| p.id == viewer)?.mana_pool;
+    Some(ManaAbilityPaymentView {
+        source_id: pending.source_id,
+        cost,
+        pinned_pool_units: pending
+            .pinned_pool_units
+            .iter()
+            .copied()
+            .filter(|pip| pool.contains_pip(*pip))
+            .collect(),
+    })
 }
 
 /// CR 309.4a-c: name the room each venturing player's marker currently sits on.
@@ -1337,6 +1667,60 @@ fn dungeon_rooms(state: &GameState) -> BTreeMap<PlayerId, DungeonRoomView> {
         .collect()
 }
 
+/// The poison-loss rule one player is measured against, projected from
+/// `players::poison_loss_measure` — the authority the poison SBA reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoisonLossView {
+    pub scope: PoisonLossScope,
+    pub threshold: u32,
+    pub proximity: PoisonLossProximity,
+}
+
+/// Display classification (no CR): how close a player's poison-loss count is
+/// to its threshold, which the HUD badge styles from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PoisonLossProximity {
+    /// More than `POISON_NEAR_LETHAL_MARGIN` counters short of the threshold.
+    Normal,
+    /// Within `POISON_NEAR_LETHAL_MARGIN` counters of the threshold.
+    NearLethal,
+}
+
+/// Display-only: how many counters short of the loss threshold the HUD starts
+/// warning. 2 reproduces the badge's pre-dial `value >= 8` at the CR default
+/// of ten. No CR governs it.
+const POISON_NEAR_LETHAL_MARGIN: u32 = 2;
+
+/// CR 704.5c / CR 704.6b + CR 810.8d: the poison-loss rule for every player
+/// with a nonzero poison-loss count, read from the same measure the SBA uses.
+/// Empty (and omitted from the wire) when nobody is poisoned.
+fn poison_loss(state: &GameState) -> BTreeMap<PlayerId, PoisonLossView> {
+    state
+        .players
+        .iter()
+        .filter_map(|player| {
+            let measure = poison_loss_measure(state, player)?;
+            (measure.count > 0).then(|| {
+                let proximity = if measure.count.saturating_add(POISON_NEAR_LETHAL_MARGIN)
+                    >= measure.threshold
+                {
+                    PoisonLossProximity::NearLethal
+                } else {
+                    PoisonLossProximity::Normal
+                };
+                (
+                    player.id,
+                    PoisonLossView {
+                        scope: measure.scope,
+                        threshold: measure.threshold,
+                        proximity,
+                    },
+                )
+            })
+        })
+        .collect()
+}
+
 /// CR 115.1 + CR 601.2c: classify what the LIVE target announcement is offering
 /// the announcing player, so the client can name the choice instead of
 /// re-deriving it from raw object fields.
@@ -1357,6 +1741,60 @@ fn current_target_kind(state: &GameState) -> Option<TargetChoiceKind> {
     // constraint validation (CR 115.3) and completion feasibility, and it is
     // the narrowed array the client turns into clickable controls.
     target_choice_kind(state, &selection.current_legal_targets)
+}
+
+/// CR 707.10c + CR 723.5: project the retarget walk's keep permissions for
+/// its authorized submitter. At the final position, either accepted keep
+/// action completes the walk, so the view offers at most one control.
+fn copy_retarget_keep_controls(
+    state: &GameState,
+    authority: &GameState,
+    viewer: Option<PlayerId>,
+) -> Vec<CopyRetargetKeepControl> {
+    let (
+        Some(viewer),
+        WaitingFor::CopyRetarget {
+            player,
+            target_slots,
+            current_slot,
+            can_keep_rest,
+            announcer_election: None,
+            ..
+        },
+    ) = (viewer, &state.waiting_for)
+    else {
+        return Vec::new();
+    };
+    if super::interaction::interaction_submitter_for_owner(authority, *player) != viewer {
+        return Vec::new();
+    }
+    let Some(slot) = target_slots.get(*current_slot) else {
+        return Vec::new();
+    };
+
+    let has_later_slot = *current_slot + 1 < target_slots.len();
+    let mut controls = Vec::new();
+    if *can_keep_rest && (has_later_slot || !slot.can_keep) {
+        controls.push(CopyRetargetKeepControl {
+            label: if has_later_slot {
+                CopyRetargetKeepLabel::Remaining
+            } else {
+                CopyRetargetKeepLabel::Current
+            },
+            action: CopyRetargetKeepAction::KeepRemainingTargets,
+        });
+    }
+    if slot.can_keep {
+        controls.push(CopyRetargetKeepControl {
+            label: if has_later_slot {
+                CopyRetargetKeepLabel::CurrentAndContinue
+            } else {
+                CopyRetargetKeepLabel::Current
+            },
+            action: CopyRetargetKeepAction::KeepCurrentTarget,
+        });
+    }
+    controls
 }
 
 /// CR 115.1: fold one announcement's offered choice set onto the object/player
@@ -1553,12 +1991,20 @@ fn temporary_cant_be_blocked_source(
             .find(|effect| effect.id == *id)?;
         (effect.duration == Duration::UntilEndOfTurn
             && crate::game::layers::transient_effect_is_live(state, effect)
-            && matches!(
-                effect.modifications.get(*mod_index),
-                Some(ContinuousModification::AddStaticMode {
-                    mode: StaticMode::CantBeBlocked
-                })
-            ))
+            && {
+                let modification = effect.modifications.get(*mod_index);
+                matches!(
+                    modification,
+                    Some(ContinuousModification::AddStaticMode {
+                        mode: StaticMode::CantBeBlocked,
+                    })
+                ) || matches!(
+                    modification,
+                    Some(ContinuousModification::GrantStaticAbility { definition })
+                        if definition.has_legacy_static_mode_shape()
+                            && definition.mode == StaticMode::CantBeBlocked
+                )
+            })
         .then(|| {
             state
                 .objects
@@ -1567,6 +2013,84 @@ fn temporary_cant_be_blocked_source(
                 .map(|_| effect.source_id)
         })
     })
+}
+
+/// CR 810.9a: collect living pool members once, sharing the exact-sum authority.
+fn life_views(state: &GameState) -> (BTreeMap<PlayerId, i32>, Vec<SharedLifeView>) {
+    let mut individual = BTreeMap::new();
+    let mut shared = Vec::<SharedLifeView>::new();
+    for player in &state.players {
+        if player.has_no_life_total {
+            continue;
+        }
+        if !topology::has_shared_life(state, player.id) {
+            individual.insert(player.id, state.starting_life_total(player.id));
+        } else if crate::game::players::is_alive(state, player.id)
+            && !shared.iter().any(|side| side.members.contains(&player.id))
+        {
+            let members = topology::shared_life_members(state, player.id);
+            let current = crate::game::arithmetic::i64_to_i32_saturating(
+                crate::game::players::life_fields_total(state, &members),
+            );
+            shared.push(SharedLifeView {
+                current,
+                starting: state.starting_life_total(player.id),
+                members,
+            });
+        }
+    }
+    (individual, shared)
+}
+
+/// The life projection each seat's plate is drawn from, through the same
+/// authority as `LifeChanged.new_total`. A seat marked unbounded in
+/// `life_magnitude` has no finite total to measure.
+fn life_projections(
+    state: &GameState,
+    life_magnitude: &BTreeMap<PlayerId, DisplayMagnitude>,
+) -> BTreeMap<PlayerId, LifeProjection> {
+    state
+        .players
+        .iter()
+        .filter_map(|player| {
+            let finite = match crate::game::players::reported_life(state, player.id)?.projection {
+                Some(projection) => projection,
+                // A departed seat of a shared side has no `shared_life` entry, so
+                // its plate shows the seat's stored life: tier that number, no bar.
+                None if !player.has_no_life_total => LifeProjection {
+                    bar: None,
+                    ..LifeProjection::of(player.life, state.starting_life_total(player.id))?
+                },
+                None => return None,
+            };
+            let projection = match life_magnitude.get(&player.id) {
+                Some(DisplayMagnitude::Unbounded) => LifeProjection::UNBOUNDED,
+                Some(DisplayMagnitude::Finite) | None => finite,
+            };
+            Some((player.id, projection))
+        })
+        .collect()
+}
+
+/// CR 102.1 + CR 103.1 + CR 103.8 + CR 805.4a + CR 800.4j: absent before the first turn
+/// (including through the mulligans and opening-hand actions, CR 103.5 + CR 103.6),
+/// then individual, shared (even singleton), or explicitly ownerless.
+fn turn_view(state: &GameState) -> Option<TurnView> {
+    determined_starting_player(state)?;
+    // CR 103.5 + CR 103.6 + CR 103.8: the engine begins turn 1 when it assigns the
+    // starter, but the first turn is only taken after the mulligans and opening-hand
+    // actions, so no turn exists to own until the pregame procedure is over.
+    if crate::game::mulligan::pregame_in_progress(state) {
+        return None;
+    }
+    let owner = crate::game::players::active_player(state).map(|active| {
+        if topology::side_takes_shared_turn(state, active) {
+            TurnOwner::Team(crate::game::players::turn_players(state))
+        } else {
+            TurnOwner::Individual(active)
+        }
+    });
+    Some(TurnView { owner })
 }
 
 /// Compute all engine-authored projections over `state`. Runs in O(objects + `∞`
@@ -1582,18 +2106,82 @@ fn temporary_cant_be_blocked_source(
 /// viewing. Partner commanders under the same controller each get their
 /// own `CommanderDamageView` entry, not a summed total.
 pub fn derive_views(state: &GameState, viewer: Option<PlayerId>) -> DerivedViews {
+    derive_views_with_authority(state, state, viewer)
+}
+
+/// `authority` is the unfiltered state. Viewer projections can clear the
+/// interaction slots and control records used to authorize decisions.
+fn derive_views_with_authority(
+    state: &GameState,
+    authority: &GameState,
+    viewer: Option<PlayerId>,
+) -> DerivedViews {
+    let (priority_decision_bindings, pass_destination) = priority_window_view(authority, viewer);
+    let (starting_life, shared_life) = life_views(state);
+    let counter_removal_cost_budgets = if let WaitingFor::PayCost {
+        kind:
+            PayCostKind::RemoveCounter {
+                counter_type,
+                selection: CounterCostSelection::AmongObjects,
+                ..
+            },
+        choices,
+        ..
+    } = &state.waiting_for
+    {
+        // The filtered board includes the payer's staged changes, just as
+        // it does for the opaque counter-distribution interaction.
+        super::effects::counters::counter_removal_budgets(
+            state,
+            choices.iter().copied(),
+            counter_type,
+        )
+    } else {
+        Vec::new()
+    };
     let mut views = DerivedViews {
-        unique_authorized_submitter: unique_authorized_submitter(state),
+        counter_removal_cost_budgets,
+        starting_life,
+        shared_life,
+        turn: turn_view(state),
+        unique_authorized_submitter: unique_authorized_submitter(authority),
+        priority_decision_bindings,
+        declare_attackers_decision_bindings: declare_attackers_decision_bindings(authority),
+        pass_destination,
+        pass_submission: viewer
+            .filter(|_| pass_destination.is_some())
+            .and_then(|actor| super::interaction::pass_submission(authority, actor)),
+        pass_turn_submission: viewer
+            .and_then(|actor| super::interaction::pass_turn_submission(authority, actor)),
+        stack_run_pause: viewer
+            .and_then(|viewer| super::engine::stack_run_pause(authority, viewer)),
+        auto_pass_refusal: viewer
+            .and_then(|actor| super::engine::end_turn_auto_pass_refusal(authority, actor)),
         scry_prompt_id: viewer
             .and_then(|viewer| crate::game::interaction::scry_prompt_id_for_viewer(state, viewer)),
         blocker_assignment_pairs: blocker_assignment_pairs(state),
         debug_library_cards: debug_library_cards(state, viewer),
         shared_piles: shared_piles(state),
+        unless_draw_cost: unless_draw_cost(state),
         current_target_kind: current_target_kind(state),
+        copy_retarget_keep_controls: copy_retarget_keep_controls(state, authority, viewer),
         dungeon_rooms: dungeon_rooms(state),
+        poison_loss: poison_loss(state),
         storm_count: storm_count(state),
         unblocked_attack_previews: unblocked_attack_previews(state),
         attack_targets: attack_targets(state),
+        combat_damage_suggestion: combat_damage_suggestion(state),
+        combat_damage_normal_total: match &state.waiting_for {
+            WaitingFor::AssignCombatDamage {
+                total_damage,
+                blockers,
+                trample,
+                ..
+            } => Some(normal_assignment_total(*total_damage, blockers, *trample)),
+            _ => None,
+        },
+        teammates: teammate_seats(state),
+        game_winners: crate::game::elimination::game_winners(authority),
         ..DerivedViews::default()
     };
 
@@ -1613,7 +2201,8 @@ pub fn derive_views(state: &GameState, viewer: Option<PlayerId>) -> DerivedViews
     // O(battlefield size); the BTreeMap stays empty (and `skip_serializing_if`
     // omits the field) when no Auras are enchanting any player, which is the
     // dominant case.
-    let block_restrictions = crate::game::combat::collect_block_restriction_statics(state);
+    let block_restrictions =
+        crate::game::combat::collect_functioning_block_restriction_statics(state);
     for &obj_id in &state.battlefield {
         let Some(obj) = state.objects.get(&obj_id) else {
             continue;
@@ -1822,7 +2411,10 @@ pub fn derive_views(state: &GameState, viewer: Option<PlayerId>) -> DerivedViews
     // CR 118.3a + CR 601.2g: viewer-scoped remaining cost after the caster's
     // pinned (selected) pool mana — drives the payment UI's live-shrinking cost.
     if let Some(viewer) = viewer {
-        views.pending_payment_remaining = pending_payment_remaining(state, viewer);
+        views.pending_payment_remaining = pending_payment_remaining(state, authority, viewer);
+        views.mana_ability_payment = mana_ability_payment_view(state, viewer);
+        views.undoable_mana_taps =
+            crate::game::interaction::undoable_mana_taps_for_submitter(state, viewer);
     }
 
     if state.format_config.format.is_planechase_family() {
@@ -1858,6 +2450,10 @@ pub fn derive_views(state: &GameState, viewer: Option<PlayerId>) -> DerivedViews
         }
     }
 
+    if state.format_config.format == GameFormat::Horde {
+        views.horde = Some(horde_view(state));
+    }
+
     // CR 104.2b / 119.7 / 119.8 / 118.3 / 101.2 / 702.50b: aggregate
     // player-affecting conditions so the HUD can render status icons without
     // re-scanning static abilities. Runs in every format (not gated by the
@@ -1869,135 +2465,14 @@ pub fn derive_views(state: &GameState, viewer: Option<PlayerId>) -> DerivedViews
     views.viewer_turn_number = viewer_turn_number;
     views.viewer_play_draw = viewer_play_draw(state, viewer);
 
-    // WHY THE THREE ∞ SURFACE CHANNELS BELOW ARE UNCONDITIONAL — the accept→boundary window.
-    //
-    // THE WINDOW'S TIMING IS CR 732.2c'S ADVANCE, NOT A DEVIATION FROM IT. CR 732.2c: once the
-    // last player accepts, "the game advances to the last proposed ending point, with all game
-    // choices contained in the shortcut proposal having been taken". Per CR 732.2a that ending
-    // point "must be a place where a player has priority" — so it is NOT the CR 500.5 step/phase
-    // end, which is a turn-based action, with priority arriving at the beginning of the next step
-    // (CR 117.3a). The count is resolved at accept (`pending_materialization_count`), and the
-    // growth lands at the CR 500.5 boundary while the game is still advancing toward that priority
-    // window. State AT the ending point is the proposed state. An earlier version of this block
-    // called the whole window unlicensed; that conceded rules the code satisfies. The full
-    // four-position reading lives at `types/game_state.rs`'s `scheduled_collapse_axes` doc.
-    //
-    // WHY THE CHANNELS BELOW STILL CARRY `FamilyCollapseState` RATHER THAN A BARE FLAG: being
-    // rules-correct about WHEN the loop closes is not the same as knowing WHAT NUMBER will land.
-    // The boundary re-checks whether the growth is still observed, and the controller names the
-    // count at the ending point (CR 732.2a's "specified number of times"), so the final amount is
-    // not knowable while the badge is on screen, so a scheduled family shows `∞→?`.
-    //
-    // The two CRs this code does rely on, each for what it actually governs:
-    //  • CR 732.2c — the shortcut is taken at the count every player accepted, so the collapse may
-    //    not EXCEED it. `turns.rs`' `max:` reads the recorded bound for exactly that reason and
-    //    `SubmitPayAmount` rejects an over-collapse. That is a CEILING on the collapse; it says
-    //    nothing about what the display may show, and this projection does not read it.
-    //  • CR 500.5 — the TIMING LANDMARK only: it defines the step/phase end, at which
-    //    until-end-of-step effects expire and unspent mana empties. That mana drain is the one
-    //    thing here CR 500.5 genuinely governs (`turns::drain_pending_phase_transition_progress`,
-    //    and it is why a `Mana(_)` ∞ ends there). It does NOT license CASHING OUT the deferred
-    //    token/life/counter growth at that moment — the engine chose that landmark as the point
-    //    along CR 732.2c's advance at which the elided loop closes (CR 732.1b), as described above.
-    //
-    // WHY `∞` IS RIGHT HERE IS AN ENGINE-STATE ARGUMENT, NOT A RULES ONE. Throughout the window the
-    // loop's enabling permanents are still on the battlefield and `unbounded_resources` still
-    // carries the mark, so the controller really does still hold a set of actions that could be
-    // repeated indefinitely — a CR-732.1b-SHAPED capability, which is the same sense the rest of
-    // this crate cites CR 732.1b in. `∞` renders that live mark honestly.
-    //
-    // CONSEQUENCE, STATED RATHER THAN BURIED: an
-    // enabler leaving the battlefield between accept and boundary leaves a STALE `∞` in the STORE.
-    // The store is deliberately NOT filtered (the boundary reads it), so the
-    // live-authority check lives HERE, at the projection: `object_growth_backing` drops a row whose
-    // whole registered display set has left the battlefield, exactly as the pile and counter loops
-    // already drop individual departed members. That is a DISPLAY revocation only — it never
-    // touches `pending_unbounded_materialization`, so the growth the table accepted still lands.
-    // What ends the MARK for this class is still the
-    // boundary, below.
-    //
-    // And hiding it is strictly worse on display coherence, which is what the old "the badge is a
-    // lie" comment was really about. The BASE gate filtered the PROJECTION while the STORE still
-    // said `∞` — a HUD contradicting its own engine — and it also suppressed an already-
-    // materialized `Mana(_)` axis that `mana_payment::refill_infinite_mana` keeps topping back up,
-    // i.e. it hid a badge beside a pool the player can visibly keep spending.
-    //
-    // NO SURFACE IS FILTERED BY THE SCHEDULE — that, and only that, is the invariant here. Which
-    // rows/groups/pills EXIST is decided by the `∞` stores, the object's own counters, and the
-    // LIVE battlefield alone; nothing below hides a surface because a collapse is scheduled. That
-    // now covers a COMPLETE projection, not just the `∞` subset: `counter_display` publishes every
-    // rendered counter row on every object, and the schedule decides the existence of none of
-    // them. The schedule may only ANNOTATE (`unbounded_families`), never admit or withhold a row.
-    // The schedule is read to ANNOTATE, not
-    // to filter: the row loop accumulates a per-`(player, family)` `FamilyCollapseState` emitted as
-    // a SEPARATE channel (`unbounded_families`), and NO row carries a flag. Still additive.
-    //
-    // Phrased as an invariant rather than a census of readers, because the census version has now
-    // outlived the code beneath it THREE times:
-    //   1. "the surface loops read only their own stores" — falsified by `object_growth_backing`,
-    //      which deliberately cross-reads the pile and counter-target stores, because whether a
-    //      ROW is still live is a question about those backing sets, not about its own.
-    //   2. "no surface reads `scheduled_collapse_axes`" — falsified when the `scheduled` flag
-    //      moved into the row loop.
-    //   3. "…and the tag loop projects the schedule" — falsified when that channel was removed
-    //      for having no consumer; and falsified AGAIN, in the opposite direction, when a separate
-    //      schedule channel was REINSTATED because a consumer now exists. The reader is
-    //      `unbounded_families`, consumed by `usePlayerDesignations` → `UnboundedBadge` and pinned
-    //      on the wire by `unbounded-declined-wire.json`.
-    //   4. "…and the schedule rides on each row as a `scheduled` flag" — falsified when that flag
-    //      was deleted. A per-FAMILY badge cannot render a per-ROW flag honestly: two same-family
-    //      axes that disagree need a third answer, which is what `FamilyCollapseState::Mixed` is.
-    //   5. "…and `object_growth_backing` refuses for `Counter(..)`, so only the token axis can
-    //      lose a row" — falsified when that arm stopped reading the controller-keyed store WHOLE
-    //      and started deriving each registered pair's own axis, which is an axis-scoped
-    //      authority and therefore may revoke a counter row too.
-    //   6. "…and the counter-pill loop projects only `∞`-marked pairs" — falsified when the
-    //      channel widened to the complete per-object projection in `counter_display_views`. `∞`
-    //      became an ANNOTATION on a row whose existence is decided by the object's own counters,
-    //      and `Finite` row existence stopped being battlefield-gated at all.
-    // The gate itself reads the schedule for the first time, and it still does not FILTER by it:
-    // an accepted collapse can only ADD a row back that the backing check would have dropped
-    // (CR 732.2c — the shortcut is already taken), never remove one.
-    // Naming WHO reads the schedule is a claim every future consumer can break; naming what the
-    // schedule may not DO is not. The stores are not filtered either:
-    // `unbounded_resources` keeps the mark until the boundary applies the growth.
-    //
-    // What ends each `∞` is the boundary, never this projection:
-    // `clear_collapsed_materializations` drops the collapsed axes once the growth is applied, and
-    // `turns::drain_pending_phase_transition_progress` clears a `Mana(_)` axis when the step or
-    // phase ends (CR 500.5).
-
     // CR 732.2a: project every unbounded-resource loop into per-(player, axis)
-    // `∞` HUD rows, and accumulate the per-(player, family) collapse state the badge
-    // actually renders. Runs in every format (placed BEFORE the Commander
+    // `∞` HUD rows, and the per-(player, family) badges they group into. Runs in every format (placed BEFORE the Commander
     // short-circuit below) and stays empty (both fields omitted) when no loop is
     // active — the dominant case. The engine owns attribution
     // (`attribution_player`) AND the display family (`family_of`).
-    let mut families: BTreeMap<(PlayerId, UnboundedFamily), FamilyCollapseState> = BTreeMap::new();
+    let mut families: BTreeSet<(PlayerId, UnboundedFamily)> = BTreeSet::new();
     for (&controller, axes) in &state.unbounded_resources {
-        // Which axes THIS controller has an accepted-but-unapplied collapse for. Resolved once per
-        // controller, on the controller key, BEFORE attribution
-        // rewrites `player` — that ordering is the whole point. After `attribution_player` runs, a
-        // victim-attributed axis no longer carries the identity of the loop that produced it, so no
-        // downstream consumer (engine or frontend) can answer this correctly; two controllers
-        // draining one victim would collide. This reads the ENGINE'S DEFERRAL STASH, which no CR
-        // licenses (see `FamilyCollapseState`) — it is not a projection of CR 732.2c.
-        let accepted_axes = accepted_collapse_axes(state, controller);
         for &axis in axes {
-            // CR 732.2a + CR 110.1: an object-growth ∞ whose ENTIRE registered display set
-            // has left the battlefield has no live board backing left — drop the row rather
-            // than render an ∞ beside an already-empty ∞ pile. `None` (never registered a
-            // backing set, e.g. a mana engine) keeps the badge; see `object_growth_backing`
-            // for why that asymmetry is typed rather than collapsed into a bool.
-            //
-            // CR 732.2c binds the shortcut the instant the last player accepts, so an agreed
-            // collapse is NOT cancelled by its board backing dying — its row survives the
-            // departure and keeps announcing the growth that will still land.
-            if !accepted_axes.contains(&axis)
-                && object_growth_backing(state, controller, axis) == Some(false)
-            {
-                continue;
-            }
             // CR 119.3 + CR 732.2a: a seat's readout is ∞ while some controller's surviving row
             // marks its life as rising.
             if let ResourceAxis::Life(p) = axis {
@@ -2006,25 +2481,19 @@ pub fn derive_views(state: &GameState, viewer: Option<PlayerId>) -> DerivedViews
                     .get(&controller)
                     .is_some_and(|rising| rising.contains(&axis))
                 {
-                    views.life_magnitude.insert(p, DisplayMagnitude::Unbounded);
+                    if topology::has_shared_life(state, p) {
+                        for member in topology::shared_life_members(state, p) {
+                            views
+                                .life_magnitude
+                                .insert(member, DisplayMagnitude::Unbounded);
+                        }
+                    } else {
+                        views.life_magnitude.insert(p, DisplayMagnitude::Unbounded);
+                    }
                 }
             }
             let player = attribution_player(axis, controller);
-            let state_for_axis = if accepted_axes.contains(&axis) {
-                FamilyCollapseState::Scheduled {
-                    // The prompted seat is THIS loop's controller, captured here, in the only
-                    // scope that still knows it: one line below, `attribution_player` may
-                    // replace `player` with the victim, and from that point the controller is
-                    // unrecoverable.
-                    prompted: Some(controller),
-                }
-            } else {
-                FamilyCollapseState::Unscheduled
-            };
-            families
-                .entry((player, family_of(axis)))
-                .and_modify(|acc| *acc = acc.merge(state_for_axis))
-                .or_insert(state_for_axis);
+            families.insert((player, family_of(axis)));
             views
                 .unbounded_resources
                 .push(UnboundedResourceView { player, axis });
@@ -2034,19 +2503,13 @@ pub fn derive_views(state: &GameState, viewer: Option<PlayerId>) -> DerivedViews
     // that `return` would drop this channel in every non-Commander format.
     views.unbounded_families = families
         .into_iter()
-        .map(|((player, family), state)| UnboundedFamilyView {
-            player,
-            family,
-            state,
-        })
+        .map(|(player, family)| UnboundedFamilyView { player, family })
         .collect();
 
     // CR 732.2a / CR 110.1: project the accepted object-growth loop's ∞ pile — the
     // winning controller's tapped fodder-class members — dropping any that have since
     // left the battlefield (stale member). Public board state (no viewer filtering);
     // the frontend renders `∞` on any group whose members are all pile members.
-    //
-    // Unconditional while a collapse is merely scheduled — see the CR 732 timing block above.
     for ids in state.unbounded_loop_pile.values() {
         for id in ids {
             if state.battlefield.contains(id) {
@@ -2058,8 +2521,6 @@ pub fn derive_views(state: &GameState, viewer: Option<PlayerId>) -> DerivedViews
     // CR 122.1 + CR 732.2a: the COMPLETE per-object counter-display projection. Emitted HERE,
     // above the Commander short-circuit below, for the same reason the two loops above are: that
     // `return` would drop this channel in every non-Commander format.
-    //
-    // Unconditional while a collapse is merely scheduled — see the CR 732 timing block above.
     views.counter_display = counter_display_views(state);
 
     // CR 732.2a: an open shortcut window states the largest number of repetitions its proposal may
@@ -2074,6 +2535,10 @@ pub fn derive_views(state: &GameState, viewer: Option<PlayerId>) -> DerivedViews
         }
         _ => None,
     };
+
+    // After the row loop above, which fills `life_magnitude`, and above the Commander
+    // short-circuit below for the same reason as the channels above.
+    views.life_projections = life_projections(state, &views.life_magnitude);
 
     if state.format_config.commander_damage_threshold.is_none() {
         return views;
@@ -2135,11 +2600,7 @@ fn push_counter_row(display: &mut ObjectCounterDisplay, has_loyalty: bool, row: 
 ///
 /// The `unwrap_or(0)` is the PROJECTOR/PRODUCER convention, not a rule: it mirrors
 /// `analysis::resource::grown_beneficial_counter_deltas`, so both sides share one definition of
-/// "absent". WHY A `count: 0` ROW EXISTS: the pair is derived by diffing a SIMULATED one-period
-/// frame against a clone of the LIVE state (`game::engine::drive_one_period_frames`), so a pair
-/// growing `0 -> 1` across that period is registered while the live object carries none. Dropping
-/// it would trade a display over-KEEP for an over-DROP, which this subsystem's stated polarity
-/// forbids (see [`UnboundedFamilyView`]).
+/// "absent".
 ///
 /// PASS 2, the FINITE rows, driven from the objects themselves:
 ///
@@ -2216,13 +2677,102 @@ pub fn derive_filtered_views(
     filtered_state: &GameState,
     viewer: Option<PlayerId>,
 ) -> DerivedViews {
-    let mut views = derive_views(filtered_state, viewer);
-    views.unique_authorized_submitter = unique_authorized_submitter(authoritative_state);
+    let mut views = derive_views_with_authority(filtered_state, authoritative_state, viewer);
+    // The viewer filter clears `resolving_begin_game_abilities`, the only signal
+    // of a beginning-of-game ability prompt (CR 103.6), so the turn owner is read
+    // from the pre-filter state or a viewer would see it before the first turn.
+    views.turn = turn_view(authoritative_state);
+    views.departed_copy_order_details =
+        departed_copy_order_details(authoritative_state, filtered_state, viewer);
+    // CR 400.2: deck composition includes hidden library and hand information.
+    // Derive only from authority, and disclose only to the prompt owner while
+    // they submit their own choice. CR 723.4: under turn control, information
+    // about cards outside the game stays visible only to the controlled
+    // player, so a controller submitting for them gets no pool suggestions.
+    views.named_choice_suggestions = match (&authoritative_state.waiting_for, viewer) {
+        (
+            WaitingFor::NamedChoice {
+                player,
+                choice_type: crate::types::ability::ChoiceType::CreatureType { options },
+                options: legal_options,
+                ..
+            },
+            Some(viewer),
+        ) if options.is_empty()
+            && *player == viewer
+            && crate::game::interaction::interaction_submitter_for_owner(
+                authoritative_state,
+                *player,
+            ) == viewer =>
+        {
+            crate::game::effects::choose::suggested_creature_types(
+                authoritative_state,
+                *player,
+                legal_options,
+            )
+        }
+        _ => Vec::new(),
+    };
+    // CR 605.3b + CR 723.5: whether the live prompt accepts an undo reads the
+    // parked optional offer's payment (`optional_effect_pays_mana`), which the
+    // viewer projection does not carry. The answer names only permanents whose
+    // taps the viewer is authorized to undo, so it is read from authority like
+    // the reducer reads it.
+    views.undoable_mana_taps = viewer.map_or_else(Vec::new, |viewer| {
+        crate::game::interaction::undoable_mana_taps_for_submitter(authoritative_state, viewer)
+    });
+    // CR 702.24a: whether the prompt continues a payment already begun is read
+    // from the payment's parked owner, which the viewer projection drops.
+    if let Some(draw) = views.unless_draw_cost.as_mut() {
+        draw.stage = unless_draw_payment_stage(authoritative_state);
+    }
     views.scry_prompt_id = viewer.and_then(|viewer| {
         crate::game::interaction::scry_prompt_id_for_viewer(authoritative_state, viewer)
     });
+    if filtered_state
+        .players
+        .iter()
+        .any(|seat| seat.sleeve.get().is_some())
+        && filtered_state.shared_zone_holder(Zone::Library).is_none()
+    {
+        views.stack_library_pile_seats = filtered_state
+            .stack
+            .iter()
+            .filter(|entry| matches!(entry.kind, StackEntryKind::Spell { .. }))
+            .filter_map(|entry| {
+                let object = filtered_state.objects.get(&entry.id)?;
+                let seat = if object.zone == Zone::Library && object.display_visible_to_viewer {
+                    filtered_state.zone_storage_seat(Zone::Library, object.owner)
+                } else if object.zone == Zone::Stack && object.cast_from_zone == Some(Zone::Library)
+                {
+                    // A cast can rebind ownership on arrival. Read the
+                    // actual departure pile from the move's provenance.
+                    let record = authoritative_state
+                        .zone_changes_this_turn
+                        .iter()
+                        .rev()
+                        .find(|record| {
+                            record.object_id == entry.id && record.to_zone == Zone::Stack
+                        })?;
+                    authoritative_state
+                        .library_knowledge_stamp_for_zone_change(record, true)?
+                        .library_owner
+                } else {
+                    return None;
+                };
+                Some((entry.id, seat))
+            })
+            .collect();
+    }
     views.waiting_for_identity = delivered_prompt_identity(filtered_state).ok();
     views.state_revision = Some(authoritative_state.state_revision);
+    // Presentation identity: read from the authoritative state (never `filtered_state`, whose
+    // in-process clone zeroes the count); the same value for every viewer and spectator.
+    // CR 708.5: a viewer who is shown ordinary priority while another seat announces a
+    // turn-up keeps the window's identity, so its absence does not reveal the prompt.
+    views.priority_window_identity =
+        matches!(filtered_state.waiting_for, WaitingFor::Priority { .. })
+            .then_some(authoritative_state.priority_windows_opened);
     views.debug_library_cards = debug_library_cards(authoritative_state, viewer);
     views.visible_exile_object_ids = visible_exile_object_ids(filtered_state);
     // CR 509.1g: blocking relationships are public information. Preserve this
@@ -2238,6 +2788,36 @@ pub fn derive_filtered_views(
             stack_display_groups_revealing(filtered_state, &views.stack_revealed_cards);
     }
     views
+}
+
+/// Horde seat and Boss identity for the display layer. Seats come from the
+/// single authority (`horde::horde_seats`, stored designation plus the
+/// archenemy fallback); survivors are the remaining `seat_order` seats in seat
+/// order; Bosses are the deployed set (`boss::bosses_in_command_zone`). Valid
+/// on filtered state: seats are public topology and deployed Bosses are
+/// face-up command-zone objects, so viewer redaction preserves everything this
+/// reads. The creature census reads the public battlefield characteristics
+/// (controller/phase_status/card_types) of the viewer's delivered snapshot,
+/// which the viewer filter preserves (the `card_types` clearing in
+/// `visibility.rs` is Command-zone-only). That snapshot can carry
+/// viewer-specific staged payment state: the authorized payer receives the
+/// staged battlefield and other viewers the canonical base
+/// (`payment_transaction.rs`), so each census counts the board its viewer is
+/// shown.
+fn horde_view(state: &GameState) -> HordeView {
+    let horde_seats = crate::game::horde::horde_seats(state);
+    let hero_player_ids = state
+        .seat_order
+        .iter()
+        .copied()
+        .filter(|id| !horde_seats.contains(id))
+        .collect();
+    HordeView {
+        horde_seat_ids: horde_seats,
+        hero_player_ids,
+        deployed_boss_ids: crate::game::boss::bosses_in_command_zone(state),
+        creature_counts: crate::game::horde::horde_creature_counts(state),
+    }
 }
 
 /// CR 702.40a: Storm counts each other spell cast before it this turn. A
@@ -2292,6 +2872,47 @@ fn unblocked_attack_previews(state: &GameState) -> HashMap<ObjectId, UnblockedAt
         .collect()
 }
 
+/// CR 510.1c + CR 702.19b: the excess route is read from live state exactly as the
+/// `AssignCombatDamage` validator reads it — the current excess recipient (CR 506.4c) and the
+/// planeswalker's effective loyalty (CR 702.19c, CR 702.19e) — so the published split is one
+/// the validator accepts. `None` once the prompted attacker is no longer in combat, where
+/// the validator rejects the action before looking at any split.
+fn combat_damage_suggestion(state: &GameState) -> Option<CombatDamageSplit> {
+    let WaitingFor::AssignCombatDamage {
+        attacker_id,
+        total_damage,
+        blockers,
+        trample,
+        ..
+    } = &state.waiting_for
+    else {
+        return None;
+    };
+    let info = state
+        .combat
+        .as_ref()?
+        .attackers
+        .iter()
+        .find(|info| info.object_id == *attacker_id)?;
+    let route = match (trample, info.attack_target) {
+        (None, _) => ExcessRoute::ToBlockers,
+        (Some(TrampleKind::OverPlaneswalkers), AttackTarget::Planeswalker(_)) => {
+            let (loyalty, _) = compute_pw_loyalty_threshold(state, info);
+            ExcessRoute::OverPlaneswalker {
+                loyalty: loyalty.unwrap_or(0),
+            }
+        }
+        (Some(TrampleKind::Standard | TrampleKind::OverPlaneswalkers), _) => {
+            if info.resolve_damage_target(state, false).is_some() {
+                ExcessRoute::Trample
+            } else {
+                ExcessRoute::ToBlockers
+            }
+        }
+    };
+    Some(lethal_first_split(*total_damage, blockers, route))
+}
+
 /// CR 400.7 + CR 506.4c: each attacker's relation read through the combat authority, which
 /// drops a planeswalker or battle removed from combat (CR 506.4) and a player who has left
 /// the game; empty outside combat.
@@ -2331,7 +2952,11 @@ fn visible_exile_object_ids(state: &GameState) -> BTreeMap<PlayerId, Vec<ObjectI
                 .copied()
                 .filter(|object_id| {
                     state.objects.get(object_id).is_some_and(|object| {
-                        object.owner == player.id
+                        // CR 707.13 + CR 400.11: a copy created outside the game is
+                        // staged in exile only as casting-pipeline bookkeeping; it is
+                        // in no zone, so it is never part of the public exile pile.
+                        !object.is_outside_game()
+                            && object.owner == player.id
                             && (!object.face_down || object.display_visible_to_viewer)
                     })
                 })
@@ -2341,12 +2966,70 @@ fn visible_exile_object_ids(state: &GameState) -> BTreeMap<PlayerId, Vec<ObjectI
         .collect()
 }
 
+/// CR 121.1 + CR 702.24a: the draw the open unless-payment prompt asks for,
+/// with its count resolved against the pending ability as the payment would
+/// resolve it, and its repetition.
+fn unless_draw_cost(state: &GameState) -> Option<UnlessDrawCostView> {
+    let WaitingFor::UnlessPayment {
+        cost: AbilityCost::EffectCost { effect },
+        pending_effect,
+        repeat,
+        ..
+    } = &state.waiting_for
+    else {
+        return None;
+    };
+    let Effect::Draw { count, .. } = effect.as_ref() else {
+        return None;
+    };
+    let resolved =
+        crate::game::quantity::resolve_quantity_with_targets(state, count, pending_effect);
+    Some(UnlessDrawCostView {
+        cards: u32::try_from(resolved).unwrap_or(0),
+        instructions: repeat.unwrap_or(1),
+        stage: unless_draw_payment_stage(state),
+    })
+}
+
+/// CR 702.24a: the stage of the open draw unless-payment prompt, read from the
+/// rules state that holds the payment's parked owner.
+fn unless_draw_payment_stage(state: &GameState) -> UnlessDrawPaymentStage {
+    if crate::game::engine_payment_choices::awaits_payment_continuation(state) {
+        UnlessDrawPaymentStage::Continuing
+    } else {
+        UnlessDrawPaymentStage::Offered
+    }
+}
+
 fn shared_piles(state: &GameState) -> Option<SharedPilesView> {
     let view = SharedPilesView {
         library: state.shared_zone_holder(Zone::Library),
         graveyard: state.shared_zone_holder(Zone::Graveyard),
     };
     (view.library.is_some() || view.graveyard.is_some()).then_some(view)
+}
+
+/// CR 102.3 + CR 805.1: per-seat teammate lists from the team grouping.
+/// Iterates `topology::sides` directly — NOT `team_members`, which is
+/// living-only and would drop departed seats — emitting each side's mates
+/// minus the seat itself, in side order. Empty lists are omitted so
+/// individual formats carry no entries.
+fn teammate_seats(state: &GameState) -> BTreeMap<PlayerId, Vec<PlayerId>> {
+    let mut teammates = BTreeMap::new();
+    for side in crate::game::topology::sides(state) {
+        for &seat in &side.seats {
+            let mates: Vec<PlayerId> = side
+                .seats
+                .iter()
+                .copied()
+                .filter(|&mate| mate != seat)
+                .collect();
+            if !mates.is_empty() {
+                teammates.insert(seat, mates);
+            }
+        }
+    }
+    teammates
 }
 
 fn debug_library_cards(state: &GameState, viewer: Option<PlayerId>) -> Vec<DebugLibraryCardView> {
@@ -2425,6 +3108,80 @@ fn unique_authorized_submitter(state: &GameState) -> Option<PlayerId> {
     (submitters.len() == 1).then(|| submitters[0])
 }
 
+/// CR 805.5a + CR 723.5: the living seats entitled to answer the live
+/// priority window that have not passed it yet, each paired with its
+/// authorized actor. A member who already passed has no new decision until
+/// someone acts (which clears passes), so passed owners are excluded — the
+/// same strict-pending authority the headless AI driver reads.
+///
+/// A list whose owners name only the holder adds nothing to
+/// `WaitingFor::Priority`, and every consumer already falls back to the
+/// holder, so it is left empty (and omitted from the wire). The collapse keys
+/// on the OWNER projection, not the actors: a controlled holder-only window
+/// still collapses, and consumers fall back to `priority_player`, which the
+/// engine re-derives to the controller. The list is published only when a
+/// teammate can act on the window, which keeps individual-seat updates
+/// unchanged.
+fn priority_window_view(
+    state: &GameState,
+    viewer: Option<PlayerId>,
+) -> (Vec<DecisionBinding>, Option<PassDestination>) {
+    let WaitingFor::Priority { player: holder } = state.waiting_for else {
+        return (Vec::new(), None);
+    };
+    let mut bindings = crate::game::turn_control::pending_decision_bindings(state);
+    // CR 117.4 + CR 723.5: the destination goes only to an actor with an
+    // unpassed seat to answer for. A controller of several seats passes one
+    // seat per snapshot; `pass_submission` targets the first passable slot.
+    let destination = viewer
+        .filter(|actor| {
+            bindings.iter().any(|binding| {
+                binding.authorized_actor == *actor
+                    && super::priority::pass_offered(state, binding.semantic_owner)
+            })
+        })
+        .map(|_| {
+            if state.stack.is_empty() {
+                super::turns::projected_pass_step(state)
+            } else {
+                PassDestination::Resolve
+            }
+        });
+    if matches!(bindings.as_slice(), [only] if only.semantic_owner == holder) {
+        bindings.clear();
+    }
+    (bindings, destination)
+}
+
+/// CR 805.10b + CR 723.5: the living seats entitled to submit the combined
+/// attack declaration, each paired with its authorized actor. The declaration
+/// has no passes, so every living member of the attacking team is listed —
+/// unlike the priority projection above, nothing is ever excluded as
+/// already-passed.
+///
+/// A list whose owners name only the holder adds nothing to
+/// `WaitingFor::DeclareAttackers`, and every consumer already falls back to
+/// the holder, so it is left empty (and omitted from the wire). The collapse
+/// keys on the OWNER projection, not the actors: a controlled holder-only
+/// window still collapses, and consumers fall back to `priority_player`,
+/// which the engine re-derives to the controller. The list is published only
+/// when a teammate can submit on the window, which keeps individual-seat
+/// updates unchanged.
+fn declare_attackers_decision_bindings(state: &GameState) -> Vec<DecisionBinding> {
+    let WaitingFor::DeclareAttackers { player: holder, .. } = state.waiting_for else {
+        return Vec::new();
+    };
+    let bindings = crate::game::turn_control::pending_decision_bindings(state);
+    let owners: Vec<PlayerId> = bindings
+        .iter()
+        .map(|binding| binding.semantic_owner)
+        .collect();
+    if owners == [holder] {
+        return Vec::new();
+    }
+    bindings
+}
+
 /// CR 103.1: the starting player of the game this state describes, once it has
 /// been determined. `current_starting_player` alone cannot answer this: it is
 /// non-optional and `GameState::new` seeds it with a format default before any
@@ -2470,18 +3227,7 @@ fn turn_order_views(
         return (Vec::new(), None);
     }
 
-    let mut seen = BTreeSet::new();
-    let representatives: Vec<PlayerId> = state
-        .seat_order
-        .iter()
-        .copied()
-        .filter(|&player| crate::game::players::is_alive(state, player))
-        .filter_map(|player| {
-            let representative =
-                crate::game::topology::normalize_shared_turn_recipient(state, player);
-            seen.insert(representative).then_some(representative)
-        })
-        .collect();
+    let representatives = crate::game::topology::turn_representatives(state);
 
     if representatives.len() <= 2 {
         return (Vec::new(), None);
@@ -2507,16 +3253,6 @@ fn turn_order_views(
         .map(|slot| slot.turn_number);
 
     (turn_order, viewer_turn_number)
-}
-
-/// CR 732.2c: the axes `controller` has an accepted, not-yet-applied collapse for — growth in
-/// flight along CR 732.2c's advance to the proposal's ending point (see [`FamilyCollapseState`]).
-fn accepted_collapse_axes(state: &GameState, controller: PlayerId) -> BTreeSet<ResourceAxis> {
-    state
-        .pending_unbounded_materialization
-        .get(&controller)
-        .map(|items| state.scheduled_collapse_axes(items))
-        .unwrap_or_default()
 }
 
 /// The seat a resource axis LANDS ON, for the four axes that name one — and `None` for every
@@ -2546,6 +3282,8 @@ fn accepted_collapse_axes(state: &GameState, controller: PlayerId) -> BTreeSet<R
 ///   empty-draw loss and a self-mill the controller's own; the seat follows `p`.
 /// - CR 704.5c: `Poison(p)` — a poison ∞ drives the afflicted player toward the
 ///   10-poison loss, so it belongs to the VICTIM.
+/// - CR 107.14: `Energy(p)` — the reserve is `p`'s own, so it badges on its holder `p`, not on
+///   a victim.
 ///
 /// Every aggregate axis carries no victim `PlayerId` and therefore no seat.
 pub(crate) fn payload_seat(axis: ResourceAxis) -> Option<PlayerId> {
@@ -2553,7 +3291,8 @@ pub(crate) fn payload_seat(axis: ResourceAxis) -> Option<PlayerId> {
         ResourceAxis::Life(p)
         | ResourceAxis::DamageDealt(p)
         | ResourceAxis::LibraryDelta(p)
-        | ResourceAxis::Poison(p) => Some(p),
+        | ResourceAxis::Poison(p)
+        | ResourceAxis::Energy(p) => Some(p),
         ResourceAxis::Mana(_)
         | ResourceAxis::Counter(_, _)
         | ResourceAxis::Trigger(_)
@@ -2582,117 +3321,6 @@ fn attribution_player(axis: ResourceAxis, controller: PlayerId) -> PlayerId {
     payload_seat(axis).unwrap_or(controller)
 }
 
-/// CR 732.2a: whether the object-growth `∞` display set the accept registered for `axis`
-/// still has LIVE authority — i.e. at least one registered member is still on the
-/// battlefield (CR 110.1: a permanent stops being one as it moves to another zone).
-///
-/// The `Option` is the whole point, and the two negative answers are NOT the same thing:
-///
-/// - `Some(false)` = the axis HAS a registered board backing and every member of it has
-///   left the battlefield. The `∞` has no live authority behind it ⇒ **drop the row**,
-///   rather than render an `∞` badge beside an already-empty `∞` pile.
-/// - `None` = the axis NEVER registered a backing set. A mana engine registers no pile at
-///   all, and an untapped-growth loop's pile seed is a no-op on an empty set
-///   (`register_unbounded_loop_pile` early-returns). There is no live authority to consult
-///   ⇒ **badge unchanged**. Collapsing this into a `bool` would silently hide every
-///   unbacked `∞`, which is the opposite of the intended fix.
-///
-/// This is the SINGLE authority for "is this object-growth display set still on the board".
-/// The pile and counter-target loops in `derive_views` apply the same
-/// `state.battlefield.contains` test at MEMBER level; this is its SET-level closure, so all
-/// three read the same board in the same frame and none can be staler than another.
-///
-/// GRANULARITY — the rule that decides how an axis may consult a backing store:
-///
-/// > A CONTROLLER-keyed backing store can be READ AS an axis' backing if and only if the axis is
-/// > a UNIT variant. A DATA variant must derive its axis from each stored ELEMENT.
-///
-/// `TokensCreated` is a unit variant, so a controller can hold at most one of it and
-/// `unbounded_loop_pile[controller]` IS that axis' backing — a bijection, no granularity is
-/// assumed that the store does not have. `Counter(CounterClass, ObjectClass)` is a DATA
-/// variant: `mark_unbounded_loop` unions arbitrarily many per controller (`entry.extend`), so
-/// the controller-keyed store is strictly coarser than the axis and must NOT be read whole.
-/// It is read per ELEMENT instead — each stored `(ObjectId, CounterType)` pair derives its own
-/// axis through `types::game_state::collapsed_counter_axis`, and only the pairs matching THIS
-/// axis answer for it.
-///
-/// An earlier revision of this function read `unbounded_counter_targets` WHOLE for
-/// `Counter(..)`, and its doc claimed the error direction was safe — "over-KEEPS a badge, never
-/// over-drops one". That was FALSE, and measured so: one accepted proposal can carry both
-/// `Counter(Plus1Plus1, Creature)` (`analysis::corpus`'s `ResourceFamily::Counters`) and the
-/// display channel's object-agnostic `Counter(Other, Other)`, while only the latter's targets
-/// are ever registered — so when those targets left the battlefield the guard dropped EVERY
-/// counter row, including the one whose backing it had never consulted. The per-element
-/// derivation is what fixes that: a row is revoked only by the departure of pairs that derive
-/// ITS axis, and an axis with no registered pair at all answers `None` (badge kept), never
-/// `Some(false)`. Re-keying the store by `(controller, ResourceAxis)` would have asserted a
-/// scope the derivation does not have; deriving per element asserts none.
-///
-/// CR 400.7 — the FAIL-OPEN direction, stated because it is a design choice and not an
-/// accident: the pair is snapshotted at accept, but the axis it derives to is LIVE
-/// (`collapsed_counter_axis` reads `state.objects` on every projection). A bearer that ceased to
-/// exist derives `Counter(_, Other)`, which matches no registered pair for this axis, so nothing
-/// answers, and the answer is `None` — the badge is KEPT. Every drift in this bridge therefore
-/// leaves an `∞` standing one boundary too long; none can hide a real one. Witnessed by
-/// `bridge_drift_on_cease_to_exist_fails_open`.
-///
-/// Read-only: recomputed from live state on every `derive_views` call, nothing is stored,
-/// so nothing can go stale. Revoking the BADGE is a
-/// display decision; revoking the agreed GROWTH is not ours to make here.
-fn object_growth_backing(
-    state: &GameState,
-    controller: PlayerId,
-    axis: ResourceAxis,
-) -> Option<bool> {
-    match axis {
-        // The ∞ pile IS the registered backing set for the token axis
-        // (`register_unbounded_loop_pile`, written at accept by
-        // `materialize_object_growth_shortcut`).
-        ResourceAxis::TokensCreated => state
-            .unbounded_loop_pile
-            .get(&controller)
-            .map(|pile| pile.iter().any(|id| state.battlefield.contains(id))),
-        // CR 122.1: a counter is a marker ON AN OBJECT, so the counter axis' backing is the set
-        // of registered `(ObjectId, CounterType)` pairs that derive THIS axis — not the whole
-        // controller-keyed store (GRANULARITY, above). `?` on the lookup: a controller that
-        // never registered any target has no live authority to consult ⇒ `None` ⇒ badge kept.
-        ResourceAxis::Counter(..) => {
-            let targets = state.unbounded_counter_targets.get(&controller)?;
-            let mut any_for_axis = false;
-            let mut any_live = false;
-            for (id, ct) in targets {
-                if crate::types::game_state::collapsed_counter_axis(state, *id, ct) != axis {
-                    continue;
-                }
-                any_for_axis = true;
-                any_live |= state.battlefield.contains(id);
-            }
-            // No pair derives this axis ⇒ nothing registered a backing FOR IT ⇒ `None`, not
-            // `Some(false)`. That is the CR 400.7 fail-open in one expression.
-            any_for_axis.then_some(any_live)
-        }
-        // No registered board backing exists for these axes — no live authority to consult,
-        // badge unchanged. Exhaustive on purpose: a future ResourceAxis variant must decide
-        // which side it lands on rather than silently defaulting to "unbacked"; the
-        // unit-variant rule in this function's doc is the criterion for choosing.
-        ResourceAxis::Mana(_)
-        | ResourceAxis::Life(_)
-        | ResourceAxis::DamageDealt(_)
-        | ResourceAxis::LibraryDelta(_)
-        | ResourceAxis::Poison(_)
-        | ResourceAxis::Trigger(_)
-        | ResourceAxis::CardsDrawn
-        | ResourceAxis::Casts
-        | ResourceAxis::LandfallTriggers
-        | ResourceAxis::CombatPhases
-        | ResourceAxis::ExtraTurns
-        | ResourceAxis::DeathTriggers
-        | ResourceAxis::EtbTriggers
-        | ResourceAxis::LtbTriggers
-        | ResourceAxis::SacTriggers => None,
-    }
-}
-
 /// Aggregate player-affecting conditions into render-ready rows.
 ///
 /// Two sources, neither of which introduces new game logic:
@@ -2704,7 +3332,7 @@ fn object_growth_backing(
 ///    (CR 101.2 / 602.5 / 601.2a / 702.50b); `source` is the imposing card.
 ///
 /// Deliberately excluded: `GameRestriction::DamagePreventionDisabled` has no
-/// per-player axis (it scopes by source/target, CR 614.16) so it is not a
+/// per-player axis (it scopes by source/target, CR 615.12) so it is not a
 /// player condition; `player_ignores_hexproof` / `player_has_protection_from_everything`
 /// are beneficial capabilities, not afflictions; `player_cant_sacrifice_as_cost`
 /// is an object-parameterized per-payment query, not a player-level status.
@@ -2763,14 +3391,13 @@ fn player_status_views(state: &GameState) -> Vec<PlayerStatusView> {
             // DamagePreventionDisabled has no per-player axis — see fn docs.
             continue;
         };
-        // CR 514.2 + CR 500.7: a `UntilEndOfNextTurnOf` prohibition (Kang's "during
-        // that [extra] turn, power-up abilities can't be activated") is created
-        // pre-armed and only takes force during the granted turn, after the untap
-        // step converts it to `EndOfTurn` (turns.rs). Suppress the HUD status badge
-        // while it is still dormant so this display seam agrees with the activation
-        // gate (`is_blocked_by_cant_activate_abilities`) — they share the expiry
-        // variant as the single source of truth.
-        if matches!(expiry, RestrictionExpiry::UntilEndOfNextTurnOf { .. }) {
+        // CR 514.2 + CR 500.7: suppress the HUD status badge while the expiry is
+        // dormant — a pre-armed `UntilEndOfNextTurnOf` ban before its arming turn,
+        // or a granted-turn window ("during that [extra] turn, power-up abilities
+        // can't be activated" — Kang) on any other turn. `restriction_is_in_force`
+        // is the same gate the activation enforcement reads, so the display seam
+        // cannot disagree with it.
+        if !super::turns::restriction_is_in_force(state, expiry) {
             continue;
         }
         let kind = match activity {
@@ -2784,9 +3411,13 @@ fn player_status_views(state: &GameState) -> Vec<PlayerStatusView> {
                 }
             }
             // CR 508.1c: a "can't attack" prohibition is enforced only at the
-            // declare-attackers gate; it has no cast/activate HUD badge, so no
-            // player-status row is produced for it.
-            ProhibitedActivity::Attack { .. } => continue,
+            // declare-attackers gate. CR 509.1b: a "can't block with more than
+            // N creatures" cap is enforced only at the declare-blockers gate.
+            // Neither has a cast/activate HUD badge, so no player-status row is
+            // produced for them.
+            ProhibitedActivity::Attack { .. } | ProhibitedActivity::BlockWithMoreThan { .. } => {
+                continue
+            }
             // CR 116.2a: "can't play cards from <zone>" is enforced at the cast
             // and play-land gates; no dedicated HUD badge yet, so no status row.
             ProhibitedActivity::ProhibitPlayFromZone { .. } => continue,
@@ -2850,7 +3481,7 @@ fn restriction_affected_players(
         // affected player stays the activator independently of the source.
         RestrictionPlayerScope::TargetedPlayer
         | RestrictionPlayerScope::ParentTargetedPlayer
-        | RestrictionPlayerScope::ParentObjectTargetController
+        | RestrictionPlayerScope::ParentObjectTarget { .. }
         | RestrictionPlayerScope::ScopedPlayer
         | RestrictionPlayerScope::SourceController => Vec::new(),
         // CR 508.5a: `add_restriction` resolves the defending player to
@@ -2858,6 +3489,75 @@ fn restriction_affected_players(
         // restriction never carries an unresolved `DefendingPlayer` scope here.
         RestrictionPlayerScope::DefendingPlayer => Vec::new(),
     }
+}
+
+fn departed_copy_order_details(
+    authoritative: &GameState,
+    filtered: &GameState,
+    viewer: Option<PlayerId>,
+) -> HashMap<ObjectId, DepartedCopyOrderDisplay> {
+    use crate::game::visibility::{
+        identity_projection_for_unseated_viewer, identity_projection_for_viewer,
+        IdentityProjection, HIDDEN_CARD_NAME,
+    };
+
+    let WaitingFor::MemberOrderChoice {
+        purpose: MemberOrderPurpose::SpellCopies,
+        choices,
+        ..
+    } = &filtered.waiting_for
+    else {
+        return HashMap::new();
+    };
+    let Some(frame) = authoritative.active_repeat_for() else {
+        return HashMap::new();
+    };
+    let snapshots: Vec<_> = choices
+        .iter()
+        .filter(|id| !authoritative.stack.iter().any(|entry| entry.id == **id))
+        .filter_map(|&id| DepartedStackSpell::find_source(&frame.spell_copy_sources, id))
+        .collect();
+    if snapshots.is_empty() {
+        return HashMap::new();
+    }
+    let identity_projection = match viewer {
+        Some(viewer) => identity_projection_for_viewer(authoritative, viewer),
+        None => identity_projection_for_unseated_viewer(authoritative),
+    };
+    snapshots
+        .into_iter()
+        .map(|snapshot| {
+            let id = snapshot.entry.id;
+            // CR 400.2 + CR 708.5: apply the viewer’s identity redaction to the
+            // snapshot as well. The filtered object covers staged-view redaction.
+            let identity_hidden = snapshot.object.face_down
+                || matches!(
+                    identity_projection.get(&id),
+                    Some(IdentityProjection::Hidden | IdentityProjection::FaceDownRedacted)
+                )
+                || filtered
+                    .objects
+                    .get(&id)
+                    .is_some_and(|object| object.name == HIDDEN_CARD_NAME);
+            let row = DepartedCopyOrderDisplay {
+                source_name: if identity_hidden {
+                    HIDDEN_CARD_NAME.to_owned()
+                } else {
+                    snapshot.object.name.clone()
+                },
+                kind_label: "Spell".to_owned(),
+                ability_description: if identity_hidden {
+                    None
+                } else {
+                    snapshot
+                        .entry
+                        .ability()
+                        .and_then(|ability| ability.description.clone())
+                },
+            };
+            (id, row)
+        })
+        .collect()
 }
 
 fn stack_entry_details(state: &GameState) -> HashMap<ObjectId, StackEntryDisplay> {
@@ -2933,27 +3633,9 @@ fn stack_entry_detail(state: &GameState, entry: &StackEntry) -> StackEntryDispla
             | StackEntryKind::CombatDamage { .. } => None,
         },
         // CR 109.4 + CR 601.2a: the live controller, EXCEPT during the
-        // announcement window. Between `announce_spell_on_stack` and cast
-        // finalization the `StackEntry` is already on the stack while the
-        // object is still in its ORIGIN zone, and an off-stack, off-battlefield
-        // object's `controller` is its OWNER — so for a cast from a zone the
-        // caster does not own (Gonti / Etali / Memory Plunder), reading the
-        // object there renders the row under the opponent's seat and inverts
-        // the You/Opp label for both players until finalization.
-        //
-        // `stack_object_controller`'s own doc records this window but argues it
-        // is unobservable because only the caster holds priority; that argument
-        // covers LEGALITY reads, and this is a display projection, which is
-        // exactly the non-legality observer that does see it. Guarded here
-        // rather than inside the accessor so the legality readers keep the
-        // semantics they were reasoned about with — `derive_views` takes
-        // `&GameState` and structurally cannot flush, so the projection is the
-        // one caller that needs the narrower answer.
-        controller: state
-            .objects
-            .get(&entry.id)
-            .filter(|obj| obj.zone == crate::types::zones::Zone::Stack)
-            .map_or(entry.controller, |obj| obj.controller),
+        // announcement window — see `stack::stack_display_controller`, the single
+        // authority both this row and the display group key read.
+        controller: stack_display_controller(state, entry),
     }
 }
 
@@ -3084,7 +3766,7 @@ fn combat_damage_label(sub_step: CombatDamageSubStep) -> String {
 
 fn stack_entry_targets(state: &GameState, entry: &StackEntry) -> Vec<StackTargetDisplay> {
     let targets = match &entry.kind {
-        StackEntryKind::KeywordAction { action } => keyword_action_targets(action),
+        StackEntryKind::KeywordAction { action } => action.targets(),
         _ => effective_stack_ability(state, entry)
             .ability
             .map(|ability| {
@@ -3105,17 +3787,6 @@ fn stack_entry_targets(state: &GameState, entry: &StackEntry) -> Vec<StackTarget
             target,
         })
         .collect()
-}
-
-fn keyword_action_targets(action: &KeywordAction) -> Vec<TargetRef> {
-    match action {
-        KeywordAction::Equip {
-            target_creature_id, ..
-        } => vec![TargetRef::Object(*target_creature_id)],
-        KeywordAction::Crew { .. }
-        | KeywordAction::Saddle { .. }
-        | KeywordAction::Station { .. } => Vec::new(),
-    }
 }
 
 fn target_label(state: &GameState, target: &TargetRef) -> String {
@@ -3345,34 +4016,35 @@ mod tests {
     use super::*;
     use crate::game::combat::CombatState;
     use crate::game::game_object::ObjectIncarnationRefExt;
+    use crate::game::scenario::{GameScenario, P0, P1};
     use crate::game::triggers::{PendingTrigger, PendingTriggerContext};
+    use crate::game::visibility::{filter_state_for_unseated_viewer, filter_state_for_viewer};
     use crate::game::zones::create_object;
     use crate::types::ability::{
         DelayedTriggerCondition, DelayedTriggerKind, Duration, Effect, EffectKind, ModalChoice,
         ResolvedAbility, RestrictionExpiry, StaticCondition, TargetFilter, TargetRef,
     };
+    use crate::types::actions::GameAction;
     use crate::types::card_printing::CardPrinting;
     use crate::types::card_type::CoreType;
     use crate::types::format::FormatConfig;
     use crate::types::game_state::{
-        CommanderDamageEntry, DelayedTrigger, DistributionScope, DistributionUnit, PendingCast,
-        StackEntry, StackEntryKind, StackPaidSnapshot, TargetEffectDetail, TargetSelectionProgress,
-        TargetSelectionSlot, TriggerOrderGroup, WaitingFor, ZoneChangeRecord,
+        CastPaymentMode, CommanderDamageEntry, DelayedTrigger, DistributionScope, DistributionUnit,
+        PendingCast, StackEntry, StackEntryKind, StackPaidSnapshot, TargetEffectDetail,
+        TargetSelectionProgress, TargetSelectionSlot, TriggerOrderGroup, WaitingFor,
+        ZoneChangeRecord,
     };
     use crate::types::identifiers::{
         CardId, DelayedTriggerInstanceId, DelayedTriggerOrigin, DelayedTriggerToken, TriggerFiring,
     };
-    use crate::types::mana::ManaCost;
+    use crate::types::mana::{ManaCost, ManaType, ManaUnit};
     use crate::types::phase::Phase;
     use crate::types::statics::ActivationExemption;
     use crate::types::zones::Zone;
     use std::collections::HashMap;
 
     fn emblem_printing(collector: &str) -> SharedPrinting {
-        SharedPrinting::new(CardPrinting {
-            set_code: "owner".into(),
-            collector_number: collector.into(),
-        })
+        SharedPrinting::new(CardPrinting::owner("owner", collector))
     }
 
     /// A synthetic emblem row fixture. No printed emblem carries an activated ability or empty
@@ -3420,6 +4092,7 @@ mod tests {
                 trigger_event: None,
                 description: None,
                 subject_match_count: None,
+                damage_total: None,
                 die_result: None,
                 provenance: None,
             },
@@ -3800,10 +4473,7 @@ mod tests {
                 actual_mana_spent: 0,
             },
             StackEntryKind::KeywordAction {
-                action: KeywordAction::Equip {
-                    equipment_id: id,
-                    target_creature_id: id,
-                },
+                action: KeywordAction::equip(&state.objects[&id], &state.objects[&id]),
             },
             StackEntryKind::CombatDamage {
                 sub_step: CombatDamageSubStep::Regular,
@@ -3940,6 +4610,48 @@ mod tests {
                 wire["derived"]["waiting_for_identity"],
                 "ae290362dc64d95b65ecb96ab3bd73cb33c820ddf926c06d687a9631c217bd1d"
             );
+        }
+    }
+
+    /// The priority-window identity is optional in base views, published only on
+    /// filtered delivery, only at ordinary Priority, and identical for every viewer.
+    #[test]
+    fn priority_window_identity_is_filtered_only_priority_only_and_viewer_independent() {
+        let mut state = GameState::new_two_player(0);
+        assert_eq!(
+            state.waiting_for,
+            WaitingFor::Priority {
+                player: PlayerId(0)
+            }
+        );
+        for base in [
+            DerivedViews::default(),
+            derive_views(&state, Some(PlayerId(0))),
+        ] {
+            let wire = serde_json::to_value(base).unwrap();
+            assert!(wire.get("priority_window_identity").is_none());
+        }
+        let legacy: DerivedViews = serde_json::from_str("{}").unwrap();
+        assert!(legacy.priority_window_identity.is_none());
+
+        // The first Priority window of a game publishes Some(0), not an omission.
+        for viewer in [Some(PlayerId(0)), Some(PlayerId(1)), None] {
+            let wire = serde_json::to_value(ClientGameStateRef::wrap(&state, viewer)).unwrap();
+            assert_eq!(wire["derived"]["priority_window_identity"], 0);
+        }
+
+        state.priority_windows_opened = 5;
+        for viewer in [Some(PlayerId(0)), Some(PlayerId(1)), None] {
+            let wire = serde_json::to_value(ClientGameStateRef::wrap(&state, viewer)).unwrap();
+            assert_eq!(wire["derived"]["priority_window_identity"], 5, "{viewer:?}");
+        }
+
+        // Not at ordinary Priority: omitted (reach guard: the counter is still non-zero).
+        state.waiting_for = WaitingFor::GameOver { winner: None };
+        assert_eq!(state.priority_windows_opened, 5);
+        for viewer in [Some(PlayerId(0)), None] {
+            let wire = serde_json::to_value(ClientGameStateRef::wrap(&state, viewer)).unwrap();
+            assert!(wire["derived"].get("priority_window_identity").is_none());
         }
     }
 
@@ -4237,6 +4949,348 @@ mod tests {
         assert!(views.dungeon_rooms.is_empty());
     }
 
+    /// Minimal Horde game with one deployed Boss plus one Boss still waiting
+    /// face down in the Boss pile: the engine-owned seat/Boss identity the
+    /// Horde HUD renders instead of scanning command-zone objects itself.
+    fn setup_horde_game_with_boss() -> (GameState, PlayerId, ObjectId) {
+        use crate::types::format::{ChallengeDeck, FormatConfig};
+
+        let mut state = GameState::new(
+            FormatConfig::horde(ChallengeDeck::TurtleTeamUpHorde.default_ruleset()),
+            3,
+            42,
+        );
+        let horde = state.format_config.archenemy_player().expect("Horde seat");
+        let boss = create_object(
+            &mut state,
+            CardId(9001),
+            horde,
+            "Shredder, Foot Clan Overlord".into(),
+            Zone::Command,
+        );
+        let obj = state.objects.get_mut(&boss).expect("deployed Boss");
+        obj.card_types.core_types.push(CoreType::Boss);
+        obj.face_down = false;
+        let pile_boss = create_object(
+            &mut state,
+            CardId(9002),
+            horde,
+            "Chrome Dome, Cyber-Ninja".into(),
+            Zone::Command,
+        );
+        // The pile birth pattern (`create_boss_deck_card`): born into the
+        // command zone face down, then held in the pile instead of the list.
+        state.command_zone.retain(|id| *id != pile_boss);
+        let pile = state.objects.get_mut(&pile_boss).expect("pile Boss");
+        pile.card_types.core_types.push(CoreType::Boss);
+        pile.face_down = true;
+        state.boss_deck.push_back(pile_boss);
+        (state, horde, boss)
+    }
+
+    /// The Horde view projects the engine's own answers: designated seats,
+    /// survivors in seat order, and the deployed Boss set — while the
+    /// face-down Boss pile stays out of the Boss list.
+    #[test]
+    fn horde_view_projects_seats_and_deployed_boss() {
+        let (state, horde, boss) = setup_horde_game_with_boss();
+        let views = derive_views(&state, None);
+        let horde_view = views.horde.expect("Horde games project a Horde view");
+        assert_eq!(
+            horde_view.horde_seat_ids,
+            vec![horde],
+            "fresh setup designates the archenemy seat"
+        );
+        let expected_heroes: Vec<PlayerId> = state
+            .seat_order
+            .iter()
+            .copied()
+            .filter(|id| *id != horde)
+            .collect();
+        assert_eq!(expected_heroes.len(), 2, "two survivors in a 3-seat game");
+        assert_eq!(
+            horde_view.hero_player_ids, expected_heroes,
+            "survivors are the non-Horde seats in seat order"
+        );
+        assert_eq!(
+            horde_view.deployed_boss_ids,
+            vec![boss],
+            "only the face-up command-zone Boss deploys; the pile Boss is excluded"
+        );
+    }
+
+    /// A compatible snapshot omitting the seat vector still resolves: the
+    /// projection reads the stored designation plus the archenemy fallback,
+    /// never the raw vector alone. Exercised through the delivered viewer
+    /// path (`filter_state_for_viewer` + `derive_filtered_views`), with the
+    /// omission asserted on the filtered state so the fallback conjunct — not
+    /// the stored vec — is what answers.
+    #[test]
+    fn horde_view_resolves_horde_seat_with_omitted_seat_vector() {
+        let (mut state, horde, boss) = setup_horde_game_with_boss();
+        state.horde_seats.clear();
+        let viewer = state
+            .seat_order
+            .iter()
+            .copied()
+            .find(|id| *id != horde)
+            .expect("a survivor viewer");
+        let filtered = crate::game::visibility::filter_state_for_viewer(&state, viewer);
+        assert!(
+            filtered.horde_seats.is_empty(),
+            "precondition: the delivered snapshot omits the seat vector"
+        );
+        assert_eq!(
+            crate::game::topology::archenemy(&filtered),
+            Some(horde),
+            "precondition: the archenemy fallback input survives filtering"
+        );
+        let views = derive_filtered_views(&state, &filtered, Some(viewer));
+        let horde_view = views.horde.expect("Horde games project a Horde view");
+        assert_eq!(
+            horde_view.horde_seat_ids,
+            vec![horde],
+            "omitted vector falls back to the archenemy seat"
+        );
+        assert_eq!(
+            horde_view.deployed_boss_ids,
+            vec![boss],
+            "the public deployed Boss survives viewer filtering"
+        );
+    }
+
+    /// Non-Horde formats project no Horde view at all.
+    #[test]
+    fn horde_view_absent_outside_horde_format() {
+        let state = GameState::new(FormatConfig::standard(), 2, 42);
+        assert!(
+            derive_views(&state, None).horde.is_none(),
+            "no Horde view outside Horde games"
+        );
+    }
+
+    /// The Horde view publishes the engine's per-seat phased-in creature
+    /// census: Horde-controlled phased-in creatures count per seat, a
+    /// survivor's creature and a Horde non-creature don't, production
+    /// phase-outs decrement down to sparse-absent, and a two-Horde deck
+    /// reports both seats' unequal counts.
+    #[test]
+    fn horde_view_publishes_per_seat_creature_census() {
+        let (mut state, horde, _boss) = setup_horde_game_with_boss();
+        let survivor = state
+            .seat_order
+            .iter()
+            .copied()
+            .find(|id| *id != horde)
+            .expect("a survivor seat");
+
+        // {horde: 2}: two phased-in Horde creatures, plus the exclusions — a
+        // survivor creature and a Horde enchantment.
+        let ooze = create_object(
+            &mut state,
+            CardId(9101),
+            horde,
+            "Horde Ooze".into(),
+            Zone::Battlefield,
+        );
+        let beast = create_object(
+            &mut state,
+            CardId(9102),
+            horde,
+            "Horde Beast".into(),
+            Zone::Battlefield,
+        );
+        for id in [ooze, beast] {
+            state
+                .objects
+                .get_mut(&id)
+                .expect("seeded Horde creature")
+                .card_types
+                .core_types
+                .push(CoreType::Creature);
+        }
+        let elf = create_object(
+            &mut state,
+            CardId(9103),
+            survivor,
+            "Survivor Elf".into(),
+            Zone::Battlefield,
+        );
+        state
+            .objects
+            .get_mut(&elf)
+            .expect("seeded survivor creature")
+            .card_types
+            .core_types
+            .push(CoreType::Creature);
+        let aura = create_object(
+            &mut state,
+            CardId(9104),
+            horde,
+            "Horde Aura".into(),
+            Zone::Battlefield,
+        );
+        state
+            .objects
+            .get_mut(&aura)
+            .expect("seeded Horde enchantment")
+            .card_types
+            .core_types
+            .push(CoreType::Enchantment);
+
+        let census = |state: &GameState| {
+            derive_views(state, None)
+                .horde
+                .expect("Horde games project a Horde view")
+                .creature_counts
+        };
+        assert_eq!(
+            census(&state).get(&horde),
+            Some(&2),
+            "two phased-in Horde creatures census as {{horde: 2}}"
+        );
+        assert_eq!(
+            census(&state).len(),
+            1,
+            "the survivor's creature and the Horde enchantment are excluded"
+        );
+
+        // Production phase-outs walk the count 2 → 1 → sparse-absent.
+        let mut events = Vec::new();
+        crate::game::phasing::phase_out_object(
+            &mut state,
+            ooze,
+            crate::game::game_object::PhaseOutCause::Directly,
+            &mut events,
+        );
+        assert_eq!(
+            census(&state).get(&horde),
+            Some(&1),
+            "phasing one of two creatures out decrements to 1"
+        );
+        crate::game::phasing::phase_out_object(
+            &mut state,
+            beast,
+            crate::game::game_object::PhaseOutCause::Directly,
+            &mut events,
+        );
+        assert!(
+            !census(&state).contains_key(&horde),
+            "no phased-in creatures leaves the seat sparsely absent"
+        );
+
+        // Two-Horde deck: each seat reports its own count (1 vs 3).
+        let (mut two, first, _) = setup_horde_game_with_boss();
+        let second = two
+            .seat_order
+            .iter()
+            .copied()
+            .find(|id| *id != first)
+            .expect("a second seat");
+        two.horde_seats = vec![first, second];
+        for (index, seat) in [first, second, second, second].into_iter().enumerate() {
+            let id = create_object(
+                &mut two,
+                CardId(9200 + index as u64),
+                seat,
+                format!("Two-seat creature {index}"),
+                Zone::Battlefield,
+            );
+            two.objects
+                .get_mut(&id)
+                .expect("seeded two-seat creature")
+                .card_types
+                .core_types
+                .push(CoreType::Creature);
+        }
+        let two_census = census(&two);
+        assert_eq!(
+            two_census.get(&first),
+            Some(&1),
+            "the first Horde seat censuses its own single creature"
+        );
+        assert_eq!(
+            two_census.get(&second),
+            Some(&3),
+            "the second Horde seat censuses its own three creatures"
+        );
+    }
+
+    /// Wire shape: the Horde view serializes through `ClientGameStateRef` →
+    /// JSON → `ClientGameState`; the populated census key round-trips, and the
+    /// empty Boss list and empty census omit their keys.
+    #[test]
+    fn horde_view_round_trip_through_wire() {
+        let (mut state, horde, boss) = setup_horde_game_with_boss();
+        for (index, card) in [CardId(9301), CardId(9302)].into_iter().enumerate() {
+            let id = create_object(
+                &mut state,
+                card,
+                horde,
+                format!("Wire creature {index}"),
+                Zone::Battlefield,
+            );
+            state
+                .objects
+                .get_mut(&id)
+                .expect("seeded wire creature")
+                .card_types
+                .core_types
+                .push(CoreType::Creature);
+        }
+        let json =
+            serde_json::to_string(&ClientGameStateRef::wrap(&state, None)).expect("serialize");
+        assert!(
+            json.contains("deployed_boss_ids"),
+            "Boss key present when a Boss is deployed"
+        );
+        assert!(
+            json.contains("creature_counts"),
+            "census key present when a Horde seat controls creatures"
+        );
+        let round: ClientGameState = serde_json::from_str(&json).expect("deserialize");
+        let horde_view = round.derived.horde.expect("Horde view survives the wire");
+        assert_eq!(horde_view.horde_seat_ids, vec![horde]);
+        assert_eq!(horde_view.deployed_boss_ids, vec![boss]);
+        assert_eq!(
+            horde_view.creature_counts.get(&horde),
+            Some(&2),
+            "the populated census round-trips as {{horde: 2}}"
+        );
+
+        // Pre-deploy: the view is present (seats are known at setup) but the
+        // Boss list is empty, so its key is omitted. The board is empty too,
+        // so the census key is omitted and round-trips empty.
+        let (mut undeployed, undeployed_horde, _) = setup_horde_game_with_boss();
+        undeployed.command_zone.clear();
+        let empty_json = serde_json::to_string(&ClientGameStateRef::wrap(&undeployed, None))
+            .expect("serialize pre-deploy");
+        assert!(
+            empty_json.contains("\"horde\":"),
+            "the view itself is present before the first stage deploys"
+        );
+        assert!(
+            !empty_json.contains("deployed_boss_ids"),
+            "empty Boss list omits its key"
+        );
+        assert!(
+            !empty_json.contains("creature_counts"),
+            "empty census omits its key"
+        );
+        let empty_round: ClientGameState =
+            serde_json::from_str(&empty_json).expect("deserialize pre-deploy");
+        let empty_view = empty_round
+            .derived
+            .horde
+            .expect("pre-deploy view survives the wire");
+        assert_eq!(empty_view.horde_seat_ids, vec![undeployed_horde]);
+        assert!(empty_view.deployed_boss_ids.is_empty());
+        assert!(
+            empty_view.creature_counts.is_empty(),
+            "the omitted census round-trips empty"
+        );
+    }
+
     /// JIT short-circuit: non-Commander formats must return an empty view
     /// without walking `state.commander_damage`. Verifies the map is empty
     /// even when the flat list has entries (defensive; this shouldn't
@@ -4256,373 +5310,6 @@ mod tests {
         assert!(
             views.commander_damage_by_attacker.is_empty(),
             "non-Commander format must short-circuit regardless of stored damage entries"
-        );
-    }
-
-    /// Counter-row revocation is AXIS-SCOPED: the departure of a registered pair may revoke the
-    /// axis THAT PAIR DERIVES, and no other.
-    ///
-    /// A controller-keyed backing store may be read WHOLE only when the axis is a UNIT variant.
-    /// `TokensCreated` is one — at most one per controller, so `unbounded_loop_pile[controller]`
-    /// IS that axis' backing. `Counter(CounterClass, ObjectClass)` is not: `mark_unbounded_loop`
-    /// unions arbitrary axes for one controller, so the store is strictly coarser than the axis
-    /// and is read PER ELEMENT instead — each registered `(ObjectId, CounterType)` derives its own
-    /// axis through `types::game_state::collapsed_counter_axis`.
-    ///
-    /// Both wrong answers this fixture rules out are real revisions of this code. The
-    /// controller-keyed `Some(false)` originally shipped here revoked EVERY counter row at once,
-    /// including axes whose backing was never in that set: a certified proposal can carry both
-    /// `Counter(Plus1Plus1, Creature)` (`analysis::corpus`'s `ResourceFamily::Counters`) and the
-    /// display channel's object-agnostic `Counter(Other, Other)`, while only the latter's targets
-    /// are ever registered. Refusing entirely (`None` for every `Counter(..)`) is the opposite
-    /// error: the departed axis keeps a badge it has no backing for.
-    ///
-    /// Two-sided on ONE assertion pair: reverting the arm to `None` reds "Generic gone"; dropping
-    /// the per-pair `collapsed_counter_axis` filter — i.e. exactly the original axis-blind code —
-    /// reds "Plus1Plus1 survives". The CONTROL runs FIRST as the non-vacuity anchor: it proves
-    /// this wire can carry two counter rows at all, which a "rows survived" assertion alone cannot
-    /// establish.
-    ///
-    /// CONTRACT — NOT REACHABLE AT ACCEPT, which is a narrower claim than "production cannot build
-    /// it". At accept both writes happen in one `materialize_object_growth_shortcut` body, so a
-    /// registered backing with no stash is both-or-neither there. POST-boundary it IS producible:
-    /// `take_pending_materialization` drops the stash while `clear_collapsed_materializations` can
-    /// re-insert surviving targets. The rig is hand-built because the accept-time shape is the one
-    /// being excluded, not because the state is unreachable.
-    #[test]
-    fn counter_row_revocation_is_axis_scoped() {
-        use crate::analysis::resource::{CounterClass, ObjectClass, ResourceAxis};
-        use crate::game::zones::move_to_zone;
-        use crate::types::counter::CounterType;
-        use crate::types::events::GameEvent;
-
-        // The two axes one accepted counter-growth proposal can carry at once. Only the
-        // object-agnostic one is the display channel's, and only ITS targets get registered.
-        let plus1_axis = ResourceAxis::Counter(CounterClass::Plus1Plus1, ObjectClass::Creature);
-        let generic_axis = ResourceAxis::Counter(CounterClass::Other, ObjectClass::Other);
-
-        let build = || {
-            let mut state = GameState::new_two_player(42);
-            let target = create_object(
-                &mut state,
-                CardId(1),
-                PlayerId(0),
-                "Pentad Prism".to_string(),
-                Zone::Battlefield,
-            );
-            state.mark_unbounded_loop(
-                PlayerId(0),
-                &[plus1_axis, generic_axis],
-                &[plus1_axis, generic_axis],
-            );
-            // CR 701.34a: the registered backing is the GENERIC channel's, derived axis-blind.
-            // Nothing here backs `plus1_axis` — that is the whole point.
-            state.register_unbounded_counter_targets(
-                PlayerId(0),
-                vec![(target, CounterType::Generic("charge".to_string()))],
-            );
-            (state, target)
-        };
-
-        let rows = |state: &GameState| -> Vec<ResourceAxis> {
-            derive_views(state, Some(PlayerId(0)))
-                .unbounded_resources
-                .iter()
-                .map(|r| r.axis)
-                .collect()
-        };
-
-        // CONTROL first — the reach anchor: both marked axes reach the wire.
-        let (control, _kept) = build();
-        let control_rows = rows(&control);
-        assert!(
-            control_rows.contains(&plus1_axis) && control_rows.contains(&generic_axis),
-            "THE assertion (control): both marked counter axes reach the wire, got {control_rows:?}"
-        );
-
-        // SUBJECT: the only registered (Generic) target leaves the battlefield.
-        let (mut subject, target) = build();
-        let mut events: Vec<GameEvent> = Vec::new();
-        move_to_zone(&mut subject, target, Zone::Graveyard, &mut events);
-        assert!(
-            !subject.battlefield.contains(&target),
-            "precondition: the registered target really left the battlefield"
-        );
-        let subject_rows = rows(&subject);
-        assert!(
-            !subject_rows.contains(&generic_axis),
-            "THE assertion (subject, half 1): the departed pair derives `generic_axis`, so THAT \
-             row loses its live backing and is revoked, got {subject_rows:?}"
-        );
-        assert!(
-            subject_rows.contains(&plus1_axis),
-            "THE assertion (subject, half 2): NO registered pair derives `plus1_axis`, so nothing \
-             answers for it and the badge is kept — an axis-blind guard would drop it too, got \
-             {subject_rows:?}"
-        );
-    }
-
-    /// CR 732.2c: once the last player accepts, the shortcut IS TAKEN — so an accepted TOKEN
-    /// collapse keeps its `∞` row even after its entire registered pile has left the battlefield.
-    /// The growth still lands at the boundary, and a row that vanished first would have the HUD
-    /// deny a result the table already agreed to.
-    ///
-    /// Three arms, and the third is what stops the second from being vacuous:
-    /// - REACH: the backing check really answers `Some(false)` on this rig, so the gate's second
-    ///   conjunct is live and the row survival below is decided by the FIRST conjunct.
-    /// - SUBJECT: with a stash, the row is present.
-    /// - NON-VACUITY: same departure, NO stash ⇒ the row must DIE. Without it, "the row survived"
-    ///   would also pass against a projection that never revokes anything.
-    ///
-    /// REVERT-PROBE: drop `!accepted_axes.contains_key(&axis)` from the gate ⇒ the SUBJECT arm
-    /// reds. (Dropping a negated restricting conjunct makes the `continue` fire MORE often, so
-    /// rows are dropped MORE and a PRESENCE assertion is what flips; the NON-VACUITY arm stays
-    /// green, since its `accepted_axes` is empty either way.)
-    #[test]
-    fn an_accepted_token_collapse_keeps_its_row_when_its_pile_dies() {
-        use crate::game::zones::move_to_zone;
-        use crate::types::events::GameEvent;
-        use crate::types::game_state::PersistentAxisMaterialization;
-
-        let p0 = PlayerId(0);
-        let build = |accepted: bool| {
-            let mut state = GameState::new(FormatConfig::standard(), 2, 42);
-            let token = create_object(
-                &mut state,
-                CardId(1),
-                p0,
-                "Saproling".to_string(),
-                Zone::Battlefield,
-            );
-            state.mark_unbounded_loop(
-                p0,
-                &[ResourceAxis::TokensCreated],
-                &[ResourceAxis::TokensCreated],
-            );
-            state.register_unbounded_loop_pile(p0, BTreeSet::from([token]));
-            if accepted {
-                state.register_pending_materialization(
-                    p0,
-                    PersistentAxisMaterialization::Tokens(Box::new(
-                        crate::types::game_state::TokenGrowth {
-                            profile: family_test_token_profile(),
-                            per_cycle_delta: 1,
-                        },
-                    )),
-                );
-            }
-            let mut events: Vec<GameEvent> = Vec::new();
-            move_to_zone(&mut state, token, Zone::Graveyard, &mut events);
-            assert!(
-                !state.battlefield.contains(&token),
-                "precondition: the whole registered pile really left the battlefield"
-            );
-            state
-        };
-
-        let has_token_row = |state: &GameState| -> bool {
-            derive_views(state, Some(p0))
-                .unbounded_resources
-                .iter()
-                .any(|r| r.axis == ResourceAxis::TokensCreated)
-        };
-
-        // REACH: the backing authority answers `Some(false)` — the gate's second conjunct is TRUE
-        // on this rig, so nothing below is decided by an inert check.
-        let subject = build(true);
-        assert_eq!(
-            object_growth_backing(&subject, p0, ResourceAxis::TokensCreated),
-            Some(false),
-            "reach: the pile is registered and entirely gone, so the backing check says so"
-        );
-
-        // SUBJECT: an accepted collapse keeps the row anyway (CR 732.2c).
-        assert!(
-            has_token_row(&subject),
-            "an ACCEPTED token collapse keeps its ∞ row when its pile dies — the growth still \
-             lands at the boundary"
-        );
-
-        // NON-VACUITY: the identical departure without a stash must drop the row.
-        assert!(
-            !has_token_row(&build(false)),
-            "with NO accepted collapse the same dead pile revokes the row — otherwise the arm \
-             above measures a projection that never revokes anything"
-        );
-    }
-
-    /// The same CR 732.2c acceptance gate, through the OTHER `object_growth_backing` arm: an
-    /// accepted COUNTER collapse keeps its row when every registered target has left the
-    /// battlefield.
-    ///
-    /// Carries two extra pins the token twin does not need, because the counter arm derives its
-    /// backing per element rather than reading a store whole:
-    /// - the `collapsed_counter_axis` REACH pin, so every later assertion is provably about the
-    ///   axis this rig actually registers a pair for;
-    /// - `object_growth_backing(..) == Some(true)` while the bearer is alive. That is the V4
-    ///   discriminator: an arm that was never implemented (or reverted to `None`) reds HERE, which
-    ///   is what stops "the row survived" from being vacuous — a `None` arm keeps every row too.
-    #[test]
-    fn an_accepted_counter_collapse_keeps_its_row_when_its_targets_die() {
-        use crate::game::zones::move_to_zone;
-        use crate::types::counter::CounterType;
-        use crate::types::events::GameEvent;
-        use crate::types::game_state::{
-            collapsed_counter_axis, CounterGrowth, PersistentAxisMaterialization,
-        };
-
-        let p0 = PlayerId(0);
-        let charge = CounterType::Generic("charge".to_string());
-        let build = |accepted: bool| {
-            let mut state = GameState::new(FormatConfig::standard(), 2, 42);
-            let prism = create_object(
-                &mut state,
-                CardId(1),
-                p0,
-                "Pentad Prism".to_string(),
-                Zone::Battlefield,
-            );
-            let axis = collapsed_counter_axis(&state, prism, &charge);
-            state.mark_unbounded_loop(p0, &[axis], &[axis]);
-            state.register_unbounded_counter_targets(p0, vec![(prism, charge.clone())]);
-            if accepted {
-                state.register_pending_materialization(
-                    p0,
-                    PersistentAxisMaterialization::Counters(vec![CounterGrowth {
-                        object: prism,
-                        counter: charge.clone(),
-                        per_cycle_delta: 1,
-                    }]),
-                );
-            }
-            (state, prism, axis)
-        };
-
-        let has_axis_row = |state: &GameState, axis: ResourceAxis| -> bool {
-            derive_views(state, Some(p0))
-                .unbounded_resources
-                .iter()
-                .any(|r| r.axis == axis)
-        };
-
-        // REACH (a): the registered pair really derives the marked axis.
-        let (mut subject, prism, axis) = build(true);
-        assert_eq!(
-            collapsed_counter_axis(&subject, prism, &charge),
-            axis,
-            "reach: the registered pair derives the axis this test is about"
-        );
-        // REACH (b): the counter arm ANSWERS, and answers positively while the bearer is alive.
-        // A `None` (never-implemented) arm reds here.
-        assert_eq!(
-            object_growth_backing(&subject, p0, axis),
-            Some(true),
-            "reach: the Counter(..) arm consults the registered pairs and finds a live one"
-        );
-
-        let mut events: Vec<GameEvent> = Vec::new();
-        move_to_zone(&mut subject, prism, Zone::Graveyard, &mut events);
-        assert_eq!(
-            object_growth_backing(&subject, p0, axis),
-            Some(false),
-            "reach: with the only registered bearer gone the arm says the backing is dead — the \
-             gate's second conjunct is live"
-        );
-
-        // SUBJECT: the accepted collapse keeps the row anyway.
-        assert!(
-            has_axis_row(&subject, axis),
-            "an ACCEPTED counter collapse keeps its ∞ row when its targets die"
-        );
-
-        // NON-VACUITY: identical departure, no stash ⇒ the row dies.
-        let (mut control, control_prism, control_axis) = build(false);
-        let mut control_events: Vec<GameEvent> = Vec::new();
-        move_to_zone(
-            &mut control,
-            control_prism,
-            Zone::Graveyard,
-            &mut control_events,
-        );
-        assert!(
-            !has_axis_row(&control, control_axis),
-            "with NO accepted collapse the same dead target revokes the counter row"
-        );
-    }
-
-    /// CR 400.7: an object that ceases to exist has no characteristics to read, so
-    /// `collapsed_counter_axis` falls back to `ObjectClass::Other` and the registered pair stops
-    /// deriving the axis it was registered under. The arm must then answer `None` (badge KEPT),
-    /// never `Some(false)` (badge dropped) — every drift in this bridge fails OPEN.
-    ///
-    /// THE BEARER MUST BE A CREATURE, and that requirement is load-bearing rather than flavour:
-    /// `GameObject::new` sets `card_types: CardType::default()`, i.e. EMPTY `core_types`, which
-    /// already derives `ObjectClass::Other` while the object is alive. On such a bearer removing
-    /// the object changes nothing about the derived axis and the drift is invisible — the test
-    /// would pass vacuously. The `core_types` assignment below is what makes the pre-drift and
-    /// post-drift axes differ at all.
-    ///
-    /// BASELINE arm (the paired positive): before the drift the arm answers `Some(false)`, so the
-    /// revocation really was ON and the `None` below is a change, not a constant.
-    ///
-    /// REVERT-PROBE: replace `any_for_axis.then_some(any_live)` with `Some(any_live)` ⇒ the
-    /// post-drift assertion reds with `Some(false)`, while the BASELINE arm stays green.
-    #[test]
-    fn bridge_drift_on_cease_to_exist_fails_open() {
-        use crate::analysis::resource::{CounterClass, ObjectClass};
-        use crate::game::game_object::GameObject;
-        use crate::game::zones::move_to_zone;
-        use crate::types::counter::CounterType;
-        use crate::types::events::GameEvent;
-
-        let p0 = PlayerId(0);
-        let mut state = GameState::new(FormatConfig::standard(), 2, 42);
-        let bearer = ObjectId(10);
-        let mut creature = GameObject::new(
-            bearer,
-            CardId(10),
-            p0,
-            "Beast".to_string(),
-            Zone::Battlefield,
-        );
-        // MANDATORY — see the doc above. Without this the bearer is already `Other` while alive.
-        creature.card_types.core_types = vec![CoreType::Creature];
-        state.objects.insert(bearer, creature);
-        state.battlefield.push_back(bearer);
-
-        let axis = ResourceAxis::Counter(CounterClass::Plus1Plus1, ObjectClass::Creature);
-        assert_eq!(
-            crate::types::game_state::collapsed_counter_axis(
-                &state,
-                bearer,
-                &CounterType::Plus1Plus1
-            ),
-            axis,
-            "reach: a CREATURE bearer derives the Creature-classed axis — if this is `Other` the \
-             rig lost its core_types and the drift below would be invisible"
-        );
-        state.mark_unbounded_loop(p0, &[axis], &[axis]);
-        state.register_unbounded_counter_targets(p0, vec![(bearer, CounterType::Plus1Plus1)]);
-
-        // BASELINE: the bearer leaves the battlefield but still EXISTS, so it still derives the
-        // Creature-classed axis and the revocation is genuinely ON.
-        let mut events: Vec<GameEvent> = Vec::new();
-        move_to_zone(&mut state, bearer, Zone::Graveyard, &mut events);
-        assert_eq!(
-            object_growth_backing(&state, p0, axis),
-            Some(false),
-            "baseline: an existing-but-departed bearer still derives this axis, so the arm \
-             revokes — the paired positive proving the `None` below is a CHANGE"
-        );
-
-        // DRIFT: CR 400.7 cease-to-exist. The object is gone from `state.objects` entirely.
-        state.objects.remove(&bearer);
-        assert_eq!(
-            object_growth_backing(&state, p0, axis),
-            None,
-            "CR 400.7 fail-open: a ceased-to-exist bearer derives Counter(_, Other), which matches \
-             no registered pair for this axis, so NOTHING answers and the badge is kept. \
-             `Some(false)` here would hide a real ∞"
         );
     }
 
@@ -5053,6 +5740,7 @@ mod tests {
                         ),
                     ),
                     granting_object: None,
+                    fixed_affected_set: None,
                 },
             )
             .expect("the fixture's duration begins");
@@ -5394,10 +6082,12 @@ mod tests {
         state.extra_turns.push(crate::types::game_state::ExtraTurn {
             player: PlayerId(2),
             anchor: PlayerId(0),
+            id: crate::types::identifiers::ExtraTurnId(1),
         });
         state.extra_turns.push(crate::types::game_state::ExtraTurn {
             player: PlayerId(0),
             anchor: PlayerId(0),
+            id: crate::types::identifiers::ExtraTurnId(2),
         });
 
         let views = derive_views(&state, None);
@@ -5634,6 +6324,7 @@ mod tests {
                     description: Some("landfall".into()),
                     source_name: String::new(),
                     subject_match_count: None,
+                    damage_total: None,
                     die_result: None,
                     provenance: None,
                 },
@@ -5958,6 +6649,70 @@ mod tests {
         );
     }
 
+    /// CR 601.2g + CR 602.2b + CR 605.3a: in the payer's own manual Rakdos
+    /// Signet window (`{1}, {T}: Add {B}{R}.`) the engine publishes the Signet,
+    /// its `{1}` and the pins, and the remaining cost shrinks with the pins.
+    /// The opponent sees neither.
+    #[test]
+    fn mana_ability_payment_view_reflects_the_manual_window_for_its_payer_only() {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let signet = scenario
+            .add_artifact_from_oracle(P0, "Rakdos Signet", "{1}, {T}: Add {B}{R}.")
+            .id();
+        let mut runner = scenario.build();
+        for color in [ManaType::Black, ManaType::Red] {
+            let _ = runner
+                .state_mut()
+                .add_mana_to_pool(P0, ManaUnit::new(color, ObjectId(0), false, vec![]));
+        }
+        let red = runner.state().players[0]
+            .mana_pool
+            .units()
+            .find(|unit| unit.color == ManaType::Red)
+            .map(|unit| unit.pip_id)
+            .expect("the floating {R}");
+        let ability_index = runner.state().objects[&signet]
+            .abilities
+            .iter()
+            .position(crate::game::mana_abilities::is_mana_ability)
+            .expect("the Signet's mana ability");
+        runner
+            .act(GameAction::ActivateAbility {
+                source_id: signet,
+                ability_index,
+                payment_mode: CastPaymentMode::Manual,
+            })
+            .expect("the manual activation opens its window");
+
+        let views = derive_views(runner.state(), Some(P0));
+        assert_eq!(
+            views.mana_ability_payment,
+            Some(ManaAbilityPaymentView {
+                source_id: signet,
+                cost: ManaCost::generic(1),
+                pinned_pool_units: vec![],
+            })
+        );
+        assert_eq!(views.pending_payment_remaining, Some(ManaCost::generic(1)));
+
+        runner
+            .act(GameAction::SpendPoolMana { pip_id: red })
+            .expect("the {R} can pay the {1}");
+        let views = derive_views(runner.state(), Some(P0));
+        assert_eq!(
+            views
+                .mana_ability_payment
+                .map(|view| view.pinned_pool_units),
+            Some(vec![red])
+        );
+        assert_eq!(views.pending_payment_remaining, Some(ManaCost::NoCost));
+
+        let opponent = derive_views(runner.state(), Some(P1));
+        assert_eq!(opponent.mana_ability_payment, None);
+        assert_eq!(opponent.pending_payment_remaining, None);
+    }
+
     #[test]
     fn derive_views_wires_stack_entry_details() {
         let mut state = GameState::new_two_player(42);
@@ -6054,6 +6809,7 @@ mod tests {
                 description: Some("Storm".to_string()),
                 source_name: "Grapeshot".to_string(),
                 subject_match_count: None,
+                damage_total: None,
                 die_result: None,
                 provenance: Some(SyntheticTriggerProvenance::Storm { copy_count: 2 }),
             },
@@ -6155,6 +6911,7 @@ mod tests {
                 description: None,
                 source_name: "Twin Pumper".to_string(),
                 subject_match_count: None,
+                damage_total: None,
                 die_result: None,
                 provenance: None,
             },
@@ -6212,10 +6969,7 @@ mod tests {
             source_id: equipment,
             controller: PlayerId(0),
             kind: StackEntryKind::KeywordAction {
-                action: KeywordAction::Equip {
-                    equipment_id: equipment,
-                    target_creature_id: source,
-                },
+                action: KeywordAction::equip(&state.objects[&equipment], &state.objects[&source]),
             },
         });
 
@@ -6456,6 +7210,7 @@ mod tests {
                 keywords: Vec::new(),
                 trigger_definitions: Vec::new(),
                 trigger_source_context: None,
+                departure_copy: None,
                 power: None,
                 toughness: None,
                 base_power: None,
@@ -6464,6 +7219,7 @@ mod tests {
                 mana_value: 0,
                 controller: PlayerId(1),
                 owner: PlayerId(1),
+                library_pile_seat: Default::default(),
                 arrival: crate::types::game_state::ArrivalIdentity {
                     owner: PlayerId(1),
                     controller: PlayerId(1),
@@ -6478,6 +7234,8 @@ mod tests {
                 combat_status: Default::default(),
                 block_pairs: Vec::new(),
                 co_departed: Vec::new(),
+                co_entered: Vec::new(),
+                instruction_lead: None,
                 attached_to: None,
                 entered_incarnation: None,
                 turn_zone_change_index: 0,
@@ -6508,6 +7266,7 @@ mod tests {
                 description: Some("hidden-zone trigger".to_string()),
                 source_name: "Watcher".to_string(),
                 subject_match_count: None,
+                damage_total: None,
                 die_result: None,
                 provenance: None,
             },
@@ -6654,6 +7413,7 @@ mod tests {
                     description: None,
                     may_trigger_origin: None,
                     subject_match_count: None,
+                    damage_total: None,
                     die_result: None,
                     provenance: None,
                 },
@@ -6829,6 +7589,7 @@ mod tests {
                     }],
                     indicated_action: None,
                 },
+                alternative_cost: None,
             },
         };
 
@@ -6920,6 +7681,52 @@ mod tests {
         assert_eq!(cleanup.delayed_trigger_receipts.len(), 1);
     }
 
+    /// The loop-decision tally is engine loop-detection authority, so neither
+    /// the direct WASM wire nor the server transport's viewer projection carries it.
+    #[test]
+    fn loop_decision_tally_never_reaches_direct_or_viewer_wires() {
+        let mut state = GameState::new_two_player(42);
+        state.loop_decision_tally.optional = 3;
+        state.loop_decision_tally.trigger_order = 2;
+
+        let trusted = serde_json::to_value(&state).expect("trusted state serializes");
+        assert!(
+            trusted.get("loop_decision_tally").is_some(),
+            "reach: the trusted state carries the tally"
+        );
+        let direct = client_state_wire_value(&state).expect("direct client wire serializes");
+        assert!(
+            direct.get("loop_decision_tally").is_none(),
+            "the direct client wire must not carry the tally"
+        );
+        let server = serde_json::to_value(crate::game::visibility::filter_state_for_viewer(
+            &state,
+            PlayerId(1),
+        ))
+        .expect("the viewer projection serializes");
+        assert!(
+            server.get("loop_decision_tally").is_none(),
+            "the server transport's projection must not carry the tally"
+        );
+    }
+
+    /// A persisted state keeps a non-default tally across a reload and omits a default one.
+    #[test]
+    fn loop_decision_tally_round_trips_and_default_is_omitted() {
+        let mut state = GameState::new_two_player(42);
+        let fresh = serde_json::to_value(&state).expect("trusted state serializes");
+        assert!(fresh.get("loop_decision_tally").is_none());
+        let reloaded: GameState = serde_json::from_value(fresh).expect("default tally reloads");
+        assert_eq!(reloaded.loop_decision_tally, Default::default());
+
+        state.loop_decision_tally.decision = 5;
+        state.loop_decision_tally.replacement_order = 1;
+        let raw = serde_json::to_value(&state).expect("trusted state serializes");
+        assert!(raw.get("loop_decision_tally").is_some());
+        let reloaded: GameState = serde_json::from_value(raw).expect("tally reloads");
+        assert_eq!(reloaded.loop_decision_tally, state.loop_decision_tally);
+    }
+
     /// Once a paid resolution offer is accepted, its cleanup moves onto the
     /// card's temporary permission. It stays private through both the modal
     /// face election and the manual mana-payment continuation.
@@ -6982,6 +7789,8 @@ mod tests {
             enters_with_modifications: Default::default(),
             mana_spend_permission: None,
             cast_cost_modifier: None,
+            single_use_group: None,
+            alt_ability_cost: None,
         }];
 
         let mut modal_state = state.clone();
@@ -7155,7 +7964,7 @@ mod tests {
         );
     }
 
-    /// CR 101.2 / CR 614.16 / CR 702.50b: stored restrictions and epic locks
+    /// CR 101.2 / CR 615.12 / CR 702.50b: stored restrictions and epic locks
     /// project into per-player status rows; the scope is resolved to concrete
     /// players, kinds map correctly, and `DamagePreventionDisabled` (no
     /// per-player axis) contributes nothing.
@@ -7188,7 +7997,7 @@ mod tests {
                 only_tag: None,
             },
         });
-        // CR 614.16: no per-player axis — must NOT produce a status row.
+        // CR 615.12: no per-player axis — must NOT produce a status row.
         state
             .restrictions
             .push(GameRestriction::DamagePreventionDisabled {
@@ -7517,6 +8326,7 @@ mod tests {
             obj.face_down = true;
             obj.casting_permissions
                 .push(CastingPermission::PlayFromExile {
+                    graveyard_replacement: None,
                     provenance: PlayFromExileProvenance::Impulse,
                     mode: CardPlayMode::Play,
                     duration: Duration::Permanent,
@@ -7524,6 +8334,7 @@ mod tests {
                     frequency: CastFrequency::Unlimited,
                     source_id: None,
                     invalidation: None,
+                    source_name: None,
                     exiled_by_ability_controller: None,
                     mana_spend_permission: None,
                     card_filter: None,
@@ -7533,6 +8344,7 @@ mod tests {
                     alt_ability_cost: None,
                     without_paying_mana_cost: false,
                     land_enter_tapped: crate::types::zones::EtbTapState::Unspecified,
+                    play_window: None,
                 });
         }
 
@@ -7684,6 +8496,7 @@ mod tests {
             let obj = state.objects.get_mut(&omniscience).unwrap();
             obj.card_types.core_types.push(CoreType::Enchantment);
             obj.static_definitions = vec![StaticDefinition {
+                origin: Default::default(),
                 mode: StaticMode::CastFromHandFree {
                     frequency: CastFrequency::Unlimited,
                     origin: CastFreeOrigin::Hand,
@@ -7704,6 +8517,7 @@ mod tests {
                 protection_does_not_remove: None,
                 room_door: None,
                 granting_object: None,
+                bound_actor: None,
             }]
             .into();
         }
@@ -7751,6 +8565,7 @@ mod tests {
         assert_eq!(attribution_player(ResourceAxis::LibraryDelta(p1), p0), p1);
         // CR 704.5c: a poison ∞ belongs on the afflicted player's HUD, not the controller's.
         assert_eq!(attribution_player(ResourceAxis::Poison(p1), p0), p1);
+        assert_eq!(attribution_player(ResourceAxis::Energy(p1), p0), p1);
 
         // Aggregate axes (no victim PlayerId) attribute to the controller.
         assert_eq!(
@@ -7769,195 +8584,6 @@ mod tests {
             p0
         );
         assert_eq!(attribution_player(ResourceAxis::TokensCreated, p0), p0);
-    }
-
-    /// Two controllers draining the SAME victim, only one of them accepted.
-    ///
-    /// THIS DOC ANSWERS THE OBJECTION IT USED TO MAKE. It previously argued that a separate
-    /// schedule channel cannot represent this shape and that the flag therefore had to ride on the
-    /// row. That was RIGHT about a `(player, axis)`-keyed ROW-MARKING channel, and it remains a
-    /// correct reason never to build one: both rows are attributed to the victim (CR 119.3 +
-    /// CR 704.5a, the same pair `attribution_player` cites), so they share an identical
-    /// `(player, axis)` wire key, and any join on that key marks P0's row scheduled off P1's
-    /// accepted stash.
-    ///
-    /// This projection does not build one. It deletes the row flag and publishes a
-    /// `(player, FAMILY)`-keyed [`FamilyCollapseState`] whose join lattice DOES represent the
-    /// disagreement. Both drains fold into the victim's `life` family, and
-    /// `Scheduled(_) ⊔ Unscheduled = Mixed`, which renders a bare `∞` — the honest answer, where
-    /// the old frontend OR-fold rendered a wrong `∞→N`. The per-controller distinction is joined
-    /// at family granularity deliberately, BECAUSE THE BADGE IS PER FAMILY: a single glyph cannot
-    /// say two things, so it says the true weaker one. The controller key still does the work — it
-    /// is read before `attribution_player` erases it — it just no longer has to survive onto the
-    /// wire.
-    ///
-    /// MUTATIONS THAT RED THIS (two-sided): (a) compute the state by testing each axis against the
-    /// union of every controller's scheduled set — the `(player, axis)` join — instead of
-    /// `controller`'s own ⇒ the family comes back `Scheduled`; (b) never consult the
-    /// stash ⇒ it comes back `Unscheduled`.
-    #[test]
-    fn two_controllers_draining_one_victim_do_not_cross_schedule() {
-        use crate::types::game_state::PersistentAxisMaterialization;
-
-        let mut state = GameState::new(FormatConfig::commander(), 3, 42);
-        let (p0, p1, victim) = (PlayerId(0), PlayerId(1), PlayerId(2));
-        let axis = ResourceAxis::Life(victim);
-
-        // Both controllers run their own drain loop on the same victim.
-        state.mark_unbounded_loop(p0, &[axis], &[]);
-        state.mark_unbounded_loop(p1, &[axis], &[]);
-        // Only P1's collapse has been accepted.
-        state.register_pending_materialization(
-            p1,
-            PersistentAxisMaterialization::Life {
-                player: victim,
-                per_cycle_delta: 1,
-            },
-        );
-
-        let views = derive_views(&state, Some(victim));
-        let rows: Vec<&UnboundedResourceView> = views
-            .unbounded_resources
-            .iter()
-            .filter(|r| r.axis == axis)
-            .collect();
-
-        // REACH GUARD: both loops really reached the wire, and both landed on the victim's HUD.
-        // Without this, the `{false, true}` assertion below could be satisfied by a single row
-        // plus a phantom, or by rows that never got attributed to the victim at all.
-        assert_eq!(
-            rows.len(),
-            2,
-            "reach: both controllers' drain loops must project a row, got {rows:?}"
-        );
-        assert!(
-            rows.iter().all(|r| r.player == victim),
-            "reach: a life axis attributes to the victim (CR 119.3 + CR 704.5a), got {rows:?}"
-        );
-
-        // THE assertion, and WHY IT FLIPPED FROM THE OLD ONE. This test used to assert
-        // `{false, true}` over the two rows' `scheduled` flags — a claim only expressible on a
-        // per-row channel. The row flag is gone; the badge is per family, so the engine now answers
-        // per family and the two disagreeing controllers collapse to ONE `life` row on the victim
-        // whose state is `Mixed`. That is a strictly more honest answer than either old flag: the
-        // frontend used to OR them and render `∞→N` for a collapse only one controller accepted.
-        let life_rows: Vec<&UnboundedFamilyView> = views
-            .unbounded_families
-            .iter()
-            .filter(|f| f.player == victim && f.family == UnboundedFamily::Life)
-            .collect();
-        assert_eq!(
-            life_rows.len(),
-            1,
-            "one badge per (seat, family), even with two controllers on the axis, got {life_rows:?}"
-        );
-        assert_eq!(
-            life_rows[0].state,
-            FamilyCollapseState::Mixed,
-            "P1 accepted a collapse and P0 did not, so the victim's life family is Mixed and \
-             renders a bare ∞ — a (player, axis) union join would say Scheduled and \
-             never consulting the stash would say Unscheduled; got {:?}",
-            life_rows[0]
-        );
-        // ARM A's seat half: a `Mixed` family names NO seat, structurally. The seat lives inside
-        // `Scheduled`, so this is unrepresentable rather than merely absent — asserted anyway,
-        // because a future sibling field beside `state` would make it representable again.
-        assert!(
-            !matches!(life_rows[0].state, FamilyCollapseState::Scheduled { .. }),
-            "a Mixed family carries no prompted seat at all, got {:?}",
-            life_rows[0]
-        );
-
-        // CROSS-CHECK AGAINST THE CONTRACT'S OWN AUTHORITY, not against a second wire channel.
-        // `pending_unbounded_materialization` is what the boundary reads to cash the collapse out,
-        // so it — not the projection — decides how many accepted collapses exist. Asserting the
-        // flag against it is what keeps the flag a display shadow rather than a second source of
-        // truth: exactly one controller accepted, and it is the one whose row came back `true`.
-        let accepted: Vec<PlayerId> = state
-            .pending_unbounded_materialization
-            .iter()
-            .filter(|(_, items)| state.scheduled_collapse_axes(items).contains(&axis))
-            .map(|(pid, _)| *pid)
-            .collect();
-        assert_eq!(
-            accepted,
-            vec![p1],
-            "the accepted-collapse contract names exactly P1 for this axis, got {accepted:?}"
-        );
-
-        // Arms B and C share a rig with arm A's: same three seats, same victim-attributed axis,
-        // and they differ only in WHO marked and WHO accepted. `life_family_state` reads the one
-        // badge the victim's life family produces.
-        let life_family_state = |state: &GameState| -> FamilyCollapseState {
-            let rows: Vec<UnboundedFamilyView> = derive_views(state, Some(victim))
-                .unbounded_families
-                .into_iter()
-                .filter(|f| f.player == victim && f.family == UnboundedFamily::Life)
-                .collect();
-            assert_eq!(
-                rows.len(),
-                1,
-                "one badge per (seat, family) in every arm, got {rows:?}"
-            );
-            rows[0].state
-        };
-
-        // ARM B — DISAGREEMENT. Both controllers mark AND both accept, so the victim's one life
-        // family is genuinely scheduled by TWO distinct seats. One glyph cannot address two
-        // players, so the seat meets to ⊥. `None` here means "two or more seats", never "nobody".
-        // MUTATION: make the seat meet last-wins (`prompted: q`) ⇒ this reds with `Some(p0)` or
-        // `Some(p1)` depending on iteration order — which is exactly the order-dependence the join
-        // laws exist to forbid.
-        let mut both = GameState::new(FormatConfig::commander(), 3, 42);
-        both.mark_unbounded_loop(p0, &[axis], &[]);
-        both.mark_unbounded_loop(p1, &[axis], &[]);
-        for controller in [p0, p1] {
-            both.register_pending_materialization(
-                controller,
-                PersistentAxisMaterialization::Life {
-                    player: victim,
-                    per_cycle_delta: 1,
-                },
-            );
-        }
-        assert_eq!(
-            life_family_state(&both),
-            FamilyCollapseState::Scheduled { prompted: None },
-            "two controllers with accepted collapses on one victim's life family name two seats, \
-             so the badge falls back to the seat-neutral voice"
-        );
-
-        // ARM C — AGREEMENT, and the MATCHED POSITIVE for arm B. Without it an implementation that
-        // returned `prompted: None` unconditionally would pass B. This is also the ONE fixture
-        // shape where the prompted seat and the attributed seat are provably DIFFERENT players:
-        // the badge sits on the victim's HUD (CR 119.3 + CR 704.5a) while CR 732.2a asks the
-        // CONTROLLER for the count.
-        // MUTATION: emit `player` (the attribution seat) instead of `controller` ⇒ the `assert_ne!`
-        // below reds, because on this rig `player` IS the victim.
-        let mut agreed = GameState::new(FormatConfig::commander(), 3, 42);
-        agreed.mark_unbounded_loop(p1, &[axis], &[]);
-        agreed.register_pending_materialization(
-            p1,
-            PersistentAxisMaterialization::Life {
-                player: victim,
-                per_cycle_delta: 1,
-            },
-        );
-        let agreed_state = life_family_state(&agreed);
-        assert_eq!(
-            agreed_state,
-            FamilyCollapseState::Scheduled { prompted: Some(p1) },
-            "one controller, one accepted collapse ⇒ the badge names THAT controller"
-        );
-        let FamilyCollapseState::Scheduled { prompted, .. } = agreed_state else {
-            panic!("arm C just asserted this is Scheduled");
-        };
-        assert_ne!(
-            prompted,
-            Some(victim),
-            "the prompted seat is the CONTROLLER, never the attributed victim — the victim is \
-             never asked to name the count"
-        );
     }
 
     /// PR-6 test 1: a REAL opponent-burn certificate's axes project into victim-HUD
@@ -7990,7 +8616,7 @@ mod tests {
         state.mark_unbounded_loop(
             PlayerId(0),
             &cert_axes,
-            &delta.rising_unbounded_axes_for(PlayerId(0)),
+            &delta.rising_unbounded_axes_for(PlayerId(0), &state),
         );
         let views = derive_views(&state, None);
         assert!(
@@ -8065,30 +8691,6 @@ mod tests {
         );
     }
 
-    /// Minimal 1/1 token profile for the `Tokens` stash kind. Only the VARIANT matters to these
-    /// tests — `family_of` is payload-independent.
-    fn family_test_token_profile() -> Box<crate::types::ability::CopiableValues> {
-        Box::new(crate::types::ability::CopiableValues {
-            name: "Saproling".to_string(),
-            mana_cost: ManaCost::default(),
-            color: vec![],
-            card_types: crate::types::card_type::CardType::default(),
-            power: Some(1),
-            toughness: Some(1),
-            loyalty: None,
-            printed_loyalty: None,
-            keywords: vec![],
-            abilities: std::sync::Arc::default(),
-            trigger_definitions: std::sync::Arc::default(),
-            trigger_printed_origins: std::sync::Arc::default(),
-            replacement_definitions: std::sync::Arc::default(),
-            static_definitions: std::sync::Arc::default(),
-            room_halves: None,
-            prepare_face: None,
-            name_origin: Default::default(),
-        })
-    }
-
     /// PR-6 test 3 (projection half): a NON-mana unbounded axis still projects an
     /// `∞` row attributed to its controller; the empty map yields no rows (field
     /// omitted). The mana-vs-non-mana refill gating half lives in
@@ -8100,7 +8702,7 @@ mod tests {
     ///
     /// REVERT-PROBE: delete the `derive_views` projection loop → the `TokensCreated`
     /// row is absent → the `contains` assertion fails. MOVE the `unbounded_families` emit below
-    /// the `commander_damage_threshold.is_none()` return → assertions (a) and (b) fail HERE while
+    /// the `commander_damage_threshold.is_none()` return → assertion (a) fails HERE while
     /// every Commander test stays green.
     #[test]
     fn non_mana_axis_projects_to_controller_hud() {
@@ -8124,39 +8726,9 @@ mod tests {
             views.unbounded_families.contains(&UnboundedFamilyView {
                 player: PlayerId(0),
                 family: UnboundedFamily::Tokens,
-                state: FamilyCollapseState::Unscheduled,
             }),
-            "an un-accepted ∞ tokens axis is Unscheduled in a non-Commander game, got {:?}",
+            "an ∞ tokens axis badges its controller in a non-Commander game, got {:?}",
             views.unbounded_families
-        );
-
-        // (b) once the accept registers a stash, the SAME frame reports the schedule — and
-        // `Tokens` is Conditional, because its boundary mint can park on a replacement choice.
-        state.register_pending_materialization(
-            PlayerId(0),
-            crate::types::game_state::PersistentAxisMaterialization::Tokens(Box::new(
-                crate::types::game_state::TokenGrowth {
-                    profile: family_test_token_profile(),
-                    per_cycle_delta: 1,
-                },
-            )),
-        );
-        let scheduled_views = derive_views(&state, None);
-        assert!(
-            scheduled_views
-                .unbounded_families
-                .contains(&UnboundedFamilyView {
-                    player: PlayerId(0),
-                    family: UnboundedFamily::Tokens,
-                    state: FamilyCollapseState::Scheduled {
-                        // The controller IS the attributed seat for an aggregate axis, so this
-                        // fixture cannot tell the two apart — the divergent case is
-                        // `two_controllers_draining_one_victim_do_not_cross_schedule`.
-                        prompted: Some(PlayerId(0)),
-                    },
-                }),
-            "an accepted Tokens collapse is Scheduled; got {:?}",
-            scheduled_views.unbounded_families
         );
 
         // (c) the empty state: no loop ⇒ neither channel exists.
@@ -8172,111 +8744,8 @@ mod tests {
         );
     }
 
-    /// M1-a: a family holding one SCHEDULED and one UNSCHEDULED axis is `Mixed`, never
-    /// `Scheduled`. `Poison(_)` and `Counter(_, _)` both fold into the `counters` family
-    /// (an ADJACENT-VARIANT hostile fixture: the two axes are different `ResourceAxis`
-    /// variants that must nonetheless share one badge).
-    ///
-    /// MUTATIONS: (a) fold with OR ("scheduled if ANY member is") ⇒ `Scheduled`;
-    /// (b) fold with AND ⇒ `Unscheduled`. (c) MATCHED POSITIVE in this same test: the same
-    /// state without the `Poison` seed yields `Scheduled`, so a badge that never
-    /// reports a schedule at all cannot pass either.
-    #[test]
-    fn mixed_family_is_not_scheduled() {
-        use crate::types::counter::CounterType;
-        use crate::types::game_state::PersistentAxisMaterialization;
-
-        let p0 = PlayerId(0);
-        let charge = CounterType::Generic("charge".into());
-        let seed = |also_poison: bool| {
-            let mut state = GameState::new(FormatConfig::standard(), 2, 42);
-            let prism = create_object(
-                &mut state,
-                CardId(1),
-                p0,
-                "Pentad Prism".into(),
-                Zone::Battlefield,
-            );
-            let counter_axis =
-                crate::types::game_state::collapsed_counter_axis(&state, prism, &charge);
-            let mut axes = vec![counter_axis];
-            if also_poison {
-                axes.push(ResourceAxis::Poison(p0));
-            }
-            state.mark_unbounded_loop(p0, &axes, &axes);
-            // Only the counter axis is accepted; `Poison` is marked ∞ but unscheduled.
-            state.register_pending_materialization(
-                p0,
-                PersistentAxisMaterialization::Counters(vec![
-                    crate::types::game_state::CounterGrowth {
-                        object: prism,
-                        counter: charge.clone(),
-                        per_cycle_delta: 1,
-                    },
-                ]),
-            );
-            (state, counter_axis)
-        };
-
-        let (mixed_state, counter_axis) = seed(true);
-        // IN-TEST PREMISE GUARD: the stash really does schedule the counter axis and only it.
-        let stash = mixed_state
-            .pending_unbounded_materialization
-            .get(&p0)
-            .expect("the fixture registered a stash")
-            .clone();
-        assert_eq!(
-            mixed_state
-                .scheduled_collapse_axes(&stash)
-                .into_iter()
-                .collect::<Vec<_>>(),
-            vec![counter_axis],
-            "premise: the stash schedules exactly the counter axis; if this drifts the Mixed \
-             assertion below measures something else"
-        );
-
-        let counters_rows: Vec<UnboundedFamilyView> = derive_views(&mixed_state, None)
-            .unbounded_families
-            .into_iter()
-            .filter(|f| f.player == p0 && f.family == UnboundedFamily::Counters)
-            .collect();
-        assert_eq!(
-            counters_rows.len(),
-            1,
-            "Counter(..) and Poison(..) share ONE counters badge, got {counters_rows:?}"
-        );
-        assert_eq!(
-            counters_rows[0].state,
-            FamilyCollapseState::Mixed,
-            "one scheduled axis and one unscheduled axis in the same family is Mixed — an OR fold \
-             would say Scheduled, an AND fold Unscheduled; got {:?}",
-            counters_rows[0]
-        );
-
-        // MATCHED POSITIVE: drop the unscheduled sibling and the same family does report a
-        // schedule, so the assertion above is not satisfied by a badge that never schedules.
-        let (positive_state, _) = seed(false);
-        let scheduled_rows: Vec<UnboundedFamilyView> = derive_views(&positive_state, None)
-            .unbounded_families
-            .into_iter()
-            .filter(|f| f.player == p0 && f.family == UnboundedFamily::Counters)
-            .collect();
-        assert_eq!(
-            scheduled_rows.len(),
-            1,
-            "matched positive: one counters badge, got {scheduled_rows:?}"
-        );
-        assert_eq!(
-            scheduled_rows[0].state,
-            FamilyCollapseState::Scheduled { prompted: Some(p0) },
-            "matched positive: with no unscheduled sibling the counters family IS scheduled, and \
-             a batched Counters collapse is Scheduled; got {:?}",
-            scheduled_rows[0]
-        );
-    }
-
     /// M1-c (migrated from `PlayerHud.designations.test.tsx`, where the frontend used to do this
-    /// fold): two distinct `Mana(_)` axes collapse to ONE `mana` badge, and it is `Unscheduled`.
+    /// fold): two distinct `Mana(_)` axes collapse to ONE `mana` badge.
     /// Migrating the test IS the evidence the fold moved into the engine.
     ///
     /// MUTATION: key the accumulator by `axis` instead of `family` ⇒ two mana rows ⇒ RED.
@@ -8309,7 +8778,6 @@ mod tests {
             vec![UnboundedFamilyView {
                 player: p0,
                 family: UnboundedFamily::Mana,
-                state: FamilyCollapseState::Unscheduled,
             }],
             "two mana axes are ONE mana badge"
         );
@@ -8335,7 +8803,7 @@ mod tests {
 
         // One representative per tag. Payloads are arbitrary because `family_of` is
         // payload-independent by construction, exactly as the client's Record keys on the tag.
-        const AXIS_REPRESENTATIVES: [ResourceAxis; 17] = [
+        const AXIS_REPRESENTATIVES: [ResourceAxis; 18] = [
             ResourceAxis::Mana(ManaType::Colorless),
             ResourceAxis::Life(PlayerId(0)),
             ResourceAxis::DamageDealt(PlayerId(0)),
@@ -8353,6 +8821,7 @@ mod tests {
             ResourceAxis::LtbTriggers,
             ResourceAxis::SacTriggers,
             ResourceAxis::Poison(PlayerId(0)),
+            ResourceAxis::Energy(PlayerId(0)),
         ];
 
         // Tag extraction uses the SAME rule as the client's `axisTag`: externally-tagged serde
@@ -8394,7 +8863,7 @@ mod tests {
 
         assert_eq!(
             table.len(),
-            17,
+            18,
             "one entry per ResourceAxis tag — a duplicate representative silently shrinks this"
         );
         let committed: BTreeMap<String, UnboundedFamily> =
@@ -8403,84 +8872,6 @@ mod tests {
         assert_eq!(
             table, committed,
             "the client's family-tag golden drifted — re-run with UPDATE_WIRE_GOLDEN=1"
-        );
-    }
-
-    /// M1-d (migrated from the frontend's U6): `FamilyCollapseState::merge` is a genuine join —
-    /// commutative, associative, idempotent. That is what makes the accumulation order of the row
-    /// loop irrelevant; the frontend fold it replaces documented a last-wins order hazard.
-    ///
-    /// MUTATION: make `merge` last-wins (`|_, other| other`) ⇒ commutativity reds in exactly one
-    /// order, e.g. `Unscheduled ⊔ Mixed` vs `Mixed ⊔ Unscheduled`.
-    ///
-    /// The value set includes two `Scheduled` values differing ONLY in `prompted`, so the three
-    /// laws are checked over the ENLARGED set the seat meet created rather than over the pre-seat
-    /// one. MUTATION: drop seat idempotence (always emit `prompted: None`) ⇒ `merge(x, x) != x`
-    /// reds for the two seat-carrying values. MUTATION: make the seat meet last-wins
-    /// (`prompted: q`) ⇒ commutativity reds on the `Some(0)` × `Some(1)` pair.
-    #[test]
-    fn family_collapse_state_merge_is_a_join() {
-        let all = [
-            FamilyCollapseState::Unscheduled,
-            FamilyCollapseState::Mixed,
-            FamilyCollapseState::Scheduled {
-                prompted: Some(PlayerId(0)),
-            },
-            // DIFFERENT seat from the row above — the axis the seat meet added.
-            FamilyCollapseState::Scheduled {
-                prompted: Some(PlayerId(1)),
-            },
-            // ⊥ of the seat lattice, reachable only as a meet result.
-            FamilyCollapseState::Scheduled { prompted: None },
-        ];
-        for x in all {
-            assert_eq!(x.merge(x), x, "idempotent: {x:?}");
-            for y in all {
-                assert_eq!(
-                    x.merge(y),
-                    y.merge(x),
-                    "commutative: {x:?} ⊔ {y:?} must equal {y:?} ⊔ {x:?}"
-                );
-                for z in all {
-                    assert_eq!(
-                        x.merge(y).merge(z),
-                        x.merge(y.merge(z)),
-                        "associative: ({x:?} ⊔ {y:?}) ⊔ {z:?} must equal {x:?} ⊔ ({y:?} ⊔ {z:?})"
-                    );
-                }
-            }
-        }
-        // The lattice's load-bearing shape, stated so a reader need not re-derive it.
-        assert_eq!(
-            FamilyCollapseState::Scheduled {
-                prompted: Some(PlayerId(0)),
-            }
-            .merge(FamilyCollapseState::Scheduled {
-                prompted: Some(PlayerId(0)),
-            }),
-            FamilyCollapseState::Scheduled {
-                prompted: Some(PlayerId(0)),
-            },
-            "an AGREED seat survives the meet"
-        );
-        assert_eq!(
-            FamilyCollapseState::Scheduled {
-                prompted: Some(PlayerId(0)),
-            }
-            .merge(FamilyCollapseState::Scheduled {
-                prompted: Some(PlayerId(1)),
-            }),
-            FamilyCollapseState::Scheduled { prompted: None },
-            "two DISTINCT seats meet to ⊥ (`None` = 'two or more seats', never 'nobody')"
-        );
-        assert_eq!(
-            FamilyCollapseState::Scheduled {
-                prompted: Some(PlayerId(0)),
-            }
-            .merge(FamilyCollapseState::Unscheduled),
-            FamilyCollapseState::Mixed,
-            "a schedule beside an unscheduled sibling is Mixed, never Scheduled — and `Mixed` \
-             names no seat, structurally"
         );
     }
 
@@ -9149,14 +9540,24 @@ mod tests {
     /// serializer's own `redact_waiting_for_iteration_members` call is removed.
     #[test]
     fn client_wire_redacts_resolution_division_provenance_without_viewer_filter() {
+        use crate::types::ability::{QuantityExpr, TargetFilter};
+        use crate::types::identifiers::DamageDeliveryOwnerId;
+
         let mut state = GameState::new_two_player(42);
         let mut pending = ResolvedAbility::new(
-            Effect::unimplemented("private loop probe", "private loop probe"),
+            Effect::DealDamage {
+                amount: QuantityExpr::Fixed { value: 3 },
+                target: TargetFilter::Any,
+                damage_source: None,
+                excess: None,
+            },
             vec![],
             ObjectId(10),
             PlayerId(0),
         );
         pending.context.parent_target_iteration_members = Some(vec![ObjectId(1), ObjectId(2)]);
+        pending.context.damage_delivery_owner = Some(DamageDeliveryOwnerId(12));
+        state.next_damage_delivery_owner_id = 13;
         state.waiting_for = WaitingFor::DistributeAmong {
             player: PlayerId(0),
             total: 3,
@@ -9179,6 +9580,27 @@ mod tests {
                 .is_none(),
             "wire payload leaked iteration members: {pending_effect}"
         );
+        assert!(pending_effect["context"]
+            .get("damage_delivery_owner")
+            .is_none());
+        assert!(wire.get("next_damage_delivery_owner_id").is_none());
+
+        let filtered = crate::game::visibility::filter_state_for_viewer(&state, PlayerId(0));
+        assert_eq!(filtered.next_damage_delivery_owner_id, 0);
+        let filtered_json = serde_json::to_value(&filtered).expect("filtered view serializes");
+        let filtered_pending =
+            &filtered_json["waiting_for"]["data"]["scope"]["data"]["pending_effect"];
+        assert!(filtered_pending.is_object());
+        assert!(filtered_pending["context"]
+            .get("damage_delivery_owner")
+            .is_none());
+        let decoded: GameState =
+            serde_json::from_value(filtered_json).expect("viewer state decodes");
+        assert!(matches!(
+            decoded.waiting_for,
+            WaitingFor::DistributeAmong { .. }
+        ));
+
         // Reach guard: the trusted serialization of the same state carries the
         // provenance, so its absence above is the projection's own redaction.
         let trusted = serde_json::to_value(&state).expect("trusted state serializes");
@@ -9187,6 +9609,12 @@ mod tests {
                 .get("parent_target_iteration_members")
                 .is_some()
         );
+        assert_eq!(
+            trusted["waiting_for"]["data"]["scope"]["data"]["pending_effect"]["context"]
+                ["damage_delivery_owner"],
+            12
+        );
+        assert_eq!(trusted["next_damage_delivery_owner_id"], 13);
     }
 
     /// CR 605.4a + CR 117.3c: `client_state_wire_value` is a defence-in-depth
@@ -9382,6 +9810,7 @@ mod tests {
                 description: Some(MARKER.to_string()),
                 source_name: MARKER.to_string(),
                 subject_match_count: None,
+                damage_total: None,
                 die_result: None,
                 provenance: None,
             },
@@ -9390,7 +9819,7 @@ mod tests {
             entries: vec![StackResolutionEntryFence::capture(&entry)],
             cursor: 0,
             representatives: BTreeSet::from([PlayerId(0)]),
-            verified_pass_representatives: BTreeSet::new(),
+            verified_pass_owners: BTreeSet::new(),
             budget: StackResolutionBudget::from_legacy_max_resolutions(3),
             policy: StackResolutionPolicy::Committed,
             auto_pass_overlay: StackResolutionAutoPassOverlay {
@@ -9447,6 +9876,55 @@ mod tests {
             state.stack_resolution_session.is_some(),
             "projection must not mutate the authoritative session"
         );
+    }
+
+    /// The reaction-aware Pass turn record is engine-private: the trusted state
+    /// carries it, no client envelope does (the client reads only the derived
+    /// `passTurnResponseTo`).
+    #[test]
+    fn pass_turn_shortcuts_never_reach_any_client_envelope() {
+        use crate::types::game_state::{AutoPassMode, PassTurnShortcut, TurnBoundary};
+
+        let mut state = GameState::new(FormatConfig::standard(), 3, 42);
+        state.pass_turn_shortcuts.insert(
+            PlayerId(0),
+            PassTurnShortcut {
+                installer: PlayerId(0),
+                mode: AutoPassMode::UntilTurnBoundary {
+                    until: TurnBoundary::EndOfCurrentTurn,
+                },
+                consumed_step: None,
+                held_for: None,
+                passed_triggers: Vec::new(),
+                released_window: None,
+            },
+        );
+        let trusted = serde_json::to_value(&state).expect("serialize trusted state");
+        assert!(
+            trusted
+                .as_object()
+                .expect("trusted state is an object")
+                .contains_key("pass_turn_shortcuts"),
+            "test precondition: trusted persistence retains the record"
+        );
+
+        let owner_view = crate::game::visibility::filter_state_for_viewer(&state, PlayerId(0));
+        let projections = [
+            serde_json::to_value(ClientGameStateRef::wrap(&state, Some(PlayerId(0))))
+                .expect("direct wrap serializes"),
+            serde_json::to_value(ClientGameStateRef::wrap_filtered(
+                &state,
+                &owner_view,
+                Some(PlayerId(0)),
+            ))
+            .expect("filtered wrap serializes"),
+        ];
+        for (index, projection) in projections.iter().enumerate() {
+            assert!(
+                projection["state"].get("pass_turn_shortcuts").is_none(),
+                "projection {index} leaked the private Pass turn record"
+            );
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -10059,6 +10537,7 @@ mod tests {
                 current_slot: 1,
                 selected_slots: vec![Some(TargetRef::Object(forest))],
                 current_legal_targets: vec![TargetRef::Object(bear)],
+                repair: None,
             },
         );
 
@@ -10173,6 +10652,7 @@ mod tests {
                 current_slot: 0,
                 selected_slots: Vec::new(),
                 current_legal_targets: vec![TargetRef::Object(bear)],
+                repair: None,
             },
         );
 
@@ -10184,6 +10664,155 @@ mod tests {
             "the declared set holds a Land and would classify Permanent; the narrowed offer the \
              client actually renders holds only the creature"
         );
+    }
+
+    #[test]
+    fn sleeves_change_recipient_payload_without_changing_rules_identity() {
+        use crate::types::display_only::rules_projection;
+        use crate::types::sleeve::{SleeveColor, SleevePattern, SleeveRef};
+
+        let state = GameState::new_two_player(42);
+        let mut dressed = state.clone();
+        dressed.players[0].set_setup_sleeve(Some(SleeveRef::Pattern {
+            pattern: SleevePattern::Panel,
+            color: SleeveColor::from_rgb(0x171e2a),
+        }));
+
+        assert_eq!(
+            rules_projection(&state).unwrap(),
+            rules_projection(&dressed).unwrap()
+        );
+        for viewer in [Some(P0), Some(P1), None] {
+            let wire =
+                |state| serde_json::to_value(ClientGameStateRef::wrap(state, viewer)).unwrap();
+            let plain = wire(&state);
+            let dressed = wire(&dressed);
+            assert_ne!(plain, dressed);
+            assert_eq!(dressed["state"]["players"][0]["sleeve"]["pattern"], "Panel");
+            assert_eq!(
+                plain["derived"]["waiting_for_identity"],
+                dressed["derived"]["waiting_for_identity"]
+            );
+        }
+    }
+
+    #[test]
+    fn sleeves_follow_owner_and_library_storage() {
+        use crate::game::scenario_db::GameScenarioDbExt;
+        use crate::types::sleeve::{SleeveColor, SleevePattern, SleeveRef};
+
+        let db = crate::test_support::shared_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.state.players[0].set_setup_sleeve(Some(SleeveRef::Pattern {
+            pattern: SleevePattern::Panel,
+            color: SleeveColor::from_rgb(0x171e2a),
+        }));
+        scenario.state.players[1].set_setup_sleeve(Some(SleeveRef::Pattern {
+            pattern: SleevePattern::Slash,
+            color: SleeveColor::from_rgb(0x763137),
+        }));
+        let creature = scenario.add_real_card(P0, "Grizzly Bears", Zone::Battlefield, db);
+        scenario
+            .state
+            .objects
+            .get_mut(&creature)
+            .unwrap()
+            .controller = P1;
+        let copy = scenario.add_real_card(P0, "Grizzly Bears", Zone::Battlefield, db);
+        let token = scenario.state.objects.get_mut(&copy).unwrap();
+        token.is_token = true;
+        token.controller = P1;
+        token.face_down = true;
+        let library_card = scenario.add_real_card(P0, "Walking Corpse", Zone::Library, db);
+
+        let wire =
+            serde_json::to_value(ClientGameStateRef::wrap(&scenario.state, Some(P1))).unwrap();
+        assert_eq!(wire["state"]["card_back_seats"][creature.0.to_string()], 0);
+        assert_eq!(wire["state"]["card_back_seats"][copy.0.to_string()], 0);
+        let opponent_wire =
+            serde_json::to_value(ClientGameStateRef::wrap(&scenario.state, Some(P0))).unwrap();
+        assert_eq!(
+            opponent_wire["state"]["card_back_seats"][copy.0.to_string()],
+            0
+        );
+        assert!(wire["state"]["card_back_seats"][library_card.0.to_string()].is_null());
+        assert_eq!(wire["state"]["players"][0]["sleeve"]["pattern"], "Panel");
+
+        let mut shared = GameScenario::new_with_format(FormatConfig::dandan(), 2, 42);
+        shared.state.players[0].sleeve = scenario.state.players[0].sleeve;
+        let card = shared.add_real_card(P0, "Dandân", Zone::Library, db);
+        let wire = serde_json::to_value(ClientGameStateRef::wrap(&shared.state, Some(P1))).unwrap();
+        assert_eq!(wire["derived"]["shared_piles"]["library"], 0);
+        assert!(wire["state"]["card_back_seats"][card.0.to_string()].is_null());
+    }
+
+    #[test]
+    fn library_move_events_expose_the_endpoint_pile_only_for_individual_libraries() {
+        use crate::game::scenario_db::GameScenarioDbExt;
+
+        let db = crate::test_support::shared_card_db();
+        for (mut scenario, expected_key) in [
+            (GameScenario::new(), Some(1)),
+            (
+                GameScenario::new_with_format(FormatConfig::dandan(), 2, 42),
+                None,
+            ),
+        ] {
+            let card = scenario.add_real_card(P1, "Grizzly Bears", Zone::Library, db);
+            for destination in [Zone::Graveyard, Zone::Library] {
+                let mut events = Vec::new();
+                crate::game::zones::move_to_zone(
+                    &mut scenario.state,
+                    card,
+                    destination,
+                    &mut events,
+                );
+                let event = events
+                    .iter()
+                    .find(|event| {
+                        matches!(event,
+                            GameEvent::ZoneChanged { object_id, .. } if *object_id == card
+                        )
+                    })
+                    .expect("move emits a zone-change event");
+                let wire = serde_json::to_value(event).unwrap();
+                assert_eq!(
+                    wire["data"]["record"]["library_pile_seat"].as_u64(),
+                    expected_key
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn face_down_back_depends_on_public_owner_for_tokens_and_cards() {
+        use crate::game::scenario_db::GameScenarioDbExt;
+        use crate::types::sleeve::{SleeveColor, SleevePattern, SleeveRef};
+
+        let db = crate::test_support::shared_card_db();
+        let mut scenario = GameScenario::new();
+        let card = scenario.add_real_card(P0, "Grizzly Bears", Zone::Battlefield, db);
+        let token = scenario.add_real_card(P0, "Grizzly Bears", Zone::Battlefield, db);
+        for id in [card, token] {
+            let object = scenario.state.objects.get_mut(&id).unwrap();
+            object.face_down = true;
+            object.controller = P1;
+            object.is_token = id == token;
+        }
+        let sleeve = SleeveRef::Pattern {
+            pattern: SleevePattern::Panel,
+            color: SleeveColor::from_rgb(0x171e2a),
+        };
+        for dressed in [P0, P1] {
+            scenario.state.players[0].set_setup_sleeve((dressed == P0).then_some(sleeve));
+            scenario.state.players[1].set_setup_sleeve((dressed == P1).then_some(sleeve));
+            let wire =
+                serde_json::to_value(ClientGameStateRef::wrap(&scenario.state, Some(P0))).unwrap();
+            let backs = &wire["state"]["card_back_seats"];
+            let card_back = &backs[card.0.to_string()];
+            assert_eq!(card_back, &backs[token.0.to_string()]);
+            assert_eq!(card_back.as_u64(), (dressed == P0).then_some(0));
+        }
     }
 
     fn shared_piles_wire(state: &GameState, viewer: Option<PlayerId>) -> serde_json::Value {
@@ -10222,6 +10851,87 @@ mod tests {
         state.library_of_mut(PlayerId(1)).push_back(card);
         assert!(state.players[0].library.contains(&card));
         assert!(state.players[1].library.is_empty());
+    }
+
+    /// CR 121.1 + CR 702.24a: the unless-payment draw view resolves the
+    /// instruction's count against the pending ability (fixed, zero and
+    /// dynamic) and carries the repetition; any other prompt has none.
+    #[test]
+    fn unless_draw_cost_resolves_the_count_and_repetition() {
+        use crate::types::ability::{
+            AbilityCost, Effect, PlayerScope, QuantityExpr, QuantityRef, ResolvedAbility,
+        };
+        let mut state = GameState::new_two_player(42);
+        assert_eq!(derive_views(&state, None).unless_draw_cost, None);
+        let draw = |count: QuantityExpr| AbilityCost::EffectCost {
+            effect: Box::new(Effect::Draw {
+                count,
+                target: TargetFilter::Controller,
+            }),
+        };
+        let prompt = |cost: AbilityCost, repeat: Option<u32>| WaitingFor::UnlessPayment {
+            player: PlayerId(0),
+            cost,
+            pending_effect: Box::new(
+                ResolvedAbility::new(Effect::NoOp, vec![], ObjectId(1), PlayerId(0)).into(),
+            ),
+            trigger_event: None,
+            effect_description: None,
+            remaining: Vec::new(),
+            repeat,
+            affected_object: None,
+        };
+        for (count, repeat, expected) in [
+            (QuantityExpr::Fixed { value: 1 }, None, (1, 1)),
+            (QuantityExpr::Fixed { value: 3 }, None, (3, 1)),
+            (QuantityExpr::Fixed { value: 0 }, None, (0, 1)),
+            (QuantityExpr::Fixed { value: -2 }, None, (0, 1)),
+            (QuantityExpr::Fixed { value: 1 }, Some(65), (1, 65)),
+        ] {
+            state.waiting_for = prompt(draw(count), repeat);
+            assert_eq!(
+                derive_views(&state, None).unless_draw_cost,
+                Some(UnlessDrawCostView {
+                    cards: expected.0,
+                    instructions: expected.1,
+                    stage: UnlessDrawPaymentStage::Offered,
+                })
+            );
+        }
+        // A dynamic count is resolved by the engine, here P0's hand size.
+        for _ in 0..4 {
+            create_object(
+                &mut state,
+                CardId(0),
+                PlayerId(0),
+                "Hand Card".to_string(),
+                Zone::Hand,
+            );
+        }
+        state.waiting_for = prompt(
+            draw(QuantityExpr::Ref {
+                qty: QuantityRef::HandSize {
+                    player: PlayerScope::Controller,
+                },
+            }),
+            None,
+        );
+        assert_eq!(
+            derive_views(&state, None).unless_draw_cost,
+            Some(UnlessDrawCostView {
+                cards: 4,
+                instructions: 1,
+                stage: UnlessDrawPaymentStage::Offered,
+            })
+        );
+        // A non-draw unless cost has no draw view.
+        state.waiting_for = prompt(
+            AbilityCost::PayLife {
+                amount: QuantityExpr::Fixed { value: 2 },
+            },
+            None,
+        );
+        assert_eq!(derive_views(&state, None).unless_draw_cost, None);
     }
 
     #[test]
@@ -10289,6 +10999,409 @@ mod tests {
                 printed_ref: None,
                 printing: Default::default(),
             }]
+        );
+    }
+
+    /// CR 805.5a: the browser scheduler's owner list names every living
+    /// teammate on a parked shared-team window, minus seats that already
+    /// passed — and collapses to the single holder in individual formats.
+    #[test]
+    fn priority_decision_bindings_list_unpassed_teammates_on_a_parked_window() {
+        let binding = |semantic_owner: PlayerId, authorized_actor: PlayerId| DecisionBinding {
+            semantic_owner,
+            authorized_actor,
+        };
+        let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        state.active_player = PlayerId(0);
+        state.priority_player = PlayerId(0);
+        state.waiting_for = WaitingFor::Priority {
+            player: PlayerId(0),
+        };
+        assert_eq!(
+            derive_views(&state, None).priority_decision_bindings,
+            vec![
+                binding(PlayerId(0), PlayerId(0)),
+                binding(PlayerId(1), PlayerId(1))
+            ]
+        );
+
+        // A passed member has no new decision until someone acts.
+        state.priority_passes.insert(PlayerId(0));
+        assert_eq!(
+            derive_views(&state, None).priority_decision_bindings,
+            vec![binding(PlayerId(1), PlayerId(1))]
+        );
+
+        // Only the holder left unpassed: the list would repeat the window's
+        // player, so it is omitted and consumers fall back to the holder.
+        state.priority_passes.clear();
+        state.priority_passes.insert(PlayerId(1));
+        assert!(derive_views(&state, None)
+            .priority_decision_bindings
+            .is_empty());
+
+        // Non-priority windows carry no binding list.
+        state.waiting_for = WaitingFor::GameOver { winner: None };
+        assert!(derive_views(&state, None)
+            .priority_decision_bindings
+            .is_empty());
+
+        // Individual formats never publish a list: the holder is the only
+        // owner, which `WaitingFor::Priority` already names.
+        let mut solo = GameState::new(FormatConfig::standard(), 2, 42);
+        solo.waiting_for = WaitingFor::Priority {
+            player: PlayerId(1),
+        };
+        assert!(derive_views(&solo, None)
+            .priority_decision_bindings
+            .is_empty());
+
+        // A live non-Priority prompt with a non-empty authority still
+        // publishes nothing: this pins the Priority gate, not vacuity.
+        state.priority_passes.clear();
+        state.waiting_for = WaitingFor::TargetSelection {
+            player: PlayerId(0),
+            pending_cast: Box::new(PendingCast::new(
+                ObjectId(1),
+                CardId(1),
+                ResolvedAbility::new(
+                    Effect::unimplemented("damage", "inert fixture effect"),
+                    vec![],
+                    ObjectId(1),
+                    PlayerId(0),
+                ),
+                ManaCost::NoCost,
+            )),
+            target_slots: vec![target_slot(vec![])],
+            mode_labels: Vec::new(),
+            selection: TargetSelectionProgress::default(),
+        };
+        assert!(
+            !crate::game::turn_control::pending_decision_bindings(&state).is_empty(),
+            "reach: the authority is non-empty on this prompt, so [] proves the gate"
+        );
+        assert!(derive_views(&state, None)
+            .priority_decision_bindings
+            .is_empty());
+    }
+
+    /// CR 805.10b: the attack-confirm scheduler's owner list names every
+    /// living teammate on a parked shared-team declaration — with no pass
+    /// filter, since the declaration has no passes — and collapses to the
+    /// single holder in individual formats.
+    #[test]
+    fn declare_attackers_bindings_list_the_whole_attacking_team() {
+        let binding = |semantic_owner: PlayerId, authorized_actor: PlayerId| DecisionBinding {
+            semantic_owner,
+            authorized_actor,
+        };
+        let declare_window = || WaitingFor::DeclareAttackers {
+            player: PlayerId(0),
+            valid_attacker_ids: Vec::new(),
+            valid_attack_targets: Vec::new(),
+            valid_attack_targets_by_attacker: None,
+            attacker_constraints: Default::default(),
+        };
+        let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        state.active_player = PlayerId(0);
+        state.priority_player = PlayerId(0);
+        state.waiting_for = declare_window();
+        assert_eq!(
+            derive_views(&state, None).declare_attackers_decision_bindings,
+            vec![
+                binding(PlayerId(0), PlayerId(0)),
+                binding(PlayerId(1), PlayerId(1))
+            ]
+        );
+
+        // A recorded pass is a Priority-window concept; the declaration lists
+        // every living teammate regardless.
+        state.priority_passes.insert(PlayerId(1));
+        assert_eq!(
+            derive_views(&state, None).declare_attackers_decision_bindings,
+            vec![
+                binding(PlayerId(0), PlayerId(0)),
+                binding(PlayerId(1), PlayerId(1))
+            ]
+        );
+        state.priority_passes.clear();
+
+        // Non-declaration windows carry no binding list.
+        state.waiting_for = WaitingFor::GameOver { winner: None };
+        assert!(derive_views(&state, None)
+            .declare_attackers_decision_bindings
+            .is_empty());
+
+        // Individual formats never publish a list: the holder is the only
+        // owner, which `WaitingFor::DeclareAttackers` already names.
+        let mut solo = GameState::new(FormatConfig::standard(), 2, 42);
+        solo.waiting_for = declare_window();
+        assert!(derive_views(&solo, None)
+            .declare_attackers_decision_bindings
+            .is_empty());
+
+        // A live Priority window with a non-empty authority still publishes
+        // nothing here: this pins the DeclareAttackers gate, not vacuity.
+        state.waiting_for = WaitingFor::Priority {
+            player: PlayerId(0),
+        };
+        assert!(
+            !derive_views(&state, None)
+                .priority_decision_bindings
+                .is_empty(),
+            "reach: the sibling authority is non-empty on this prompt, so [] proves the gate"
+        );
+        assert!(derive_views(&state, None)
+            .declare_attackers_decision_bindings
+            .is_empty());
+    }
+
+    /// VM-D2: a controlled holder-only window publishes an empty view while
+    /// the authority stays non-empty — the collapse keys on the OWNER
+    /// projection, not the actors. Labeled predicate pin: per-seat pass
+    /// states under control are unreachable through the production pass
+    /// boundary (a controller-submitted pass records the whole team).
+    #[test]
+    fn controlled_holder_only_window_collapses_to_submitter_fallback() {
+        let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        state.active_player = PlayerId(0);
+        // The engine re-derives `priority_player` to the controller on a
+        // controlled window; the imperative fixture carries that value so the
+        // fallback target the collapse relies on exists.
+        state.priority_player = PlayerId(2);
+        state.waiting_for = WaitingFor::Priority {
+            player: PlayerId(0),
+        };
+        state.turn_decision_controller = Some(PlayerId(2));
+        state.priority_passes.insert(PlayerId(1));
+
+        assert_eq!(
+            state.priority_player,
+            PlayerId(2),
+            "reach: the re-derived submitter — the fallback target — exists"
+        );
+        assert_eq!(
+            crate::game::turn_control::pending_decision_bindings(&state),
+            vec![DecisionBinding {
+                semantic_owner: PlayerId(0),
+                authorized_actor: PlayerId(2),
+            }],
+            "the authority is non-empty: only the view collapses"
+        );
+        assert!(
+            derive_views(&state, None)
+                .priority_decision_bindings
+                .is_empty(),
+            "the holder-only view collapses even though the actor differs"
+        );
+        // The filtered-views site re-reads the same authoritative projection.
+        for viewer in [None, Some(PlayerId(0)), Some(PlayerId(2))] {
+            assert!(
+                derive_filtered_views(&state, &state, viewer)
+                    .priority_decision_bindings
+                    .is_empty(),
+                "filtered views collapse for viewer {viewer:?}"
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // `teammates` — the engine-projected teammate membership.
+    //
+    // Every test below asserts through `derive_views` / `derive_filtered_views`
+    // / `ClientGameStateRef::wrap`, never through the private projector, so
+    // each one also covers the projection wiring: no test here can pass while
+    // the field is left unpopulated.
+    // ---------------------------------------------------------------------
+
+    /// CR 102.3: in Two-Headed Giant each seat's teammates are the other seat
+    /// on its side — both pairs, with no cross-team or self entries.
+    #[test]
+    fn teammates_pair_both_two_headed_giant_sides() {
+        let state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        let expected: BTreeMap<PlayerId, Vec<PlayerId>> = [
+            (PlayerId(0), vec![PlayerId(1)]),
+            (PlayerId(1), vec![PlayerId(0)]),
+            (PlayerId(2), vec![PlayerId(3)]),
+            (PlayerId(3), vec![PlayerId(2)]),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(derive_views(&state, None).teammates, expected);
+    }
+
+    /// CR 102.3: on an Archenemy board the heroes are each other's teammates
+    /// and the archenemy seat stands alone.
+    #[test]
+    fn teammates_list_fellow_heroes_for_archenemy() {
+        let state = GameState::new(FormatConfig::archenemy(), 6, 42);
+        let teammates = derive_views(&state, None).teammates;
+        assert!(
+            !teammates.contains_key(&PlayerId(0)),
+            "the archenemy stands alone"
+        );
+        for hero in 1..6u8 {
+            let expected: Vec<PlayerId> = (1..6u8)
+                .filter(|&mate| mate != hero)
+                .map(PlayerId)
+                .collect();
+            assert_eq!(
+                teammates.get(&PlayerId(hero)),
+                Some(&expected),
+                "hero {hero}"
+            );
+        }
+    }
+
+    /// Omission rule: formats without teams carry no `teammates` entry on the
+    /// wire. Pinning row — it compiles and passes both before and after the
+    /// projection lands.
+    #[test]
+    fn teammates_omitted_for_individual_formats() {
+        for format in [FormatConfig::commander(), FormatConfig::freeform()] {
+            let state = GameState::new(format, 4, 42);
+            let json =
+                serde_json::to_string(&ClientGameStateRef::wrap(&state, None)).expect("serialize");
+            assert!(
+                !json.contains("teammates"),
+                "individual formats must omit teammates from the wire payload"
+            );
+        }
+    }
+
+    /// Sides-stability: a departed seat stays listed as its side's mate — the
+    /// projector reads `sides()`, not living-only `team_members()`.
+    #[test]
+    fn teammates_keep_a_departed_seat_listed() {
+        let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        state.players[0].is_eliminated = true;
+        state.eliminated_players.push(PlayerId(0));
+        let teammates = derive_views(&state, None).teammates;
+        assert_eq!(teammates.get(&PlayerId(0)), Some(&vec![PlayerId(1)]));
+        assert_eq!(teammates.get(&PlayerId(1)), Some(&vec![PlayerId(0)]));
+    }
+
+    /// Membership is public seat information: every viewer receives the same
+    /// projection.
+    #[test]
+    fn teammates_are_identical_for_every_viewer() {
+        let state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        let expected = derive_views(&state, None).teammates;
+        assert!(!expected.is_empty(), "reach: the team board projects mates");
+        for viewer in [None, Some(PlayerId(0)), Some(PlayerId(2))] {
+            assert_eq!(
+                derive_filtered_views(&state, &state, viewer).teammates,
+                expected,
+                "filtered views agree for viewer {viewer:?}"
+            );
+        }
+    }
+
+    /// The envelope carries the projection to the client, and snapshots that
+    /// predate the field still deserialize.
+    #[test]
+    fn teammates_survive_the_client_envelope() {
+        let state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        let wire = serde_json::to_value(ClientGameStateRef::wrap(&state, None))
+            .expect("serialize client state");
+        assert_eq!(
+            wire["derived"]["teammates"],
+            serde_json::json!({"0": [1], "1": [0], "2": [3], "3": [2]})
+        );
+        // Legacy snapshots predate the field: `#[serde(default)]` keeps them
+        // deserializing. Compares against `default()` rather than naming the
+        // field so this row compiles both before and after the projection lands.
+        let legacy: DerivedViews = serde_json::from_str("{}").expect("deserialize legacy");
+        assert_eq!(legacy, DerivedViews::default());
+    }
+
+    // ---------------------------------------------------------------------
+    // `game_winners` — the engine-projected winning set of an ended game.
+    //
+    // Every test below asserts through `derive_views` / `derive_filtered_views`
+    // / `ClientGameStateRef::wrap`, never through `elimination::game_winners`,
+    // so each one also covers the projection wiring: no test here can pass
+    // while the field is left unpopulated. The legacy `{}` row above already
+    // covers deserializing payloads that predate the field.
+    // ---------------------------------------------------------------------
+
+    /// A Two-Headed Giant game that ended with seat 2 as the deciding winner.
+    fn two_headed_giant_won_by_seat_2() -> GameState {
+        let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        state.waiting_for = WaitingFor::GameOver {
+            winner: Some(PlayerId(2)),
+        };
+        state
+    }
+
+    /// CR 104.2c + CR 810.8a: the envelope carries the whole winning team, not
+    /// only the deciding winner.
+    #[test]
+    fn game_winners_carry_the_whole_team_on_the_wire() {
+        let state = two_headed_giant_won_by_seat_2();
+        let wire = serde_json::to_value(ClientGameStateRef::wrap(&state, None))
+            .expect("serialize client state");
+        assert_eq!(wire["derived"]["game_winners"], serde_json::json!([2, 3]));
+    }
+
+    /// The winning set is public: every viewer, seated or not, receives the
+    /// same projection.
+    #[test]
+    fn game_winners_are_identical_for_every_viewer() {
+        let state = two_headed_giant_won_by_seat_2();
+        let expected = derive_views(&state, None).game_winners;
+        assert!(
+            !expected.is_empty(),
+            "reach: the ended game projects winners"
+        );
+        assert_eq!(
+            derive_filtered_views(&state, &filter_state_for_unseated_viewer(&state), None)
+                .game_winners,
+            expected,
+            "the unseated viewer agrees"
+        );
+        for viewer in [PlayerId(0), PlayerId(2)] {
+            assert_eq!(
+                derive_filtered_views(
+                    &state,
+                    &filter_state_for_viewer(&state, viewer),
+                    Some(viewer)
+                )
+                .game_winners,
+                expected,
+                "filtered views agree for viewer {viewer:?}"
+            );
+        }
+    }
+
+    /// Omission rule: a game in progress and a drawn game (CR 104.4d) have no
+    /// winners, so the wire payload carries no `game_winners` key.
+    #[test]
+    fn game_winners_omitted_in_progress_and_on_a_draw() {
+        let wire_of = |state: &GameState| {
+            serde_json::to_value(ClientGameStateRef::wrap(state, None))
+                .expect("serialize client state")
+        };
+        assert!(
+            wire_of(&two_headed_giant_won_by_seat_2())["derived"]
+                .get("game_winners")
+                .is_some(),
+            "reach: an ended game carries the key"
+        );
+
+        let in_progress = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        assert!(
+            wire_of(&in_progress)["derived"]
+                .get("game_winners")
+                .is_none(),
+            "a game in progress omits game_winners"
+        );
+
+        let mut drawn = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        drawn.waiting_for = WaitingFor::GameOver { winner: None };
+        assert!(
+            wire_of(&drawn)["derived"].get("game_winners").is_none(),
+            "a drawn game omits game_winners"
         );
     }
 }
