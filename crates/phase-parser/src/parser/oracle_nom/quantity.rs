@@ -8230,6 +8230,18 @@ fn parse_card_type_qualifier(input: &str) -> OracleResult<'_, ()> {
     .parse(input)
 }
 
+/// CR 608.2c: an object P/T anaphor ("that land's power") reads the object a
+/// prior clause already announced (Earthshape's earthbend target), so a
+/// `Target`-scoped power reads that target rather than deriving its own
+/// creature slot — the same "first object target" reading `Toughness` has.
+/// Other scopes (source, recipient, …) carry no target slot of their own.
+fn object_pt_power_slot(scope: &ObjectScope) -> crate::types::ability::PowerTargetSlot {
+    match scope {
+        ObjectScope::Target => crate::types::ability::PowerTargetSlot::ReadsAnnounced,
+        _ => crate::types::ability::PowerTargetSlot::Derived,
+    }
+}
+
 /// CR 208.2 + CR 608.2c: object-scoped power / toughness via the shared
 /// possessive / prepositional object-scope grammar.
 ///
@@ -8259,7 +8271,10 @@ fn parse_object_pt_ref(input: &str) -> OracleResult<'_, QuantityRef> {
                     return Ok((
                         rest,
                         if is_power {
-                            QuantityRef::Power { scope }
+                            QuantityRef::Power {
+                                target_slot: object_pt_power_slot(&scope),
+                                scope,
+                            }
                         } else {
                             QuantityRef::Toughness { scope }
                         },
@@ -8278,7 +8293,10 @@ fn parse_object_pt_ref(input: &str) -> OracleResult<'_, QuantityRef> {
     Ok((
         rest,
         if is_power {
-            QuantityRef::Power { scope }
+            QuantityRef::Power {
+                target_slot: object_pt_power_slot(&scope),
+                scope,
+            }
         } else {
             QuantityRef::Toughness { scope }
         },
@@ -14656,6 +14674,7 @@ mod tests {
                 "that land's power",
                 QuantityRef::Power {
                     scope: ObjectScope::Target,
+                    target_slot: crate::types::ability::PowerTargetSlot::ReadsAnnounced,
                 },
             ),
             (
@@ -14668,18 +14687,21 @@ mod tests {
                 "that permanent's power",
                 QuantityRef::Power {
                     scope: ObjectScope::Target,
+                    target_slot: crate::types::ability::PowerTargetSlot::ReadsAnnounced,
                 },
             ),
             (
                 "that artifact's power",
                 QuantityRef::Power {
                     scope: ObjectScope::Target,
+                    target_slot: crate::types::ability::PowerTargetSlot::ReadsAnnounced,
                 },
             ),
             (
                 "the power of that land",
                 QuantityRef::Power {
                     scope: ObjectScope::Target,
+                    target_slot: crate::types::ability::PowerTargetSlot::ReadsAnnounced,
                 },
             ),
             (
@@ -14699,6 +14721,7 @@ mod tests {
             q,
             QuantityRef::Power {
                 scope: ObjectScope::CostPaidObject,
+                target_slot: crate::types::ability::PowerTargetSlot::Derived,
             }
         );
         assert_eq!(rest, "");

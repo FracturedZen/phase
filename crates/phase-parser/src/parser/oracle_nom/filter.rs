@@ -1586,6 +1586,7 @@ mod tests {
                 value: QuantityExpr::Ref {
                     qty: crate::types::ability::QuantityRef::Power {
                         scope: crate::types::ability::ObjectScope::Target,
+                        target_slot: crate::types::ability::PowerTargetSlot::ReadsAnnounced,
                     },
                 },
             }
