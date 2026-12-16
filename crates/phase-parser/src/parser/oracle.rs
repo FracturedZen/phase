@@ -378,22 +378,48 @@ enum PermanentNodeIr {
 /// CR 614.1c + CR 604.1: A single Oracle paragraph on a permanent can contain
 /// multiple independent sentences that are replacement effects (e.g. ETB counters,
 /// LTB exile redirect) and/or static abilities (e.g. "You can't be attacked." — Personal Decoy).
-/// Parse each sentence as an independent permanent node when every sentence in the line is recognized.
+///
+/// The all-replacement reading (`parse_replacement_sentence_sequence_ir`, which
+/// also pairs Escape entry-counter overrides) is tried first and wins whenever it
+/// decides the line. Only when it declines is the mixed reading attempted, and
+/// only for a paragraph that OPENS with a replacement sentence and contains at
+/// least one standalone static sentence. A paragraph that opens with a static
+/// ability (e.g. an exile cast permission followed by an "If you cast a spell
+/// this way, ..." rider) is never split here, so a rider that modifies the
+/// static cannot be dropped or misread as an independent replacement.
 fn parse_permanent_sentence_sequence_ir(
     line: &str,
     card_name: &str,
 ) -> Result<Option<Vec<PermanentNodeIr>>, EntersWithGap> {
+    if let Some(replacements) = parse_replacement_sentence_sequence_ir(line, card_name)? {
+        return Ok(Some(
+            replacements
+                .into_iter()
+                .map(PermanentNodeIr::Replacement)
+                .collect(),
+        ));
+    }
+
     let Ok((_, sentences)) = parse_replacement_sentences(line) else {
         return Ok(None);
     };
-    if sentences.len() < 2 {
+    if sentences.len() < 2 || !is_replacement_pattern(&sentences[0].to_lowercase()) {
         return Ok(None);
     }
 
     let mut nodes = Vec::with_capacity(sentences.len());
-    for sentence in sentences {
+    let mut saw_static = false;
+    let mut sentences = sentences.into_iter().peekable();
+    while let Some(sentence) = sentences.next() {
         let sent_lower = sentence.to_lowercase();
         if is_replacement_pattern(&sent_lower) {
+            if let Some(next) = sentences.peek().copied() {
+                if let Some(pair) = parse_escape_entry_counter_override(sentence, next, card_name) {
+                    sentences.next();
+                    nodes.extend(pair.into_iter().map(PermanentNodeIr::Replacement));
+                    continue;
+                }
+            }
             match parse_replacement_line_ir(sentence, card_name) {
                 Some(ir) => nodes.push(PermanentNodeIr::Replacement(ir)),
                 None if enters_with_fails_closed(sentence, card_name)
@@ -413,6 +439,7 @@ fn parse_permanent_sentence_sequence_ir(
             if defs.is_empty() {
                 return Ok(None);
             }
+            saw_static = true;
             for def in defs {
                 nodes.push(PermanentNodeIr::Static(StaticIr::from_definition(
                     &static_sent,
@@ -423,7 +450,7 @@ fn parse_permanent_sentence_sequence_ir(
             return Ok(None);
         }
     }
-    Ok(Some(nodes))
+    Ok(saw_static.then_some(nodes))
 }
 
 /// Split a replacement line into its period-terminated sentences, requiring the
