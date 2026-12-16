@@ -89,6 +89,7 @@
   },
   "pickTimer": {
     "label": "Minuteur de sélection",
+    "review": "Temps de revue",
     "seconds": "{{count}} s"
   },
   "pickStatus": {
@@ -175,6 +176,10 @@
     "cardsInPack_few": "{{count}} cartes dans le booster",
     "cardsInPack_many": "{{count}} cartes dans le booster",
     "cardsInPack_other": "{{count}} cartes dans le booster",
+    "queuedPacks_one": "{{count}} booster dans votre file d'attente",
+    "queuedPacks_few": "{{count}} boosters dans votre file d'attente",
+    "queuedPacks_many": "{{count}} boosters dans votre file d'attente",
+    "queuedPacks_other": "{{count}} boosters dans votre file d'attente",
     "currentPick": "Booster {{pack}} Choix {{pick}}",
     "picking": "Sélection…",
     "autoPick": "Sélection auto",
@@ -372,6 +377,9 @@
     "moreNeeded": "{{count}} de plus requise(s)",
     "commanderRequired": "Désignez un commandant depuis votre réserve pour valider.",
     "commanderUnavailable": "La désignation du commandant est indisponible pour le moment — la base de données des cartes n'a pas pu être chargée.",
+    "companionMet": "Condition de compagnon remplie",
+    "companionUnmet": "Condition de compagnon non remplie",
+    "setCompanion": "Définir comme compagnon",
     "compatibilityPending": "Vérification de la compatibilité du deck...",
     "compatibilityUnavailable": "La compatibilité du deck est indisponible pour le moment — réessayez avant de le soumettre.",
     "grantedFiller": "Votre réserve comprend également jusqu'à {{maximum}} × {{name}}, utilisable uniquement comme commandant."
@@ -409,6 +417,8 @@
     "guestPodInProgress": "Pod rejoint prêt à se reconnecter",
     "podLabel": "Pod {{kind}}",
     "guestPodLabel": "Pod de draft",
+    "serverPodInProgress": "Draft sur serveur en cours",
+    "serverPodLabel": "Pod sur serveur",
     "seatCount_one": "{{count}} siège",
     "seatCount_few": "{{count}} sièges",
     "seatCount_many": "{{count}} sièges",
@@ -667,6 +677,11 @@
     "hostLeft": "L'hôte a quitté le draft",
     "connection": "Erreur de connexion",
     "incompatible": "Ce draft n’est pas compatible avec votre version du protocole.",
+    "unreadable": "Ce draft enregistré est illisible et ne peut donc pas être repris.",
+    "recoverySave": "Impossible d’enregistrer les informations de reprise du draft",
+    "selectSetFirst": "Sélectionnez d’abord une édition.",
+    "displayNameRequired": "Saisissez un nom affiché.",
+    "roomCodeRequired": "Saisissez le code de la salle.",
     "retry": "Réessayer la connexion"
   },
   "winston": {

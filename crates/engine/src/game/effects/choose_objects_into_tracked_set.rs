@@ -84,6 +84,11 @@ pub fn resolve(
             let achievable = count.min(available);
             (achievable, Some(achievable))
         }
+        // CR 107.1c: "any number" — any positive number of the eligible
+        // objects, or zero.
+        Some(ObjectSelectionCardinality::AnyNumber) => {
+            (0, Some(u32::try_from(eligible.len()).unwrap_or(u32::MAX)))
+        }
         None => {
             let available = u32::try_from(eligible.len()).unwrap_or(u32::MAX);
             let max = max.map(|maximum| maximum.min(available));
@@ -101,13 +106,13 @@ pub fn resolve(
     // pause so the stashed `PayCost { payer: TriggeringPlayer }` continuation
     // resolves the payer correctly. PART 1 has already restored
     // `current_trigger_event`, so this clone captures the real event.
-    state.waiting_for = WaitingFor::ChooseObjectsSelection {
+    state.set_waiting_for(WaitingFor::ChooseObjectsSelection {
         player: chooser,
         eligible,
         min,
         max,
         trigger_event: state.current_trigger_event.clone(),
-    };
+    });
 
     Ok(())
 }
@@ -333,6 +338,7 @@ mod tests {
                 target: TargetFilter::TrackedSet {
                     id: crate::types::identifiers::TrackedSetId(0),
                 },
+                scope: crate::types::ability::CounterRemovalScope::Single,
             },
         );
         let choice = AbilityDefinition::new(

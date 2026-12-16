@@ -120,7 +120,7 @@ export function ModeChoiceModal() {
 
   const showFooter = !isSingleChoice || canCancel;
   const footer = showFooter ? (
-    <div className="flex flex-col gap-3 sm:flex-row sm:justify-end">
+    <div className="dialog-actions flex flex-col gap-3 sm:flex-row sm:justify-end">
       {!isSingleChoice && (
         <button
           onClick={handleConfirm}
@@ -161,7 +161,6 @@ export function ModeChoiceModal() {
       title={chooseLabel}
       subtitle={t("modeChoice.subtitle")}
       size="md"
-      scrollable
       footer={footer}
       previewObjectId={sourceObjectId}
     >

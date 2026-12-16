@@ -123,6 +123,15 @@ const CATEGORY_1_ROWS: &[&str] = &[
     // Complex Automaton: ObjectCount{Permanent} intervening-if read × self-Bounce
     // whose moved census (permanent) overlaps the read filter.
     "complex automaton",
+    // Fraying Line ("Otherwise, exile this artifact and each creature without a rope
+    // counter on it, then remove all rope counters from all creatures"): the first
+    // copy's mass RemoveCounter strips every rope counter, so the second copy's
+    // "each creature without a rope counter" census then matches every creature —
+    // which creatures are exiled depends on order (CR 603.3b + CR 608.2h).
+    "fraying line",
+    // Springheart Nantuko: a copied Champion of the Parish only gets a counter
+    // from the other Nantuko's Human copy if Champion enters first (CR 603.3b + CR 603.6a).
+    "springheart nantuko",
 ];
 
 /// §7 documented-conservative over-prompts: cards whose sweep decision-diff is a
@@ -214,6 +223,10 @@ const DOCUMENTED_OVER_PROMPT: &[&str] = &[
     // re-check, and each returns only itself (disjoint graveyard referents).
     // The death-count read × zone-change write conflict is conservative.
     "darklight phoenix",
+    // Spellpyre Phoenix: the hand write conservatively overlaps JournalCards.
+    // Each trigger returns its own card and leaves both players' cycle counts
+    // intact, so the intervening-if rechecks give the same result in either order.
+    "spellpyre phoenix",
     // Control(another nonland) read × self-Sacrifice — self-limiting.
     "reclusive wight",
     // Not(SourceIsTapped) read × untap-ALL write — idempotent.
@@ -319,10 +332,8 @@ const DOCUMENTED_OVER_PROMPT: &[&str] = &[
     // fire-time gate (evaluated at trigger time; the GE quantity is monotone
     // within the group — each copy's +1/+1 only raises total power, so a
     // fired gate stays fired at any re-check) + PutCounter P1P1 SelfRef
-    // (disjoint) + SetTapState Untap TriggeringSource (AST measured; Oracle
-    // "it" = the officer — mistargeted to the attack event's source, i.e. the
-    // sole attacker or a no-op; separate card-fix; idempotent either way). No
-    // flippable shared state. Commutes.
+    // (disjoint) + SetTapState Untap SelfRef (AST measured; "it" = the
+    // officer, CR 608.2c). No flippable shared state. Commutes.
     "tactical officer",
     // ---- same-event additive shared writes with per-source gates (correct
     // parses) ----
@@ -472,11 +483,13 @@ const DOCUMENTED_OVER_PROMPT: &[&str] = &[
 /// an intended prompt the legacy engine wrongly auto-ordered — not an over-prompt.
 const BATCH_GENUINE_ROWS: &[&str] = &[
     // LTB: Sacrifice{Dragons-you-control, count: ObjectCount{same}} → sub
-    // ChangeZone{TrackedSet(0) → Battlefield, enters_under: You} (AST measured).
-    // Each co-departing member returns ITS OWN tracked exile set, and returned
+    // ChangeZoneAll{origin: Exile, ExiledBySource → Battlefield,
+    // enters_under: You} (AST measured).
+    // Each co-departing member returns ITS OWN linked exile (the cards its ETB exiled), and returned
     // creatures can be Dragons the OTHER member's re-sacrifice then consumes —
     // final state differs by order (CR 603.3b intended prompt). Runtime pin:
-    // b2_dotd_member_bound_pin (reads_member_bound refuses batch-T1).
+    // b2_dotd_member_bound_pin on the pre-change ChangeZone{TrackedSet} twin; this
+    // shape sets the same flag via member_bound_target_filter's ExiledBySource arm.
     "day of the dragons",
     // LTB (self_ref): Discard{count: HandSize{Controller}} → sub Draw{count:
     // Intensity{Source}} gated on EffectOutcome(OptionalEffectPerformed) (AST
@@ -490,8 +503,8 @@ const BATCH_GENUINE_ROWS: &[&str] = &[
     // #5719 — the Draw was Unimplemented until the quantity channel bound Intensity,
     // and the sweep skips Unimplemented-bearing triggers.
     "great desert hellion",
-    // Dies (self_ref): DestroyAll{creatures with CombatRelation{BlockingOrBlockedBy,
-    // subject: Source}} (AST measured). Each co-departing Abu Ja'far answers from
+    // Dies (self_ref): DestroyAll{creatures with CombatRelation{BlockPairing{Either,
+    // None}, subject: Source}} (AST measured). Each co-departing Abu Ja'far answers from
     // ITS OWN departure row's block pairings (CR 608.2h), so the members destroy
     // different creatures, and a leaves trigger one resolution sets off resolves
     // before the next (Reveillark returning the creature the other Abu Ja'far
@@ -500,7 +513,7 @@ const BATCH_GENUINE_ROWS: &[&str] = &[
     // two_abu_jafars_dying_together_let_their_controller_order_the_triggers
     "abu ja'far",
     // Dies during combat (self_ref): DamageAll{6, creatures with CombatRelation{
-    // BlockedBySubject{ThisCombat}, subject: Source}} (AST measured). Each
+    // BlockPairing{SubjectIsBlocker, ThisCombat}, subject: Source}} (AST measured). Each
     // co-departing Membrane damages the attacker IT blocked, the attacker dies to
     // state-based actions between the two resolutions, and a leaves trigger it
     // sets off resolves before the next (CR 603.6c): same shape as Abu Ja'far.
@@ -1226,11 +1239,13 @@ fn ordering_parity_sweep() {
         let expected_cat1: BTreeSet<String> = [
             "complex automaton",
             "docent of perfection",
+            "fraying line",
             "marauding raptor",
             "ouroboroid",
             "promise of tomorrow",
             "sidequest: hunt the mark",
             "spawn of mayhem",
+            "springheart nantuko",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -1269,6 +1284,7 @@ fn ctx(
         description: None,
         may_trigger_origin: None,
         subject_match_count: None,
+        damage_total: None,
         die_result,
         provenance: None,
     })
@@ -1289,6 +1305,7 @@ fn creature() -> TargetFilter {
 fn power_src() -> QuantityRef {
     QuantityRef::Power {
         scope: ObjectScope::Source,
+        target_slot: crate::types::ability::PowerTargetSlot::Derived,
     }
 }
 fn put_counter_all(count: QuantityExpr) -> Effect {
@@ -1300,6 +1317,7 @@ fn put_counter_all(count: QuantityExpr) -> Effect {
 }
 fn token_power_src() -> Effect {
     Effect::Token {
+        enters_blocking: None,
         name: "Elemental".into(),
         power: crate::types::ability::PtValue::Fixed(1),
         toughness: crate::types::ability::PtValue::Fixed(1),
@@ -1315,6 +1333,7 @@ fn token_power_src() -> Effect {
         supertypes: vec![],
         static_abilities: vec![],
         enter_with_counters: vec![],
+        additional_members: Vec::new(),
     }
 }
 fn return_all_creatures_gy_to_bf() -> Effect {
@@ -1363,6 +1382,7 @@ fn self_departure(id: u64, co: &[u64]) -> Option<GameEvent> {
         to: Zone::Graveyard,
         record: Box::new(ZoneChangeRecord {
             co_departed: co.iter().map(|&x| ObjectId(x)).collect(),
+            instruction_lead: None,
             ..ZoneChangeRecord::test_minimal(ObjectId(id), Some(Zone::Battlefield), Zone::Graveyard)
         }),
     })
@@ -1391,6 +1411,7 @@ fn empty_state() -> GameState {
 fn power_event() -> QuantityRef {
     QuantityRef::Power {
         scope: ObjectScope::EventSource,
+        target_slot: crate::types::ability::PowerTargetSlot::Derived,
     }
 }
 /// R4: write the SHARED event object (`TriggeringSource` ⇒ `writes_event_object`):
@@ -1809,6 +1830,7 @@ fn ctx_c(
         description: None,
         may_trigger_origin: None,
         subject_match_count: None,
+        damage_total: None,
         die_result: None,
         provenance: None,
     })
@@ -1845,7 +1867,7 @@ fn creatures_of(cr: ControllerRef) -> TargetFilter {
 fn sacrifice_self() -> Effect {
     Effect::Sacrifice {
         target: TargetFilter::SelfRef,
-        count: qfix(1),
+        count: qfix(1).into(),
         min_count: 0,
     }
 }
@@ -2277,7 +2299,8 @@ fn sacrifice_all_own_creatures() -> ResolvedAbility {
         target: creatures_of(ControllerRef::You),
         count: qref(QuantityRef::ObjectCount {
             filter: creatures_of(ControllerRef::You),
-        }),
+        })
+        .into(),
         min_count: 0,
     })
 }
@@ -2669,6 +2692,7 @@ fn b5_event_live_read_freeze_placement() {
     let ev_read = || {
         with_count(qref(QuantityRef::Power {
             scope: ObjectScope::EventSource,
+            target_slot: crate::types::ability::PowerTargetSlot::Derived,
         }))
     };
     let neg = vec![

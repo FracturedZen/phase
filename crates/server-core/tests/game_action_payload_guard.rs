@@ -120,8 +120,11 @@ fn accepts_realistic_tap_land_semantic_selection() {
         ManaType::Green,
     ]))];
 
-    guard_game_action_payload(&GameAction::TapLandForMana { selection })
-        .expect("a realistic semantic mana-source selection stays within every budget");
+    guard_game_action_payload(&GameAction::TapLandForMana {
+        selection,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto,
+    })
+    .expect("a realistic semantic mana-source selection stays within every budget");
 }
 
 #[test]
@@ -139,7 +142,11 @@ fn accepts_scalar_deferred_mana_quantity_without_new_collection_budget() {
 fn rejects_oversized_tap_land_selection_vectors() {
     let mut atomic = mana_source_selection();
     atomic.atomic_combination = Some(vec![ManaType::Green; MAX_ACTION_LIST_LEN + 1]);
-    assert!(guard_game_action_payload(&GameAction::TapLandForMana { selection: atomic }).is_err());
+    assert!(guard_game_action_payload(&GameAction::TapLandForMana {
+        selection: atomic,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto
+    })
+    .is_err());
 
     let mut recursive = mana_source_selection();
     recursive.restrictions = vec![ManaRestriction::OnlyForAny(vec![
@@ -147,7 +154,8 @@ fn rejects_oversized_tap_land_selection_vectors() {
         MAX_ACTION_LIST_LEN + 1
     ])];
     assert!(guard_game_action_payload(&GameAction::TapLandForMana {
-        selection: recursive
+        selection: recursive,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto,
     })
     .is_err());
 
@@ -157,7 +165,8 @@ fn rejects_oversized_tap_land_selection_vectors() {
         criteria: vec![SpellCostCriterion::HasXInCost; MAX_ACTION_LIST_LEN + 1],
     }];
     assert!(guard_game_action_payload(&GameAction::TapLandForMana {
-        selection: criteria
+        selection: criteria,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto,
     })
     .is_err());
 
@@ -166,7 +175,11 @@ fn rejects_oversized_tap_land_selection_vectors() {
         taps_for_mana(ProductionOverride::SingleColor(ManaType::Blue));
         MAX_ACTION_LIST_LEN + 1
     ];
-    assert!(guard_game_action_payload(&GameAction::TapLandForMana { selection: taps }).is_err());
+    assert!(guard_game_action_payload(&GameAction::TapLandForMana {
+        selection: taps,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto
+    })
+    .is_err());
 
     let mut production = mana_source_selection();
     production.taps_for_mana = vec![taps_for_mana(ProductionOverride::Combination(vec![
@@ -174,7 +187,8 @@ fn rejects_oversized_tap_land_selection_vectors() {
         MAX_ACTION_LIST_LEN + 1
     ]))];
     assert!(guard_game_action_payload(&GameAction::TapLandForMana {
-        selection: production
+        selection: production,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto,
     })
     .is_err());
 }
@@ -185,8 +199,11 @@ fn rejects_tap_land_selection_cumulative_entry_and_string_budgets() {
     let mut entries = mana_source_selection();
     entries.atomic_combination = Some(vec![ManaType::Green; first_half]);
     entries.restrictions = vec![ManaRestriction::OnlyForSpell; first_half];
-    let error = guard_game_action_payload(&GameAction::TapLandForMana { selection: entries })
-        .expect_err("individually bounded vectors must still share one cumulative entry budget");
+    let error = guard_game_action_payload(&GameAction::TapLandForMana {
+        selection: entries,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto,
+    })
+    .expect_err("individually bounded vectors must still share one cumulative entry budget");
     assert!(error.contains("cumulative entry count"));
 
     let mut strings = mana_source_selection();
@@ -194,8 +211,11 @@ fn rejects_tap_land_selection_cumulative_entry_and_string_budgets() {
         ManaRestriction::OnlyForSpellType("x".repeat(MAX_CHOICE_LEN));
         MAX_MANA_SELECTION_STRING_BYTES / MAX_CHOICE_LEN + 1
     ];
-    let error = guard_game_action_payload(&GameAction::TapLandForMana { selection: strings })
-        .expect_err("bounded strings must still share one cumulative byte budget");
+    let error = guard_game_action_payload(&GameAction::TapLandForMana {
+        selection: strings,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto,
+    })
+    .expect_err("bounded strings must still share one cumulative byte budget");
     assert!(error.contains("cumulative string byte count"));
 }
 
@@ -453,7 +473,7 @@ fn shortcut_template(decision_count: usize) -> DecisionTemplate {
 #[test]
 fn rejects_oversized_declare_shortcut_template() {
     let action = GameAction::DeclareShortcut {
-        count: IterationCount::UntilLethal,
+        count: IterationCount::Fixed(1),
         template: Some(shortcut_template(MAX_ACTION_LIST_LEN + 1)),
     };
     assert!(
@@ -465,7 +485,7 @@ fn rejects_oversized_declare_shortcut_template() {
 #[test]
 fn accepts_within_bound_declare_shortcut_template() {
     let action = GameAction::DeclareShortcut {
-        count: IterationCount::UntilLethal,
+        count: IterationCount::Fixed(1),
         template: Some(shortcut_template(4)),
     };
     assert!(
@@ -474,7 +494,7 @@ fn accepts_within_bound_declare_shortcut_template() {
     );
     // The Phase-3 default (no pinned template) is trivially accepted.
     assert!(guard_game_action_payload(&GameAction::DeclareShortcut {
-        count: IterationCount::UntilLethal,
+        count: IterationCount::Fixed(1),
         template: None,
     })
     .is_ok());
@@ -538,7 +558,7 @@ fn rejects_over_cap_shortcut_schedule() {
         index: 0,
     };
     let action = GameAction::DeclareShortcut {
-        count: IterationCount::UntilLethal,
+        count: IterationCount::Fixed(1),
         template: Some(DecisionTemplate {
             owner: PlayerId(0),
             decisions: vec![PinnedDecision::Targets {
@@ -602,7 +622,7 @@ fn rejects_over_cap_shortcut_ranking_on_every_scheduled_arm() {
         Ranking::new(subjects).expect("distinct subjects are a legal ranking")
     };
     let declare = |targets: Vec<TargetPin>| GameAction::DeclareShortcut {
-        count: IterationCount::UntilLethal,
+        count: IterationCount::Fixed(1),
         template: Some(DecisionTemplate {
             owner: PlayerId(0),
             decisions: vec![PinnedDecision::Targets {
