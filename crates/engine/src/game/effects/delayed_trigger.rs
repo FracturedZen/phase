@@ -2022,10 +2022,10 @@ fn identity_filter(targets: Vec<TargetFilter>, empty: TargetFilter) -> TargetFil
 /// rebinding that anaphor to a disjoint self-exile tracked set.
 fn condition_filter_reaches_parent_target(condition: &DelayedTriggerCondition) -> bool {
     match condition {
-        DelayedTriggerCondition::WhenDies { filter }
-        | DelayedTriggerCondition::WhenLeavesPlayFiltered { filter }
-        | DelayedTriggerCondition::WhenEntersBattlefield { filter }
-        | DelayedTriggerCondition::WhenDiesOrExiled { filter } => {
+        DelayedTriggerCondition::WhenDies { filter, .. }
+        | DelayedTriggerCondition::WhenLeavesPlayFiltered { filter, .. }
+        | DelayedTriggerCondition::WhenEntersBattlefield { filter, .. }
+        | DelayedTriggerCondition::WhenDiesOrExiled { filter, .. } => {
             filter_reaches_parent_target_anaphor(filter)
         }
         _ => false,
@@ -5878,12 +5878,14 @@ mod tests {
                 face_down_profile: None,
                 enters_modified_if: None,
                 library_shuffle: Default::default(),
+                actor: Default::default(),
             },
         );
         let ability = ResolvedAbility::new(
             Effect::CreateDelayedTrigger {
                 condition: DelayedTriggerCondition::WhenLeavesPlayFiltered {
                     filter: TargetFilter::ParentTarget,
+                    lifetime: Default::default(),
                 },
                 effect: Box::new(return_self),
                 uses_tracked_set: true,
@@ -5899,6 +5901,7 @@ mod tests {
             state.delayed_triggers[0].condition,
             DelayedTriggerCondition::WhenLeavesPlayFiltered {
                 filter: TargetFilter::SpecificObject { id: victim },
+                lifetime: Default::default(),
             },
             "Lucius leave-watch must pin to the chosen creature, not the self-exile \
              tracked set; got {:?}",
