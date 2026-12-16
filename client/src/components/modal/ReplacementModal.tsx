@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
-import { useTranslation } from "react-i18next";
-import { Reorder } from "framer-motion";
+import { Trans, useTranslation } from "react-i18next";
 
 import type { ReplacementCandidateSummary } from "../../adapter/types.ts";
 import { useInspectHoverProps } from "../../hooks/useInspectHoverProps.ts";
 import { useGameStore } from "../../stores/gameStore.ts";
+import { renderDescription } from "../../utils/description.ts";
 import { RichLabel } from "../mana/RichLabel.tsx";
 import { DialogShell } from "./DialogShell.tsx";
+import { ReorderRow, ReorderRowList } from "./reorder/ReorderRowList";
+import { useReorderList } from "./reorder/useReorderList";
 
 const EMPTY_CANDIDATES: ReplacementCandidateSummary[] = [];
 
@@ -60,9 +62,7 @@ export function ReplacementModal() {
   // rounds can carry the same candidate count.
   const rememberAvailable = isReplacementChoice && waitingFor.data.remember_identity !== undefined;
   const [remember, setRemember] = useState(false);
-  const [order, setOrder] = useState<number[]>(() =>
-    Array.from({ length: candidateCount }, (_, i) => i),
-  );
+  const { order, setOrder, move } = useReorderList(() => Array.from({ length: candidateCount }, (_, i) => i));
   // Reset on a genuinely NEW prompt, keyed on stable CONTENT rather than array
   // identity. `candidates` is a fresh array on every engine snapshot commit, so
   // depending on it would blow away an in-progress reorder whenever any
@@ -75,20 +75,7 @@ export function ReplacementModal() {
   useEffect(() => {
     setOrder(Array.from({ length: candidateCount }, (_, i) => i));
     setRemember(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- promptKey encodes
-    // candidateCount + candidate content; adding `candidates` would reintroduce
-    // the identity-churn reset this key exists to avoid.
-  }, [promptKey]);
-
-  const move = useCallback((from: number, to: number) => {
-    setOrder((prev) => {
-      if (to < 0 || to >= prev.length) return prev;
-      const next = prev.slice();
-      const [item] = next.splice(from, 1);
-      next.splice(to, 0, item);
-      return next;
-    });
-  }, []);
+  }, [candidateCount, promptKey, setOrder]);
 
   const handleChoose = useCallback(
     (index: number) => {
@@ -124,9 +111,15 @@ export function ReplacementModal() {
   if (!isReplacementChoice || candidateCount === 0) return null;
 
   const indices = Array.from({ length: candidateCount }, (_, i) => i);
-  const labelFor = (index: number) =>
-    candidates[index]?.description ||
-    t("replacement.candidateFallback", { number: index + 1 });
+  const labelFor = (index: number) => {
+    const candidate = candidates[index];
+    if (!candidate?.description) {
+      return t("replacement.candidateFallback", { number: index + 1 });
+    }
+    return candidate.source_name
+      ? renderDescription(candidate.description, candidate.source_name)
+      : candidate.description;
+  };
 
   if (!isOrdering) {
     return (
@@ -135,7 +128,6 @@ export function ReplacementModal() {
         title={t("replacement.title")}
         subtitle={t("replacement.chooseSubtitle")}
         size="md"
-        scrollable
       >
         <div className="px-3 py-3 lg:px-5 lg:py-5">
           <div className="flex flex-col gap-2">
@@ -186,7 +178,6 @@ export function ReplacementModal() {
           : t("replacement.orderSubtitleComposing")
       }
       size="md"
-      scrollable
       footer={
         <button
           type="button"
@@ -203,87 +194,32 @@ export function ReplacementModal() {
             ? t("replacement.appliedFirst")
             : t("replacement.appliedEarlier")}
         </div>
-        <Reorder.Group
-          as="ol"
-          axis="y"
-          values={order}
-          onReorder={setOrder}
-          className="flex flex-col gap-2"
-        >
+        <ReorderRowList order={order} onReorder={setOrder}>
           {order.map((candidateIndex, position) => {
             const candidate = candidates[candidateIndex];
+            const label = labelFor(candidateIndex);
             return (
-              <Reorder.Item
-                as="li"
-                // Index-keyed, not source-keyed: an optional replacement sends
-                // the same `source_id` twice, so source ids are not unique.
+              <ReorderRow
                 key={candidateIndex}
                 value={candidateIndex}
-                whileDrag={{ scale: 1.03, zIndex: 20 }}
-                // `!touch-none` (note the `!` — it emits `!important`) keeps a
-                // touch-drag reordering the list instead of scrolling the
-                // dialog. The bang is load-bearing and must not be "cleaned up":
-                // `Reorder.Item` writes its own INLINE `touch-action` for the
-                // drag axis (`pan-x` when `axis="y"`), and framer re-asserts it,
-                // so neither a plain `touch-none` class nor an inline
-                // `style={{ touchAction }}` survives — only an `!important` rule
-                // wins the cascade against it. Verified in-browser under touch
-                // emulation: without the bang the computed value is `pan-x` and
-                // a vertical touch-drag is claimed by page scroll. The
-                // codebase's other `touch-none` usages sit on plain elements
-                // driven by the hand-rolled pointer engine, where nothing
-                // competes with the class.
-                className="flex !touch-none cursor-grab items-start gap-2 rounded-[16px] border border-white/8 bg-white/5 px-4 py-3 active:cursor-grabbing"
-                {...(candidate ? hoverProps(candidate.source_id) : {})}
+                label={label}
+                position={position}
+                total={order.length}
+                onMove={move}
+                hoverProps={candidate ? hoverProps(candidate.source_id) : undefined}
               >
-                <div className="flex-1 text-left">
-                  {/* Position is visually obvious from the list order but
-                      invisible to a screen reader, which reads rows in isolation. */}
-                  <span className="sr-only">
-                    {t("replacement.positionAnnounce", {
-                      position: position + 1,
-                      total: order.length,
-                    })}
-                  </span>
-                  <div className="font-semibold text-white">
-                    <RichLabel text={labelFor(candidateIndex)} size="sm" />
+                <div className="font-semibold text-white">
+                  <RichLabel text={label} size="sm" />
+                </div>
+                {candidate?.source_name && (
+                  <div className="mt-0.5 text-xs text-white/60">
+                    {candidate.source_name}
                   </div>
-                  {candidate?.source_name && (
-                    <div className="mt-0.5 text-xs text-white/60">
-                      {candidate.source_name}
-                    </div>
-                  )}
-                </div>
-                {/* Arrow controls are the accessible path: a drag-only list is
-                    unusable by keyboard and screen-reader users. */}
-                <div className="flex flex-col gap-1">
-                  <button
-                    type="button"
-                    aria-label={t("replacement.moveUpNamed", {
-                      name: labelFor(candidateIndex),
-                    })}
-                    disabled={position === 0}
-                    onClick={() => move(position, position - 1)}
-                    className="min-h-8 rounded border border-white/10 px-2 text-white/80 transition hover:bg-white/10 disabled:opacity-30"
-                  >
-                    ▲
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={t("replacement.moveDownNamed", {
-                      name: labelFor(candidateIndex),
-                    })}
-                    disabled={position === order.length - 1}
-                    onClick={() => move(position, position + 1)}
-                    className="min-h-8 rounded border border-white/10 px-2 text-white/80 transition hover:bg-white/10 disabled:opacity-30"
-                  >
-                    ▼
-                  </button>
-                </div>
-              </Reorder.Item>
+                )}
+              </ReorderRow>
             );
           })}
-        </Reorder.Group>
+        </ReorderRowList>
         <div className="mt-2 text-xs uppercase tracking-wide text-cyan-300/80">
           {lastAppliedDecides
             ? t("replacement.appliedLast")
@@ -305,7 +241,13 @@ export function ReplacementModal() {
         )}
         {rememberControl}
         <p className="mt-2 text-center text-xs text-white/40">
-          {t("replacement.dragHint")}
+          {/* The hint shows the grip's glyph, which a screen reader would read
+              out as a braille pattern, so it is hidden there as on the grip. */}
+          <Trans
+            t={t}
+            i18nKey="replacement.dragHint"
+            components={{ grip: <span aria-hidden /> }}
+          />
         </p>
       </div>
     </DialogShell>

@@ -1,9 +1,11 @@
+import { sleeveAsset } from "../../../../services/sleeves";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { createRef, StrictMode } from "react";
 import type { Mesh, Object3D, Points, Scene, ShaderMaterial, Texture } from "three";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useCardBackImage, useCardImage } from "../../../../hooks/useCardImage.ts";
+import { useGameSleeveImage } from "../../../../services/gameSleeves";
 import { CARD_BACK_URL } from "../../../../services/scryfall.ts";
 import { assetKey, catalogRoot, packId } from "../../../../services/visualPacks/types.ts";
 import { DAMAGE_CAUSE_IMPACT_MS } from "../../../../animation/types.ts";
@@ -154,7 +156,7 @@ function queuedSeq() {
 function spec(
   objectId: number,
   route: CardFlightRoute,
-  faces: Pick<CardFlightSpec, "startFace" | "endFace"> = { startFace: null, endFace: null },
+  faces: Pick<CardFlightSpec, "startFace" | "endFace" | "startBack" | "endBack"> = { startFace: null, endFace: null },
   owningStepMs = 500,
 ): CardFlightSpec {
   return {
@@ -469,6 +471,65 @@ describe("CardVfxLayer present contract", () => {
     expect(classic).not.toHaveBeenCalled();
   });
 
+  const zoneCard = (zone: "Hand" | "Graveyard" | "Stack", objectId: number) => zone === "Hand"
+    ? handCard(objectId)
+    : zone === "Stack"
+      ? anchor({ "data-stack-entry": String(objectId) })
+      : anchor({ "data-zone-fan-card": zone, "data-object-id": String(objectId) });
+
+  it.each([
+    ["a hand cast", "Hand", false],
+    ["a graveyard wing cast", "Graveyard", false],
+    ["a cast joined by its resolution", "Hand", true],
+  ] as const)("V3-1f: %s takes off from where its card settled while the face loaded", async (_name, zone, joined) => {
+    const { present } = await readyLayer();
+    // X settles 200px to the right while its face loads; Y's card is gone by
+    // then, so Y keeps the pose it was offered from, which is where X began.
+    const moving = zoneCard(zone, X);
+    const leaving = zoneCard(zone, Y);
+    for (const [id, name] of [[X, "Llanowar Elves"], [Y, "Grizzly Bears"]] as const) {
+      const faces = { startFace: face(id, name), endFace: face(id, name) };
+      present(spec(id, { ...CAST, from: zone }, faces));
+      if (joined) present(spec(id, RESOLVE, faces));
+    }
+
+    moving.getBoundingClientRect = () => new DOMRect(240, 600, CARD_W, CARD_H);
+    leaving.remove();
+    await act(async () => {
+      for (const name of ["Llanowar Elves", "Grizzly Bears"]) {
+        const loader = faceLoader(name);
+        if (loader) fireEvent.load(loader);
+      }
+    });
+    await frames(1);
+
+    const flights = last(flightRenders())?.children?.filter((child) => child.name === "card-flight") ?? [];
+    expect(flights).toHaveLength(2);
+    expect(flights[0].position[0] - flights[1].position[0]).toBeGreaterThan(100);
+  });
+
+  it("V3-1f: a resolving spell keeps its offered pose when the stack moves while its face loads", async () => {
+    const { present } = await readyLayer();
+    const moving = zoneCard("Stack", X);
+    zoneCard("Stack", Y);
+    for (const [id, name] of [[X, "Llanowar Elves"], [Y, "Grizzly Bears"]] as const) {
+      present(spec(id, RESOLVE, { startFace: face(id, name), endFace: face(id, name) }));
+    }
+
+    moving.getBoundingClientRect = () => new DOMRect(1040, 600, CARD_W, CARD_H);
+    await act(async () => {
+      for (const name of ["Llanowar Elves", "Grizzly Bears"]) {
+        const loader = faceLoader(name);
+        if (loader) fireEvent.load(loader);
+      }
+    });
+    await frames(1);
+
+    const flights = last(flightRenders())?.children?.filter((child) => child.name === "card-flight") ?? [];
+    expect(flights).toHaveLength(2);
+    expect(Math.abs(flights[0].position[0] - flights[1].position[0])).toBeLessThan(100);
+  });
+
   it("V3-1g (i): a second present for a flying object hands off from its pose with no unveil between", async () => {
     const { present } = await readyLayer();
     handCard(X);
@@ -516,6 +577,171 @@ describe("CardVfxLayer present contract", () => {
     await advance(CARD_FLIGHT_FACE_READY_MAX_MS);
     expect(order).toEqual(["cast", "resolve"]);
     expect(veiled(Y)).toBe(false);
+  });
+
+  it("uses the current viewer preference when a queued flight starts loading its sleeve", async () => {
+    const { present } = await readyLayer();
+    handCard(X);
+    const prefs = usePreferencesStore.getState();
+    prefs.setShowOpponentsSleeves(true);
+    const loadSrc = vi.spyOn(HTMLImageElement.prototype, "src", "set");
+    const back = { seat: 1, sleeve: { type: "Pattern", pattern: "Orbit", color: "#1b183e" } } as const;
+    try {
+      const classic = present(spec(X, CAST, { startFace: null, endFace: face(X), startBack: back, endBack: back }));
+      const loader = faceLoader();
+      expect(loader).not.toBeNull();
+      expect(loadSrc.mock.calls.flat()).not.toContain(sleeveAsset("Orbit", "#1b183e"));
+      prefs.setShowOpponentsSleeves(false);
+      await act(async () => {
+        if (loader) fireEvent.load(loader);
+      });
+      await frames(2);
+
+      expect(flightRenders().length).toBeGreaterThan(0);
+      expect(classic).not.toHaveBeenCalled();
+      expect(loadSrc.mock.calls.flat()).not.toContain(sleeveAsset("Orbit", "#1b183e"));
+    } finally {
+      prefs.setShowOpponentsSleeves(true);
+    }
+  });
+
+  it("keeps the predecessor's sleeve until handoff and applies the successor's preference", async () => {
+    const { present } = await readyLayer();
+    handCard(X);
+    const prefs = usePreferencesStore.getState();
+    const imageSrc = vi.spyOn(HTMLImageElement.prototype, "src", "set");
+    const back = { seat: 1, sleeve: { type: "Pattern", pattern: "Orbit", color: "#1b183e" } } as const;
+    const shownBack = () => {
+      const object = last(flightRenders())?.children?.find((child) => child.name === "card-flight")?.object;
+      return (object as Mesh<never, ShaderMaterial>).material.uniforms.uBack.value as Texture;
+    };
+
+    prefs.setShowOpponentsSleeves(true);
+    try {
+      present(spec(X, CAST, { startFace: null, endFace: null, startBack: back, endBack: back }));
+      const sleeve = imageSrc.mock.contexts[imageSrc.mock.calls.findIndex(([src]) => src === sleeveAsset("Orbit", "#1b183e"))] as HTMLImageElement;
+      expect(sleeve).toBeInstanceOf(HTMLImageElement);
+      await act(async () => fireEvent.load(sleeve));
+      await frames(1);
+      expect(shownBack().image).toBe(sleeve);
+
+      prefs.setShowOpponentsSleeves(false);
+      await frames(1);
+      expect(shownBack().image).toBe(sleeve);
+
+      expect(present(spec(X, RESOLVE, { startFace: null, endFace: null, startBack: back }))).not.toHaveBeenCalled();
+      await frames(1);
+      expect(shownBack().image).toBe(document.querySelector('img[src="back.png"]'));
+    } finally {
+      prefs.setShowOpponentsSleeves(true);
+    }
+  });
+
+  it("selects separate local images for a flight's departure and arrival seats", async () => {
+    const { present } = await readyLayer();
+    const gameId = "ai-flight-sleeves";
+    const gallery = { type: "Pattern", pattern: "Panel", color: "#171e2a" } as const;
+    const prefs = usePreferencesStore.getState();
+    const imageSrc = vi.spyOn(HTMLImageElement.prototype, "src", "set");
+    useGameStore.setState({ gameId });
+    useGameSleeveImage.setState({ gameId, urls: { 0: "blob:own", 2: "blob:ai" } });
+    prefs.setShowOpponentsSleeves(true);
+    try {
+      handCard(X);
+      present(spec(X, CAST, {
+        startFace: null, endFace: null,
+        startBack: { seat: 2, sleeve: gallery },
+        endBack: { seat: 0, sleeve: gallery },
+      }));
+      expect(imageSrc.mock.calls.flat()).toEqual(expect.arrayContaining(["blob:ai", "blob:own"]));
+      expect(imageSrc.mock.calls.flat()).not.toContain(sleeveAsset("Panel", "#171e2a"));
+    } finally {
+      useGameSleeveImage.setState({ gameId: null, urls: {} });
+      prefs.setShowOpponentsSleeves(true);
+    }
+  });
+
+  it("drops revoked local sleeve art from active and subsequent flights", async () => {
+    const { present } = await readyLayer();
+    const gameId = "flight-delete-sleeve";
+    const back = { seat: 0, sleeve: { type: "Pattern", pattern: "Panel", color: "#171e2a" } } as const;
+    const local = "blob:removed";
+    const imageSrc = vi.spyOn(HTMLImageElement.prototype, "src", "set");
+    const shownBack = () => {
+      const object = last(flightRenders())?.children?.find((child) => child.name === "card-flight")?.object;
+      return (object as Mesh<never, ShaderMaterial>).material.uniforms.uBack.value as Texture;
+    };
+    useGameStore.setState({ gameId });
+    useGameSleeveImage.setState({ gameId, urls: { 0: local } });
+    try {
+      handCard(X);
+      present(spec(X, CAST, { startFace: null, endFace: null, startBack: back, endBack: back }));
+      const element = imageSrc.mock.contexts[imageSrc.mock.calls.findIndex(([src]) => src === local)] as HTMLImageElement;
+      expect(element).toBeInstanceOf(HTMLImageElement);
+      await act(async () => fireEvent.load(element));
+      await frames(1);
+      expect(shownBack().image).toBe(element);
+
+      useGameSleeveImage.setState({ gameId, urls: {} });
+      await frames(1);
+      expect(shownBack().image).toBe(document.querySelector('img[src="back.png"]'));
+      expect(element.getAttribute("src")).toBeNull();
+
+      handCard(Y);
+      imageSrc.mockClear();
+      present(spec(Y, CAST, { startFace: null, endFace: null, startBack: back, endBack: back }));
+      expect(imageSrc.mock.calls.flat()).toContain(sleeveAsset("Panel", "#171e2a"));
+      expect(imageSrc.mock.calls.flat()).not.toContain(local);
+    } finally {
+      useGameSleeveImage.setState({ gameId: null, urls: {} });
+    }
+  });
+
+  it("requests and uploads one sleeve texture for a batch with the same pattern and color", async () => {
+    const { present } = await readyLayer();
+    const imageSrc = vi.spyOn(HTMLImageElement.prototype, "src", "set");
+    const back = { seat: 0, sleeve: { type: "Pattern", pattern: "Panel", color: "#171e2a" } } as const;
+    for (const id of [X, Y]) {
+      handCard(id);
+      present(spec(id, CAST, { startFace: null, endFace: null, startBack: back, endBack: back }));
+    }
+    const src = sleeveAsset("Panel", "#171e2a");
+    expect(imageSrc.mock.calls.flat().filter((value) => value === src)).toHaveLength(1);
+    const sleeve = imageSrc.mock.contexts[imageSrc.mock.calls.findIndex(([value]) => value === src)] as HTMLImageElement;
+    expect(sleeve).toBeInstanceOf(HTMLImageElement);
+    await act(async () => sleeve.decode());
+    await frames(1);
+
+    const uploads = calls("initTexture").filter(({ arg }) => (arg as Texture).image === sleeve);
+    expect(uploads).toHaveLength(1);
+    const flights = last(flightRenders())?.children?.filter((child) => child.name === "card-flight") ?? [];
+    expect(flights).toHaveLength(2);
+    for (const { object } of flights) {
+      expect((object as Mesh<never, ShaderMaterial>).material.uniforms.uBack.value).toBe(uploads[0]?.arg);
+    }
+  });
+
+  it("moves a face-up-only flight while a sleeve image is still pending", async () => {
+    const { present } = await readyLayer();
+    const imageSrc = vi.spyOn(HTMLImageElement.prototype, "src", "set");
+    const back = { seat: 0, sleeve: { type: "Pattern", pattern: "Panel", color: "#171e2a" } } as const;
+    handCard(X);
+    handCard(Y);
+    anchor({ "data-stack-entry": String(Y) }, 700, 200);
+    present(spec(X, CAST, { startFace: null, endFace: null, startBack: back }));
+    expect(imageSrc.mock.calls.flat()).toContain(sleeveAsset("Panel", "#171e2a"));
+
+    const shown = face(Y);
+    present(spec(Y, CAST, { startFace: shown, endFace: shown, startBack: back, endBack: back }));
+    const loader = faceLoader();
+    expect(loader).not.toBeNull();
+    await act(async () => { if (loader) fireEvent.load(loader); });
+    const position = () => last(flightRenders())?.children?.filter((child) => child.name === "card-flight")[1]?.position;
+    await frames(1);
+    const start = position();
+    expect(start).toBeDefined();
+    await frames(3);
+    expect(position()).not.toEqual(start);
   });
 
   it("V3-1h: a face that misses its deadline presents Classic once, and a late load starts nothing", async () => {
@@ -1562,6 +1788,27 @@ describe("CardVfxLayer damage strike", () => {
     expect(veiled(Y)).toBe(false);
   });
 
+  it("does not replay a slam's blow on a frame after the slam has settled", async () => {
+    const { present } = await readyLayer();
+    anchor({ "data-permanent-card": String(X) }, 40, 600);
+    anchor({ "data-player-hud": "1" }, 400, 40);
+    await advance(10_000);
+    const drawn = calls("render").length;
+    const classic = present({
+      kind: "blow",
+      sourceId: X,
+      target: { Player: 1 },
+      amount: 3,
+      pace: 1,
+      startMs: performance.now() - 5_000,
+      impactDelayMs: 300,
+    });
+    await frames(1);
+    expect(classic).not.toHaveBeenCalled();
+    expect(calls("render").length).toBeGreaterThan(drawn);
+    expect(last(calls("render"))?.children?.filter((child) => child.name === "damage-blow")).toHaveLength(0);
+  });
+
   it("V16-7: a struck permanent stays itself until the slam lands, then its copy rocks back in its place", async () => {
     const { present } = await readyLayer();
     anchor({ "data-permanent-card": String(X) }, 40, 400);
@@ -1890,7 +2137,7 @@ describe("CardVfxLayer board sweep", () => {
     expect(cracked(450)).toBeGreaterThan(0);
   });
 
-  it("V15-5: a wave sends each card home as it reaches it", async () => {
+  it.each([false, true])("V15-5: a wave sends each card home as it reaches it (surfaces move while loading: %s)", async (move) => {
     const { present } = await readyLayer();
     const TO_HAND: CardFlightRoute = { from: "Battlefield", to: "Hand", ownerId: 0 };
     anchor({ "data-player-hud": "0" }, 400, 700);
@@ -1904,6 +2151,13 @@ describe("CardVfxLayer board sweep", () => {
     // Each loads its face, and its art-crop tile to rest as while it waits.
     const sizes = vi.mocked(useCardImage).mock.calls.map(([name, options]) => [name, options?.size]);
     expect(sizes).toEqual(expect.arrayContaining([["Hill Giant", "normal"], ["Hill Giant", "art_crop"]]));
+    // A card resting as a tile leaves from where the tile is drawn.
+    if (move) {
+      for (const node of document.querySelectorAll<HTMLElement>("[data-permanent-card]")) {
+        const { left, top } = node.getBoundingClientRect();
+        node.getBoundingClientRect = () => new DOMRect(left + 1000, top, CARD_W, CARD_H);
+      }
+    }
     await loadFaces("Llanowar Elves", "Hill Giant");
     await frames(2);
     expect(fronts()).toHaveLength(1);
@@ -1918,6 +2172,7 @@ describe("CardVfxLayer board sweep", () => {
     await advance(300);
     expect(shown("card-flight-rest")).toEqual([upper]);
     expect(shown("card-flight")).toHaveLength(1);
+    expect(shown("card-flight")[0][0]).toBeLessThan(600);
   });
 
   it("V16-2: destructions one snapshot reports in two steps sweep a front over each", async () => {
@@ -1970,5 +2225,80 @@ describe("CardVfxLayer board sweep", () => {
     await advance(100);
     expect(fronts()).toHaveLength(0);
     expect(cracked(450)).toBeGreaterThan(0);
+  });
+});
+
+describe("CardVfxLayer abandoned commits", () => {
+  const TO_EXILE: CardFlightRoute = { from: "Hand", to: "Exile", ownerId: 1 };
+
+  beforeEach(() => {
+    useAnimationStore.setState({ presentationSnapshotSeq: 0, abandonedSnapshotSeq: 0 });
+  });
+
+  /** Records `seq` as the newest snapshot the presentation was handed, then
+   *  abandons it, exactly as a kept game-over clear does. */
+  function abandonPresentation(seq: number) {
+    act(() => useAnimationStore.setState({ presentationSnapshotSeq: seq }));
+    act(() => useAnimationStore.getState().abandonPendingSnapshotCommits());
+  }
+
+  const landFlight = () =>
+    advance(RESOLVE_FLIGHT_MS + LAND_STATIONARY_WAIT_MAX_MS + LAND_REVEAL_WAIT_MAX_MS + 10 * FRAME_MS);
+
+  it("V17-1: a landed flight already waiting on the commit unveils when that commit is abandoned", async () => {
+    const { present } = await readyLayer();
+    handCard(X);
+    anchor({ "data-exile-pile": "1" }, 40, 700);
+    const seq = queuedSeq();
+
+    present({ ...spec(X, TO_EXILE), snapshotSeq: seq });
+    await landFlight();
+    expect(veiled(X)).toBe(true);
+    expect(unveilSpy).not.toHaveBeenCalled();
+
+    abandonPresentation(seq);
+
+    expect(veiled(X)).toBe(false);
+    expect(unveilSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("V17-2: a flight still in the air settles on landing once its commit is abandoned", async () => {
+    const { present } = await readyLayer();
+    handCard(X);
+    anchor({ "data-exile-pile": "1" }, 40, 700);
+    const seq = queuedSeq();
+
+    present({ ...spec(X, TO_EXILE), snapshotSeq: seq });
+    await frames(1);
+    expect(veiled(X)).toBe(true);
+    abandonPresentation(seq);
+    // Abandoning the commit does not release a flight before it lands.
+    expect(veiled(X)).toBe(true);
+
+    await landFlight();
+
+    expect(veiled(X)).toBe(false);
+    expect(unveilSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("V17-3: a later snapshot's flight still waits for its own commit after an earlier abandon", async () => {
+    const { present } = await readyLayer();
+    handCard(X);
+    anchor({ "data-exile-pile": "1" }, 40, 700);
+    const abandoned = queuedSeq();
+    const later = abandoned + 1;
+    abandonPresentation(abandoned);
+
+    present({ ...spec(X, TO_EXILE), snapshotSeq: later });
+    await landFlight();
+    expect(veiled(X)).toBe(true);
+
+    // Two commits carry the gate to `later`.
+    commitEngine();
+    expect(veiled(X)).toBe(true);
+    commitEngine();
+
+    expect(veiled(X)).toBe(false);
+    expect(unveilSpy).toHaveBeenCalledTimes(1);
   });
 });
