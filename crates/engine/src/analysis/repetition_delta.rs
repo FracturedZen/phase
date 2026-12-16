@@ -4738,6 +4738,7 @@ impl AdvanceOperands for ReplacementDefinition {
             description: _,
             condition: _,
             destination_zone: _,
+            origin_zone: _,
             active_zones: _,
             damage_modification: _,
             damage_source_filter: _,
