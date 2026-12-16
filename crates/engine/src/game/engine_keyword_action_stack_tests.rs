@@ -903,6 +903,7 @@ fn issue_3660_finalize_copy_retarget_stashes_offers_on_deferred_pause() {
             description: Some(name.to_string()),
             may_trigger_origin: None,
             subject_match_count: None,
+            damage_total: None,
             die_result: None,
             provenance: None,
         })
@@ -952,11 +953,13 @@ fn issue_3660_finalize_copy_retarget_stashes_offers_on_deferred_pause() {
         picks: None,
         can_keep_rest: false,
         announcer_election: None,
+        announcement_repair: None,
     };
-    state.deferred_triggers = vec![
-        deferred_draw_trigger(&mut state, "Copy Observer A", player),
-        deferred_draw_trigger(&mut state, "Copy Observer B", player),
-    ];
+    state.deferred_triggers =
+        crate::types::game_state::DeferredTriggerQueue::from_contexts_for_tests(vec![
+            deferred_draw_trigger(&mut state, "Copy Observer A", player),
+            deferred_draw_trigger(&mut state, "Copy Observer B", player),
+        ]);
 
     let mut events = Vec::new();
     let (walk, _) = crate::game::effects::copy_choice::walk_of(&state.waiting_for)
@@ -1056,6 +1059,7 @@ fn finalize_copy_retarget_refreshes_stale_same_id_object_pin() {
         GameAction::ChooseTarget {
             target: Some(TargetRef::Object(target)),
         },
+        None,
         None,
     )
     .expect("copy retarget choice must finalize through the action path");

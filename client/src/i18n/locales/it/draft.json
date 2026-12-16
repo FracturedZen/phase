@@ -89,6 +89,7 @@
   },
   "pickTimer": {
     "label": "Timer di scelta",
+    "review": "Tempo di revisione",
     "seconds": "{{count}}s"
   },
   "pickStatus": {
@@ -175,6 +176,10 @@
     "cardsInPack_few": "{{count}} carte nella busta",
     "cardsInPack_many": "{{count}} carte nella busta",
     "cardsInPack_other": "{{count}} carte nella busta",
+    "queuedPacks_one": "{{count}} busta in coda",
+    "queuedPacks_few": "{{count}} buste in coda",
+    "queuedPacks_many": "{{count}} buste in coda",
+    "queuedPacks_other": "{{count}} buste in coda",
     "currentPick": "Busta {{pack}} Scelta {{pick}}",
     "picking": "Scelta…",
     "autoPick": "Scelta automatica",
@@ -372,6 +377,9 @@
     "moreNeeded": "{{count}} altre necessarie",
     "commanderRequired": "Designa un comandante dalla tua riserva per inviare.",
     "commanderUnavailable": "La designazione del comandante non è disponibile al momento: non è stato possibile caricare il database delle carte.",
+    "companionMet": "Requisito del compagno soddisfatto",
+    "companionUnmet": "Requisito del compagno non soddisfatto",
+    "setCompanion": "Imposta come compagno",
     "compatibilityPending": "Verifica della compatibilità del mazzo...",
     "compatibilityUnavailable": "La compatibilità del mazzo non è disponibile al momento: riprova prima di inviarlo.",
     "grantedFiller": "La tua riserva include anche fino a {{maximum}} × {{name}}, utilizzabile solo come comandante."
@@ -409,6 +417,8 @@
     "guestPodInProgress": "Pod partecipato pronto a riconnettersi",
     "podLabel": "Pod {{kind}}",
     "guestPodLabel": "Pod draft",
+    "serverPodInProgress": "Draft su server in corso",
+    "serverPodLabel": "Pod su server",
     "seatCount_one": "{{count}} posto",
     "seatCount_few": "{{count}} posti",
     "seatCount_many": "{{count}} posti",
@@ -667,6 +677,11 @@
     "hostLeft": "L'host ha abbandonato il draft",
     "connection": "Errore di connessione",
     "incompatible": "Questo draft non è compatibile con la tua versione del protocollo.",
+    "unreadable": "Questo draft salvato non può essere letto, quindi non può essere ripreso.",
+    "recoverySave": "Impossibile salvare i dati di ripristino del draft",
+    "selectSetFirst": "Seleziona prima un set.",
+    "displayNameRequired": "Inserisci un nome visualizzato.",
+    "roomCodeRequired": "Inserisci un codice stanza.",
     "retry": "Prova a riconnetterti"
   },
   "winston": {
