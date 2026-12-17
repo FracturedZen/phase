@@ -76,6 +76,27 @@ pub fn resolve(
         })
         .unwrap_or_default();
 
+    // CR 702.139a + CR 400.11: a revealed companion that has not been put into
+    // hand yet is still a card outside the game. It left the sideboard pool at
+    // the reveal, so it is offered here, filtered and ante-gated like a
+    // sideboard card.
+    if let Some(companion) =
+        crate::game::companion::outside_game_companion(state, ability.controller)
+    {
+        let face = &companion.card.card;
+        if crate::game::filter::matches_target_filter_against_face(face, filter)
+            && crate::game::ante::admits_face_from_outside_game(state, face)
+        {
+            choices.push(OutsideGameChoiceEntry {
+                source: OutsideGameChoiceSource::Companion {
+                    card: Box::new(face.clone()),
+                },
+                count: 1,
+                name: face.name.clone(),
+            });
+        }
+    }
+
     // CR 406.3 + CR 400.11: Karn/Coax-class — also append face-up exile cards
     // the controller owns and that match the filter. The exile zone is a normal
     // in-game zone, so we route through the standard filter pipeline.
@@ -99,7 +120,7 @@ pub fn resolve(
     }
 
     let available_total = choices.iter().map(|choice| choice.count as usize).sum();
-    state.waiting_for = WaitingFor::OutsideGameChoice {
+    state.set_waiting_for(WaitingFor::OutsideGameChoice {
         player: ability.controller,
         source_id: ability.source_id,
         count: count.min(available_total),
@@ -107,7 +128,7 @@ pub fn resolve(
         reveal: *reveal,
         up_to,
         destination: *destination,
-    };
+    });
     events.push(GameEvent::EffectResolved {
         kind: EffectKind::SearchOutsideGame,
         source_id: ability.source_id,
@@ -126,6 +147,9 @@ fn collect_face_up_exile_candidates(
 ) -> Vec<OutsideGameChoiceEntry> {
     let controller = ability.controller;
     let ctx = crate::game::filter::FilterContext::from_ability(ability);
+    // CR 607.2a: a pile filter's direct `ExiledBySource` membership reads the link store once for this scan, not per candidate.
+    let pile = crate::game::filter::scan_linked_pile(state, filter, &ctx);
+    let ctx = ctx.scoped_to(&pile);
     // CR 406.3: A card's default face state in exile is face-up; the
     // `face_down: true` marker means the card is exiled face-down.
     // CR 108.2 + CR 109.1: the candidates are CARDS in exile, so iterate the
@@ -194,6 +218,7 @@ pub(crate) fn put_face_up_exile_into(
         // Search-from-outside brings cards in face up.
         face_down_profile: None,
         with_entry_effect: None,
+        host_restriction: None,
         library_placement: None,
         library_shuffle: LibraryShuffleMode::PerObject,
         enter_attached_to: None,
@@ -239,6 +264,7 @@ pub(crate) fn put_sideboard_entry_into_game(
         let printing = deck_loading::outside_game_copy_printing(
             pool,
             &state.outside_game_cards_brought_in,
+            crate::game::match_flow::game_on_board(state),
             DeckSection::Sideboard,
             &entry.card,
         );

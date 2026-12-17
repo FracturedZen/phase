@@ -43,7 +43,32 @@ pub struct FormatMetadata {
     /// maps record this format's legality table under, or `None` when the card
     /// data records no table for it.
     pub legality_key: Option<&'static str>,
+    /// Where `default_config` keeps a designated companion
+    /// ([`FormatConfig::companion_slot`]), published so the frontend reads the
+    /// engine's answer instead of re-listing formats.
+    pub companion_slot: CompanionSlot,
     pub default_config: FormatConfig,
+}
+
+/// CR 702.139a: where a format keeps a companion a player designates before
+/// the game. Derived from a resolved [`FormatConfig`] by
+/// [`FormatConfig::companion_slot`], the single authority every loader,
+/// reveal, between-games and deck-validation site reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum CompanionSlot {
+    /// No designated slot. A companion is revealed from the sideboard
+    /// (CR 702.139a + CR 400.11a), when the format has one.
+    SideboardOnly,
+    /// Commander family: a dedicated slot outside the deck. Commander games
+    /// use no sideboard (CR 903.5e), and the card enters only through the
+    /// companion special action (CR 702.139d).
+    CommanderFamily,
+    /// Limited: the designation names one card of the player's pool. Whenever
+    /// that card is not the revealed companion it is a sideboard card
+    /// (CR 100.4b), so it rejoins the sideboard when the reveal window closes
+    /// without it and between games.
+    LimitedPool,
 }
 
 /// Supported game formats.
@@ -1537,6 +1562,42 @@ fn default_deck_copy_limit_fallback() -> DeckCopyLimit {
     DeckCopyLimit::UpTo(1)
 }
 
+/// Provenance of a [`FormatConfig`]'s `deck_size` magnitude.
+///
+/// CR 100.2b: a Limited deck has a minimum size, and a Cube draft session
+/// configures that minimum when the draft is set up (it may be 20 or 50 rather
+/// than 40). That is a session decision, not a registry rule, so it is carried
+/// as typed provenance rather than by loosening Limited's registry check. The
+/// field exists so an engine-produced state round-trips (save/restore, host
+/// resume); it is NEVER an ingress claim: only
+/// [`FormatConfig::with_draft_session_minimum`] (a draft-match initializer)
+/// sets it, and [`FormatConfig::validate_for_player_count`] refuses a config
+/// that arrives already carrying it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeckSizeOrigin {
+    /// The format registry's own deck-size rule (or a closed option list it
+    /// declares, `GameFormat::deck_size_authority`).
+    #[default]
+    Registry,
+    /// The draft session's configured minimum deck size. Admitted only for
+    /// a format with a [`GameFormat::draft_session_minimum_floor`] (Limited,
+    /// Commander Draft) on a `Minimum(n)` rule, `n` at or above that floor.
+    DraftSession,
+}
+
+impl DeckSizeOrigin {
+    fn is_registry(&self) -> bool {
+        matches!(self, DeckSizeOrigin::Registry)
+    }
+}
+
+/// CR 103.4 + CR 810.4: a seat's setup allocation, distinct from Horde dummy storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatStartingLife {
+    Life(i32),
+    NoLifeTotal,
+}
+
 /// Configuration for a game format, describing player counts, starting life, deck rules, etc.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
@@ -1552,6 +1613,13 @@ pub struct FormatConfig {
     /// format with a minimum; CR 903.13f(1) makes Commander Draft another).
     /// Compare through `DeckSizeRule::accepts`, never by hand.
     pub deck_size: DeckSizeRule,
+    /// Where `deck_size`'s magnitude was decided. `Registry` (the default, and
+    /// every payload that predates this field) means the format registry's own
+    /// rule, so the built-in gate holds it to the registry's value or option
+    /// list. `DraftSession` means a draft session resolved it at configuration
+    /// time; only Limited and Commander Draft admit that (see [`DeckSizeOrigin`]).
+    #[serde(default, skip_serializing_if = "DeckSizeOrigin::is_registry")]
+    pub deck_size_origin: DeckSizeOrigin,
     pub singleton: bool,
     pub command_zone: bool,
     pub commander_damage_threshold: Option<u8>,
@@ -1665,11 +1733,10 @@ impl Serialize for FormatConfig {
 /// `HostChoiceWithin` row admits (see that row, below). This is an ENGINE
 /// INVARIANT, not a Comprehensive Rules limit — no CR caps how high a
 /// variant's starting life total may be, so this constant is never cited
-/// with a `CR` annotation. It exists because life-total arithmetic is raw,
-/// non-saturating `i32` (e.g. `player.life += (frames - i) as i32;` in
-/// `game::engine`'s SBA/effect application), so a `starting_life` admitted
-/// at or near `i32::MAX` would overflow the very first time any effect adds
-/// to it. The value only bounds the STARTING dial — it leaves the rest of
+/// with a `CR` annotation. It exists because a life total is an `i32` that
+/// stops at the limit a change moves it toward, so a `starting_life` admitted
+/// at or near `i32::MAX` would leave no room for in-game life changes to land
+/// exactly. The value only bounds the STARTING dial — it leaves the rest of
 /// the `i32` range free for in-game life gain/loss to grow into, which is
 /// the property that actually matters; it does not re-cap `Player::life`
 /// itself. 1,000,000 comfortably clears every real starting total in the
@@ -1721,14 +1788,12 @@ pub const MAX_STARTING_LIFE: i32 = 1_000_000;
 /// can start.
 ///
 /// Checked through `starting_life_for_seat` rather than the raw field, and
-/// rather than `starting_life_for_player` (what `GameState::new` actually
-/// calls) — see `built_in_axes_no_looser_than_rules`'s history for the full
-/// rationale, which still applies unchanged: the two agree on
-/// `IndividualSeats`/`FixedTeams` (the only topologies where this field is
-/// live), and `starting_life_for_seat` is strictly more conservative on
-/// `OneVsMany` for default Archenemy. For Archenemy Commander it reads the
-/// shared 60 while hero seats split it per session — still above 0 for
-/// every legal hero count (1-5 split 60 into 12..60), so the floor holds.
+/// rather than `starting_life_for_player` (consumed by `starting_life_seeds`).
+/// On `IndividualSeats` the two agree; on `FixedTeams` the per-seat deal may
+/// carry the configured remainder (31 → 16/15) while `starting_life_for_seat`
+/// reads the floor (15), so this check is the more conservative of the two;
+/// on `OneVsMany` it is strictly more conservative for default Archenemy.
+/// Archenemy Commander heroes split 60, above zero for every legal roster.
 ///
 /// The ceiling is a sibling engineering invariant, not a rules row — see
 /// `MAX_STARTING_LIFE`'s own doc comment. It is checked against the raw
@@ -1753,8 +1818,7 @@ pub fn validate_starting_life_bounds(config: &FormatConfig) -> Result<(), String
     if config.starting_life > MAX_STARTING_LIFE {
         return Err(format!(
             "FormatConfig.starting_life is {}, but the engine caps a declared starting life at \
-             {MAX_STARTING_LIFE} to keep in-game life-total arithmetic (raw i32) from overflowing \
-             — this is an engine invariant, not a Comprehensive Rules limit",
+             {MAX_STARTING_LIFE} — this is an engine invariant, not a Comprehensive Rules limit",
             config.starting_life,
         ));
     }
@@ -1916,6 +1980,14 @@ fn built_in_axes_no_looser_than_rules(config: &FormatConfig) -> Result<(), Strin
     // closed because this field is live in `DeckSizeRule::accepts`
     // (`game::deck_validation`) and `DeckSizeRule::min_cards`
     // (`game::match_flow`).
+    //
+    // SESSION-AUTHORIZED MAGNITUDE — CR 100.2b: a Cube draft session
+    // configures its own minimum deck size, recorded as
+    // `DeckSizeOrigin::DraftSession` by `with_draft_session_minimum`. The
+    // decoder admits it for engine-produced state (restore round-trip) on
+    // Limited only, on the `Minimum` shape (the discriminant stays locked),
+    // with at least one card; ingress refuses it in `validate_for_player_count`.
+    // Without the origin, Limited is held to the registry's 40.
     let deck_size_ok = match (config.deck_size, rules.deck_size) {
         // Same discriminant: fall through to the magnitude rule.
         (DeckSizeRule::Minimum(declared), DeckSizeRule::Minimum(registry))
@@ -1926,6 +1998,11 @@ fn built_in_axes_no_looser_than_rules(config: &FormatConfig) -> Result<(), Strin
                     .deck_size_authority()
                     .options()
                     .contains(&declared)
+                || (config.deck_size_origin == DeckSizeOrigin::DraftSession
+                    && config
+                        .format
+                        .draft_session_minimum_floor()
+                        .is_some_and(|floor| declared >= floor))
         }
         // Different discriminant: refused outright, never consulted against
         // the option list. This is the arm that makes the magnitude set safe.
@@ -1945,6 +2022,17 @@ fn built_in_axes_no_looser_than_rules(config: &FormatConfig) -> Result<(), Strin
                 [] => String::new(),
                 options => format!(" (count may also be one of {options:?})"),
             },
+        ));
+    }
+
+    // deck_size_origin: only Limited may claim a draft session's authority.
+    if config.deck_size_origin == DeckSizeOrigin::DraftSession
+        && config.format.draft_session_minimum_floor().is_none()
+    {
+        return Err(format!(
+            "FormatConfig.deck_size_origin is DraftSession, but {} is not a draft format — only \
+             Limited and Commander Draft deck sizes are configured by a draft session",
+            config.format,
         ));
     }
 
@@ -2338,7 +2426,7 @@ impl FormatTopology {
 ///     externally-tagged `{"Tag":…}` / `{"Resolved":…}` envelope.
 ///
 /// (2) The complete, exhaustive list of places `SelectedFormat::Resolved` is
-///     CONSTRUCTED is exactly one: `validate_name_deck_for_format_full` in
+///     CONSTRUCTED is exactly one: `validate_player_deck_for_format` in
 ///     `game::deck_validation`, trusted Rust that already holds a
 ///     `&FormatConfig` supplied by its caller. After any change touching
 ///     this type, run `grep -rn "SelectedFormat::Resolved" --include=*.rs
@@ -2421,6 +2509,11 @@ impl<'de> Deserialize<'de> for SelectedFormat {
 pub const INDIVIDUAL_POISON_LOSS_THRESHOLD: u8 = 10;
 
 impl GameFormat {
+    /// CR 717.2b and CR 123.2b apply to both Limited construction formats.
+    pub fn uses_limited_construction(self) -> bool {
+        matches!(self, Self::Limited | Self::CommanderDraft)
+    }
+
     /// Which authority decides this format's deck-construction card pool —
     /// the single authority: [`Self::legality_format`] is a projection of
     /// this, not a second list.
@@ -2762,6 +2855,20 @@ impl GameFormat {
             // rules were never consulted. Phase 1b migrates real callers to
             // read FormatConfig's resolved field instead of this method.
             GameFormat::Custom(_) => DeckCopyLimit::UpTo(1),
+        }
+    }
+
+    /// CR 100.2b: the smallest minimum deck size a draft session may configure
+    /// for this format, or `None` when the format's deck size is never a draft
+    /// session's decision. Limited's minimum is the session's to set (a Cube
+    /// may configure 20 or 50). CR 903.13f(1): Commander Draft decks "must
+    /// contain at least 60 cards", so a Commander Cube may raise its minimum
+    /// but never lower it below the registry's.
+    pub fn draft_session_minimum_floor(self) -> Option<u16> {
+        match self {
+            GameFormat::Limited => Some(1),
+            GameFormat::CommanderDraft => Some(60),
+            _ => None,
         }
     }
 
@@ -3572,6 +3679,7 @@ impl GameFormat {
                 description: "Rotating card pool",
                 group: FormatGroup::Constructed,
                 legality_key: GameFormat::Standard.legality_key(),
+                companion_slot: FormatConfig::standard().companion_slot(),
                 default_config: FormatConfig::standard(),
             },
             FormatMetadata {
@@ -3581,6 +3689,7 @@ impl GameFormat {
                 description: "Non-rotating from 2012",
                 group: FormatGroup::Constructed,
                 legality_key: GameFormat::Pioneer.legality_key(),
+                companion_slot: FormatConfig::pioneer().companion_slot(),
                 default_config: FormatConfig::pioneer(),
             },
             FormatMetadata {
@@ -3590,6 +3699,7 @@ impl GameFormat {
                 description: "Non-rotating from Mirrodin onward",
                 group: FormatGroup::Constructed,
                 legality_key: GameFormat::Modern.legality_key(),
+                companion_slot: FormatConfig::modern().companion_slot(),
                 default_config: FormatConfig::modern(),
             },
             FormatMetadata {
@@ -3599,6 +3709,7 @@ impl GameFormat {
                 description: "Old-frame constructed through Scourge",
                 group: FormatGroup::Constructed,
                 legality_key: GameFormat::Premodern.legality_key(),
+                companion_slot: FormatConfig::premodern().companion_slot(),
                 default_config: FormatConfig::premodern(),
             },
             FormatMetadata {
@@ -3608,6 +3719,7 @@ impl GameFormat {
                 description: "Eternal format, all sets legal",
                 group: FormatGroup::Constructed,
                 legality_key: GameFormat::Legacy.legality_key(),
+                companion_slot: FormatConfig::legacy().companion_slot(),
                 default_config: FormatConfig::legacy(),
             },
             FormatMetadata {
@@ -3617,6 +3729,7 @@ impl GameFormat {
                 description: "Broadest pool, Power Nine restricted",
                 group: FormatGroup::Constructed,
                 legality_key: GameFormat::Vintage.legality_key(),
+                companion_slot: FormatConfig::vintage().companion_slot(),
                 default_config: FormatConfig::vintage(),
             },
             FormatMetadata {
@@ -3626,6 +3739,7 @@ impl GameFormat {
                 description: "Arena's eternal format",
                 group: FormatGroup::Constructed,
                 legality_key: GameFormat::Historic.legality_key(),
+                companion_slot: FormatConfig::historic().companion_slot(),
                 default_config: FormatConfig::historic(),
             },
             FormatMetadata {
@@ -3635,6 +3749,7 @@ impl GameFormat {
                 description: "Arena's eternal non-rotating format",
                 group: FormatGroup::Constructed,
                 legality_key: GameFormat::Timeless.legality_key(),
+                companion_slot: FormatConfig::timeless().companion_slot(),
                 default_config: FormatConfig::timeless(),
             },
             FormatMetadata {
@@ -3644,6 +3759,7 @@ impl GameFormat {
                 description: "Commons only",
                 group: FormatGroup::Constructed,
                 legality_key: GameFormat::Pauper.legality_key(),
+                companion_slot: FormatConfig::pauper().companion_slot(),
                 default_config: FormatConfig::pauper(),
             },
             FormatMetadata {
@@ -3653,6 +3769,7 @@ impl GameFormat {
                 description: "Every set, no bans, no copy limit, no deck minimum",
                 group: FormatGroup::Constructed,
                 legality_key: GameFormat::Freeform.legality_key(),
+                companion_slot: FormatConfig::freeform().companion_slot(),
                 default_config: FormatConfig::freeform(),
             },
             FormatMetadata {
@@ -3662,6 +3779,7 @@ impl GameFormat {
                 description: "100-card singleton, 2\u{2013}4 players",
                 group: FormatGroup::Commander,
                 legality_key: GameFormat::Commander.legality_key(),
+                companion_slot: FormatConfig::commander().companion_slot(),
                 default_config: FormatConfig::commander(),
             },
             FormatMetadata {
@@ -3671,6 +3789,7 @@ impl GameFormat {
                 description: "2v2 Commander, 60 shared life per team",
                 group: FormatGroup::Commander,
                 legality_key: GameFormat::TwoHeadedGiantCommander.legality_key(),
+                companion_slot: FormatConfig::two_headed_giant_commander().companion_slot(),
                 default_config: FormatConfig::two_headed_giant_commander(),
             },
             FormatMetadata {
@@ -3680,6 +3799,7 @@ impl GameFormat {
                 description: "1-vs-many Commander, 60 life each side",
                 group: FormatGroup::Commander,
                 legality_key: GameFormat::ArchenemyCommander.legality_key(),
+                companion_slot: FormatConfig::archenemy_commander().companion_slot(),
                 default_config: FormatConfig::archenemy_commander(),
             },
             FormatMetadata {
@@ -3689,6 +3809,7 @@ impl GameFormat {
                 description: "Commander multiplayer with a communal planar deck",
                 group: FormatGroup::Commander,
                 legality_key: GameFormat::PlanechaseCommander.legality_key(),
+                companion_slot: FormatConfig::planechase_commander().companion_slot(),
                 default_config: FormatConfig::planechase_commander(),
             },
             FormatMetadata {
@@ -3698,6 +3819,7 @@ impl GameFormat {
                 description: "Tournament 1v1 Commander, 30 life",
                 group: FormatGroup::Commander,
                 legality_key: GameFormat::DuelCommander.legality_key(),
+                companion_slot: FormatConfig::duel_commander().companion_slot(),
                 default_config: FormatConfig::duel_commander(),
             },
             FormatMetadata {
@@ -3707,6 +3829,7 @@ impl GameFormat {
                 description: "Commons-only singleton Commander",
                 group: FormatGroup::Commander,
                 legality_key: GameFormat::PauperCommander.legality_key(),
+                companion_slot: FormatConfig::pauper_commander().companion_slot(),
                 default_config: FormatConfig::pauper_commander(),
             },
             FormatMetadata {
@@ -3716,6 +3839,7 @@ impl GameFormat {
                 description: "50-card Tiny singleton",
                 group: FormatGroup::Commander,
                 legality_key: GameFormat::TinyLeaders.legality_key(),
+                companion_slot: FormatConfig::tiny_leaders().companion_slot(),
                 default_config: FormatConfig::tiny_leaders(),
             },
             FormatMetadata {
@@ -3725,6 +3849,7 @@ impl GameFormat {
                 description: "60-card singleton, Planeswalker + signature spell",
                 group: FormatGroup::Commander,
                 legality_key: GameFormat::Oathbreaker.legality_key(),
+                companion_slot: FormatConfig::oathbreaker().companion_slot(),
                 default_config: FormatConfig::oathbreaker(),
             },
             FormatMetadata {
@@ -3734,6 +3859,7 @@ impl GameFormat {
                 description: "60-card Standard singleton",
                 group: FormatGroup::Commander,
                 legality_key: GameFormat::Brawl.legality_key(),
+                companion_slot: FormatConfig::brawl().companion_slot(),
                 default_config: FormatConfig::brawl(),
             },
             FormatMetadata {
@@ -3743,6 +3869,7 @@ impl GameFormat {
                 description: "100-card eternal singleton",
                 group: FormatGroup::Commander,
                 legality_key: GameFormat::HistoricBrawl.legality_key(),
+                companion_slot: FormatConfig::historic_brawl().companion_slot(),
                 default_config: FormatConfig::historic_brawl(),
             },
             FormatMetadata {
@@ -3752,6 +3879,7 @@ impl GameFormat {
                 description: "Drafted 60-card minimum Commander, 3\u{2013}8 players",
                 group: FormatGroup::Commander,
                 legality_key: GameFormat::CommanderDraft.legality_key(),
+                companion_slot: FormatConfig::commander_draft().companion_slot(),
                 default_config: FormatConfig::commander_draft(),
             },
             FormatMetadata {
@@ -3761,6 +3889,7 @@ impl GameFormat {
                 description: "Any castable card as your commander, every set, no deck minimum",
                 group: FormatGroup::Commander,
                 legality_key: GameFormat::FreeformCommander.legality_key(),
+                companion_slot: FormatConfig::freeform_commander().companion_slot(),
                 default_config: FormatConfig::freeform_commander(),
             },
             FormatMetadata {
@@ -3770,6 +3899,7 @@ impl GameFormat {
                 description: "3\u{2013}6 player battle royale",
                 group: FormatGroup::Multiplayer,
                 legality_key: GameFormat::FreeForAll.legality_key(),
+                companion_slot: FormatConfig::free_for_all().companion_slot(),
                 default_config: FormatConfig::free_for_all(),
             },
             FormatMetadata {
@@ -3779,6 +3909,7 @@ impl GameFormat {
                 description: "4 players, two teams of two",
                 group: FormatGroup::Multiplayer,
                 legality_key: GameFormat::TwoHeadedGiant.legality_key(),
+                companion_slot: FormatConfig::two_headed_giant().companion_slot(),
                 default_config: FormatConfig::two_headed_giant(),
             },
             FormatMetadata {
@@ -3788,6 +3919,7 @@ impl GameFormat {
                 description: "One archenemy against a team of heroes",
                 group: FormatGroup::Multiplayer,
                 legality_key: GameFormat::Archenemy.legality_key(),
+                companion_slot: FormatConfig::archenemy().companion_slot(),
                 default_config: FormatConfig::archenemy(),
             },
             FormatMetadata {
@@ -3797,6 +3929,7 @@ impl GameFormat {
                 description: "60-card multiplayer with a communal planar deck",
                 group: FormatGroup::Multiplayer,
                 legality_key: GameFormat::Planechase.legality_key(),
+                companion_slot: FormatConfig::planechase().companion_slot(),
                 default_config: FormatConfig::planechase(),
             },
             FormatMetadata {
@@ -3806,6 +3939,7 @@ impl GameFormat {
                 description: "Draft or sealed, 40-card deck",
                 group: FormatGroup::Limited,
                 legality_key: GameFormat::Limited.legality_key(),
+                companion_slot: FormatConfig::limited().companion_slot(),
                 default_config: FormatConfig::limited(),
             },
             FormatMetadata {
@@ -3815,6 +3949,7 @@ impl GameFormat {
                 description: "60 snow basic lands, random creature tokens",
                 group: FormatGroup::Multiplayer,
                 legality_key: GameFormat::Momir.legality_key(),
+                companion_slot: FormatConfig::momir().companion_slot(),
                 default_config: FormatConfig::momir(),
             },
             FormatMetadata {
@@ -3824,6 +3959,8 @@ impl GameFormat {
                 description: "Co-op team vs a self-piloting Horde deck",
                 group: FormatGroup::Multiplayer,
                 legality_key: GameFormat::Horde.legality_key(),
+                companion_slot: FormatConfig::horde(ChallengeDeck::CybermanHorde.default_ruleset())
+                    .companion_slot(),
                 default_config: FormatConfig::horde(ChallengeDeck::CybermanHorde.default_ruleset()),
             },
             FormatMetadata {
@@ -3833,6 +3970,7 @@ impl GameFormat {
                 description: "Shared library and graveyard, fixed 80-card deck",
                 group: FormatGroup::Multiplayer,
                 legality_key: GameFormat::Dandan.legality_key(),
+                companion_slot: FormatConfig::dandan().companion_slot(),
                 default_config: FormatConfig::dandan(),
             },
         ]
@@ -3868,7 +4006,43 @@ struct LegacyFormatFields {
     uses_commander: Option<bool>,
 }
 
+/// Horde Magic pregame seating, resolved by [`FormatConfig::horde_seating`].
+/// Stateless (it needs no `GameState`), so a lobby can ask before any game
+/// exists; the start paths enforce the same rule through
+/// [`FormatConfig::horde_anchor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HordeSeating {
+    /// Seats the Horde occupies: one per Horde library.
+    pub roster_size: u8,
+    /// Smallest table that seats the whole roster plus one survivor.
+    pub min_players: u8,
+    /// Seats a hosted lobby reserves as AI for the Horde: the run right
+    /// after the hosting human (seat 0).
+    pub reserved_seats: Vec<PlayerId>,
+    /// Where the Horde anchors under the given AI layout; `None` when no
+    /// contiguous AI run covers the roster, which the start paths refuse.
+    pub anchor: Option<PlayerId>,
+    /// The seats designated as the Horde under `anchor`; empty when `anchor`
+    /// is `None`.
+    pub designated_seats: Vec<PlayerId>,
+}
+
 impl FormatConfig {
+    /// CR 702.139a: where this format keeps a designated companion. Derived
+    /// from the resolved fields, so a `Custom` format answers from its own
+    /// declared rules: a commander-damage command zone (`uses_commander`)
+    /// gives the commander family's dedicated slot whatever its sideboard
+    /// policy, and only the built-in Limited format draws the slot from a pool.
+    pub fn companion_slot(&self) -> CompanionSlot {
+        if self.uses_commander {
+            CompanionSlot::CommanderFamily
+        } else if self.format == GameFormat::Limited {
+            CompanionSlot::LimitedPool
+        } else {
+            CompanionSlot::SideboardOnly
+        }
+    }
+
     /// Persistence and local game-init ingress: a config an earlier engine wrote
     /// decodes under today's rules. Network payloads keep the strict validator.
     pub fn migrate_persisted(config: &mut serde_json::Value) {
@@ -4017,15 +4191,19 @@ impl FormatConfig {
         }
     }
 
-    /// Per-seat starting life for a session being built with `player_count`
-    /// seats. The count only matters for Archenemy Commander heroes (see
-    /// below); every other format ignores it, and `GameState::new` — the
-    /// sole production caller — always passes the session's seat count.
+    /// Ordinary seat share; classic Horde retains its historical placeholder.
+    /// `starting_life_seeds` consumes this with the original session roster.
     pub fn starting_life_for_player(&self, player: PlayerId, player_count: usize) -> i32 {
         match self.topology() {
             FormatTopology::IndividualSeats => self.starting_life,
             FormatTopology::FixedTeams { team_size, .. } => {
                 self.starting_life / i32::from(team_size)
+                    + if player.0.is_multiple_of(team_size) {
+                        self.fixed_team_seed_remainder()
+                            .map_or(0, |n| i32::from(n.get()))
+                    } else {
+                        0
+                    }
             }
             // Horde and Archenemy both map to OneVsMany, so the format must be
             // distinguished here.
@@ -4035,8 +4213,8 @@ impl FormatConfig {
                     // by life), so its own seat's life value is never consulted.
                     // Every seat is seeded here with the survivors' single-
                     // survivor combined base life, and that combined total is
-                    // distributed across the survivor seats in `GameState::new`
-                    // once the seat count is known (CR 810.9a reads each seat
+                    // distributed by `starting_life_seeds` once the roster is
+                    // known (CR 810.9a reads each seat
                     // through the shared team total). The base lives on the
                     // ruleset (per-deck: community 100, Theros 20); fall back to
                     // the format-wide `starting_life` only if a Horde config was
@@ -4067,14 +4245,120 @@ impl FormatConfig {
         }
     }
 
-    /// CR 103.4 + CR 810.4 + CR 904.5 + CR 904.13b: Starting-life quantities
-    /// read the format's rules baseline for the referenced player. Individual
-    /// formats use the configured total; FixedTeams use the configured shared
-    /// team total; OneVsMany uses the selected seat's individual total (40 for
-    /// the archenemy, 20 for each hero in default Archenemy) or, in Archenemy
-    /// Commander, 60 for the archenemy and the heroes' shared 60 for each
-    /// hero — the team total, not the per-seat split.
+    /// The setup allocation in seat order.
+    ///
+    /// SINGLE AUTHORITY: `GameState::new` seeds every `Player::life` from this.
+    /// The viewer projection publishes `GameState::starting_life_total`: a seat
+    /// whose life is its own reads the share it was dealt (config/roster plus the
+    /// optional dealt-remainder receipt), so a bar is drawn against the dealt
+    /// number even when a restored save's fresh seeds would differ; a pooled side
+    /// reads the team's whole configured total.
+    pub fn starting_life_seeds(&self, player_count: usize) -> Vec<SeatStartingLife> {
+        debug_assert!(player_count <= usize::from(u8::MAX));
+        if self.format != GameFormat::Horde {
+            return (0..player_count)
+                .map(|seat| {
+                    SeatStartingLife::Life(
+                        self.starting_life_for_player(PlayerId(seat as u8), player_count),
+                    )
+                })
+                .collect();
+        }
+        let horde = self.horde_seat_range(player_count);
+        let survivors = player_count - horde.len();
+        if survivors == 0 {
+            return vec![SeatStartingLife::NoLifeTotal; player_count];
+        }
+        let (total, boss) = self
+            .horde_life_totals(survivors)
+            .expect("Horde roster must be admitted before game construction");
+        let share = total / survivors as i32;
+        let mut remainder = total % survivors as i32;
+        (0..player_count)
+            .map(|seat| {
+                if horde.contains(&seat) {
+                    boss.map_or(SeatStartingLife::NoLifeTotal, SeatStartingLife::Life)
+                } else {
+                    SeatStartingLife::Life(share + std::mem::take(&mut remainder))
+                }
+            })
+            .collect()
+    }
+
+    // Product rules: survivor scaling and Boss stage life are not CR rules.
+    fn horde_life_totals(&self, survivors: usize) -> Result<(i32, Option<i32>), String> {
+        let (base, delta) = self
+            .horde_ruleset
+            .as_ref()
+            .map_or((self.starting_life, 0), |r| {
+                (r.combined_base_life, r.per_extra_survivor_life_delta)
+            });
+        let pool = i64::from(base) + i64::from(delta) * (survivors as i64 - 1);
+        let boss = self
+            .horde_ruleset
+            .as_ref()
+            .and_then(|r| r.boss_stages.as_ref())
+            .map(|stages| stages.life_for_survivor_count(survivors));
+        if !(1..=i64::from(MAX_STARTING_LIFE)).contains(&pool)
+            || boss.is_some_and(|life| !(1..=MAX_STARTING_LIFE).contains(&life))
+        {
+            return Err(format!("invalid Horde starting totals for {survivors} survivors: pool {pool}, boss {boss:?}"));
+        }
+        Ok((pool as i32, boss))
+    }
+
+    pub(crate) fn fixed_team_seed_remainder(&self) -> Option<std::num::NonZeroU8> {
+        let FormatTopology::FixedTeams { team_size, .. } = self.topology() else {
+            return None;
+        };
+        std::num::NonZeroU8::new((self.starting_life % i32::from(team_size)) as u8)
+    }
+
+    /// CR 103.4 + CR 810.9a + CR 904.5 + CR 904.13b: fresh-game starting
+    /// baseline. Pooled sides read their full total; nonpooling custom teams
+    /// read their dealt seat share. Played games use `GameState::starting_life_total`
+    /// to preserve historical floor deals. Classic Horde retains its ruleset
+    /// dummy for compatibility, not as a public life total.
     pub fn starting_life_total_for_player(&self, player: PlayerId, player_count: usize) -> i32 {
+        if self.format == GameFormat::Horde {
+            let seats = self.horde_seat_range(player_count);
+            let (pool, boss) = self
+                .horde_life_totals(player_count - seats.len())
+                .expect("validated Horde starting totals");
+            return if seats.contains(&usize::from(player.0)) {
+                boss.unwrap_or_else(|| self.starting_life_for_player(player, player_count))
+            } else {
+                pool
+            };
+        }
+        match self.topology() {
+            FormatTopology::IndividualSeats => self.starting_life,
+            FormatTopology::FixedTeams { .. } if self.format.is_two_headed_giant_family() => {
+                self.starting_life
+            }
+            FormatTopology::FixedTeams { .. } => {
+                self.starting_life_for_player(player, player_count)
+            }
+            FormatTopology::OneVsMany { .. } => {
+                if self.format == GameFormat::ArchenemyCommander {
+                    60
+                } else {
+                    self.starting_life_for_player(player, player_count)
+                }
+            }
+        }
+    }
+
+    /// Replay compatibility: the "starting life total" a game recorded before
+    /// `EXACT_TEAM_DEAL_VERSION` read for `player`. It uses the old
+    /// topology-based baseline, with no per-survivor Horde pool, Boss stage or
+    /// nonpooling team share. Replay compares it with the reading the current
+    /// engine would make and refuses a recording that would diverge.
+    pub(crate) fn legacy_starting_life_total_for_player(
+        &self,
+        player: PlayerId,
+        player_count: usize,
+    ) -> i32 {
         match self.topology() {
             FormatTopology::IndividualSeats | FormatTopology::FixedTeams { .. } => {
                 self.starting_life
@@ -4105,19 +4389,87 @@ impl FormatConfig {
     /// designation rule in `GameState::new`. Single authority for the
     /// primary+offsets rule so validation and allocation cannot drift.
     pub fn horde_designated_seats(&self) -> Vec<PlayerId> {
+        self.horde_seat_range(usize::MAX)
+            .map(|seat| PlayerId(u8::try_from(seat).unwrap_or(u8::MAX)))
+            .collect()
+    }
+
+    fn horde_seat_range(&self, roster_len: usize) -> std::ops::Range<usize> {
         if self.format != GameFormat::Horde {
-            return Vec::new();
+            return 0..0;
         }
         let Some(primary) = self.archenemy_player() else {
-            return Vec::new();
+            return 0..0;
         };
-        let deck_count = self
-            .horde_ruleset
+        let first = usize::from(primary.0);
+        let end = first + self.horde_roster_size();
+        first.min(roster_len)..end.min(roster_len)
+    }
+
+    /// Number of seats the Horde occupies: one per Horde library (the
+    /// primary plus each co-Horde deck — two for the LOTR "Two Towers"
+    /// pairing). A Horde config without a ruleset fields a single Horde.
+    fn horde_roster_size(&self) -> usize {
+        self.horde_ruleset
             .as_ref()
-            .map_or(1, |r| r.horde_decks().len());
-        (0..deck_count)
+            .map_or(1, |r| r.horde_decks().len())
+            .max(1)
+    }
+
+    /// The roster's seats when the Horde is anchored at `primary`.
+    fn horde_seats_from(&self, primary: PlayerId) -> Vec<PlayerId> {
+        (0..self.horde_roster_size())
             .map(|offset| PlayerId(primary.0.saturating_add(offset as u8)))
             .collect()
+    }
+
+    /// Horde Magic: the seat to anchor the Horde at for a table whose seat
+    /// `i` is AI-piloted iff `is_ai[i]` — the lowest seat starting one
+    /// contiguous run of AI seats that covers the whole roster, or `None`
+    /// when no such run exists (always `None` for non-Horde formats).
+    ///
+    /// The Horde self-pilots, so every designated seat must be AI; the
+    /// humans are the survivors. There is deliberately no partial-run
+    /// fallback: anchoring a short run would load a challenge library onto a
+    /// human seat, so callers reject a `None` layout instead. Single
+    /// authority for the anchor rule — the server session, the P2P host, and
+    /// the lobby seat display all resolve through here.
+    pub fn horde_anchor(&self, is_ai: &[bool]) -> Option<PlayerId> {
+        if self.format != GameFormat::Horde {
+            return None;
+        }
+        is_ai
+            .windows(self.horde_roster_size())
+            .position(|run| run.iter().all(|&ai| ai))
+            .map(|seat| PlayerId(seat as u8))
+    }
+
+    /// Horde Magic: everything a pregame lobby needs to seat a Horde table,
+    /// resolved from this config and the current AI-seat layout (`is_ai`, as
+    /// in [`Self::horde_anchor`]). `None` for non-Horde formats.
+    pub fn horde_seating(&self, is_ai: &[bool]) -> Option<HordeSeating> {
+        if self.format != GameFormat::Horde {
+            return None;
+        }
+        let roster_size = self.horde_roster_size();
+        let anchor = self.horde_anchor(is_ai);
+        Some(HordeSeating {
+            roster_size: roster_size as u8,
+            // One survivor beyond the roster: a table no larger than the
+            // roster leaves nobody for the Horde to fight, and
+            // `validate_for_player_count` refuses it.
+            min_players: self.min_players.max(roster_size as u8 + 1),
+            // Seat 0 is always the hosting human, a survivor. Reserving the
+            // seats immediately after it puts the roster on the LOWEST
+            // possible AI run, so `horde_anchor` designates exactly these
+            // seats — a host-toggled AI survivor further down can never
+            // steal the designation.
+            reserved_seats: (1..=roster_size).map(|s| PlayerId(s as u8)).collect(),
+            anchor,
+            designated_seats: anchor
+                .map(|primary| self.horde_seats_from(primary))
+                .unwrap_or_default(),
+        })
     }
 
     /// Bounds a runtime seat count against this format's registry range. Owns
@@ -4193,6 +4545,28 @@ impl FormatConfig {
     /// `from_persisted` is deliberate and accepted as-is; this paragraph is
     /// disclosure only.
     pub fn validate_for_player_count(&self, player_count: u8) -> Result<(), String> {
+        // CR 100.2b: a draft session's deck-size authority is conferred by a
+        // draft-match initializer through `with_draft_session_minimum`, never
+        // claimed by the payload being validated. Every ingress (WASM
+        // initializers, lobby broker, server Full settings, session creation)
+        // validates the config it was SENT through this function, so a
+        // `DraftSession` claim here is a payload granting itself the exception.
+        if self.deck_size_origin == DeckSizeOrigin::DraftSession {
+            return Err(
+                "FormatConfig.deck_size_origin DraftSession is conferred by a draft match,                  never declared by a format payload"
+                    .to_string(),
+            );
+        }
+        self.validate_restored_for_player_count(player_count)
+    }
+
+    /// The seat-count and topology half of [`Self::validate_for_player_count`],
+    /// for an ENGINE-ISSUED snapshot being restored (a hosted game's saved
+    /// state). It keeps a valid `DraftSession` origin that a draft-match
+    /// initializer stamped, which new-game ingress refuses: restoring is not a
+    /// payload granting itself the draft session's deck-size authority, and the
+    /// decoder still holds the origin to Limited's `Minimum` shape.
+    pub fn validate_restored_for_player_count(&self, player_count: u8) -> Result<(), String> {
         // CR 100.1a / CR 100.1b / CR 800.1: a two-player game begins with two
         // players and a multiplayer game with more than two; the exact seat
         // count a format admits is the engine registry's, not the
@@ -4273,6 +4647,7 @@ impl FormatConfig {
                     designated.len(),
                 ));
             }
+            self.horde_life_totals(usize::from(player_count) - designated.len())?;
         }
         if let Some(range) = &self.range_of_influence {
             let max_radius = player_count / 2;
@@ -4389,6 +4764,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -4413,6 +4789,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -4454,6 +4831,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -4550,6 +4928,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -4578,6 +4957,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -4642,6 +5022,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -4669,6 +5050,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -4704,6 +5086,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -4730,7 +5113,33 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
+    }
+
+    /// This Limited config under a draft session's configured minimum deck
+    /// size (CR 100.2b). The single constructor of [`DeckSizeOrigin::DraftSession`]:
+    /// the session, not the registry, decided `minimum`, and only a draft-match
+    /// initializer (which holds the accepted session's value) calls this. A
+    /// generic format payload cannot reach it, because
+    /// [`FormatConfig::validate_for_player_count`] refuses any config that
+    /// already claims the session's authority.
+    pub fn with_draft_session_minimum(mut self, minimum: u16) -> Result<Self, String> {
+        let Some(floor) = self.format.draft_session_minimum_floor() else {
+            return Err(format!(
+                "a draft session configures only Limited and Commander Draft deck sizes, not {}",
+                self.format
+            ));
+        };
+        if !matches!(self.deck_size, DeckSizeRule::Minimum(_)) || minimum < floor {
+            return Err(format!(
+                "a draft session's minimum deck size must be at least {floor} on {}'s Minimum                  rule, got {minimum} on {:?}",
+                self.format, self.deck_size
+            ));
+        }
+        self.deck_size = DeckSizeRule::Minimum(minimum);
+        self.deck_size_origin = DeckSizeOrigin::DraftSession;
+        Ok(self)
     }
 
     /// Limited format with an enabled command zone (CR 905: Conspiracy Draft).
@@ -4767,6 +5176,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -4794,6 +5204,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -4818,6 +5229,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -4854,6 +5266,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -4881,6 +5294,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -4911,6 +5325,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -4922,12 +5337,16 @@ impl FormatConfig {
     /// zone (CR 903.6), commander tax (CR 903.8), 21 commander damage per
     /// player (CR 903.10a — a hero reaching 21 loses and the team loses
     /// with them per CR 810.8a-via-904.13b). The archenemy plays first
-    /// with no first-turn draw skip (CR 904.6 + CR 103.8c).
+    /// with no first-turn draw skip (CR 904.6 + CR 103.8c). Minimum three
+    /// seats: Archenemy uses the Team vs. Team multiplayer variant (CR
+    /// 904.2), a multiplayer game begins with more than two players (CR
+    /// 800.1), and the heroes team holds any number of players (CR 904.2b)
+    /// — so 1v1 is degenerate and 1v2 is the smallest legal table.
     pub fn archenemy_commander() -> Self {
         FormatConfig {
             format: GameFormat::ArchenemyCommander,
             starting_life: 60,
-            min_players: 2,
+            min_players: 3,
             max_players: 6,
             deck_size: DeckSizeRule::Exactly(100),
             singleton: true,
@@ -4945,16 +5364,20 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
     /// CR 904.1-904.11: Default Archenemy, not Supervillain Rumble (CR 904.12)
-    /// and not Archenemy Commander (CR 904.13).
+    /// and not Archenemy Commander (CR 904.13). Minimum three seats, as in
+    /// Archenemy Commander: the default setup is the Team vs. Team multiplayer
+    /// variant (CR 904.2), and a multiplayer game begins with more than two
+    /// players (CR 800.1).
     pub fn archenemy() -> Self {
         FormatConfig {
             format: GameFormat::Archenemy,
             starting_life: 20,
-            min_players: 2,
+            min_players: 3,
             max_players: 6,
             deck_size: DeckSizeRule::Minimum(60),
             singleton: false,
@@ -4971,6 +5394,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -5015,9 +5439,10 @@ impl FormatConfig {
             // ruleset and only fall back to this if a Horde config were built
             // without one. Kept at the community base so that fallback is sane.
             starting_life: 100,
-            // 1 survivor + the Horde seat, up to 4 survivors + the Horde.
+            // 1 survivor + the Horde seat, up to 5 survivors + the Horde
+            // (4 survivors for a two-Horde deck like LOTR Two Towers).
             min_players: 2,
-            max_players: 5,
+            max_players: 6,
             deck_size,
             singleton,
             command_zone: true,
@@ -5035,6 +5460,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: Some(ruleset),
             custom_rules: None,
+            deck_size_origin: Default::default(),
         }
     }
 
@@ -5224,6 +5650,7 @@ impl FormatConfig {
             allow_debug_actions: false,
             horde_ruleset: None,
             custom_rules: Some(Box::new(rules.clone())),
+            deck_size_origin: Default::default(),
         }
     }
 }
@@ -5299,6 +5726,63 @@ mod tests {
     /// == 17`) that a future field sharing `archenemy_player`/`custom_rules`'s
     /// `skip_serializing_if`-when-`None` shape could silently defeat without
     /// moving the count.
+    /// CR 702.139a: the companion slot is derived from the resolved config,
+    /// published unchanged in the registry, and answers a custom format from
+    /// its own declared command zone rather than its sideboard policy.
+    #[test]
+    fn companion_slot_is_derived_from_the_resolved_config() {
+        for metadata in GameFormat::registry() {
+            let config = &metadata.default_config;
+            assert_eq!(
+                metadata.companion_slot,
+                config.companion_slot(),
+                "{}",
+                metadata.format
+            );
+            let expected = if config.uses_commander {
+                CompanionSlot::CommanderFamily
+            } else if metadata.format == GameFormat::Limited {
+                CompanionSlot::LimitedPool
+            } else {
+                CompanionSlot::SideboardOnly
+            };
+            assert_eq!(config.companion_slot(), expected, "{}", metadata.format);
+        }
+        assert_eq!(
+            FormatConfig::limited().companion_slot(),
+            CompanionSlot::LimitedPool
+        );
+
+        let custom_from = |base: FormatConfig| {
+            crate::types::custom_format::CustomFormatDef::from_lobby_config(
+                "companion slot fixture".to_string(),
+                &base,
+            )
+            .expect("a built-in lobby save is a valid custom format")
+            .rules
+        };
+        // A commander-damage command zone keeps the dedicated slot even when the
+        // custom format also declares a sideboard.
+        let mut commander_with_sideboard = custom_from(FormatConfig::commander());
+        commander_with_sideboard.structural.sideboard_policy = SideboardPolicy::Unlimited;
+        assert_eq!(
+            FormatConfig::for_custom_rules(&commander_with_sideboard).companion_slot(),
+            CompanionSlot::CommanderFamily
+        );
+        // A command zone without commander damage (Tiny Leaders-shaped) has no
+        // dedicated slot; companions come from its sideboard.
+        assert_eq!(
+            FormatConfig::for_custom_rules(&custom_from(FormatConfig::tiny_leaders()))
+                .companion_slot(),
+            CompanionSlot::SideboardOnly
+        );
+        // Only the built-in Limited format draws a slot from a pool.
+        assert_eq!(
+            FormatConfig::for_custom_rules(&custom_from(FormatConfig::limited())).companion_slot(),
+            CompanionSlot::SideboardOnly
+        );
+    }
+
     #[test]
     fn format_config_field_destructure_is_exhaustive() {
         let config = FormatConfig::standard();
@@ -5308,6 +5792,7 @@ mod tests {
             min_players: _,
             max_players: _,
             deck_size: _,
+            deck_size_origin: _,
             singleton: _,
             command_zone: _,
             commander_damage_threshold: _,
@@ -5724,6 +6209,53 @@ mod tests {
     }
 
     #[test]
+    fn starting_life_seeds_preserve_fixed_team_remainders() {
+        let mut config = FormatConfig::two_headed_giant();
+        config.starting_life = 31;
+        assert_eq!(
+            config.starting_life_seeds(4),
+            [
+                SeatStartingLife::Life(16),
+                SeatStartingLife::Life(15),
+                SeatStartingLife::Life(16),
+                SeatStartingLife::Life(15),
+            ]
+        );
+        assert_eq!(config.starting_life_for_seat(), 15);
+        assert_eq!(config.fixed_team_seed_remainder().unwrap().get(), 1);
+        config.starting_life = 30;
+        assert_eq!(config.fixed_team_seed_remainder(), None);
+        assert_eq!(
+            config.starting_life_seeds(4),
+            [SeatStartingLife::Life(15); 4]
+        );
+    }
+
+    #[test]
+    fn starting_life_horde_effective_bounds_and_boss_thresholds() {
+        let mut rules = ChallengeDeck::CybermanHorde.default_ruleset();
+        for (base, delta, valid) in [
+            (1, 0, true),
+            (MAX_STARTING_LIFE, 0, true),
+            (100, -50, false),
+            (100, i32::MAX, false),
+        ] {
+            rules.combined_base_life = base;
+            rules.per_extra_survivor_life_delta = delta;
+            let config = FormatConfig::horde(rules.clone());
+            assert_eq!(config.validate_for_player_count(4).is_ok(), valid);
+        }
+        let config = FormatConfig::horde(ChallengeDeck::TurtleTeamUpHorde.default_ruleset());
+        assert_eq!(config.starting_life_seeds(4)[0], SeatStartingLife::Life(20));
+        assert_eq!(config.starting_life_seeds(5)[0], SeatStartingLife::Life(30));
+        let mut rules = ChallengeDeck::TurtleTeamUpHorde.default_ruleset();
+        rules.boss_stages.as_mut().unwrap().life_base = 0;
+        assert!(FormatConfig::horde(rules)
+            .validate_for_player_count(4)
+            .is_err());
+    }
+
+    #[test]
     fn starting_life_for_seat_preserves_non_team_formats() {
         assert_eq!(FormatConfig::standard().starting_life_for_seat(), 20);
         assert_eq!(FormatConfig::commander().starting_life_for_seat(), 40);
@@ -5983,6 +6515,100 @@ mod tests {
         assert!(cyberman.validate_for_player_count(2).is_ok());
         cyberman.archenemy_player = Some(PlayerId(0));
         assert!(cyberman.validate_for_player_count(2).is_ok());
+    }
+
+    /// The anchor is the lowest seat starting a contiguous AI run covering
+    /// the whole roster — never a partial run, and never a non-Horde table.
+    #[test]
+    fn horde_anchor_takes_the_lowest_full_ai_run() {
+        let single = FormatConfig::horde(ChallengeDeck::CybermanHorde.default_ruleset());
+        assert_eq!(
+            single.horde_anchor(&[false, true, false]),
+            Some(PlayerId(1))
+        );
+        assert_eq!(
+            single.horde_anchor(&[false, false, true]),
+            Some(PlayerId(2))
+        );
+        assert_eq!(single.horde_anchor(&[false, false]), None);
+        // Two eligible runs: the lower seat wins, not the later run.
+        assert_eq!(
+            single.horde_anchor(&[false, true, false, true]),
+            Some(PlayerId(1))
+        );
+
+        let two_towers = FormatConfig::horde(ChallengeDeck::LotrTwoTowersHorde.default_ruleset());
+        assert_eq!(
+            two_towers.horde_anchor(&[false, true, true]),
+            Some(PlayerId(1))
+        );
+        assert_eq!(
+            two_towers.horde_anchor(&[false, false, true, true]),
+            Some(PlayerId(2))
+        );
+        // Two disjoint full runs (seats 1-2 and 4-5): the lower one anchors.
+        assert_eq!(
+            two_towers.horde_anchor(&[false, true, true, false, true, true]),
+            Some(PlayerId(1))
+        );
+        // A split run is no run: anchoring at seat 1 would put Saruman's
+        // library on the human at seat 2.
+        assert_eq!(two_towers.horde_anchor(&[false, true, false, true]), None);
+        // A run cut off by the table edge is no run either.
+        assert_eq!(two_towers.horde_anchor(&[false, false, true]), None);
+
+        assert_eq!(FormatConfig::commander().horde_anchor(&[false, true]), None);
+    }
+
+    /// Lobby seating: the roster, its survivor floor, the reserved seats
+    /// right after the host, and the designated seats under the live layout.
+    #[test]
+    fn horde_seating_resolves_roster_reservation_and_designation() {
+        let two_towers = FormatConfig::horde(ChallengeDeck::LotrTwoTowersHorde.default_ruleset());
+        let seating = two_towers
+            .horde_seating(&[false, true, true, false])
+            .expect("Horde config");
+        assert_eq!(seating.roster_size, 2);
+        assert_eq!(seating.min_players, 3);
+        assert_eq!(seating.reserved_seats, vec![PlayerId(1), PlayerId(2)]);
+        assert_eq!(seating.anchor, Some(PlayerId(1)));
+        assert_eq!(seating.designated_seats, vec![PlayerId(1), PlayerId(2)]);
+
+        let no_run = two_towers
+            .horde_seating(&[false, true, false])
+            .expect("Horde config");
+        assert_eq!(no_run.anchor, None);
+        assert!(no_run.designated_seats.is_empty());
+        assert_eq!(no_run.reserved_seats, vec![PlayerId(1), PlayerId(2)]);
+
+        let single = FormatConfig::horde(ChallengeDeck::CybermanHorde.default_ruleset())
+            .horde_seating(&[false, true])
+            .expect("Horde config");
+        assert_eq!(single.roster_size, 1);
+        assert_eq!(single.min_players, 2);
+        assert_eq!(single.reserved_seats, vec![PlayerId(1)]);
+
+        assert_eq!(
+            FormatConfig::commander().horde_seating(&[false, true]),
+            None
+        );
+    }
+
+    /// The seats `horde_seating` reports are exactly the seats the engine
+    /// designates once the start path writes the anchor into the config —
+    /// the lobby display and game creation cannot disagree.
+    #[test]
+    fn horde_seating_designation_matches_engine_designation() {
+        for deck in [
+            ChallengeDeck::CybermanHorde,
+            ChallengeDeck::LotrTwoTowersHorde,
+        ] {
+            let mut config = FormatConfig::horde(deck.default_ruleset());
+            let layout = [false, false, true, true, false];
+            let seating = config.horde_seating(&layout).expect("Horde config");
+            config.archenemy_player = seating.anchor;
+            assert_eq!(seating.designated_seats, config.horde_designated_seats());
+        }
     }
 
     /// Horde survivors act first: for EVERY challenge deck, under both the
@@ -6837,7 +7463,10 @@ mod tests {
         assert_eq!(entry.group, FormatGroup::Multiplayer);
         assert_eq!(entry.short_label, "ARC");
         assert_eq!(entry.default_config, FormatConfig::archenemy());
-        assert_eq!(entry.default_config.min_players, 2);
+        // CR 904.2 + CR 800.1: one archenemy plus at least two heroes.
+        assert_eq!(entry.default_config.min_players, 3);
+        assert!(entry.default_config.validate_for_player_count(2).is_err());
+        assert!(entry.default_config.validate_for_player_count(3).is_ok());
         assert_eq!(entry.default_config.max_players, 6);
         assert_eq!(entry.default_config.deck_size, DeckSizeRule::Minimum(60));
         assert!(entry.default_config.command_zone);
@@ -6858,7 +7487,7 @@ mod tests {
             100
         );
         assert_eq!(config.min_players, 2);
-        assert_eq!(config.max_players, 5);
+        assert_eq!(config.max_players, 6);
         assert!(config.command_zone);
         assert!(!config.team_based);
         assert!(!config.uses_commander);
@@ -7077,8 +7706,9 @@ mod tests {
         assert_eq!(entry.legality_key, Some("commander"));
         let config = FormatConfig::archenemy_commander();
         assert_eq!(entry.default_config, config);
-        // CR 904.13a: one archenemy plus 1-5 heroes.
-        assert_eq!(config.min_players, 2);
+        // CR 904.2a + CR 904.2b + CR 800.1: exactly one archenemy plus 2-5
+        // heroes — multiplayer begins above two players, so 1v1 is degenerate.
+        assert_eq!(config.min_players, 3);
         assert_eq!(config.max_players, 6);
         // CR 904.13b: 60 for the archenemy, shared 60 for the heroes.
         assert_eq!(config.starting_life, 60);
@@ -7116,7 +7746,7 @@ mod tests {
             }
         );
         // CR 904.13b: the archenemy starts at 60 at every seat count.
-        for count in 2..=6usize {
+        for count in 3..=6usize {
             assert_eq!(config.starting_life_for_player(PlayerId(0), count), 60);
             assert_eq!(
                 config.starting_life_total_for_player(PlayerId(0), count),
@@ -7124,8 +7754,8 @@ mod tests {
             );
         }
         // CR 904.13b: heroes split the shared 60 evenly — exact at every
-        // legal hero count (1-5), summing back to 60.
-        for (count, per_seat) in [(2usize, 60), (3, 30), (4, 20), (5, 15), (6, 12)] {
+        // legal hero count (2-5), summing back to 60.
+        for (count, per_seat) in [(3usize, 30), (4, 20), (5, 15), (6, 12)] {
             for hero in 1..count {
                 assert_eq!(
                     config.starting_life_for_player(PlayerId(hero as u8), count),
@@ -7143,7 +7773,8 @@ mod tests {
                 .sum();
             assert_eq!(seats, 60, "{count} seats: hero seats sum to 60");
         }
-        assert!(config.validate_for_player_count(2).is_ok());
+        assert!(config.validate_for_player_count(2).is_err());
+        assert!(config.validate_for_player_count(3).is_ok());
         assert!(config.validate_for_player_count(6).is_ok());
         assert!(config.validate_for_player_count(1).is_err());
         assert!(config.validate_for_player_count(7).is_err());
@@ -8000,5 +8631,45 @@ mod tests {
             WaveCount::Snaking { min: 3, max: 1 }.nontokens_for_turn(7),
             3
         );
+    }
+
+    /// CR 100.2b: the draft session's deck-size authority is conferred only by
+    /// `with_draft_session_minimum`; a payload that arrives already claiming it
+    /// is refused by the ingress authority, and the constructor admits the draft
+    /// formats alone.
+    #[test]
+    fn draft_session_authority_is_conferred_never_declared() {
+        let conferred = FormatConfig::limited()
+            .with_draft_session_minimum(20)
+            .unwrap();
+        assert_eq!(conferred.deck_size, DeckSizeRule::Minimum(20));
+        assert_eq!(conferred.deck_size_origin, DeckSizeOrigin::DraftSession);
+        // Engine-produced state still round-trips through the decoder.
+        let round_tripped: FormatConfig =
+            serde_json::from_value(serde_json::to_value(&conferred).unwrap()).unwrap();
+        assert_eq!(round_tripped, conferred);
+        // Ingress validation refuses the claim.
+        assert!(conferred.validate_for_player_count(2).is_err());
+        assert!(FormatConfig::limited().validate_for_player_count(2).is_ok());
+        // Only Limited's Minimum rule, with at least one card.
+        assert!(FormatConfig::standard()
+            .with_draft_session_minimum(20)
+            .is_err());
+        assert!(FormatConfig::limited()
+            .with_draft_session_minimum(0)
+            .is_err());
+        // CR 903.13f(1): Commander Draft's session minimum may rise, never
+        // fall below the 60-card floor.
+        let cube = FormatConfig::commander_draft()
+            .with_draft_session_minimum(65)
+            .unwrap();
+        assert_eq!(cube.deck_size, DeckSizeRule::Minimum(65));
+        let round_tripped: FormatConfig =
+            serde_json::from_value(serde_json::to_value(&cube).unwrap()).unwrap();
+        assert_eq!(round_tripped, cube);
+        assert!(cube.validate_for_player_count(4).is_err());
+        assert!(FormatConfig::commander_draft()
+            .with_draft_session_minimum(59)
+            .is_err());
     }
 }

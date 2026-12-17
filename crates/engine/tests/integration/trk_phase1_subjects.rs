@@ -1,6 +1,7 @@
 //! Phase 1 TRK production-path regressions. Full Oracle from the pinned Scryfall appendix.
 
 use engine::game::ability_utils::{build_resolved_from_def, build_target_slots};
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::ability::TargetRef;
 use engine::types::ability::{ControllerRef, Effect, MultiTargetSpec, TargetFilter, TypedFilter};
@@ -189,17 +190,19 @@ fn kim_greater_power_and_equal_power_bind_the_source() {
     finished(&runner);
     assert_eq!(
         runner.state().objects[&source]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1),
         Some(&1)
     );
-    assert!(runner.state().objects[&high].counters.is_empty());
+    assert!(runner.state().objects[&high]
+        .counters(Reader::Outside)
+        .is_empty());
     for card in [equal, low] {
         runner.cast(card).resolve();
         finished(&runner);
         assert_eq!(
             runner.state().objects[&source]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1),
             Some(&1)
         );
@@ -235,8 +238,13 @@ fn kim_intervening_if_rechecks_after_growth() {
     );
     runner.cast(growth).target_object(source).resolve();
     finished(&runner);
-    assert_eq!(runner.state().objects[&source].power, Some(4));
-    assert!(runner.state().objects[&source].counters.is_empty());
+    assert_eq!(
+        runner.state().objects[&source].power(Reader::Outside),
+        Some(4)
+    );
+    assert!(runner.state().objects[&source]
+        .counters(Reader::Outside)
+        .is_empty());
 }
 
 // CR 121.1: the unchanged activation draws only after its whole cost is paid.
@@ -287,7 +295,7 @@ fn kim_activation_pays_counters_from_two_creatures() {
     for id in [source, donor] {
         assert_eq!(
             runner.state().objects[&id]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -321,7 +329,7 @@ fn scientists_full_multiline_reminder_draws_then_discards() {
     );
     assert_eq!(
         runner.state().objects[&source]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Lore),
         Some(&1)
     );
@@ -638,7 +646,7 @@ fn defiant_optional_target_and_attachments_case(pick: bool) {
     }
     assert_eq!(
         runner.state().objects[&target]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1),
         Some(&1)
     );
@@ -663,7 +671,7 @@ fn defiant_optional_target_and_attachments_case(pick: bool) {
     );
     assert_eq!(
         runner.state().objects[&target]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1),
         Some(&1)
     );
@@ -923,17 +931,19 @@ fn two_kims_compare_against_their_own_power() {
     finished(&runner);
     assert_eq!(
         runner.state().objects[&first]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1),
         Some(&1)
     );
     assert_eq!(
         runner.state().objects[&second]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1),
         Some(&2)
     );
-    assert!(runner.state().objects[&entrant].counters.is_empty());
+    assert!(runner.state().objects[&entrant]
+        .counters(Reader::Outside)
+        .is_empty());
 }
 
 // CR 201.5: two same-name Defiants keep independent source identities.
@@ -1278,7 +1288,7 @@ fn scientists_second_chapter_returns_the_selected_card() {
     runner.advance_to_phase(Phase::PreCombatMain);
     assert_eq!(
         runner.state().objects[&source]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Lore),
         Some(&2)
     );
@@ -1311,7 +1321,7 @@ fn scientists_third_chapter_distinct_owners_and_no_picks() {
         runner.advance_to_phase(Phase::PreCombatMain);
         assert_eq!(
             runner.state().objects[&source]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Lore),
             Some(&3)
         );
@@ -1606,7 +1616,7 @@ fn unification_third_chapter_draws_for_only_two_players() {
     runner.advance_to_phase(Phase::PreCombatMain);
     assert_eq!(
         runner.state().objects[&source]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Lore),
         Some(&3)
     );
@@ -1667,7 +1677,7 @@ fn unification_second_chapter_accepts_each_zone_and_declines() {
         runner.advance_to_phase(Phase::PreCombatMain);
         assert_eq!(
             runner.state().objects[&source]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Lore),
             Some(&2)
         );
@@ -1777,7 +1787,8 @@ fn unification_second_chapter_accepts_each_zone_and_declines() {
 }
 
 // CR 608.2d: accepting a singleton union choice uses that object's actual
-// origin; accepting an empty population finishes without inventing a target.
+// origin. With an empty population the "you may" is not offered (the player
+// can't choose an impossible option), so the chapter finishes without a prompt.
 #[test]
 fn unification_second_chapter_singletons_and_empty_population() {
     for origin in [Some(Zone::Hand), Some(Zone::Graveyard), None] {
@@ -1798,23 +1809,29 @@ fn unification_second_chapter_singletons_and_empty_population() {
             WaitingFor::TriggerTargetSelection { .. }
         ));
         runner.advance_until_stack_empty();
+        let Some(id) = selected else {
+            finished(&runner);
+            assert!(!runner
+                .state()
+                .battlefield
+                .iter()
+                .any(|id| runner.state().objects[id].name == DEFIANT_NAME));
+            assert_eq!(runner.state().objects[&source].zone, Zone::Battlefield);
+            continue;
+        };
         assert!(
             matches!(runner.state().waiting_for, WaitingFor::OptionalEffectChoice { player: P0, source_id, .. } if source_id == source)
         );
         let result = runner
             .act(GameAction::DecideOptionalEffect { accept: true })
             .unwrap();
-        if let Some(id) = selected {
-            assert!(result.events.iter().any(|event| matches!(event,
-                GameEvent::ZoneChanged { object_id, from, to: Zone::Battlefield, .. }
-                if *object_id == id && *from == origin)));
-            assert_eq!(runner.state().objects[&id].zone, Zone::Battlefield);
-        }
+        assert!(result.events.iter().any(|event| matches!(event,
+            GameEvent::ZoneChanged { object_id, from, to: Zone::Battlefield, .. }
+            if *object_id == id && *from == origin)));
+        assert_eq!(runner.state().objects[&id].zone, Zone::Battlefield);
         runner.advance_until_stack_empty();
         finished(&runner);
-        if let Some(id) = selected {
-            assert!(runner.state().objects[&id].is_phased_out());
-        }
+        assert!(runner.state().objects[&id].is_phased_out());
         assert_eq!(runner.state().objects[&source].zone, Zone::Battlefield);
     }
 }

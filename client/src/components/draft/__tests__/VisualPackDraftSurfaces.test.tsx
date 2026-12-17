@@ -1,7 +1,9 @@
+import { createDefaultDraftWorkspacePreferences } from "../workspace/workspacePreferences";
+import { createDraftWorkspaceState, reconcileWorkspaceState } from "../workspace/workspacePlacement";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { DraftCardInstance, DraftPlayerView } from "../../../adapter/draft-adapter.ts";
+import type { DraftCardInstance, DraftPlayerView, DraftPlayerViewFields } from "../../../adapter/draft-adapter.ts";
 import { useCardImage } from "../../../hooks/useCardImage.ts";
 import { LimitedDeckBuilder } from "../LimitedDeckBuilder.tsx";
 import { PackDisplay, type PackDisplayController } from "../PackDisplay.tsx";
@@ -53,7 +55,7 @@ vi.mock("../../../hooks/useDeckCardData.ts", () => ({
 vi.mock("../../../services/engineRuntime.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../services/engineRuntime.ts")>()),
   commanderPartnerCandidates: vi.fn(async () => []),
-  isCardCommanderEligibleForFormat: vi.fn(async () => false),
+  commanderCandidates: vi.fn(async () => []),
 }));
 
 vi.mock("../../../viewmodel/limitedPoolFilter.ts", async (importOriginal) => ({
@@ -85,7 +87,7 @@ const PRINTING_B: DraftCardInstance = {
   collector_number: "99",
 };
 
-function view(overrides: Partial<DraftPlayerView> = {}): DraftPlayerView {
+function view(overrides: Partial<DraftPlayerViewFields> = {}): DraftPlayerView {
   return {
     status: "Drafting",
     kind: "Premier",
@@ -183,15 +185,22 @@ describe("visual-pack draft and sealed surfaces", () => {
     const advance = vi.fn();
     imageMock.results.set(PRINTING_A.name, result("builder", advance));
 
+    const builderView = view({ current_pack: null });
+    const local = {
+      view: builderView,
+      workspace: reconcileWorkspaceState(createDraftWorkspaceState(), builderView.pool),
+      preferences: createDefaultDraftWorkspacePreferences(),
+      interactionLocked: false,
+      onWorkspaceChange: vi.fn(),
+      onWorkspaceTransaction: vi.fn(() => null),
+      onPreferencesChange: vi.fn(),
+      onAddBasicLand: vi.fn(),
+      onRemoveBasicLand: vi.fn(),
+      onSubmitDeck: vi.fn(),
+    };
     const { rerender } = render(
       <LimitedDeckBuilder
-        view={view({ current_pack: null })}
-        mainDeck={[]}
-        landCounts={{}}
-        onAddToDeck={vi.fn()}
-        onRemoveFromDeck={vi.fn()}
-        onSetLandCount={vi.fn()}
-        onSubmitDeck={vi.fn()}
+        local={local}
         showSuggestions={false}
       />,
     );
@@ -218,13 +227,7 @@ describe("visual-pack draft and sealed surfaces", () => {
     });
     rerender(
       <LimitedDeckBuilder
-        view={view({ current_pack: null })}
-        mainDeck={[]}
-        landCounts={{}}
-        onAddToDeck={vi.fn()}
-        onRemoveFromDeck={vi.fn()}
-        onSetLandCount={vi.fn()}
-        onSubmitDeck={vi.fn()}
+        local={local}
         showSuggestions={false}
       />,
     );

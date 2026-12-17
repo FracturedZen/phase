@@ -10,6 +10,7 @@
 //! stands when each damage event happens.
 
 use engine::game::game_object::AttachTarget;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::trigger_index::reindex_object_triggers;
 use engine::parser::oracle::parse_oracle_text;
@@ -436,15 +437,41 @@ fn defend_the_hearth_mints_no_target_slot_and_shields_players() {
     let life_before = runner.state().players[1].life;
     let outcome = runner.combat_damage();
 
-    assert!(
-        outcome.state().objects[&z].damage_marked > 0,
-        "reach guard: combat damage to a creature is not prevented"
-    );
+    assert_eq!(outcome.zone_of(x), Zone::Battlefield);
+    assert_eq!(outcome.zone_of(y), Zone::Graveyard);
+    assert_eq!(outcome.zone_of(z), Zone::Graveyard);
     assert_eq!(
         outcome.state().players[1].life,
         life_before,
         "combat damage to the player is prevented"
     );
+    assert!(!outcome.events().iter().any(|event| matches!(
+        event,
+        GameEvent::DamageDealt {
+            target: TargetRef::Player(player),
+            ..
+        } if *player == P1
+    )));
+    assert!(outcome.events().iter().any(|event| matches!(
+        event,
+        GameEvent::DamageDealt {
+            source_id,
+            target: TargetRef::Object(id),
+            amount: 2,
+            is_combat: true,
+            ..
+        } if *source_id == y && *id == z
+    )));
+    assert!(outcome.events().iter().any(|event| matches!(
+        event,
+        GameEvent::DamageDealt {
+            source_id,
+            target: TargetRef::Object(id),
+            amount: 2,
+            is_combat: true,
+            ..
+        } if *source_id == z && *id == y
+    )));
 }
 
 /// Put Fylgja on `a`, with four healing counters.
@@ -601,12 +628,12 @@ fn assert_unsupported_source_installs_no_recipient_shield(
     let outcome = runner.combat_damage();
     // CR 615.2: the unsupported source clause cannot shield its selected source as a recipient.
     assert_eq!(
-        outcome.state().objects[&victim].damage_marked,
+        outcome.state().objects[&victim].damage_marked(Reader::Outside),
         2,
         "{name}: no wrong recipient shield"
     );
     assert_eq!(
-        outcome.state().objects[&blocker].damage_marked,
+        outcome.state().objects[&blocker].damage_marked(Reader::Outside),
         4,
         "reach guard: combat damage happened"
     );
@@ -1295,7 +1322,10 @@ fn passive_damage_trigger_pending_shield_does_not_install_after_ephemerate_blink
     // Activate Pinger targeting the creature and resolve only the ping ability,
     // leaving the triggered Damage Shield ability pending on the stack.
     ping_creature_leaving_triggers_pending(&mut runner, pinger, creature);
-    assert_eq!(runner.state().objects[&creature].damage_marked, 1);
+    assert_eq!(
+        runner.state().objects[&creature].damage_marked(Reader::Outside),
+        1
+    );
     assert_eq!(
         runner.state().stack.len(),
         1,
@@ -1313,7 +1343,10 @@ fn passive_damage_trigger_pending_shield_does_not_install_after_ephemerate_blink
         incarnation_after_blink, incarnation_before,
         "reach guard: Ephemerate returned the creature as a new incarnation (CR 400.7)"
     );
-    assert_eq!(runner.state().objects[&creature].damage_marked, 0);
+    assert_eq!(
+        runner.state().objects[&creature].damage_marked(Reader::Outside),
+        0
+    );
     assert_eq!(
         runner.state().stack.len(),
         1,
@@ -1400,7 +1433,10 @@ fn passive_damage_trigger_pending_shield_ignores_second_equal_damage_from_same_d
         "reach guard: dealer incarnation is unchanged"
     );
     ping_creature_leaving_triggers_pending(&mut runner, pinger, creature);
-    assert_eq!(runner.state().objects[&creature].damage_marked, 1);
+    assert_eq!(
+        runner.state().objects[&creature].damage_marked(Reader::Outside),
+        1
+    );
     assert_eq!(
         runner.state().stack.len(),
         2,

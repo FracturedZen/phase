@@ -83,9 +83,9 @@ fn shape_body(state: &mut GameState, object_id: ObjectId, body: Body) {
         core_types: vec![CoreType::Creature],
         subtypes: Vec::new(),
     };
-    obj.power = Some(body.power);
-    obj.toughness = Some(body.toughness);
-    obj.damage_marked = body.damage_marked;
+    obj.set_power(Some(body.power));
+    obj.set_toughness(Some(body.toughness));
+    obj.set_damage_marked(body.damage_marked);
     if body.indestructible {
         obj.keywords.push(Keyword::Indestructible);
     }
@@ -160,15 +160,19 @@ fn deathtouch_marked_damage_kills_any_size_body() {
 }
 
 #[test]
-fn deathtouch_without_marked_damage_is_not_lethal() {
-    // CR 704.5h keys on damage having been MARKED; a wither/infect deathtouch
-    // source marks none (CR 120.3d), so only the counters can kill.
-    let outcome = DamageOutcome {
+fn deathtouch_counter_form_damage_is_lethal() {
+    // CR 704.5h + CR 120.3d: wither/infect deathtouch damage is dealt as -1/-1 counters and still destroys.
+    let deathtouch = DamageOutcome {
         marked: 0,
         minus_counters: 1,
         deathtouch: true,
     };
-    assert!(!outcome_is_lethal(&creature(Body::new(7)), &outcome));
+    assert!(outcome_is_lethal(&creature(Body::new(7)), &deathtouch));
+    let plain = DamageOutcome {
+        deathtouch: false,
+        ..deathtouch
+    };
+    assert!(!outcome_is_lethal(&creature(Body::new(7)), &plain));
 }
 
 #[test]
@@ -535,6 +539,7 @@ fn burn_source_power() -> Effect {
         amount: QuantityExpr::Ref {
             qty: QuantityRef::Power {
                 scope: ObjectScope::Target,
+                target_slot: engine::types::ability::PowerTargetSlot::Derived,
             },
         },
         target: TargetFilter::Any,

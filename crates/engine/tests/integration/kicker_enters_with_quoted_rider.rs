@@ -33,6 +33,7 @@
 use engine::game::combat::{get_valid_attacker_ids, validate_attackers, AttackTarget};
 use engine::game::keywords::has_keyword;
 use engine::game::layers::evaluate_layers;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::ability::{AbilityCost, Effect, KickerVariant, QuantityExpr};
 use engine::types::actions::GameAction;
@@ -93,7 +94,9 @@ fn announce_cast_with_kickers(runner: &mut GameRunner, id: ObjectId, decisions: 
             runner.state().waiting_for
         );
         runner
-            .act(GameAction::DecideOptionalCost { pay: *pay })
+            .act(GameAction::DecideOptionalCost {
+                index: if *pay { 0 } else { 1 },
+            })
             .expect("P0 decides the kicker");
     }
 }
@@ -165,7 +168,7 @@ fn resolve_dual_kicked_to_battlefield(runner: &mut GameRunner, id: ObjectId) {
 
 fn counters(runner: &GameRunner, id: ObjectId) -> u32 {
     runner.state().objects[&id]
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Plus1Plus1)
         .copied()
         .unwrap_or(0)

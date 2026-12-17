@@ -3,6 +3,7 @@
 //! look-back control-change triggers, driven through real control-changing
 //! spells and the cleanup reversion.
 
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::{filter_events_for_viewer, filter_state_for_viewer};
 use engine::types::ability::{TargetFilter, TypedFilter};
@@ -924,15 +925,16 @@ fn make_enchantment_aura(runner: &mut GameRunner, aura: ObjectId) {
     obj.base_keywords.push(enchant);
 }
 
-/// CR 603.10d + CR 613.1b: a layer-2 control change publishes no
-/// `ControllerChanged` (Control Magic leaving), so "no event for Zidane" is no
-/// proof that its controller held. P1's Control Magic gives P1 Zidane (owned by
-/// P0). P1 then steals P0's bear and destroys Control Magic in one resolution:
-/// when the bear changed hands P1 controlled Zidane, so nothing fires for P0,
-/// although Zidane is back with P0 when triggers are collected. Paired control:
-/// Control Magic on another P0 creature, Zidane with P0 throughout → 1.
+/// CR 603.10d + CR 613.1b: Zidane's return from a layer-2 steal is a published
+/// control change, judged on the board immediately before it. P1's Control
+/// Magic gives P1 Zidane (owned by P0). P1 then steals P0's bear and destroys
+/// Control Magic in one resolution. When the bear changed hands P1 controlled
+/// Zidane, so nothing fires for P0. When Zidane returned, P0 gained control of
+/// it from P1, who controlled it immediately before, so P1 gets the Treasure.
+/// Paired control: Control Magic on another P0 creature, Zidane with P0
+/// throughout, so only the bear fires (for P0) and Zidane publishes nothing.
 #[test]
-fn silent_layer_two_return_of_zidane_never_fires_for_the_wrong_player() {
+fn layer_two_return_of_zidane_fires_for_the_player_who_lost_it() {
     for magic_on_zidane in [true, false] {
         let mut scenario = GameScenario::new();
         scenario.at_phase(Phase::PreCombatMain);
@@ -980,16 +982,16 @@ fn silent_layer_two_return_of_zidane_never_fires_for_the_wrong_player() {
         );
         assert_eq!(controller(&runner, zidane), P0, "REACH: Zidane is with P0");
         assert_eq!(
-            zidane_events, 0,
-            "REACH: Zidane's return published no ControllerChanged"
+            zidane_events,
+            usize::from(magic_on_zidane),
+            "Zidane's return publishes exactly when Control Magic held it"
         );
-        let expected = if magic_on_zidane { 0 } else { 1 };
+        let (p0_expected, p1_expected) = if magic_on_zidane { (0, 1) } else { (1, 0) };
         assert_eq!(
-            treasures(&runner, P0) - p0_before,
-            expected,
-            "magic_on_zidane {magic_on_zidane}: Zidane's controller when the bear moved decides"
+            (treasures(&runner, P0) - p0_before, treasures(&runner, P1)),
+            (p0_expected, p1_expected),
+            "magic_on_zidane {magic_on_zidane}: Zidane's controller immediately before each change decides"
         );
-        assert_eq!(treasures(&runner, P1), 0);
     }
 }
 
@@ -1216,7 +1218,13 @@ fn control_change_evidence_never_reaches_a_viewer() {
     );
     let held = {
         let mut held = Vec::new();
-        serialized_evidence(&serde_json::to_value(runner.state()).unwrap(), &mut held);
+        let mut authoritative = serde_json::to_value(runner.state()).unwrap();
+        // Every viewer projection resets the resolved-rules journal, so no viewer copy carries it.
+        authoritative
+            .as_object_mut()
+            .expect("the state serializes to an object")
+            .remove("resolved_rules_journal");
+        serialized_evidence(&authoritative, &mut held);
         held
     };
     assert!(
@@ -1624,7 +1632,9 @@ const RETURN_SMALL_CREATURES: &str =
     "Each player may gain control of all creatures they own with power 3 or less.";
 
 fn power(runner: &GameRunner, id: ObjectId) -> i32 {
-    runner.state().objects[&id].power.unwrap_or_default()
+    runner.state().objects[&id]
+        .power(Reader::Outside)
+        .unwrap_or_default()
 }
 
 /// R4-1 (CR 611.2c + CR 608.2e): DOCUMENTS A FAIL-CLOSED PRODUCER CLASS, not
@@ -2262,10 +2272,12 @@ fn r8_1_return_then_hand_back(scenario: &mut GameScenario, owner: PlayerId) -> O
             enter_tapped: engine::types::zones::EtbTapState::Unspecified,
             enters_attacking: false,
             enter_with_counters: vec![],
+            conditional_enter_with_counters: vec![],
             face_down_profile: None,
             library_position: None,
             library_shuffle: Default::default(),
             random_order: false,
+            host_restriction: None,
         },
     )
     .sub_ability(hand_back);
@@ -3127,20 +3139,24 @@ fn a_latched_doubler_is_judged_with_its_power_then() {
             .find(|latched| latched.source_id() == doubler)
             .expect("REACH: the doubler is latched");
         assert_eq!(
-            (latched.controller(), latched.source.lki.power),
+            (
+                latched.controller(),
+                latched.source.lki.power.read(Reader::Outside)
+            ),
             (P0, Some(2)),
             "REACH: latched as P0's 2-power doubler"
         );
         assert!(
             observation.watchers.iter().any(|watcher| {
-                watcher.identity.reference.object_id == zidane && watcher.lki.power == Some(3)
+                watcher.identity.reference.object_id == zidane
+                    && watcher.lki.power.read(Reader::Outside) == Some(3)
             }),
             "REACH: Zidane latched with power 3"
         );
         assert_eq!(controller(&runner, doubler), P1, "REACH: P1 took it");
         if pump {
             assert_eq!(
-                runner.state().objects[&doubler].power,
+                runner.state().objects[&doubler].power(Reader::Outside),
                 Some(6),
                 "REACH: the live doubler is a 6/6"
             );
@@ -3163,8 +3179,8 @@ fn a_latched_doubler_is_judged_with_its_power_then() {
 ///   Zidane).
 ///
 /// A doubler naming itself by id (`SpecificObject`) isn't printed (the parser
-/// emits `SelfRef` for "~"); the shared self-exclusion
-/// (`filter_references_self`) leaves it undoubled on every path.
+/// emits `SelfRef` for "~"); like every doubler scope, the filter alone decides
+/// whether the doubler's own triggers qualify (CR 603.2d).
 #[test]
 fn a_self_scoped_doubler_is_judged_by_identity() {
     for (doubler_on_zidane, steal_zidane, expected) in

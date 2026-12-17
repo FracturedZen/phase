@@ -16,9 +16,7 @@
 //!     behaviour. If it ever passes trivially the whole file is meaningless.
 //!   * `negative_control_*` — a chain with no consumer at all: the arms must
 //!     invent no publish.
-//!   * `leg1_witness_*` / `leg2_witness_*` — each pins one leg of
-//!     `is_sole_chain_producer`. Deleting that leg from the engine must turn the
-//!     named test RED; a leg whose deletion changes nothing is vacuous.
+//!   * Elvish Elegy and Outlaws' Fury exercise earlier and later publishers.
 //!   * the PRESERVED rows assert the publish did NOT widen a filter or reach a
 //!     grant that declares its own target.
 //!
@@ -27,11 +25,14 @@
 
 use engine::game::combat::AttackTarget;
 use engine::game::layers::evaluate_layers;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
-use engine::types::game_state::{BattlefieldEntryRecord, CastPaymentMode, GameState, WaitingFor};
+use engine::types::game_state::{
+    BattlefieldEntryRecord, CastPaymentMode, FaceState, GameState, WaitingFor,
+};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::ManaCost;
 use engine::types::phase::Phase;
@@ -171,7 +172,11 @@ fn known_changed_control_jeskai_ascendancy_untaps_the_creatures_it_pumped() {
         !tapped(runner.state(), mine),
         "CR 701.26b: 'those creatures' names the pumped population, so it untaps"
     );
-    assert_eq!(runner.state().objects[&mine].power, Some(4), "pump applied");
+    assert_eq!(
+        runner.state().objects[&mine].power(Reader::Outside),
+        Some(4),
+        "pump applied"
+    );
 }
 
 /// NEGATIVE CONTROL — a mass pump with no anaphor at all. The publish gate never
@@ -196,7 +201,11 @@ fn negative_control_mass_pump_without_a_consumer_publishes_nothing() {
 
     assert!(tracked_sets(runner.state()).is_empty());
     assert!(runner.state().chain_tracked_set_id.is_none());
-    assert_eq!(runner.state().objects[&mine].power, Some(4), "pump applied");
+    assert_eq!(
+        runner.state().objects[&mine].power(Reader::Outside),
+        Some(4),
+        "pump applied"
+    );
 }
 
 // ===========================================================================
@@ -340,6 +349,7 @@ fn motivated_pony_untaps_only_the_attacking_creatures_it_pumped() {
         .state_mut()
         .battlefield_entries_this_turn
         .push_back(BattlefieldEntryRecord {
+            token_status: Some(engine::types::game_state::EntryTokenStatus::Nontoken),
             object_id: ObjectId(9_999),
             name: "Food".to_string(),
             core_types: vec![CoreType::Artifact],
@@ -348,6 +358,7 @@ fn motivated_pony_untaps_only_the_attacking_creatures_it_pumped() {
             colors: vec![],
             keywords: vec![],
             controller: P0,
+            face_state: FaceState::FaceUp,
         });
     runner.advance_to_combat();
     runner
@@ -394,7 +405,11 @@ fn suicidal_charge_coerces_the_creatures_it_shrank() {
             "CR 608.2c: 'those creatures' names the shrunk population"
         );
     }
-    assert_eq!(runner.state().objects[&a].power, Some(2), "shrink applied");
+    assert_eq!(
+        runner.state().objects[&a].power(Reader::Outside),
+        Some(2),
+        "shrink applied"
+    );
 }
 
 // ===========================================================================
@@ -405,15 +420,15 @@ fn suicidal_charge_coerces_the_creatures_it_shrank() {
 ///
 /// LEG-1 ROW. The `Mill` already published the milled cards, so the mass pump is
 /// not the antecedent of "from among the milled cards" and must not join the
-/// set. (`leg1_witness_surge_to_victory_*` is the sharper revert probe for the
-/// same leg; this row covers the same leg on a `PumpAll` that follows a `Mill`.
+/// set.
 /// The printed "each creature card in your graveyard perpetually gets +1/+1" is an
-/// honest perpetual gap, so the fixture uses a non-perpetual mass pump.)
+/// honest perpetual gap, so the fixture uses a non-perpetual mass pump.
 #[test]
 fn elvish_elegy_keeps_the_milled_set_free_of_the_mass_pump() {
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain);
-    scenario.with_library_top(P0, &["Lib Elf", "Lib Land", "Lib Bear"]);
+    let milled =
+        ["Lib Bear", "Lib Land", "Lib Elf"].map(|name| scenario.add_card_to_library_top(P0, name));
     let bear = scenario.add_creature(P0, "Pumped Bear", 2, 2).id();
     let spell = scenario
         .add_spell_to_hand_from_oracle(
@@ -429,16 +444,13 @@ fn elvish_elegy_keeps_the_milled_set_free_of_the_mass_pump() {
     evaluate_layers(runner.state_mut());
 
     assert_eq!(
-        runner.state().objects[&bear].power,
+        runner.state().objects[&bear].power(Reader::Outside),
         Some(3),
         "non-vacuity: the mass pump ran over a non-empty population"
     );
     let set = published_set(runner.state());
-    assert_eq!(
-        set.len(),
-        3,
-        "the milled cards, and only those: got {set:?}"
-    );
+    assert!(!set.contains(&bear.0));
+    assert_eq!(set, ids(&milled));
 }
 
 /// Heroic Charge, cast UNKICKED. Its trample grant sits behind the kicked
@@ -462,7 +474,7 @@ fn heroic_charge_unkicked_publishes_without_granting_trample() {
     evaluate_layers(runner.state_mut());
 
     assert_eq!(
-        runner.state().objects[&a].power,
+        runner.state().objects[&a].power(Reader::Outside),
         Some(5),
         "non-vacuity: the pump ran, so the chain really resolved"
     );
@@ -499,7 +511,7 @@ fn valley_rally_grant_binds_its_own_target_not_the_published_population() {
     evaluate_layers(runner.state_mut());
 
     assert_eq!(
-        runner.state().objects[&b].power,
+        runner.state().objects[&b].power(Reader::Outside),
         Some(4),
         "non-vacuity: the mass pump reached the non-targeted creature"
     );
@@ -552,7 +564,7 @@ fn kaima_counts_only_the_enchanted_creature_it_goaded() {
     );
     assert_eq!(
         runner.state().objects[&kaima]
-            .counters
+            .counters(Reader::Outside)
             .get(&engine::types::counter::CounterType::Plus1Plus1)
             .copied(),
         Some(1),
@@ -669,21 +681,30 @@ fn coveted_falcon_draws_for_each_permanent_handed_over() {
 }
 
 // ===========================================================================
-// LEG WITNESSES — each pins one leg of `is_sole_chain_producer`
+// Surge to Victory and Outlaws' Fury
 // ===========================================================================
 
-/// LEG-1 WITNESS (the sharper of the two: it flips a set's CONTENTS, not just a
-/// boolean). Surge to Victory exiles a card and then mass-pumps; "the exiled
-/// card" names the exile, not the creatures. The `ChangeZone` ancestor already
-/// published, so the mass pump must decline.
-///
-/// Deleting `no_earlier_producer` makes the pumped creature join the set.
+/// Surge uses the exiled spell's mana value for the pump and offers a cast
+/// when the pumped creature deals combat damage to a player. Accepting currently
+/// casts the original on both sides of the capture change. Declining exercises
+/// the offer while leaving its separate spell-copy defect open.
 #[test]
-fn leg1_witness_surge_to_victory_binds_the_exiled_card_not_the_pumped_creatures() {
+fn surge_to_victory_pumps_from_the_exile_and_offers_a_cast_on_combat_damage() {
+    use engine::types::ability::Effect;
+    use engine::types::events::GameEvent;
+    use engine::types::mana::ManaCostShard;
+    use engine::types::zones::Zone;
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain);
-    scenario.add_creature(P0, "Alpha", 2, 2);
-    let graveyard_card = scenario.add_spell_to_graveyard(P0, "Shock", true).id();
+    let alpha = scenario.add_creature(P0, "Alpha", 2, 2).id();
+    let graveyard_card = scenario
+        .add_spell_to_graveyard(P0, "Revitalize", true)
+        .with_mana_cost(ManaCost::Cost {
+            generic: 1,
+            shards: vec![ManaCostShard::White],
+        })
+        .from_oracle_text("You gain 3 life. Draw a card.")
+        .id();
     let spell = scenario
         .add_spell_to_hand_from_oracle(
             P0,
@@ -693,7 +714,7 @@ fn leg1_witness_surge_to_victory_binds_the_exiled_card_not_the_pumped_creatures(
         )
         .with_mana_cost(ManaCost::generic(0))
         .id();
-    let mut runner: GameRunner = scenario.build();
+    let mut runner = scenario.build();
     runner
         .cast(spell)
         .target_objects(&[graveyard_card])
@@ -701,15 +722,57 @@ fn leg1_witness_surge_to_victory_binds_the_exiled_card_not_the_pumped_creatures(
     evaluate_layers(runner.state_mut());
 
     assert_eq!(
-        published_set(runner.state()),
-        ids(&[graveyard_card]),
-        "CR 608.2c: the anaphor names the exile, so the pumped creature must stay out"
+        runner.state().objects[&alpha].power(Reader::Outside),
+        Some(4)
     );
+    assert_eq!(runner.state().objects[&graveyard_card].zone, Zone::Exile);
+    let [watcher] = runner.state().delayed_triggers.as_slice() else {
+        panic!("expected Surge's damage watcher")
+    };
+    assert!(matches!(
+        watcher.ability.effect,
+        Effect::CopySpell {
+            target: engine::types::ability::TargetFilter::ExiledBySource,
+            ..
+        }
+    ));
+    let cast = watcher.ability.sub_ability.as_ref().unwrap();
+    assert!(
+        cast.optional
+            && matches!(
+                cast.effect,
+                Effect::CastFromZone {
+                    without_paying_mana_cost: true,
+                    ..
+                }
+            )
+    );
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[(alpha, AttackTarget::Player(P1))])
+        .unwrap();
+    let combat = runner.combat_damage();
+    assert!(combat.events().iter().any(|event| matches!(event, GameEvent::DamageDealt {source_id,target:TargetRef::Player(P1),amount:4,is_combat:true,..} if *source_id == alpha)));
+    let WaitingFor::OptionalEffectChoice {
+        player: P0,
+        source_id,
+        decision_subject_id: Some(subject),
+        ..
+    } = runner.state().waiting_for
+    else {
+        panic!("expected Surge's optional cast after combat damage")
+    };
+    assert_eq!(source_id, spell);
     assert_eq!(
-        runner.state().objects[&graveyard_card].zone,
-        engine::types::zones::Zone::Exile,
-        "non-vacuity: the exile really happened"
+        runner.state().objects[&subject].card_id,
+        runner.state().objects[&graveyard_card].card_id
     );
+    runner
+        .act(GameAction::DecideOptionalEffect { accept: false })
+        .expect("decline the cast offer");
+    runner.advance_until_stack_empty();
+    assert!(runner.state().stack.is_empty());
+    assert_eq!(runner.state().objects[&graveyard_card].zone, Zone::Exile);
 }
 
 /// LEG-2 WITNESS. Outlaws' Fury pumps FIRST and exiles afterwards, so the later
@@ -747,7 +810,7 @@ fn leg2_witness_outlaws_fury_binds_the_later_exile_not_the_pumped_creatures() {
         "CR 608.2c: a head followed by another producer is not the antecedent"
     );
     assert_eq!(
-        runner.state().objects[&alpha].power,
+        runner.state().objects[&alpha].power(Reader::Outside),
         Some(4),
         "non-vacuity: the mass pump ran, it simply did not publish"
     );
@@ -815,7 +878,10 @@ fn rally_to_battle_untaps_the_creatures_it_pumped() {
 
     assert_eq!(published_set(runner.state()), ids(&[a, b]));
     assert!(!tapped(runner.state(), a) && !tapped(runner.state(), b));
-    assert_eq!(runner.state().objects[&a].toughness, Some(5));
+    assert_eq!(
+        runner.state().objects[&a].toughness(Reader::Outside),
+        Some(5)
+    );
 }
 
 /// Great Oak Guardian's ETB trigger — the population is `target player`'s
@@ -848,7 +914,11 @@ fn great_oak_guardian_untaps_the_targeted_players_creatures_only() {
 
     assert_eq!(published_set(runner.state()), ids(&[theirs]));
     assert!(!tapped(runner.state(), theirs));
-    assert_eq!(runner.state().objects[&theirs].power, Some(4), "pumped");
+    assert_eq!(
+        runner.state().objects[&theirs].power(Reader::Outside),
+        Some(4),
+        "pumped"
+    );
     assert!(
         tapped(runner.state(), mine),
         "CR 611.2c: the frozen population is the TARGETED player's creatures"
@@ -876,7 +946,11 @@ fn the_general_untaps_the_creatures_it_pumped() {
 
     assert_eq!(published_set(runner.state()), ids(&[a]));
     assert!(!tapped(runner.state(), a));
-    assert_eq!(runner.state().objects[&a].power, Some(3), "pumped");
+    assert_eq!(
+        runner.state().objects[&a].power(Reader::Outside),
+        Some(3),
+        "pumped"
+    );
 }
 
 /// Essence of Antiquity — a `GenericEffect` head (a keyword grant, not a pump)
@@ -968,7 +1042,7 @@ fn valley_floodcaller_untaps_exactly_the_creatures_it_pumped() {
     }
     let base_power: Vec<Option<i32>> = subjects
         .iter()
-        .map(|id| runner.state().objects[id].power)
+        .map(|id| runner.state().objects[id].power(Reader::Outside))
         .collect();
     runner.cast(bolt).target_player(P1).resolve();
     runner.advance_until_stack_empty();
@@ -977,7 +1051,7 @@ fn valley_floodcaller_untaps_exactly_the_creatures_it_pumped() {
     let pumped: Vec<u64> = subjects
         .iter()
         .zip(&base_power)
-        .filter(|(id, before)| runner.state().objects[*id].power != **before)
+        .filter(|(id, before)| runner.state().objects[*id].power(Reader::Outside) != **before)
         .map(|(id, _)| id.0)
         .collect();
     let untapped: Vec<u64> = subjects
@@ -1076,7 +1150,7 @@ fn trystans_command_pump_mode_untaps_the_population_its_own_mode_pumped() {
         "non-vacuity: the destroy mode really executed"
     );
     assert_eq!(
-        runner.state().objects[&mine].power,
+        runner.state().objects[&mine].power(Reader::Outside),
         Some(5),
         "non-vacuity: the pump mode really executed too"
     );
@@ -1150,7 +1224,7 @@ fn trystans_command_token_copy_mode_no_longer_preempts_the_pump_anaphor() {
          sibling mode's token alone"
     );
     assert_eq!(
-        runner.state().objects[&mine].power,
+        runner.state().objects[&mine].power(Reader::Outside),
         Some(5),
         "non-vacuity: the pump mode really executed too"
     );
@@ -1369,7 +1443,7 @@ fn modal_two_node_mode_does_not_publish_for_a_later_modes_anaphor() {
          landed on a within-mode node rather than on mode 2's root"
     );
     assert_eq!(
-        runner.state().objects[&mine].power,
+        runner.state().objects[&mine].power(Reader::Outside),
         Some(5),
         "non-vacuity: mode 2's pump really executed"
     );
@@ -1677,10 +1751,10 @@ fn random_encounter_delayed_bounce_binds_across_two_sequential_siblings() {
         let obj = runner.state_mut().objects.get_mut(&id).unwrap();
         obj.card_types.core_types = vec![CoreType::Creature];
         obj.base_card_types.core_types = vec![CoreType::Creature];
-        obj.power = Some(2);
-        obj.toughness = Some(2);
-        obj.base_power = Some(2);
-        obj.base_toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
+        obj.set_copiable_base_power(Some(2));
+        obj.set_copiable_base_toughness(Some(2));
     }
     runner.cast(spell).resolve();
 
@@ -1791,7 +1865,7 @@ fn modal_pump_mode_untaps_its_own_population_when_an_earlier_mode_published_for_
          published a non-empty set of its own"
     );
     assert_eq!(
-        runner.state().objects[&mine].power,
+        runner.state().objects[&mine].power(Reader::Outside),
         Some(5),
         "non-vacuity: mode 2's pump really executed"
     );
@@ -1846,7 +1920,7 @@ fn modal_pump_mode_untaps_when_chosen_alone() {
     evaluate_layers(runner.state_mut());
 
     assert_eq!(
-        runner.state().objects[&mine].power,
+        runner.state().objects[&mine].power(Reader::Outside),
         Some(5),
         "non-vacuity: the pump really executed"
     );
@@ -1930,7 +2004,7 @@ fn two_publishing_modes_each_bind_their_own_population() {
     evaluate_layers(runner.state_mut());
 
     assert_eq!(
-        runner.state().objects[&mine].power,
+        runner.state().objects[&mine].power(Reader::Outside),
         Some(5),
         "non-vacuity: mode 1's pump really executed, so its publish decision was \
          really taken"

@@ -10,6 +10,7 @@
 
 use crate::game::effects::counters::counter_removal_blocked;
 use crate::game::filter::{matches_target_filter, FilterContext};
+use crate::game::object_reads::Reader;
 use crate::game::targeting::resolve_effect_player_ref;
 use crate::types::ability::{
     Effect, EffectError, EffectKind, ObjectSelectionCardinality, ObjectSelectionEligibility,
@@ -84,6 +85,11 @@ pub fn resolve(
             let achievable = count.min(available);
             (achievable, Some(achievable))
         }
+        // CR 107.1c: "any number" — any positive number of the eligible
+        // objects, or zero.
+        Some(ObjectSelectionCardinality::AnyNumber) => {
+            (0, Some(u32::try_from(eligible.len()).unwrap_or(u32::MAX)))
+        }
         None => {
             let available = u32::try_from(eligible.len()).unwrap_or(u32::MAX);
             let max = max.map(|maximum| maximum.min(available));
@@ -101,13 +107,13 @@ pub fn resolve(
     // pause so the stashed `PayCost { payer: TriggeringPlayer }` continuation
     // resolves the payer correctly. PART 1 has already restored
     // `current_trigger_event`, so this clone captures the real event.
-    state.waiting_for = WaitingFor::ChooseObjectsSelection {
+    state.set_waiting_for(WaitingFor::ChooseObjectsSelection {
         player: chooser,
         eligible,
         min,
         max,
         trigger_event: state.current_trigger_event.clone(),
-    };
+    });
 
     Ok(())
 }
@@ -129,13 +135,16 @@ fn eligible_targets(
             None => true,
             Some(ObjectSelectionEligibility::RemovableCounter { counter_type }) => {
                 state.objects.get(&obj_id).is_some_and(|object| {
-                    object.counters.iter().any(|(kind, &available)| {
-                        counter_type
-                            .as_ref()
-                            .is_none_or(|expected| expected == kind)
-                            && available > 0
-                            && !counter_removal_blocked(state, obj_id, kind)
-                    })
+                    object
+                        .counters(Reader::Ability)
+                        .iter()
+                        .any(|(kind, &available)| {
+                            counter_type
+                                .as_ref()
+                                .is_none_or(|expected| expected == kind)
+                                && available > 0
+                                && !counter_removal_blocked(state, obj_id, kind)
+                        })
                 })
             }
         })
@@ -170,6 +179,7 @@ pub(crate) fn optional_exact_selection_is_infeasible(
 mod tests {
     use super::optional_exact_selection_is_infeasible;
     use crate::game::effects::resolve_ability_chain;
+    use crate::game::object_reads::Reader;
     use crate::game::scenario::GameScenario;
     use crate::parser::oracle_effect::parse_effect_chain;
     use crate::types::ability::{
@@ -268,14 +278,14 @@ mod tests {
             .objects
             .get_mut(&creatures[0])
             .expect("first creature exists")
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Plus1Plus1, 1);
         assert!(optional_exact_selection_is_infeasible(&state, &ability));
         state
             .objects
             .get_mut(&creatures[1])
             .expect("second creature exists")
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Plus1Plus1, 1);
         assert!(
             !optional_exact_selection_is_infeasible(&state, &ability),
@@ -333,7 +343,7 @@ mod tests {
                 target: TargetFilter::TrackedSet {
                     id: crate::types::identifiers::TrackedSetId(0),
                 },
-                scope: crate::types::ability::EffectScope::Single,
+                scope: crate::types::ability::CounterRemovalScope::Single,
             },
         );
         let choice = AbilityDefinition::new(
@@ -387,7 +397,9 @@ mod tests {
                     .state()
                     .objects
                     .get(&creature)
-                    .and_then(|object| object.counters.get(&CounterType::Plus1Plus1))
+                    .and_then(|object| object
+                        .counters(Reader::Outside)
+                        .get(&CounterType::Plus1Plus1))
                     .copied()
                     .unwrap_or_default(),
                 0,

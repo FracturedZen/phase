@@ -23,6 +23,11 @@ const validWorkspace = {
   virtualBasics: [{ instanceId: "basic-1", name: "Island" }],
 };
 
+const recordedSortLayouts = {
+  deck: { sort: "color", columnCount: 3, columns: { white: 0, multicolor: 2, colorless: 2 } },
+  sideboard: { sort: "type", columnCount: 6, columns: { creature: 0, land: 5 } },
+} as const;
+
 // v30 requires `distribution`: the draft protocol is compared for EXACT
 // equality at the handshake, so a peer that omits it is malformed, not old.
 /** A well-formed shared-stack projection: every nested v30 shape, populated. */
@@ -74,12 +79,15 @@ const validWinstonView = {
   // many this frame carries -- `active_seat`, every history `seat`, and
   // `play_first_chooser`. A frame with no seats would refuse them all.
   seats: [winstonSeat(0), winstonSeat(1)],
+  addable_cards: [] as string[],
 };
 
 const validDraftView = {
   launch_capability: "None" as const,
   commanders_required: 0,
   distribution: "PickAndPass" as const,
+  // Every engine view publishes its addable names; an empty list is valid.
+  addable_cards: [] as string[],
 };
 
 /** A well-formed `DraftCommanderLaunch`, rebuilt per case so mutations cannot leak. */
@@ -560,6 +568,38 @@ describe("draftProtocol", () => {
     // one of those submissions, and `draftPeerSession`'s decode `.catch` would
     // drop the refusal silently. Assert on the RETURNED VALUE, not merely that
     // nothing threw: `[]` must be neither refused nor defaulted into a name.
+    // CR 702.139a: the optional companion is a card name, null, or absent. A
+    // long name is a name, not an instance id, so no instance-id bound applies.
+    it.each([
+      ["a name", "Lurrus of the Dream-Den"],
+      ["a long name", `Lurrus ${"x".repeat(300)}`],
+      ["null", null],
+    ])("accepts a deck submission whose companion is %s", (_label, companion) => {
+      const msg = validateDraftMessage({
+        type: "draft_submit_deck",
+        submissionId: "submission-1",
+        mainDeck: ["Plains"],
+        commanders: [],
+        companion,
+      });
+      expect(msg).toMatchObject({ type: "draft_submit_deck", companion });
+    });
+
+    it.each([7, "", "   ", ["Lurrus of the Dream-Den"], {}])(
+      "rejects a deck submission whose companion is %j",
+      (companion) => {
+        expect(() =>
+          validateDraftMessage({
+            type: "draft_submit_deck",
+            submissionId: "submission-1",
+            mainDeck: ["Plains"],
+            commanders: [],
+            companion,
+          }),
+        ).toThrow("companion must be a non-empty string or null");
+      },
+    );
+
     it("accepts an empty designation and returns it empty", () => {
       const msg = validateDraftMessage({
         type: "draft_submit_deck",
@@ -573,11 +613,7 @@ describe("draftProtocol", () => {
     it.each([
       undefined,
       [{ section: "main_deck", name: "Plains", count: 1, printing: { set_code: "lea", collector_number: "001" } }],
-      { malformed: "not a native sidecar" },
-      Array(2049).fill(null),
-    ])("leaves extra printings uninterpreted on P2P submissions: %j", (printings) => {
-      // Native bounds do not apply here. The host projects only the four
-      // named submit arguments (p2p-draft-host.ts), not these raw extra keys.
+    ])("accepts an optional owner art sidecar on P2P submissions: %j", (printings) => {
       const input = {
         type: "draft_submit_deck", submissionId: "owner-1",
         mainDeck: ["Plains", "Island"], commanders: ["Plains"],
@@ -632,6 +668,89 @@ describe("draftProtocol", () => {
         mainDeck: ["Island"],
         commanders: [],
       })).toThrow("Invalid deck submission: submissionId");
+    });
+
+    it("rejects a reserved launch without its match binding during wire validation", () => {
+      const binding = {
+        podId: "pod", matchId: "match", round: 1, sessionKey: crypto.randomUUID(),
+        lease: crypto.randomUUID(), nonce: crypto.randomUUID(), revision: 0, matchAuthoritySeat: 0,
+      };
+      const launch = {
+        type: "HumanGuest", matchId: "match", round: 1, matchRoomCode: "ABCDE", matchHostPeerId: "ABCDE",
+        localSeat: 1, opponentSeat: 0, opponentName: "Host", binding, matchConfig: { match_type: "Bo1" },
+        localDeck: { main_deck: ["Forest"], sideboard: [], commander: [] },
+      };
+      const room = {
+        route: "OrdinaryLimited", roomCode: "ABCDE", lifetime: crypto.randomUUID(), minimumDeckSize: 40,
+        hostEndpoint: { roomId: `draft-endpoint-${crypto.randomUUID()}`, proofKey: crypto.randomUUID() },
+        match: binding, gameToPod: [0, 1], podToGame: { 0: 0, 1: 1 },
+      };
+      const reserved = {
+        ...launch, roomAdmission: { binding: room, credential: crypto.randomUUID() },
+      };
+      expect(validateDraftMessage({ type: "draft_match_start", launch: reserved })).toMatchObject({ launch: reserved });
+      expect(validateDraftMessage({ type: "draft_match_start", launch })).toMatchObject({ launch });
+      for (const credential of ["x".repeat(36), reserved.roomAdmission.credential + "\n",
+        `${reserved.roomAdmission.credential.slice(0, 14)}3${reserved.roomAdmission.credential.slice(15)}`]) {
+        expect(() => validateDraftMessage({
+          type: "draft_match_start", launch: { ...reserved, roomAdmission: { binding: room, credential } },
+        })).toThrow("room admission");
+      }
+      for (const key of ["sessionKey", "lease", "nonce"]) {
+        const malformed = { ...binding, [key]: "x".repeat(36) };
+        expect(() => validateDraftMessage({
+          type: "draft_match_start", launch: { ...reserved, binding: malformed,
+            roomAdmission: { ...reserved.roomAdmission, binding: { ...room, match: malformed } } },
+        })).toThrow("room admission");
+      }
+      expect(() => validateDraftMessage({
+        type: "draft_match_start",
+        launch: { ...reserved, roomAdmission: { ...reserved.roomAdmission, binding: { ...room, match: undefined } } },
+      })).toThrow("room match binding");
+      for (const badRoom of [
+        { ...room, podToGame: { 0: 1, 1: 0 } },
+        { ...room, podToGame: { 0: 0, 1: 1, 2: 1 } },
+        { ...room, hostEndpoint: undefined },
+        { ...room, hostEndpoint: { ...room.hostEndpoint, proofKey: "x".repeat(36) } },
+        { ...room, lifetime: "x".repeat(36) },
+      ]) {
+        expect(() => validateDraftMessage({
+          type: "draft_match_start",
+          launch: { ...reserved, roomAdmission: { ...reserved.roomAdmission, binding: badRoom } },
+        })).toThrow("room admission");
+      }
+      expect(() => validateDraftMessage({
+        type: "draft_match_start",
+        launch: { ...reserved, roomAdmission: { ...reserved.roomAdmission, registrations: [null, null] } },
+      })).toThrow("guest admission");
+      const deck = launch.localDeck;
+      const host = {
+        ...launch, type: "HumanHost", localSeat: 0, opponentSeat: 1,
+        deckPayload: { player: deck, opponent: deck, ai_decks: [] },
+      };
+      const printing = { set_code: "m21", collector_number: "274", finish: { foil: "standard" } };
+      const registration = {
+        main_slots: [{ kind: "physical", name: "Forest", printing }],
+        sideboard: [{ name: "Island", printing: null }],
+        companion_index: null,
+      };
+      const launchWithRegistration = (entry: unknown) => ({
+        type: "draft_match_start",
+        launch: { ...host, roomAdmission: { binding: room, guestVerifier: "a".repeat(64), registrations: [entry, null] } },
+      });
+      expect(validateDraftMessage(launchWithRegistration(registration))).toMatchObject({ type: "draft_match_start" });
+      for (const malformed of [42, { ...printing, set_code: 42 }, { ...printing, collector_number: null },
+        { ...printing, automatic_art_catalog_version: 256 }, { ...printing, finish: new Uint8Array([1]) }]) {
+        expect(() => validateDraftMessage(launchWithRegistration({
+          ...registration, main_slots: [{ kind: "physical", name: "Forest", printing: malformed }],
+        }))).toThrow("accepted room printing");
+      }
+      expect(() => validateDraftMessage(launchWithRegistration({
+        ...registration, sideboard: [{ name: "Island", printing: 42 }],
+      }))).toThrow("accepted room printing");
+      expect(() => validateDraftMessage(launchWithRegistration({
+        ...registration, main_slots: [{ kind: "virtual", name: "Forest" }],
+      }))).toThrow("accepted room main slot");
     });
 
     it("rejects a malformed deck acknowledgement before it can clear an outbox", () => {
@@ -733,6 +852,88 @@ describe("draftProtocol", () => {
         type: "draft_state_update",
         view: { ...validDraftView, ...overrides },
       })).toThrow(/Invalid draft message/);
+    });
+
+    // A peer's view names the deck workspace's additions, which the engine's
+    // policy and analysis read in full: a guest bounds the lists and every name.
+    describe("the deck workspace's addition lists", () => {
+      const repoFile = (path: string) => readFileSync(
+        resolve(dirname(fileURLToPath(import.meta.url)), "../../../../", path),
+        "utf8",
+      );
+      const name = (length: number) => "N".repeat(length);
+      const grant = (card_name: string, max_copies = 2) => ({ card_name, max_copies });
+      const viewWith = (overrides: Record<string, unknown>) => validateDraftMessage({
+        type: "draft_state_update",
+        view: { ...validDraftView, ...overrides },
+      }) as Extract<DraftP2PMessage, { type: "draft_state_update" }>;
+
+      it("keeps lists at their caps, an empty addable list, and absent grants absent", () => {
+        const addable = Array.from({ length: 1011 }, (_, index) => `Card ${index}`);
+        const grants = Array.from({ length: 16 }, (_, index) => grant(`Filler ${index}`));
+        const accepted = viewWith({
+          addable_cards: [...addable.slice(0, 1010), name(256)],
+          grantable_commander_fillers: grants,
+        });
+        expect(accepted.view.addable_cards).toHaveLength(1011);
+        expect(accepted.view.addable_cards.at(-1)).toHaveLength(256);
+        expect(accepted.view.grantable_commander_fillers).toEqual(grants);
+        expect(viewWith({ grantable_commander_fillers: null }).view.grantable_commander_fillers).toBeNull();
+        const bare = viewWith({}).view;
+        expect(bare.addable_cards).toEqual([]);
+        expect("grantable_commander_fillers" in bare).toBe(false);
+      });
+
+      // Review F1: every engine view publishes `addable_cards`, and the deck
+      // builder reads it as it renders, so a frame without it never installs.
+      it("rejects a view without its addable names", () => {
+        const { addable_cards: _omitted, ...withoutAddables } = validDraftView;
+        for (const type of ["draft_state_update", "draft_welcome", "draft_pick_ack"] as const) {
+          expect(() => validateDraftMessage({
+            type,
+            view: withoutAddables,
+            ...(type === "draft_welcome" ? { workspaceState: null } : {}),
+          })).toThrow("Invalid draft message: addable_cards must be an array of at most 1011 entries");
+        }
+        expect(() => validateDraftMessage({
+          type: "draft_state_update",
+          view: { ...validDraftView, addable_cards: null },
+        })).toThrow(/addable_cards/);
+      });
+
+      it.each([
+        ["more addable names than any view carries", {
+          addable_cards: Array.from({ length: 1012 }, (_, index) => `Card ${index}`),
+        }],
+        ["an addable name longer than any card name", { addable_cards: ["Island", name(257)] }],
+        ["an empty addable name", { addable_cards: [""] }],
+        ["a non-string addable name", { addable_cards: [7] }],
+        ["addable cards that are not an array", { addable_cards: "Island" }],
+        ["more grants than any view carries", {
+          grantable_commander_fillers: Array.from({ length: 17 }, (_, index) => grant(`Filler ${index}`)),
+        }],
+        ["a granted name longer than any card name", { grantable_commander_fillers: [grant(name(257))] }],
+        ["a grant without a cap", { grantable_commander_fillers: [{ card_name: "Faceless One" }] }],
+        ["a grant with a negative cap", { grantable_commander_fillers: [grant("Faceless One", -1)] }],
+        ["a grant that is not an object", { grantable_commander_fillers: ["Faceless One"] }],
+      ])("rejects %s", (_label, overrides) => {
+        expect(() => viewWith(overrides)).toThrow(/Invalid draft message/);
+      });
+
+      it("matches the engine's caps", () => {
+        const types = repoFile("crates/draft-core/src/types.rs");
+        const custom = Number(/pub const MAX_CUSTOM_ADDABLE_CARDS: usize = (\d+);/.exec(types)?.[1]);
+        expect(/pub const MAX_VIEW_ADDABLE_CARDS: usize = STANDARD_BASIC_LANDS\.len\(\) \+ MAX_CUSTOM_ADDABLE_CARDS;/
+          .test(types)).toBe(true);
+        const basics = /pub const STANDARD_BASIC_LANDS: &\[&str\] = &\[([^\]]*)\];/
+          .exec(repoFile("crates/draft-core/src/validation.rs"))?.[1].match(/"[^"]+"/g)?.length;
+        // The accepted list above holds exactly this many names, and one more is refused.
+        expect(custom + Number(basics)).toBe(1011);
+        expect(Number(/pub const MAX_VIEW_GRANTABLE_COMMANDER_FILLERS: usize = (\d+);/
+          .exec(repoFile("crates/draft-core/src/view.rs"))?.[1])).toBe(16);
+        expect(Number(/pub const MAX_DECK_CARD_NAME_LEN: usize = (\d+);/
+          .exec(repoFile("crates/engine/src/types/card_printing.rs"))?.[1])).toBe(256);
+      });
     });
 
     it.each([
@@ -1044,6 +1245,26 @@ describe("draftProtocol", () => {
       },
     );
 
+    it.each([
+      ["unexpected zone", { hand: recordedSortLayouts.deck }],
+      ["missing layout fields", { deck: { sort: "color", columnCount: 3 } }],
+      ["unexpected layout fields", { deck: { ...recordedSortLayouts.deck, extra: true } }],
+      ["unknown sort", { deck: { ...recordedSortLayouts.deck, sort: "manual" } }],
+      ["mana value sort", { deck: { ...recordedSortLayouts.deck, sort: "cmc" } }],
+      ["column count below board minimum", { deck: { ...recordedSortLayouts.deck, columnCount: 1 } }],
+      ["column count above board maximum", { deck: { ...recordedSortLayouts.deck, columnCount: 21 } }],
+      ["group from another sort", { deck: { ...recordedSortLayouts.deck, columns: { artifact: 1 } } }],
+      ["unknown group", { deck: { ...recordedSortLayouts.deck, columns: { constructor: 1 } } }],
+      ["column beyond its layout", { deck: { ...recordedSortLayouts.deck, columns: { white: 3 } } }],
+      ["non-integer column", { deck: { ...recordedSortLayouts.deck, columns: { white: 1.5 } } }],
+    ])("rejects recorded sort layouts with %s", (_description, malformedLayouts) => {
+      const message = {
+        type: "draft_workspace_update",
+        workspaceState: { ...validWorkspace, recordedSortLayouts: malformedLayouts },
+      };
+      expect(() => validateDraftMessage(message)).toThrow("invalid recorded sort layouts");
+    });
+
     it("normalizes missing face-up draft arrays while preserving active-pack presence", () => {
       const msg = validateDraftMessage({
         type: "draft_state_update",
@@ -1257,6 +1478,14 @@ describe("draftProtocol", () => {
         });
       });
 
+      it("accepts a launch whose localDeck carries a companion slot", () => {
+        const launch = withDeck({ companion: ["Lurrus of the Dream-Den"] });
+        expect(validateDraftMessage({ type: "draft_commander_launch", launch })).toEqual({
+          type: "draft_commander_launch",
+          launch,
+        });
+      });
+
       it("accepts a launch carrying every set the draft contained", () => {
         const launch = { ...commanderLaunch(), draftSetCodes: ["CMM", "CLB"] };
         expect(validateDraftMessage({ type: "draft_commander_launch", launch })).toEqual({
@@ -1292,6 +1521,7 @@ describe("draftProtocol", () => {
         ["main_deck holds a non-string element", withDeck({ main_deck: ["Island", 3] })],
         ["sideboard is not an array", withDeck({ sideboard: "Mountain" })],
         ["commander is not an array", withDeck({ commander: null })],
+        ["companion is present but not a string array", withDeck({ companion: "Lurrus of the Dream-Den" })],
         ["draftSetCodes is neither null nor an array", { ...commanderLaunch(), draftSetCodes: "CMM" }],
         ["draftSetCodes is absent", withoutKey("draftSetCodes")],
       ];
@@ -1430,8 +1660,11 @@ describe("draftProtocol", () => {
 
   describe("wire encoding/decoding round-trip", () => {
     it.each([
-      ["raw", { schemaVersion: 1 as const, placements: {}, virtualBasics: [] }],
-      ["gzip", validWorkspace],
+      ["raw", {
+        schemaVersion: 1 as const, placements: {}, virtualBasics: [],
+        recordedSortLayouts: { deck: recordedSortLayouts.deck },
+      }],
+      ["gzip", { ...validWorkspace, recordedSortLayouts }],
     ])("round-trips a non-null workspace update on the %s path", async (format, workspaceState) => {
       const expandedState = format === "gzip"
         ? {
@@ -1755,4 +1988,45 @@ describe("draftProtocol", () => {
       ).rejects.toThrow("unknown draft wire format version");
     });
   });
+});
+
+it("bounds exact intent and admits only a well-formed owner projection", () => {
+  const intent = {
+    type: "draft_submit_deck",
+    submissionId: "twin-b",
+    mainDeck: ["Typhoid Rats", "Forest"],
+    commanders: [],
+    copySelection: ["isd-foil", null],
+    printings: [{
+      section: "main_deck", name: "Forest", count: 1,
+      printing: { set_code: "M21", collector_number: "272", finish: "nonfoil" },
+    }],
+  };
+  const decoded = validateDraftMessage(intent);
+  if (decoded.type !== "draft_submit_deck") throw new Error("expected an exact submission");
+  expect(decoded.copySelection).toEqual(["isd-foil", null]);
+  expect(decoded.printings).toEqual([{
+    section: "main_deck", name: "Forest", count: 1,
+    printing: { set_code: "M21", collector_number: "272" },
+  }]);
+  expect(() => validateDraftMessage({ ...intent, copySelection: Array(9161).fill(null) })).toThrow("copy selection");
+  expect(() => validateDraftMessage({ ...intent, copySelection: ["é".repeat(65)] })).toThrow("copy selection");
+  expect(() => validateDraftMessage({ ...intent, copySelection: Array(2) })).toThrow("copy selection");
+  expect(() => validateDraftMessage({ ...intent, printings: Array(2049).fill(intent.printings[0]) })).toThrow("owner art");
+  const { mainDeck, commanders, copySelection } = intent;
+  const acceptedDeckOwner = {
+    seat: 2, revision: 2, mainDeck, commanders, copySelection, companion: null, sideboardCopyIds: ["isd-nonfoil"],
+  };
+  const update = { type: "draft_state_update", view: validDraftView, acceptedDeckOwner };
+  expect(validateDraftMessage(update)).toMatchObject({ acceptedDeckOwner });
+  expect(() => validateDraftMessage({
+    ...update, acceptedDeckOwner: { ...acceptedDeckOwner, revision: 0 },
+  })).toThrow("accepted draft deck owner");
+  expect(() => validateDraftMessage({
+    ...update, acceptedDeckOwner: { ...acceptedDeckOwner, copySelection: ["isd-foil"] },
+  })).toThrow("accepted draft deck owner");
+  expect(() => validateDraftMessage({
+    type: "draft_deck_submit_ack", submissionId: intent.submissionId, view: validDraftView,
+    acceptedDeckOwner: { ...acceptedDeckOwner, sideboardCopyIds: undefined },
+  })).toThrow("Missing accepted draft deck sideboard");
 });

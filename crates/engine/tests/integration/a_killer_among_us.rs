@@ -15,6 +15,7 @@
 //! legal-target set), never AST-internal flags.
 
 use engine::game::combat::AttackTarget;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0};
 use engine::parser::parse_oracle_text;
 use engine::types::ability::{
@@ -34,17 +35,6 @@ const P1: PlayerId = PlayerId(1);
 const ORACLE: &str = "When this enchantment enters, create a 1/1 white Human creature token, a 1/1 blue Merfolk creature token, and a 1/1 red Goblin creature token. Then secretly choose Human, Merfolk, or Goblin.\nSacrifice this enchantment, Reveal the creature type you chose: If target attacking creature token is the chosen type, put three +1/+1 counters on it and it gains deathtouch until end of turn.";
 
 // --- helpers ---------------------------------------------------------------
-
-/// Collect every `Effect` in an ability's `sub_ability` chain (root first).
-fn chain_effects(def: &engine::types::ability::AbilityDefinition) -> Vec<&Effect> {
-    let mut out = Vec::new();
-    let mut cur = Some(def);
-    while let Some(d) = cur {
-        out.push(&*d.effect);
-        cur = d.sub_ability.as_deref();
-    }
-    out
-}
 
 fn parse_killer() -> engine::parser::oracle::ParsedAbilities {
     parse_oracle_text(
@@ -155,7 +145,11 @@ fn counters(runner: &GameRunner, id: ObjectId) -> u32 {
         .state()
         .objects
         .get(&id)
-        .and_then(|o| o.counters.get(&CounterType::Plus1Plus1).copied())
+        .and_then(|o| {
+            o.counters(Reader::Outside)
+                .get(&CounterType::Plus1Plus1)
+                .copied()
+        })
         .unwrap_or(0)
 }
 
@@ -213,8 +207,12 @@ fn etb_creates_three_typed_tokens_and_records_chosen_type() {
     ] {
         let id = find_token(&runner, name);
         let obj = &runner.state().objects[&id];
-        assert_eq!(obj.power, Some(1), "{name} token power");
-        assert_eq!(obj.toughness, Some(1), "{name} token toughness");
+        assert_eq!(obj.power(Reader::Outside), Some(1), "{name} token power");
+        assert_eq!(
+            obj.toughness(Reader::Outside),
+            Some(1),
+            "{name} token toughness"
+        );
         assert!(
             obj.color.contains(&color),
             "{name} token must be {color:?}, colors = {:?}",
@@ -286,11 +284,15 @@ fn matching_attacker_gains_three_counters_and_deathtouch_post_sacrifice() {
     );
     let obj = &runner.state().objects[&goblin];
     assert_eq!(
-        obj.power,
+        obj.power(Reader::Outside),
         Some(4),
         "Goblin token becomes 4/4 with 3 counters"
     );
-    assert_eq!(obj.toughness, Some(4), "Goblin token becomes 4/4");
+    assert_eq!(
+        obj.toughness(Reader::Outside),
+        Some(4),
+        "Goblin token becomes 4/4"
+    );
     assert!(
         has_deathtouch(&runner, goblin),
         "matching attacker must gain Deathtouch until end of turn"
@@ -463,7 +465,7 @@ fn multi_authority_read_is_source_scoped() {
 }
 
 /// #7 — parser SHAPE. Confirms the corrected AST the runtime tests depend on:
-/// ETB chain = 3 Token + one Choose{CreatureType{options}, persist}; the
+/// ETB chain = one three-member Token + one Choose{CreatureType{options}, persist}; the
 /// activated ability has a single Sacrifice(SelfRef) cost (no phantom second
 /// Sacrifice, no Reveal), an IsChosenCreatureType gate bound to slot 0, and its
 /// counters/deathtouch target the attacking token (not SelfRef).
@@ -471,41 +473,50 @@ fn multi_authority_read_is_source_scoped() {
 fn parse_shape_matches_corrected_ast() {
     let parsed = parse_killer();
 
-    // --- ETB trigger: 3 Token + Choose ---
+    // --- ETB trigger: compound Token + Choose ---
     assert_eq!(parsed.triggers.len(), 1, "one ETB trigger");
     let etb = parsed.triggers[0]
         .execute
         .as_deref()
         .expect("ETB has an effect chain");
-    let effects = chain_effects(etb);
-
-    let token_names: Vec<&str> = effects
+    let Effect::Token {
+        name,
+        additional_members,
+        ..
+    } = etb.effect.as_ref()
+    else {
+        panic!("ETB must start with the compound token instruction");
+    };
+    assert_eq!(name, "Human");
+    let additional_names: Vec<&str> = additional_members
         .iter()
-        .filter_map(|e| match e {
-            Effect::Token { name, .. } => Some(name.as_str()),
-            _ => None,
+        .map(|member| match member.effect() {
+            Effect::Token { name, .. } => name.as_str(),
+            other => panic!("expected a token member, got {other:?}"),
         })
         .collect();
     assert_eq!(
-        token_names,
-        vec!["Human", "Merfolk", "Goblin"],
-        "ETB creates all three tokens in order (middle not dropped)"
+        additional_names,
+        ["Merfolk", "Goblin"],
+        "the same instruction creates the Merfolk and Goblin in written order"
     );
 
-    let choose = effects
-        .iter()
-        .find_map(|e| match e {
-            Effect::Choose {
-                choice_type,
-                persist,
-                ..
-            } => Some((choice_type, *persist)),
-            _ => None,
-        })
-        .expect("ETB chain contains a Choose");
-    assert!(choose.1, "choose must persist onto the enchantment");
+    let choose = etb
+        .sub_ability
+        .as_deref()
+        .expect("ETB choice follows creation");
+    let Effect::Choose {
+        choice_type,
+        persist,
+        ..
+    } = choose.effect.as_ref()
+    else {
+        panic!("the compound token instruction must be followed by the choice");
+    };
+    assert!(choose.sub_ability.is_none(), "choice ends the ETB chain");
+    assert!(*persist, "choose must persist onto the enchantment");
     assert_eq!(
-        *choose.0,
+        *choice_type,
         ChoiceType::creature_type_from(vec![
             "Human".to_string(),
             "Merfolk".to_string(),
@@ -544,7 +555,7 @@ fn parse_shape_matches_corrected_ast() {
                 panic!("gate filter must be Typed, got {filter:?}");
             };
             assert!(
-                tf.properties.contains(&FilterProp::IsChosenCreatureType),
+                tf.properties.contains(&FilterProp::CHOSEN_CREATURE_TYPE),
                 "gate must carry IsChosenCreatureType, got {:?}",
                 tf.properties
             );

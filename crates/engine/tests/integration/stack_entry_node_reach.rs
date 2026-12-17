@@ -3,18 +3,21 @@
 
 use engine::game::combat::AttackTarget;
 use engine::game::effects::stack_reach::stack_entry_node_reach;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::zones::create_object;
+use engine::types::ability::AttackRelationReading;
 use engine::types::ability::{
-    AbilityCost, Effect, QuantityExpr, ResolvedAbility, TargetChoiceTiming, TargetFilter,
-    TargetRef, TriggerCondition,
+    AbilityCost, AbilityKind, Effect, QuantityExpr, ResolvedAbility, TargetChoiceTiming,
+    TargetFilter, TargetRef, TriggerCondition,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
+use engine::types::counter::CounterType;
 use engine::types::events::GameEvent;
 use engine::types::game_state::{GameState, StackEntry, StackEntryKind, WaitingFor};
 use engine::types::identifiers::{CardId, ObjectId, ObjectIncarnationRef};
-use engine::types::mana::{ManaColor, ManaCost, ManaCostShard};
+use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
@@ -73,7 +76,34 @@ fn main_phase(scenario: GameScenario) -> GameRunner {
 
 /// P0 casts a 2/2 creature spell and passes; P1 casts `text` at it.
 fn counter_board(name: &str, text: &str, cost: ManaCost) -> (GameRunner, ObjectId, ObjectId) {
+    counter_board_with(name, text, cost, false)
+}
+
+/// Verbatim printed Oracle text (Scryfall): its activation leaves a turn-long
+/// floating redirect of cards put into its activator's graveyard.
+const MAGUS_OF_THE_WILL: &str = "{2}{B}, {T}, Exile this creature: Until end of turn, you may play lands and cast spells from your graveyard. If a card would be put into your graveyard from anywhere this turn, exile that card instead.";
+
+/// `counter_board`, where with `p1_will` P0 first passes priority and P1's
+/// Magus of the Will is activated and resolves before P0 casts.
+fn counter_board_with(
+    name: &str,
+    text: &str,
+    cost: ManaCost,
+    p1_will: bool,
+) -> (GameRunner, ObjectId, ObjectId) {
     let mut scenario = GameScenario::new();
+    let magus = p1_will.then(|| {
+        scenario.with_mana_pool(
+            P1,
+            [ManaType::Colorless, ManaType::Colorless, ManaType::Black]
+                .into_iter()
+                .map(|mana| ManaUnit::new(mana, ObjectId(0), false, Vec::new()))
+                .collect(),
+        );
+        scenario
+            .add_creature_from_oracle(P1, "Magus of the Will", 3, 3, MAGUS_OF_THE_WILL)
+            .id()
+    });
     scenario.at_phase(Phase::PreCombatMain);
     let bear = scenario
         .add_creature_to_hand(P0, "Bear", 2, 2)
@@ -93,6 +123,24 @@ fn counter_board(name: &str, text: &str, cost: ManaCost) -> (GameRunner, ObjectI
         scenario.add_creature_to_graveyard(P1, "Dead", 1, 1);
     }
     let mut runner = main_phase(scenario);
+    if let Some(magus) = magus {
+        runner
+            .act(GameAction::PassPriority)
+            .expect("P0 passes priority to P1");
+        let index = runner.state().objects[&magus]
+            .abilities
+            .iter()
+            .position(|ability| matches!(ability.kind, AbilityKind::Activated))
+            .expect("Magus of the Will has an activated ability");
+        runner.activate(magus, index).pay_with(&[magus]).resolve();
+        // Reach guard: the redirect is floating, its source is exiled, and P0
+        // is back on priority.
+        assert_eq!(runner.state().objects[&magus].zone, Zone::Exile);
+        assert!(!runner.state().pending_damage_replacements.is_empty());
+        assert!(
+            matches!(runner.state().waiting_for, WaitingFor::Priority { player } if player == P0)
+        );
+    }
     runner.cast(bear).commit();
     let bear_spell = runner.state().stack.back().expect("bear spell").id;
     engine::game::engine::apply_as_current_for_simulation(
@@ -106,13 +154,18 @@ fn counter_board(name: &str, text: &str, cost: ManaCost) -> (GameRunner, ObjectI
 }
 
 fn swallowed_board() -> (GameRunner, ObjectId, ObjectId) {
-    counter_board(
+    swallowed_board_with(false)
+}
+
+fn swallowed_board_with(p1_will: bool) -> (GameRunner, ObjectId, ObjectId) {
+    counter_board_with(
         "Swallowed by Leviathan",
         SWALLOWED_BY_LEVIATHAN,
         ManaCost::Cost {
             shards: vec![ManaCostShard::Blue],
             generic: 2,
         },
+        p1_will,
     )
 }
 
@@ -188,6 +241,69 @@ fn swallowed_by_leviathan_counter_acts_on_the_chosen_spell() {
         ),
         other => panic!("expected the unless-payment counter, got {other:?}"),
     }
+}
+
+/// CR 611.2a + CR 614.1a + CR 701.25a: P1's resolved Magus of the Will leaves
+/// only a floating redirect, which exiles each card P1's surveil would put into
+/// P1's graveyard. The counter below the surveil answers nothing, as the
+/// redirect is one that may apply to the moves before it and to its own move
+/// of the spell; without the redirect it names the chosen spell (the witness
+/// above). The surveil's own answer is isolated by
+/// `a_node_below_a_surveil_whose_cards_a_floating_redirect_may_move_acts_on_nothing`.
+#[test]
+fn swallowed_by_leviathan_counter_answers_nothing_under_a_floating_redirect() {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(|| {
+            let (mut runner, bear_spell, entry) = swallowed_board_with(true);
+            let tops: Vec<ObjectId> = (0..2)
+                .map(|_| {
+                    let state = runner.state_mut();
+                    let card = CardId(state.next_object_id);
+                    create_object(state, card, P1, "Top".to_string(), Zone::Library)
+                })
+                .collect();
+            let counter = swallowed_counter_index(&runner, entry);
+            assert!(
+                reach(runner.state(), entry)[counter].2.is_empty(),
+                "the floating redirect may exile the surveilled cards, so the counter answers nothing"
+            );
+
+            // The live resolver agrees: the surveilled cards are exiled, so the
+            // unless cost still counts the three cards already there.
+            runner.resolve_top();
+            assert!(
+                matches!(runner.state().waiting_for, WaitingFor::SurveilChoice { .. }),
+                "engine agreement: the surveil runs before the counter"
+            );
+            runner
+                .act(GameAction::SelectCards { cards: Vec::new() })
+                .expect("put both cards into the graveyard");
+            assert!(
+                tops.iter()
+                    .all(|top| runner.state().objects[top].zone == Zone::Exile),
+                "Magus of the Will's redirect exiles each surveilled card"
+            );
+            match &runner.state().waiting_for {
+                WaitingFor::UnlessPayment {
+                    cost,
+                    pending_effect,
+                    ..
+                } => assert_eq!(
+                    (&pending_effect.targets, cost),
+                    (
+                        &vec![TargetRef::Object(bear_spell)],
+                        &AbilityCost::Mana {
+                            cost: ManaCost::generic(3)
+                        },
+                    ),
+                ),
+                other => panic!("expected the unless-payment counter, got {other:?}"),
+            }
+        })
+        .expect("spawn the test thread")
+        .join()
+        .expect("the test thread must not panic");
 }
 
 const JESKAI_REVELATION: &str = "Return target spell or permanent to its owner's hand. Jeskai Revelation deals 4 damage to any target. Create two 1/1 white Monk creature tokens with prowess. Draw two cards. You gain 4 life.";
@@ -437,7 +553,7 @@ fn arc_trail_each_damage_node_acts_on_its_own_target() {
     runner.resolve_top();
     assert_eq!(
         (
-            runner.state().objects[&first].damage_marked,
+            runner.state().objects[&first].damage_marked(Reader::Outside),
             runner.state().objects.get(&second).map(|o| o.zone)
         ),
         (2, Some(Zone::Graveyard)),
@@ -497,8 +613,8 @@ fn creature(state: &mut GameState, owner: PlayerId) -> ObjectId {
     );
     let obj = state.objects.get_mut(&id).unwrap();
     obj.card_types.core_types.push(CoreType::Creature);
-    obj.power = Some(2);
-    obj.toughness = Some(2);
+    obj.set_power(Some(2));
+    obj.set_toughness(Some(2));
     id
 }
 
@@ -1162,7 +1278,9 @@ fn leeching_sliver_life_loss_acts_on_the_player_another_sliver_attacks() {
         matches!(
             nodes[0].0,
             Effect::LoseLife {
-                target: Some(TargetFilter::DefendingPlayer),
+                target: Some(TargetFilter::DefendingPlayer {
+                    reading: AttackRelationReading::Current
+                }),
                 ..
             }
         ),
@@ -1197,6 +1315,7 @@ fn push_trigger(
             description: None,
             source_name: String::new(),
             subject_match_count: None,
+            damage_total: None,
             die_result: None,
             provenance: None,
         },
@@ -1210,6 +1329,9 @@ fn spell_cast(spell: ObjectId) -> GameEvent {
         controller: PlayerId(0),
         object_id: spell,
         cast_mana_value: None,
+        cast_mana_spent: None,
+        cast_incarnation: None,
+        linked_exile: Vec::new(),
     }
 }
 
@@ -1465,13 +1587,52 @@ fn a_slot_reads_the_root_of_its_own_entry() {
     };
     state.priority_player = PlayerId(0);
     let mut runner = GameRunner::from_state(state);
-    runner.resolve_top();
-    let damage_on = |id| runner.state().objects[&id].damage_marked;
+    let initial_stack_len = runner.state().stack.len();
+    let mut events = Vec::new();
+    for _ in 0..10 {
+        if runner.state().stack.len() < initial_stack_len {
+            break;
+        }
+        let result = runner
+            .act(GameAction::PassPriority)
+            .expect("pass priority to resolve the upper synthetic entry");
+        events.extend(result.events);
+    }
+    assert!(runner.state().stack.len() < initial_stack_len);
+    assert_eq!(runner.state().objects[&first].zone, Zone::Battlefield);
     assert_eq!(
-        (damage_on(first), damage_on(second)),
-        (0, 2),
-        "engine agreement: both nodes of the upper entry hit its own target"
+        runner.state().objects[&first].damage_marked(Reader::Outside),
+        0
     );
+    assert_eq!(
+        runner.state().objects[&second].zone,
+        Zone::Graveyard,
+        "the upper entry's two 1-damage nodes are lethal to the second creature"
+    );
+    let second_damage: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                GameEvent::DamageDealt {
+                    source_id,
+                    target: TargetRef::Object(id),
+                    amount: 1,
+                    is_combat: false,
+                    ..
+                } if *source_id == source && *id == second
+            )
+        })
+        .collect();
+    assert_eq!(
+        second_damage.len(),
+        2,
+        "both nodes of the upper entry hit its own target"
+    );
+    assert!(events.iter().all(|event| !matches!(
+        event,
+        GameEvent::DamageDealt { target: TargetRef::Object(id), .. } if *id == first
+    )));
 }
 
 #[test]
@@ -1504,7 +1665,12 @@ fn a_batched_trigger_acts_on_every_subject_of_its_batch() {
     state.priority_player = PlayerId(0);
     let mut runner = GameRunner::from_state(state);
     runner.resolve_top();
-    let counters_on = |id| runner.state().objects[&id].counters.values().sum::<u32>();
+    let counters_on = |id| {
+        runner.state().objects[&id]
+            .counters(Reader::Outside)
+            .values()
+            .sum::<u32>()
+    };
     assert_eq!(
         (counters_on(first), counters_on(second)),
         (1, 1),
@@ -1554,6 +1720,7 @@ fn a_damage_trigger_reads_the_damaged_player_through_its_scoped_player() {
             is_combat: true,
             excess: 0,
             source_incarnation: None,
+            target_incarnation: None,
         }),
     );
     let on_stack = state.stack.back().expect("entry");
@@ -1751,6 +1918,8 @@ fn entropic_battlecruiser_each_opponent_nodes_act_on_nothing() {
     let ship = scenario
         .add_creature_from_oracle(P0, "Entropic Battlecruiser", 3, 10, ENTROPIC_BATTLECRUISER)
         .id();
+    // CR 721.2a: the attack trigger is printed in the 8+ striation.
+    scenario.with_counter(ship, CounterType::Generic("charge".to_string()), 8);
     let mut runner = scenario.build();
     runner.pass_both_players();
     runner
@@ -2112,7 +2281,11 @@ fn burst_lightning_answers_the_damage_node_its_kicker_selects() {
         assert_eq!(nodes[1].2, instead, "kicked: {kicked}");
         runner.resolve_top();
         assert_eq!(
-            runner.state().objects.get(&big).map(|o| o.damage_marked),
+            runner
+                .state()
+                .objects
+                .get(&big)
+                .map(|o| o.damage_marked(Reader::Outside)),
             Some(if kicked { 4 } else { 2 }),
             "engine agreement, kicked: {kicked}"
         );
@@ -2214,7 +2387,7 @@ fn a_repeated_node_acts_on_nothing() {
     assert!(reach(&state, entry)[0].2.is_empty());
     let runner = resolve_raw(state);
     assert_eq!(
-        runner.state().objects[&aimed].damage_marked,
+        runner.state().objects[&aimed].damage_marked(Reader::Outside),
         0,
         "engine agreement: repeated zero times"
     );
@@ -2558,7 +2731,7 @@ fn a_child_whose_targets_are_set_during_resolution_acts_on_nothing() {
     assert!(reach(&state, entry)[1].2.is_empty(), "each-target sources");
     let runner = resolve_raw(state);
     assert_eq!(
-        runner.state().objects[&recipient].damage_marked,
+        runner.state().objects[&recipient].damage_marked(Reader::Outside),
         0,
         "engine agreement: a source that is not a creature deals nothing"
     );
@@ -2603,7 +2776,10 @@ fn pariah_moves_damage_off_its_controller_so_the_damage_node_acts_on_nothing() {
             "Pariah: {with_pariah}"
         );
         runner.resolve_top();
-        let outcome = (runner.life(P0), runner.state().objects[&host].damage_marked);
+        let outcome = (
+            runner.life(P0),
+            runner.state().objects[&host].damage_marked(Reader::Outside),
+        );
         assert_eq!(
             outcome,
             if with_pariah { (20, 2) } else { (18, 0) },
@@ -2902,7 +3078,7 @@ fn a_one_sided_fight_without_its_subject_acts_on_nothing() {
         assert!(answer.is_empty());
         let runner = resolve_raw(state);
         assert_eq!(
-            runner.state().objects[&recipient].damage_marked,
+            runner.state().objects[&recipient].damage_marked(Reader::Outside),
             0,
             "engine agreement: with no subject, no damage"
         );
@@ -3167,7 +3343,11 @@ fn source_permanent(state: &mut GameState) -> ObjectId {
 fn an_instead_node_below_the_first_instruction_acts_on_nothing() {
     let mut state = GameState::new_two_player(42);
     let aimed = creature(&mut state, PlayerId(0));
-    state.objects.get_mut(&aimed).unwrap().toughness = Some(9);
+    state
+        .objects
+        .get_mut(&aimed)
+        .unwrap()
+        .set_toughness(Some(9));
     let source = spell_object(&mut state, PlayerId(1));
     let damage = |amount: i32, target: TargetFilter| {
         effect(serde_json::json!({
@@ -3194,7 +3374,7 @@ fn an_instead_node_below_the_first_instruction_acts_on_nothing() {
     assert!(nodes[1].2.is_empty() && nodes[2].2.is_empty());
     let runner = resolve_raw(state);
     assert_eq!(
-        runner.state().objects[&aimed].damage_marked,
+        runner.state().objects[&aimed].damage_marked(Reader::Outside),
         4,
         "engine agreement: the kicked node replaces the base one"
     );
@@ -3332,6 +3512,7 @@ fn a_node_below_a_choice_published_for_a_scoped_player_acts_on_nothing() {
             is_combat: true,
             excess: 0,
             source_incarnation: None,
+            target_incarnation: None,
         });
         let entry = push_trigger(
             &mut state,
@@ -3521,6 +3702,160 @@ fn a_node_below_a_surveil_whose_cards_a_replacement_may_move_acts_on_nothing() {
     }
 }
 
+const DRYAD_MILITANT: &str = "({G/W} can be paid with either {G} or {W}.)\nIf an instant or sorcery card would be put into a graveyard from anywhere, exile it instead.";
+
+#[test]
+fn a_node_below_a_surveil_reads_no_hidden_library_card() {
+    // CR 400.2 + CR 401.2: the surveilled card is face down in the library, so
+    // whether Dryad Militant may exile it is judged without reading it. With
+    // Dryad Militant the damage below the surveil answers nothing whether the
+    // top card is an instant or not; without it the damage is answered either way.
+    for dryad in [false, true] {
+        for top_is_instant in [false, true] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            let aimed = scenario.add_creature(P0, "Aimed", 3, 3).id();
+            if dryad {
+                scenario.add_creature_from_oracle(P0, "Dryad Militant", 2, 1, DRYAD_MILITANT);
+            }
+            let mut runner = scenario.build();
+            let state = runner.state_mut();
+            let top = {
+                let card = CardId(state.next_object_id);
+                create_object(state, card, PlayerId(1), "Top".to_string(), Zone::Library)
+            };
+            if top_is_instant {
+                let object = state.objects.get_mut(&top).expect("the top card");
+                object.card_types.core_types.push(CoreType::Instant);
+                object.base_card_types = object.card_types.clone();
+            }
+            let source = spell_object(state, PlayerId(1));
+            let mut surveil = node(surveil_one(), Vec::new(), source);
+            surveil.sub_ability = Some(Box::new(node(
+                damage_one(),
+                vec![TargetRef::Object(aimed)],
+                source,
+            )));
+            let entry = push_spell(state, PlayerId(1), surveil);
+            let answer = reach(runner.state(), entry)
+                .last()
+                .expect("the damage node")
+                .2
+                .clone();
+            if dryad {
+                assert!(answer.is_empty(), "top is an instant: {top_is_instant}");
+            } else {
+                assert_eq!(
+                    answer,
+                    vec![TargetRef::Object(aimed)],
+                    "reach guard: without Dryad Militant the damage is answered, top is an instant: {top_is_instant}"
+                );
+            }
+            if !dryad {
+                continue;
+            }
+            // Engine agreement: Dryad Militant exiles the surveilled card only
+            // when it is an instant.
+            let mut runner = resolve_raw(runner.state().clone());
+            runner
+                .act(GameAction::SelectCards { cards: Vec::new() })
+                .expect("put the card into the graveyard");
+            assert_eq!(
+                runner.state().objects.get(&top).map(|o| o.zone),
+                Some(if top_is_instant {
+                    Zone::Exile
+                } else {
+                    Zone::Graveyard
+                }),
+                "top is an instant: {top_is_instant}"
+            );
+        }
+    }
+}
+
+/// CR 611.2a + CR 614.1a + CR 400.2: a floating redirect that P1's resolved
+/// Magus of the Will left standing may exile the card P1's surveil moves, so
+/// the damage below the surveil answers nothing, as it does under a permanent's
+/// redirect (Dryad Militant, above). Damage is not a zone move, so only the
+/// surveil's answer can withhold it. With Magus of the Will unactivated the
+/// damage is answered and the surveilled card reaches the graveyard.
+#[test]
+fn a_node_below_a_surveil_whose_cards_a_floating_redirect_may_move_acts_on_nothing() {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(|| {
+            for will in [false, true] {
+                let mut scenario = GameScenario::new();
+                scenario.at_phase(Phase::PreCombatMain);
+                let aimed = scenario.add_creature(P0, "Aimed", 3, 3).id();
+                scenario.with_mana_pool(
+                    P1,
+                    [ManaType::Colorless, ManaType::Colorless, ManaType::Black]
+                        .into_iter()
+                        .map(|mana| ManaUnit::new(mana, ObjectId(0), false, Vec::new()))
+                        .collect(),
+                );
+                let magus = scenario
+                    .add_creature_from_oracle(P1, "Magus of the Will", 3, 3, MAGUS_OF_THE_WILL)
+                    .id();
+                let mut runner = scenario.build();
+                if will {
+                    runner
+                        .act(GameAction::PassPriority)
+                        .expect("P0 passes priority to P1");
+                    let index = runner.state().objects[&magus]
+                        .abilities
+                        .iter()
+                        .position(|ability| matches!(ability.kind, AbilityKind::Activated))
+                        .expect("Magus of the Will has an activated ability");
+                    runner.activate(magus, index).pay_with(&[magus]).resolve();
+                    assert_eq!(runner.state().objects[&magus].zone, Zone::Exile);
+                    assert!(
+                        !runner.state().pending_damage_replacements.is_empty(),
+                        "reach guard: Magus of the Will's redirect is floating"
+                    );
+                }
+                let state = runner.state_mut();
+                let top = {
+                    let card = CardId(state.next_object_id);
+                    create_object(state, card, P1, "Top".to_string(), Zone::Library)
+                };
+                let source = spell_object(state, P1);
+                let mut surveil = node(surveil_one(), Vec::new(), source);
+                surveil.sub_ability = Some(Box::new(node(
+                    damage_one(),
+                    vec![TargetRef::Object(aimed)],
+                    source,
+                )));
+                let entry = push_spell(state, P1, surveil);
+                let answer = reach(runner.state(), entry)
+                    .last()
+                    .expect("the damage node")
+                    .2
+                    .clone();
+                if will {
+                    assert!(answer.is_empty());
+                } else {
+                    assert_eq!(answer, vec![TargetRef::Object(aimed)]);
+                }
+
+                // Engine agreement: the redirect exiles the surveilled card.
+                let mut runner = resolve_raw(runner.state().clone());
+                runner
+                    .act(GameAction::SelectCards { cards: Vec::new() })
+                    .expect("put the card into the graveyard");
+                assert_eq!(
+                    runner.state().objects.get(&top).map(|o| o.zone),
+                    Some(if will { Zone::Exile } else { Zone::Graveyard }),
+                    "Magus of the Will activated: {will}"
+                );
+            }
+        })
+        .expect("spawn the test thread")
+        .join()
+        .expect("the test thread must not panic");
+}
+
 #[test]
 fn a_destroy_below_a_regeneration_of_its_object_acts_on_nothing() {
     for regenerate in [false, true] {
@@ -3567,8 +3902,10 @@ fn a_node_that_chooses_from_the_board_below_a_pump_acts_on_nothing() {
         let mut state = GameState::new_two_player(42);
         let source = creature(&mut state, PlayerId(1));
         let object = state.objects.get_mut(&source).unwrap();
-        (object.power, object.toughness) = (Some(5), Some(5));
-        (object.base_power, object.base_toughness) = (Some(5), Some(5));
+        object.set_power(Some(5));
+        object.set_toughness(Some(5));
+        object.set_copiable_base_power(Some(5));
+        object.set_copiable_base_toughness(Some(5));
         let first = if pumped {
             effect(serde_json::json!({
                 "type": "Pump", "power": {"type": "Fixed", "value": -3},
@@ -3670,7 +4007,8 @@ fn a_group_whose_shared_quality_a_pump_may_change_acts_on_nothing() {
         let second = creature(&mut state, PlayerId(0));
         for id in [first, second] {
             let object = state.objects.get_mut(&id).unwrap();
-            (object.base_power, object.base_toughness) = (Some(2), Some(2));
+            object.set_copiable_base_power(Some(2));
+            object.set_copiable_base_toughness(Some(2));
         }
         let source = spell_object(&mut state, PlayerId(1));
         let root_effect = if pumped {
@@ -3779,7 +4117,7 @@ fn a_damage_node_whose_subject_a_redirect_reads_acts_on_nothing() {
             assert_eq!(
                 (
                     runner.life(P1),
-                    runner.state().objects[&martyrs].damage_marked
+                    runner.state().objects[&martyrs].damage_marked(Reader::Outside)
                 ),
                 if artifact { (20, 3) } else { (17, 0) },
                 "{name}: engine agreement, artifact subject: {artifact}"
@@ -3944,7 +4282,7 @@ fn warstorm_surge_at_p1(artifact: bool) -> (Vec<TargetRef>, (i32, u32)) {
     runner.resolve_top();
     let after = (
         runner.life(P1),
-        runner.state().objects[&martyrs].damage_marked,
+        runner.state().objects[&martyrs].damage_marked(Reader::Outside),
     );
     (acted_on, after)
 }
@@ -4018,7 +4356,7 @@ fn compel_brutality_planeswalker_mode(dawn_elemental: bool) -> (ObjectId, Vec<Ta
     (
         recipient,
         acted_on,
-        runner.state().objects[&recipient].damage_marked,
+        runner.state().objects[&recipient].damage_marked(Reader::Outside),
     )
 }
 

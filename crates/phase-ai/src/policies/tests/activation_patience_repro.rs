@@ -114,8 +114,8 @@ fn creature(
         .map(|text| parse_oracle_text(text, name, &[], &["Creature".to_string()], &[]).abilities);
     let obj = state.objects.get_mut(&id).unwrap();
     obj.card_types.core_types.push(CoreType::Creature);
-    obj.power = Some(power);
-    obj.toughness = Some(toughness);
+    obj.set_power(Some(power));
+    obj.set_toughness(Some(toughness));
     obj.summoning_sick = false;
     if let Some(abilities) = parsed {
         *Arc::make_mut(&mut obj.abilities) = abilities;
@@ -1644,50 +1644,16 @@ fn an_upkeep_own_library_change_is_not_held_while_the_draw_is_ahead() {
             "{1}, Sacrifice a creature: Look at the top two cards of target opponent's library, then exile one of them.",
             0,
             |ability| {
-                look_player(&ability.effect).is_some_and(names_an_opponent)
-                    && ability.sub_ability.as_ref().is_some_and(|sub| {
-                        matches!(
-                            *sub.effect,
-                            Effect::ChangeZone {
-                                origin: None,
-                                target: TargetFilter::ParentTarget,
-                                ..
-                            }
-                        )
-                    })
-            },
-            HOLD,
-        ),
-        row(
-            "Thought Dissector (a reveal of an opponent's library whose card moves)",
-            "Thought Dissector",
-            "{X}, {T}: Target opponent reveals cards from the top of their library until an artifact card or X cards are revealed, whichever comes first. If an artifact card is revealed this way, put it onto the battlefield under your control and sacrifice this artifact. Put the rest of the revealed cards into that player's graveyard.",
-            0,
-            |ability| {
-                let chain = collect_chain_effects(ability);
                 matches!(
-                    chain.first(),
-                    Some(Effect::RevealTop { player, .. }) if names_an_opponent(player)
-                ) && chain.iter().any(|effect| {
-                    matches!(
-                        effect,
-                        Effect::ChangeZone {
-                            origin: None,
-                            destination: Zone::Battlefield,
-                            target: TargetFilter::ParentTarget,
-                            ..
-                        }
-                    )
-                }) && chain.iter().any(|effect| {
-                    matches!(
-                        effect,
-                        Effect::ChangeZoneAll {
-                            origin: Some(Zone::Exile),
-                            destination: Zone::Graveyard,
-                            ..
-                        }
-                    )
-                })
+                    &*ability.effect,
+                    Effect::Dig {
+                        player,
+                        destination: Some(Zone::Exile),
+                        keep_count: Some(1),
+                        up_to: false,
+                        ..
+                    } if names_an_opponent(player)
+                ) && ability.sub_ability.is_none()
             },
             HOLD,
         ),

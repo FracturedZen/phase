@@ -21,7 +21,7 @@
 //!   toughness (CR 122.1a). Reaching 0 toughness is CR 704.5f (put into the
 //!   graveyard), which is *not* a destruction, so indestructible (CR 702.12b)
 //!   does not save the creature.
-//! * CR 702.2b + CR 704.5h: a source with deathtouch makes *any* marked damage
+//! * CR 702.2b + CR 704.5h: a source with deathtouch makes *any* damage it deals
 //!   lethal, however large the body.
 //! * CR 120.3: for `DamageSource::Target` the first object target IS the source
 //!   and is excluded from the recipients, so the object being scored may not be
@@ -47,6 +47,7 @@
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::game_object::GameObject;
 use engine::game::keywords::object_has_effective_keyword_kind;
+use engine::game::object_reads::Reader;
 use engine::game::players::is_opponent;
 use engine::game::quantity::{resolve_quantity, resolve_quantity_with_targets_slice};
 use engine::game::targeting::find_legal_targets;
@@ -93,10 +94,10 @@ enum EffectDamageSource {
     ///   being scored may be the source rather than a recipient.
     /// * [`DamageSource::EachTarget`] — every leading target is an independent
     ///   source with its own keywords and its own re-resolved amount.
-    /// * [`DamageSource::TriggeringSource`] — bound to the triggering event's
-    ///   object; the engine's `targeting::extract_source_from_event` authority
-    ///   is crate-private, and re-deriving that mapping in the AI layer would
-    ///   duplicate engine logic.
+    /// * [`DamageSource::TriggeringSource`] / [`DamageSource::EventTarget`] —
+    ///   bound to the triggering event's source or recipient object; the
+    ///   engine's event-object extraction authority is crate-private, and
+    ///   re-deriving that mapping in the AI layer would duplicate engine logic.
     Unresolved,
 }
 
@@ -127,11 +128,22 @@ fn effect_damage_source(
             // guessing (first-slot / empty-selection case).
             None => EffectDamageSource::Unresolved,
         },
-        // CR 120.1 (EachTarget) / triggering-event source: the source is not
-        // resolvable from interactive target selection — see the enum doc.
-        Some(DamageSource::EachTarget | DamageSource::TriggeringSource) => {
-            EffectDamageSource::Unresolved
-        }
+        Some(DamageSource::Referent { object }) => object
+            .and_then(|pin| {
+                ctx.state
+                    .objects
+                    .get(&pin.object_id)
+                    .filter(|object| object.incarnation == pin.incarnation)
+            })
+            .map_or(EffectDamageSource::Unresolved, |object| {
+                EffectDamageSource::Object(object.id)
+            }),
+        // CR 120.1 (EachTarget) / triggering-event source or recipient: the
+        // source is not resolvable from interactive target selection — see the
+        // enum doc.
+        Some(
+            DamageSource::EachTarget | DamageSource::TriggeringSource | DamageSource::EventTarget,
+        ) => EffectDamageSource::Unresolved,
     }
 }
 
@@ -302,7 +314,8 @@ pub(crate) fn pending_damage_to_object(
             Effect::EachDealsDamageEqualToPower { .. }
             | Effect::EachSourceDealsDamage { .. }
             | Effect::DamageAll { .. }
-            | Effect::ApplyPostReplacementDamage { .. } => return PendingDamage::Unresolved,
+            | Effect::ApplyPostReplacementDamage { .. }
+            | Effect::ResumeDamageBatch { .. } => return PendingDamage::Unresolved,
             _ => {}
         }
     }
@@ -323,14 +336,14 @@ pub(crate) fn pending_damage_to_object(
 ///    destruction, so CR 702.12b indestructible does NOT prevent it.
 /// 2. CR 702.12b: otherwise an indestructible creature ignores both
 ///    lethal-damage state-based actions.
-/// 3. CR 704.5h + CR 702.2b: any marked damage from a deathtouch source is
+/// 3. CR 704.5h + CR 702.2b: any damage dealt by a deathtouch source is
 ///    lethal to a creature with toughness greater than 0.
 /// 4. CR 704.5g: marked damage reaching the counter-reduced toughness.
 ///
 /// A creature already at 0 or less toughness is dying to its own CR 704.5f
 /// state-based action, not to this spell, so it does not count as killed here.
 pub(crate) fn outcome_is_lethal(target: &GameObject, outcome: &DamageOutcome) -> bool {
-    if target.toughness.unwrap_or(0) <= 0 {
+    if target.toughness(Reader::Outside).unwrap_or(0) <= 0 {
         return false;
     }
     let reduced = reduced_toughness(target, outcome);
@@ -342,9 +355,11 @@ pub(crate) fn outcome_is_lethal(target: &GameObject, outcome: &DamageOutcome) ->
     if target.has_keyword(&Keyword::Indestructible) {
         return false;
     }
-    let marked = target.damage_marked.saturating_add(outcome.marked);
+    let marked = target
+        .damage_marked(Reader::Outside)
+        .saturating_add(outcome.marked);
     // CR 704.5h + CR 702.2b: deathtouch damage is lethal regardless of amount.
-    if outcome.deathtouch && marked > 0 {
+    if outcome.deathtouch {
         return true;
     }
     // CR 704.5g: lethal marked damage, measured against the reduced toughness.
@@ -357,7 +372,10 @@ pub(crate) fn outcome_is_lethal(target: &GameObject, outcome: &DamageOutcome) ->
 /// body a non-lethal spell failed to kill.
 fn reduced_toughness(target: &GameObject, outcome: &DamageOutcome) -> i32 {
     let counters = i32::try_from(outcome.minus_counters).unwrap_or(i32::MAX);
-    target.toughness.unwrap_or(0).saturating_sub(counters)
+    target
+        .toughness(Reader::Outside)
+        .unwrap_or(0)
+        .saturating_sub(counters)
 }
 
 /// Lethality contribution for pointing a damage removal spell at `target`.
@@ -423,7 +441,7 @@ struct DividedDamageFacts {
     /// CR 120.3d + CR 702.80a + CR 702.90c: the source has wither or infect, so
     /// its damage to a creature becomes -1/-1 counters instead of marked damage.
     wither_or_infect: bool,
-    /// CR 702.2b: the source has deathtouch, so any marked damage is lethal.
+    /// CR 702.2b: the source has deathtouch, so any damage it deals is lethal.
     deathtouch: bool,
 }
 
@@ -512,7 +530,7 @@ fn divided_lethal_requirement(
     target: &GameObject,
     budget: u32,
 ) -> Option<u32> {
-    let toughness = u32::try_from(target.toughness.unwrap_or(0)).unwrap_or(0);
+    let toughness = u32::try_from(target.toughness(Reader::Outside).unwrap_or(0)).unwrap_or(0);
     (1..=budget.min(toughness))
         .find(|&dealt| outcome_is_lethal(target, &divided_outcome(facts, target, dealt)))
 }
@@ -974,8 +992,8 @@ mod tests {
         );
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(power);
-        obj.toughness = Some(toughness);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
         id
     }
 
@@ -2252,6 +2270,7 @@ mod tests {
             description: None,
             may_trigger_origin: None,
             subject_match_count: None,
+            damage_total: None,
             die_result: None,
             provenance: None,
         }));
@@ -2279,6 +2298,7 @@ mod tests {
                         .map(|id| Some(TargetRef::Object(*id)))
                         .collect(),
                     current_legal_targets: Vec::new(),
+                    repair: None,
                 },
                 source_id: Some(source),
                 description: None,

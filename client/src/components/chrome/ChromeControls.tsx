@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import { usePreferencesStore } from "../../stores/preferencesStore";
 import { menuButtonClass } from "../menu/buttonStyles";
-import { PreferencesModal } from "../settings/PreferencesModal";
+import { PreferencesModal, type SettingsTabId } from "../settings/PreferencesModal";
 import { LanguageFlag } from "../ui/LanguageFlag";
 import { AccountControl } from "./AccountControl";
 import { FullscreenButton } from "./FullscreenButton";
@@ -13,9 +13,11 @@ import { VolumeControl } from "./VolumeControl";
 interface ChromeControlsProps {
   /** Controlled settings-modal state (e.g. board context-menu deep-link). */
   settingsOpen?: boolean;
+  settingsInitialTab?: SettingsTabId;
   onSettingsOpenChange?: (open: boolean) => void;
   hideVolume?: boolean;
   hideLanguage?: boolean;
+  inDraftTopRow?: boolean;
   /** Shared launcher authority when settings state is owned by an ancestor. */
   settingsReturnFocusRef?: RefObject<HTMLButtonElement | null>;
 }
@@ -45,9 +47,11 @@ function SettingsIcon() {
  */
 export function ChromeControls({
   settingsOpen,
+  settingsInitialTab,
   onSettingsOpenChange,
   hideVolume = false,
   hideLanguage = false,
+  inDraftTopRow = false,
   settingsReturnFocusRef,
 }: ChromeControlsProps) {
   const { t } = useTranslation();
@@ -71,9 +75,11 @@ export function ChromeControls({
 
   return (
     <>
-      {/* Account + Volume + Settings — upper-right. Fullscreen lives lower-right
-          (below) to keep this cluster uncrowded. */}
-      <div className="fixed right-4 top-[calc(env(safe-area-inset-top)+1rem)] z-40 flex gap-2">
+      <div className={inDraftTopRow
+        ? "pointer-events-auto relative z-10 ml-auto flex shrink-0 gap-2"
+        : "fixed right-4 top-[calc(env(safe-area-inset-top)+1rem)] z-40 flex gap-2"}
+      >
+        {inDraftTopRow && <FullscreenButton variant="chrome" />}
         {!hideVolume && <VolumeControl variant="chrome" />}
         <AccountControl />
         {!hideLanguage && (
@@ -108,13 +114,15 @@ export function ChromeControls({
         </motion.button>
       </div>
 
-      {/* Fullscreen — lower-right, separated from the top cluster */}
-      <div className="fixed right-4 bottom-[calc(env(safe-area-inset-bottom)+1rem)] z-40">
-        <FullscreenButton variant="chrome" />
-      </div>
+      {!inDraftTopRow && (
+        <div className="fixed right-4 bottom-[calc(env(safe-area-inset-bottom)+1rem)] z-40">
+          <FullscreenButton variant="chrome" />
+        </div>
+      )}
 
       {showSettings && (
         <PreferencesModal
+          initialTab={settingsInitialTab}
           onClose={() => setShowSettings(false)}
           returnFocusRef={resolvedSettingsReturnFocusRef}
         />

@@ -12,7 +12,7 @@
 //! CR 608.2h + CR 119.3: the count is read when the trigger resolves, over
 //! every player (including the controller) whose life was lost this turn. The
 //! parse must lower "for each player who lost life this turn" to a dynamic
-//! `PlayerCount{PlayerAttribute{relation: All, attr: LifeLostThisTurn, GE 1}}`
+//! `PlayerCount{PlayerAttribute{relation: All, attr: LifeLost, GE 1}}`
 //! count, not a frozen `Fixed(1)`.
 //!
 //! Revert map: with the opponent-only for-each grammar reverted, the clause does
@@ -20,6 +20,7 @@
 //! `count: Fixed(1)` — so this test observes 1 counter instead of 2. That is the
 //! discriminating assertion.
 
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameScenario, P0, P1};
 use engine::types::counter::CounterType;
 use engine::types::identifiers::ObjectId;
@@ -32,7 +33,7 @@ const P2: PlayerId = PlayerId(2);
 
 fn soul_counters(state: &engine::types::game_state::GameState, id: ObjectId) -> u32 {
     state.objects[&id]
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Generic("soul".to_string()))
         .copied()
         .unwrap_or(0)

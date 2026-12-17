@@ -44,15 +44,21 @@ pub fn resolve(
                 if let Some(back) = obj.back_face.take() {
                     apply_back_face_to_object(obj, back);
                 }
+                let incarnation = Some(obj.incarnation);
+                let zone = Some(obj.zone);
                 restored_any = true;
                 turned_ids.push(id);
-                events.push(GameEvent::TurnedFaceUp { object_id: id });
+                events.push(GameEvent::TurnedFaceUp {
+                    object_id: id,
+                    incarnation,
+                    zone,
+                });
             }
         }
     }
 
     if !turned_ids.is_empty() {
-        state.last_revealed_ids = turned_ids;
+        super::record_revealed_result(state, turned_ids);
     }
 
     // CR 613: a turned-up card's restored characteristics require a layer
@@ -73,6 +79,7 @@ pub fn resolve(
 mod tests {
     use super::*;
     use crate::game::engine::apply_as_current;
+    use crate::game::object_reads::Reader;
     use crate::game::zones::create_object;
     use crate::types::ability::{AbilityCondition, ControllerRef, TargetFilter, TargetRef};
     use crate::types::actions::GameAction;
@@ -107,6 +114,7 @@ mod tests {
             source_id: source,
             exiled_id: exiled,
             kind: ExileLinkKind::TrackedBySource,
+            supplier: None,
         });
         (source, exiled)
     }
@@ -130,7 +138,7 @@ mod tests {
         assert!(!state.objects[&exiled].face_down);
         assert_eq!(state.last_revealed_ids, vec![exiled]);
         assert!(events.iter().any(
-            |event| matches!(event, GameEvent::TurnedFaceUp { object_id } if *object_id == exiled)
+            |event| matches!(event, GameEvent::TurnedFaceUp { object_id, .. } if *object_id == exiled)
         ));
     }
 
@@ -211,8 +219,8 @@ mod tests {
         );
         {
             let obj = state.objects.get_mut(&id).unwrap();
-            obj.power = Some(5);
-            obj.toughness = Some(4);
+            obj.set_power(Some(5));
+            obj.set_toughness(Some(4));
             obj.card_types = crate::types::card_type::CardType {
                 supertypes: vec![],
                 core_types: vec![CoreType::Creature],
@@ -248,10 +256,10 @@ mod tests {
             "the face-down creature must be turned face up"
         );
         assert_eq!(obj.name, "Real Beast", "real face restored");
-        assert_eq!(obj.power, Some(5));
+        assert_eq!(obj.power(Reader::Outside), Some(5));
         assert!(events
             .iter()
-            .any(|e| matches!(e, GameEvent::TurnedFaceUp { object_id } if *object_id == id)));
+            .any(|e| matches!(e, GameEvent::TurnedFaceUp { object_id, .. } if *object_id == id)));
     }
 
     /// CR 116.2b + CR 708.7 (Etrata, Deadly Fugitive class): the granted
@@ -276,8 +284,8 @@ mod tests {
         );
         {
             let obj = state.objects.get_mut(&id).unwrap();
-            obj.power = Some(3);
-            obj.toughness = Some(3);
+            obj.set_power(Some(3));
+            obj.set_toughness(Some(3));
             obj.card_types = crate::types::card_type::CardType {
                 supertypes: vec![],
                 core_types: vec![CoreType::Creature],
@@ -312,10 +320,10 @@ mod tests {
             "the granted TurnFaceUp {{ SelfRef }} ability must flip the source face up"
         );
         assert_eq!(obj.name, "Hidden Assassin", "real face restored");
-        assert!(obj.card_types.subtypes.contains(&"Assassin".to_string()));
+        assert!(obj.card_types.subtypes.iter().any(|i| i == "Assassin"));
         assert!(events
             .iter()
-            .any(|e| matches!(e, GameEvent::TurnedFaceUp { object_id } if *object_id == id)));
+            .any(|e| matches!(e, GameEvent::TurnedFaceUp { object_id, .. } if *object_id == id)));
     }
 
     #[test]
@@ -348,8 +356,8 @@ mod tests {
         );
         {
             let obj = state.objects.get_mut(&target_obj).unwrap();
-            obj.power = Some(6);
-            obj.toughness = Some(6);
+            obj.set_power(Some(6));
+            obj.set_toughness(Some(6));
             obj.card_types = CardType {
                 supertypes: vec![],
                 core_types: vec![CoreType::Creature],
@@ -412,7 +420,7 @@ mod tests {
             "the revealed creature card must be turned face up after accepting"
         );
         assert_eq!(obj.name, "Hidden Wurm", "real face restored on turn-up");
-        assert_eq!(obj.power, Some(6));
+        assert_eq!(obj.power(Reader::Outside), Some(6));
     }
 
     /// Parse Etrata, Deadly Fugitive's full granted activated ability, build the
@@ -468,8 +476,8 @@ mod tests {
         );
         {
             let obj = state.objects.get_mut(&id).unwrap();
-            obj.power = Some(3);
-            obj.toughness = Some(3);
+            obj.set_power(Some(3));
+            obj.set_toughness(Some(3));
             obj.card_types = crate::types::card_type::CardType {
                 supertypes: vec![],
                 core_types: vec![CoreType::Creature],
@@ -530,8 +538,8 @@ mod tests {
         );
         {
             let obj = state.objects.get_mut(&id).unwrap();
-            obj.power = Some(3);
-            obj.toughness = Some(3);
+            obj.set_power(Some(3));
+            obj.set_toughness(Some(3));
             obj.card_types = crate::types::card_type::CardType {
                 supertypes: vec![],
                 core_types: vec![CoreType::Creature],
@@ -582,9 +590,9 @@ mod tests {
         // false and the "If you can't, exile it" rider runs: the creature is
         // exiled from the battlefield.
         assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, GameEvent::TurnedFaceUp { object_id } if *object_id == id)),
+            !events.iter().any(
+                |e| matches!(e, GameEvent::TurnedFaceUp { object_id, .. } if *object_id == id)
+            ),
             "the prohibition must block the turn-up (no TurnedFaceUp event)"
         );
         assert_eq!(
@@ -613,7 +621,7 @@ mod tests {
 
         assert!(state.last_revealed_ids.is_empty());
         assert!(!events.iter().any(
-            |event| matches!(event, GameEvent::TurnedFaceUp { object_id } if *object_id == exiled)
+            |event| matches!(event, GameEvent::TurnedFaceUp { object_id, .. } if *object_id == exiled)
         ));
     }
 }

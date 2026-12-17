@@ -4,6 +4,7 @@
 //! that leave while the remaining sacrifice costs are paid.
 //! The remaining historical fixtures are synthetic lower-layer cost tests.
 
+use engine::game::object_reads::Reader;
 use std::ops::ControlFlow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -50,6 +51,15 @@ fn count_creatures(count: u32) -> AbilityCost {
             .controller(ControllerRef::You)
             .into(),
         count,
+    ))
+}
+
+fn variable_creatures() -> AbilityCost {
+    AbilityCost::Sacrifice(SacrificeCost::new(
+        TypedFilter::creature()
+            .controller(ControllerRef::You)
+            .into(),
+        SacrificeRequirement::Variable,
     ))
 }
 
@@ -488,8 +498,14 @@ fn x_mana_targeted_count_keeps_target_and_records_crime_once() {
     // activated ability is put on the stack.
     assert_eq!(runner.state().players[0].crimes_committed_this_turn, 1);
     runner.resolve_top();
-    assert_eq!(runner.state().objects[&first].damage_marked, 0);
-    assert_eq!(runner.state().objects[&second].damage_marked, 4);
+    assert_eq!(
+        runner.state().objects[&first].damage_marked(Reader::Outside),
+        0
+    );
+    assert_eq!(
+        runner.state().objects[&second].damage_marked(Reader::Outside),
+        4
+    );
     assert_eq!(runner.state().players[0].crimes_committed_this_turn, 1);
 }
 
@@ -694,10 +710,10 @@ fn fiend_fixture(captain_controller: PlayerId, replacements: bool) -> (GameRunne
     // The library builder supplies types/cost; set the printed creature P/T too.
     for id in library_bears {
         let object = runner.state_mut().objects.get_mut(&id).unwrap();
-        object.power = Some(2);
-        object.toughness = Some(2);
-        object.base_power = Some(2);
-        object.base_toughness = Some(2);
+        object.set_power(Some(2));
+        object.set_toughness(Some(2));
+        object.set_copiable_base_power(Some(2));
+        object.set_copiable_base_toughness(Some(2));
     }
     assert_supported_abilities(&runner, source);
     assert_supported_abilities(&runner, captain);
@@ -1090,16 +1106,17 @@ fn fallowsage_granted_whisper_cost_preserves_its_tap_trigger_after_sacrifice() {
         let mut runner = scenario.build();
         for id in library_bears {
             let object = runner.state_mut().objects.get_mut(&id).unwrap();
-            object.power = Some(2);
-            object.toughness = Some(2);
-            object.base_power = Some(2);
-            object.base_toughness = Some(2);
+            object.set_power(Some(2));
+            object.set_toughness(Some(2));
+            object.set_copiable_base_power(Some(2));
+            object.set_copiable_base_toughness(Some(2));
         }
         // CR 613.1f: established linked exile grants the actual printed activation.
         runner.state_mut().exile_links.push(ExileLink {
             exiled_id: whisper,
             source_id: cauldron,
             kind: ExileLinkKind::TrackedBySource,
+            supplier: None,
         });
         runner.state_mut().layers_dirty.mark_full();
         engine::game::layers::evaluate_layers(runner.state_mut());
@@ -1475,7 +1492,13 @@ fn quarry_pay_and_resolve(runner: &mut GameRunner, cards: &QuarryCards, sacrific
     // CR 707.2 + CR 707.9b: retain name/cost, replacing P/T, color, and creature subtype.
     assert_eq!(token.name, "Grizzly Bears");
     assert_eq!(token.controller, P0);
-    assert_eq!((token.power, token.toughness), (Some(4), Some(4)));
+    assert_eq!(
+        (
+            token.power(Reader::Outside),
+            token.toughness(Reader::Outside)
+        ),
+        (Some(4), Some(4))
+    );
     assert_eq!(token.color, vec![ManaColor::Black]);
     assert_eq!(token.card_types.core_types, vec![CoreType::Creature]);
     assert_eq!(token.card_types.subtypes, vec!["Zombie".to_string()]);
@@ -1787,7 +1810,7 @@ fn x_mana_unsupported_siblings_refuse_before_count_payment() {
                 amount: QuantityExpr::Fixed { value: 0 },
             },
         ),
-        ("unbounded sacrifice", count_creatures(u32::MAX)),
+        ("unbounded sacrifice", variable_creatures()),
         (
             "graveyard exile",
             AbilityCost::Exile {
@@ -2644,8 +2667,14 @@ fn x_mana_target_and_crime_survive_optional_replacement_restore() {
         );
         assert_eq!(runner.state().players[0].crimes_committed_this_turn, 1);
         runner.resolve_top();
-        assert_eq!(runner.state().objects[&first].damage_marked, 0);
-        assert_eq!(runner.state().objects[&second].damage_marked, 4);
+        assert_eq!(
+            runner.state().objects[&first].damage_marked(Reader::Outside),
+            0
+        );
+        assert_eq!(
+            runner.state().objects[&second].damage_marked(Reader::Outside),
+            4
+        );
         assert_eq!(runner.state().players[0].crimes_committed_this_turn, 1);
     }
 }
@@ -2670,7 +2699,7 @@ fn x_mana_mixed_requirement_life_and_exile_shapes_refuse_atomically() {
             },
             1,
         ),
-        ("unbounded sacrifice", count_creatures(u32::MAX), 1),
+        ("unbounded sacrifice", variable_creatures(), 1),
         (
             "aggregate sacrifice",
             AbilityCost::Sacrifice(SacrificeCost::new(
@@ -2877,7 +2906,10 @@ fn run_targeted_tap_creatures_sibling(bulk: bool) {
     assert!(runner.state().stack.is_empty());
     assert_eq!(runner.state().objects[&fodder].zone, Zone::Battlefield);
     assert!(!runner.state().objects[&fodder].tapped);
-    assert_eq!(runner.state().objects[&target].damage_marked, 0);
+    assert_eq!(
+        runner.state().objects[&target].damage_marked(Reader::Outside),
+        0
+    );
 }
 
 #[test]
@@ -2959,7 +2991,7 @@ fn run_modal_symbolic_counter_sibling(targeted: bool, x: u32) {
         .objects
         .get_mut(&battery)
         .unwrap()
-        .counters
+        .counters_mut(Reader::Outside)
         .insert(charge.clone(), 2);
     runner
         .act(GameAction::ActivateAbility {
@@ -3017,11 +3049,16 @@ fn run_modal_symbolic_counter_sibling(targeted: bool, x: u32) {
     }
     assert_eq!(runner.state().objects[&fodder].zone, Zone::Battlefield);
     assert_eq!(
-        runner.state().objects[&battery].counters.get(&charge),
+        runner.state().objects[&battery]
+            .counters(Reader::Outside)
+            .get(&charge),
         Some(&2)
     );
     assert!(runner.state().stack.is_empty());
-    assert_eq!(runner.state().objects[&victim].damage_marked, 0);
+    assert_eq!(
+        runner.state().objects[&victim].damage_marked(Reader::Outside),
+        0
+    );
 }
 
 fn assert_modal_sibling_refusal(
@@ -3180,7 +3217,10 @@ fn x_mana_modal_count_only_pays_after_mode_x_and_optional_target() {
             }
             runner.resolve_top();
             if targeted {
-                assert_eq!(runner.state().objects[&victim].damage_marked, x);
+                assert_eq!(
+                    runner.state().objects[&victim].damage_marked(Reader::Outside),
+                    x
+                );
                 assert_eq!(runner.state().players[0].crimes_committed_this_turn, 1);
             } else {
                 assert_eq!(

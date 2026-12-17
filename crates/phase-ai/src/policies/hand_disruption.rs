@@ -1,6 +1,7 @@
 use engine::game::filter::{
     matches_target_filter, player_matches_target_filter_in_state, FilterContext,
 };
+use engine::game::object_reads::Reader;
 use engine::game::players;
 use engine::types::ability::{Effect, TargetFilter, TargetRef};
 use engine::types::actions::GameAction;
@@ -256,7 +257,11 @@ pub(crate) fn disruption_window_score(
 fn visible_hand_card_value(object: &engine::game::game_object::GameObject) -> f64 {
     let mana_value = object.mana_cost.mana_value() as f64;
     let type_bonus = if object.card_types.core_types.contains(&CoreType::Creature) {
-        ((object.power.unwrap_or(0) + object.toughness.unwrap_or(0)).max(0) as f64 / 12.0).min(0.18)
+        ((object.power(Reader::Outside).unwrap_or(0)
+            + object.toughness(Reader::Outside).unwrap_or(0))
+        .max(0) as f64
+            / 12.0)
+            .min(0.18)
     } else {
         0.08
     };
@@ -307,6 +312,7 @@ mod tests {
                     selection: engine::types::ability::CardSelectionMode::Chosen,
                     choice_optional: false,
                     reveal: true,
+                    cardinality: engine::types::ability::ObjectSelectionCardinality::SINGLE,
                 },
             ),
         );
@@ -372,6 +378,7 @@ mod tests {
                     selection: engine::types::ability::CardSelectionMode::Chosen,
                     choice_optional: false,
                     reveal: true,
+                    cardinality: engine::types::ability::ObjectSelectionCardinality::SINGLE,
                 },
             )
             .sub_ability(AbilityDefinition::new(
@@ -442,6 +449,7 @@ mod tests {
                 selection: engine::types::ability::CardSelectionMode::Chosen,
                 choice_optional: false,
                 reveal: true,
+                cardinality: engine::types::ability::ObjectSelectionCardinality::SINGLE,
             },
             Vec::new(),
             peek,
@@ -556,6 +564,7 @@ mod tests {
                 selection: engine::types::ability::CardSelectionMode::Chosen,
                 choice_optional: false,
                 reveal: true,
+                cardinality: engine::types::ability::ObjectSelectionCardinality::SINGLE,
             },
             Vec::new(),
             peek,
@@ -648,6 +657,7 @@ mod tests {
                 selection: engine::types::ability::CardSelectionMode::Chosen,
                 choice_optional: false,
                 reveal: true,
+                cardinality: engine::types::ability::ObjectSelectionCardinality::SINGLE,
             },
             Vec::new(),
             peek,
@@ -712,6 +722,7 @@ mod tests {
             selection: engine::types::ability::CardSelectionMode::Chosen,
             choice_optional: false,
             reveal: true,
+            cardinality: engine::types::ability::ObjectSelectionCardinality::SINGLE,
         };
         assert!(reveal_hand_matches_chosen_player_target(
             &state,
@@ -735,6 +746,7 @@ mod tests {
             selection: engine::types::ability::CardSelectionMode::Chosen,
             choice_optional: false,
             reveal: true,
+            cardinality: engine::types::ability::ObjectSelectionCardinality::SINGLE,
         };
         assert!(!reveal_hand_matches_chosen_player_target(
             &state,
