@@ -160,6 +160,10 @@ pub(super) fn reach_combat_damage(
                 declared || blocks.is_empty(),
                 "the requested blockers must actually be declared"
             );
+            // CR 510.4 + CR 510.3: a first-strike combat's first combat damage step
+            // ends with an empty priority window; pass it so the second step runs and
+            // every caller sees the complete damage.
+            events.extend(runner.pass_combat_damage_window());
             return events;
         }
         match &runner.state().waiting_for {
@@ -561,9 +565,25 @@ fn goblin_psychopath_loss_redirects_every_blocked_portion_to_its_controller() {
     // simultaneous combat damage instance go to its controller instead.
     assert_eq!(runner.life(P0), 15);
     assert_eq!(runner.life(P1), 20);
-    let mut redirected = damage_amounts(&events, attacker, TargetRef::Player(P0));
-    redirected.sort_unstable();
-    assert_eq!(redirected, vec![2, 3]);
+    // CR 510.2 + CR 614.9 + CR 120.4b: after redirection the same source
+    // deals both assignments to one player in a single combat damage hit.
+    assert_eq!(
+        damage_amounts(&events, attacker, TargetRef::Player(P0)),
+        [5]
+    );
+    let player_hits: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            GameEvent::CombatDamageDealtToPlayer {
+                player_id,
+                source_amounts,
+                total_damage,
+                ..
+            } => Some((*player_id, source_amounts.as_slice(), *total_damage)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(player_hits, [(P0, &[(attacker, 5)][..], 5)]);
     assert!(damage_amounts(&events, attacker, TargetRef::Player(P1)).is_empty());
     assert_eq!(runner.state().objects[&attacker].zone, Zone::Battlefield);
     assert_eq!(
@@ -635,8 +655,8 @@ fn unblocked_case(won: bool, double_strike: bool) {
                 .expect("combat exists")
                 .first_strike_done
         );
-        // Ordered life events observe the intermediate total even when both
-        // unblocked steps complete in the same public action.
+        // Ordered life events observe the intermediate total across the two steps:
+        // the driver passes the CR 510.3 window between them.
         let mut life = 20;
         let totals: Vec<_> = events
             .iter()

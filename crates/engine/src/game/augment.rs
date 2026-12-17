@@ -82,7 +82,8 @@ pub fn resolve_combine_host(
             };
             state
                 .park_ability_continuation(PendingContinuation::new(Box::new(continuation), state));
-            state.waiting_for = WaitingFor::ChooseFromZoneChoice {
+            state.set_waiting_for(WaitingFor::ChooseFromZoneChoice {
+                prior_choices: Default::default(),
                 player: ability.controller,
                 cards: hosts,
                 count: 1,
@@ -90,7 +91,7 @@ pub fn resolve_combine_host(
                 constraint: None,
                 source_id: ability.source_id,
                 reciprocal_role: None,
-            };
+            });
             events.push(GameEvent::EffectResolved {
                 kind: EffectKind::CombineHost,
                 source_id: ability.source_id,
@@ -149,7 +150,8 @@ pub fn resolve_choose_augment_and_combine(
             };
             state
                 .park_ability_continuation(PendingContinuation::new(Box::new(continuation), state));
-            state.waiting_for = WaitingFor::ChooseFromZoneChoice {
+            state.set_waiting_for(WaitingFor::ChooseFromZoneChoice {
+                prior_choices: Default::default(),
                 player: ability.controller,
                 cards: candidates,
                 count: 1,
@@ -157,7 +159,7 @@ pub fn resolve_choose_augment_and_combine(
                 constraint: None,
                 source_id: ability.source_id,
                 reciprocal_role: None,
-            };
+            });
             events.push(GameEvent::EffectResolved {
                 kind: EffectKind::ChooseAugmentAndCombineWithHost,
                 source_id: ability.source_id,
@@ -294,7 +296,8 @@ fn combine_card_with_host(
             .get(&augment_id)
             .map(|obj| zones::capture_attachment_snapshot(state, obj))
             .unwrap_or_default();
-        zones::apply_zone_exit_cleanup(state, augment_id, zone, Zone::Battlefield, attachments);
+        zones::apply_raw_zone_exit_cleanup(state, augment_id, zone, Zone::Battlefield, attachments);
+        zones::finish_object_departure(state, augment_id, zone, Zone::Battlefield);
         zones::absorb_component(state, augment_id, Some(zone));
     }
 

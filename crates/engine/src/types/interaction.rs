@@ -306,6 +306,7 @@ pub enum InteractionManaComparator {
 pub enum InteractionManaAbilityActivationScope {
     OfSpellType,
     Any,
+    AnyNonSpellPayment,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +332,26 @@ pub enum InteractionManaSpecialAction {
     EndContinuousEffect,
     /// CR 116.2h: pay {2} to foretell a card from hand.
     Foretell,
+    /// CR 116.2f: pay a card’s Suspend cost.
+    Suspend,
+}
+
+/// CR 106.6: Viewer-safe mirror of the runtime `SpellProperty` leaf — a static
+/// property of the spell a restricted mana may be spent on. A fieldless string
+/// enum (not a `String` payload) so the wire cannot carry an unknown property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "interaction-bindings", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "interaction-bindings", ts(rename_all = "camelCase"))]
+pub enum InteractionManaSpellProperty {
+    /// CR 903.3d + CR 108.3: "your commander".
+    Commander,
+    /// CR 108.3: "spells you don't own".
+    NotOwnedByCaster,
+    /// CR 113.1 + CR 113.3: no abilities of any category.
+    NoAbilities,
+    /// CR 202.1 + CR 107.3: printed mana cost has no `{X}`.
+    WithoutXInManaCost,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,6 +439,9 @@ pub enum InteractionManaRestriction {
         zone: InteractionZoneCode,
     },
     OnlyForFaceDownSpell,
+    OnlyForSpellProperty {
+        property: InteractionManaSpellProperty,
+    },
     OnlyForAny {
         restrictions: Vec<InteractionManaRestriction>,
     },
@@ -520,6 +544,7 @@ pub enum InteractionActionCode {
     UntapLandForMana,
     SpendPoolMana,
     UnspendPoolMana,
+    ArrangeLibraryTop,
     SelectCards,
     ChooseRemoveCounterCostDistribution,
     SelectCoinFlips,
@@ -544,6 +569,7 @@ pub enum InteractionActionCode {
     SubmitSideboard,
     ChoosePlayDraw,
     ChooseStartingPlayer,
+    ChooseDrawStepPlayer,
     ChooseOption,
     SubmitVoteCandidate,
     SubmitSpellbookDraft,
@@ -571,6 +597,7 @@ pub enum InteractionActionCode {
     RespondToSpliceOffer,
     DecideOptionalEffectAndRemember,
     PayUnlessCost,
+    SayPhrase,
     ChooseUnlessCostBranch,
     ChooseActivationCostBranch,
     PayCombatTax,
@@ -739,6 +766,8 @@ pub enum InteractionRoleCode {
     CastingCost,
     VoteOption,
     VoteCandidate,
+    /// An object one repetition of a loop shortcut changes.
+    Changed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -886,11 +915,17 @@ pub enum InteractionRelationSourceConstraint {
 #[cfg_attr(feature = "interaction-bindings", ts(rename_all = "camelCase"))]
 pub enum InteractionShortcutPointKind {
     Targets,
+    /// CR 508.1b: which player, planeswalker or battle an attacking creature attacks — chosen, not
+    /// targeted (CR 115.1).
+    Defender,
     ConvokeTaps,
     Mode,
     MayChoice,
     UnlessBreak,
     ManaColor,
+    Order,
+    /// CR 514.1: the cleanup discard, whose cards are chosen live.
+    CleanupDiscard,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -932,10 +967,7 @@ pub struct InteractionShortcutPin {
     /// outnumber the point's published `max` — and both limbs bind the same partition,
     /// which only an `IterationCount::Fixed` can fill. Under a fixed count that
     /// partition is `amounts`: one part per announced subject, in the sequence's own
-    /// order, every part at least 1, summing to the DECLARED count. An until-lethal
-    /// count has nothing to partition and refuses BOTH limbs — an empty `amounts` does
-    /// not rescue a longer `choice_ids` list — so no announcement order past the head
-    /// is declarable through this ingress.
+    /// order, every part at least 1, summing to the DECLARED count.
     ///
     /// A sequenced pin is admissible only on a `Targets` point whose published `max`
     /// is 1: a multi-position slot needs a per-position carrier a flat list cannot
@@ -970,6 +1002,8 @@ pub enum InteractionResponseSpec {
         min_total: u32,
         max_total: u32,
         exact_total: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decline_choice: Option<InteractionChoiceId>,
     },
     AssignDamage {
         total: u32,
@@ -983,6 +1017,10 @@ pub enum InteractionResponseSpec {
         include_all: bool,
         engine_validated: bool,
         escape: Option<InteractionChoiceId>,
+        confirm: ConfirmSemantics,
+    },
+    LibraryTopArrangement {
+        sets: Vec<InteractionLibraryTopSet>,
         confirm: ConfirmSemantics,
     },
     GroupedSequence {
@@ -1042,12 +1080,22 @@ pub enum InteractionResponseSpec {
     /// The doc lives on the VARIANT rather than on `preview`: ts_rs emits field docs into
     /// the generated bindings as JSDoc but drops variant docs, and a comment block in the
     /// middle of a union keeps that file from being one declaration per line.
+    ///
+    /// `period` states one repetition — its net change (`None` without a signature), the objects
+    /// it changes and the cards whose abilities make it up — and is absent when the offer states
+    /// none of these.
     Shortcut {
         count: InteractionShortcutCountSpec,
         points: Vec<InteractionShortcutPoint>,
         allow_decline: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         preview: Vec<InteractionShortcutPreview>,
+        /// CR 732.2a: the outcome the engine projects for the ending the declarer selects —
+        /// `None` where no ending the picker admits reaches one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<InteractionShortcutOutcome>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        period: Option<InteractionShortcutPeriod>,
         confirm: ConfirmSemantics,
     },
     /// CR 732.2b + CR 732.2c: the proposal this player is being asked to accept, published so
@@ -1068,12 +1116,11 @@ pub enum InteractionResponseSpec {
     /// `declared` is what the DECLARED count does: the same element vocabulary the offer's own
     /// published list carries, minted by the same producer over the allocation the proposer
     /// actually declared. Absent only on a declaration whose PARTITION cannot be stated: an
-    /// order-only one (CR 732.1b: an until-lethal proposal names no count to partition, so a
-    /// magnitude there could only be invented), and one whose segments cannot be read back
+    /// order-only one, and one whose segments cannot be read back
     /// against the announced-target decision's own published ids and total. A declaration whose
     /// partition IS stated and whose magnitudes are not — a proposal carrying no per-period
-    /// signature, or one whose per-slot life charge resolves to a seat the declaration never
-    /// announces (CR 119.3) — is published with its allocation and an EMPTY entry list: segment
+    /// signature, or one whose announced seats do not carry the period's life charge (CR 119.3)
+    /// — is published with its allocation and an EMPTY entry list: segment
     /// lengths are not magnitudes, and a responder judging accept-or-shorten against half the
     /// proposal is the partial statement this projection rules out. See
     /// `game::interaction::declared_sequence_preview`.
@@ -1098,8 +1145,80 @@ pub enum InteractionResponseSpec {
         declared: Option<InteractionShortcutPreview>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allocation_group: Option<u32>,
+        /// CR 732.2a + CR 732.2b: the outcome the proposal reaches at its current ending point.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<InteractionShortcutOutcomeKind>,
         confirm: ConfirmSemantics,
     },
+}
+
+/// The projection-layer code for `analysis::loop_check::WinKind`, mapped by an exhaustive `match`
+/// in `game::interaction`. Variant names serialize verbatim, matching the client's existing
+/// `comboShortcut.winKind.*` labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "interaction-bindings", derive(ts_rs::TS))]
+pub enum InteractionShortcutOutcomeKind {
+    LethalDamage,
+    PoisonLoss,
+    Decking,
+    ImmediateWin,
+    ExtraTurns,
+    Advantage,
+}
+
+/// CR 732.2a: the outcome a declarer's selected ending reaches, projected by the engine
+/// (`analysis::loop_check::outcome_at_ending`) so the dialog renders it rather than deriving it.
+///
+/// `count` is the picker count the outcome is stated at, the same pairing
+/// [`InteractionShortcutPreview::count`] makes: a game-ending outcome is reached only at the
+/// count its proved crossing lands on, and the picker stops there. `None` states an outcome that
+/// holds at whatever ending is selected, such as an advantage's accrual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "interaction-bindings", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "interaction-bindings", ts(rename_all = "camelCase"))]
+pub struct InteractionShortcutOutcome {
+    pub count: Option<u32>,
+    pub kind: InteractionShortcutOutcomeKind,
+}
+
+/// CR 732.2a: what one repetition of the offered period does — its net change, the objects it
+/// changes and the cards whose abilities make it up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "interaction-bindings", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "interaction-bindings", ts(rename_all = "camelCase"))]
+pub struct InteractionShortcutPeriod {
+    pub entries: Option<Vec<InteractionShortcutPreviewEntry>>,
+    pub changes: Vec<InteractionShortcutObjectChange>,
+    pub sources: Vec<InteractionPresentationSurface>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "interaction-bindings", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "interaction-bindings", ts(rename_all = "camelCase"))]
+pub struct InteractionShortcutObjectChange {
+    pub object: InteractionPresentationSurface,
+    pub change: InteractionShortcutObjectChangeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "interaction-bindings", derive(ts_rs::TS))]
+#[serde(
+    tag = "type",
+    content = "data",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[cfg_attr(
+    feature = "interaction-bindings",
+    ts(rename_all = "camelCase", rename_all_fields = "camelCase")
+)]
+pub enum InteractionShortcutObjectChangeKind {
+    DamageMarked { amount: i32 },
+    Counters { counter_type: String, amount: i32 },
+    Remade,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1116,7 +1235,6 @@ pub enum InteractionResponseSpec {
 )]
 pub enum InteractionShortcutCountSpec {
     Fixed { min: u32, max: u32, suggested: u32 },
-    UntilLethal,
     WithoutEnd,
 }
 
@@ -1213,12 +1331,9 @@ pub struct InteractionShortcutPreview {
     /// per-seat life magnitudes are then each seat's RESOLVING announcements multiplied by that
     /// rate (CR 603.3d: its part, plus the trigger already in flight when that aims at it, less
     /// the last announcement, which never resolves), and they still total the period. On every
-    /// other offer a non-empty allocation still ships beside entries folded from the raw period,
-    /// because the allocation states the declaration and the entries state what the engine can
-    /// attribute. On the RESPOND side that separation goes one step further: a declaration whose
-    /// partition is stated and whose magnitudes are not ships this allocation beside an EMPTY
-    /// `entries`, rather than withholding the whole element
-    /// (`game::interaction::declared_sequence_preview`).
+    /// other offer the published list ships it beside entries folded from the raw period, and a
+    /// declared element (`declared_shortcut_preview`, `declared_sequence_preview`) ships it beside
+    /// an EMPTY `entries`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allocation: Vec<AmountAssignment>,
 }
@@ -1411,6 +1526,37 @@ pub struct ViewerInteraction {
     pub authorized_submitters: Vec<u8>,
     pub can_submit: bool,
     pub auto_pass_recommended: bool,
+    /// The id of the STACK ENTRY a reaction-aware "Pass turn" request is being
+    /// held for (a spell's entry id is its object id; an activated or triggered
+    /// ability's entry id is not an object): set exactly while the viewer's armed
+    /// request has stopped on the top of the stack because the ordinary Standard
+    /// ladder would keep that window. That ladder counts any meaningful action,
+    /// including a land play or a special action such as Foretell, so the entry
+    /// is the top of the stack, not necessarily an object the viewer's response
+    /// answers. It is also set for a recurring opposing trigger the request has
+    /// come back round to and leaves to the viewer (CR 732.2b). Absent for every
+    /// other request, mode and window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "interaction-bindings", ts(type = "number", optional))]
+    pub pass_turn_response_to: Option<u64>,
+    /// The seats whose turn-boundary request the viewer's `CancelAutoPass` would
+    /// withdraw (CR 723.5): the viewer's own request, and every request the
+    /// viewer installed for a seat it controls. The viewer's filtered state
+    /// carries only its own `auto_pass` entry, so this is the engine's answer to
+    /// "can this viewer cancel a request": empty when it cannot (a spectator, a
+    /// controlled seat whose request its controller installed, nobody armed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_turn_cancel_seats: Vec<u8>,
+    /// The id of each decision this viewer may answer, in slot order. It is the
+    /// identity of the decision itself, published outside the bounded
+    /// `opportunities`: the aggregate budget drops the whole opportunity list
+    /// when a large board's projection overflows, and a client that stages a
+    /// partial answer (the declare-blockers draft) must still tell a restored
+    /// decision from the one it discarded. Unchanged by an action that leaves the
+    /// decision standing (a preference, a hand reorder at a declaration);
+    /// rebound on a new decision and on a restore. Empty when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interaction_ids: Vec<InteractionId>,
     pub opportunities: Vec<InteractionOpportunity>,
     #[serde(default)]
     #[cfg_attr(
@@ -1461,6 +1607,9 @@ pub struct InteractionRelation {
     ts(rename_all = "camelCase", rename_all_fields = "camelCase")
 )]
 pub enum InteractionResponse {
+    LibraryTopArrangement {
+        arrangements: Vec<InteractionLibraryTopArrangement>,
+    },
     Choose {
         choice_id: InteractionChoiceId,
     },
@@ -1554,4 +1703,22 @@ pub struct InteractionPreview {
     /// list, minted by the same producer. Absent unless the request declares a shortcut split.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shortcut_preview: Option<InteractionShortcutPreview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "interaction-bindings", derive(ts_rs::TS))]
+pub struct InteractionLibraryTopSet {
+    pub holder: u8,
+    #[cfg_attr(feature = "interaction-bindings", ts(type = "Array<number>"))]
+    pub cards: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "interaction-bindings", derive(ts_rs::TS))]
+pub struct InteractionLibraryTopArrangement {
+    pub holder: u8,
+    #[cfg_attr(feature = "interaction-bindings", ts(type = "Array<number>"))]
+    pub top: Vec<u64>,
+    #[cfg_attr(feature = "interaction-bindings", ts(type = "Array<number>"))]
+    pub bottom: Vec<u64>,
 }

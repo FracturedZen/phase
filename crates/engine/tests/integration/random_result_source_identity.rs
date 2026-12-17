@@ -128,7 +128,6 @@ fn die_seed(result: u8) -> u64 {
 fn pin(runner: &mut GameRunner, seed: u64) {
     let state = runner.state_mut();
     state.rng_seed = seed;
-    state.rng_word_pos = 0;
     state.rng = GameRng::seed_from_u64(seed);
 }
 
@@ -316,6 +315,7 @@ impl Run {
                     player_id,
                     sides,
                     result,
+                    ..
                 } => Some((*player_id, *sides, *result)),
                 _ => None,
             })
@@ -1022,6 +1022,7 @@ fn move_definition(
     AbilityDefinition::new(
         AbilityKind::Spell,
         Effect::ChangeZone {
+            actor: engine::types::ability::LibraryInstructionActor::Controller,
             library_shuffle: Default::default(),
             origin: None,
             destination,
@@ -1868,6 +1869,7 @@ fn nothic_departed_source_draws_and_loses_life_for_its_trigger_controller() {
 
 fn self_move(origin: Zone, destination: Zone) -> Effect {
     Effect::ChangeZone {
+        actor: engine::types::ability::LibraryInstructionActor::Controller,
         library_shuffle: Default::default(),
         origin: Some(origin),
         destination,
@@ -2533,6 +2535,7 @@ fn synthetic_scoped_actor_survives_identity_transfer_without_borrowing_foreign_h
                     description: None,
                     source_name: String::new(),
                     subject_match_count: None,
+                    damage_total: None,
                     die_result: None,
                     provenance: None,
                 },
@@ -2586,6 +2589,7 @@ fn characteristic_branch(blink: bool) {
             amount: QuantityExpr::Ref {
                 qty: QuantityRef::Power {
                     scope: ObjectScope::Source,
+                    target_slot: engine::types::ability::PowerTargetSlot::Derived,
                 },
             },
             player: TargetFilter::Controller,
@@ -3004,6 +3008,7 @@ fn public_coin_keep_continuation_fixture(
         player_id: P0,
         sides: 20,
         result: Some(7),
+        pre_entry_source: None,
     };
     let owned = ResolvingTriggerContext {
         event: Some(owned_event.clone()),
@@ -3013,6 +3018,7 @@ fn public_coin_keep_continuation_fixture(
         // of the roll total. Leave it unset here; the caller context still
         // carries `Some(17)` to prove the restoration channels.
         match_count: None,
+        damage_total: None,
         die_result: Some(7),
     };
     state.current_trigger_event = owned.event.clone();
@@ -3066,11 +3072,13 @@ fn public_coin_keep_continuation_fixture(
         player_id: P1,
         sides: 20,
         result: Some(19),
+        pre_entry_source: None,
     };
     let caller = ResolvingTriggerContext {
         event: Some(caller_event.clone()),
         events: vec![caller_event],
         match_count: Some(17),
+        damage_total: None,
         die_result: Some(11),
     };
     state.current_trigger_event = caller.event.clone();
@@ -3109,7 +3117,8 @@ fn public_coin_keep_action_preserves_the_die_result_settled_by_its_continuation(
         GameEvent::DieRolled {
             player_id: P0,
             sides: 1,
-            result: Some(1)
+            result: Some(1),
+            ..
         }
     )));
     assert!(result.events.iter().any(|event| matches!(
@@ -3191,6 +3200,7 @@ fn public_coin_keep_continuation_publishes_each_paused_survivor_then_the_aggrega
                         player_id: P0,
                         sides: 1,
                         result: Some(1),
+                        ..
                     }
                 ))
                 .count(),
@@ -3223,6 +3233,7 @@ fn public_coin_keep_continuation_publishes_each_paused_survivor_then_the_aggrega
                 player_id: P0,
                 sides: 1,
                 result: Some(value),
+                ..
             } => Some(*value),
             _ => None,
         })
