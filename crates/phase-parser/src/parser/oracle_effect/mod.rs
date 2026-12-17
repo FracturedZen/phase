@@ -44229,10 +44229,12 @@ fn parse_relative_mv_constraint(lower: &str) -> Option<CastPermissionConstraint>
         || after_comparator.starts_with("than the triggering spell")
     {
         ObjectScope::EventSource
-    } else if after_comparator.starts_with("than it")
-        || after_comparator.starts_with("than that card")
-    {
-        ObjectScope::CostPaidObject
+    } else if after_comparator.starts_with("than") {
+        // Any other explicit referent ("than it" in Triple Triad's "each other
+        // card exiled this way with lesser mana value than it") names an object
+        // this bare-trigger reading cannot bind; leave it to the dedicated
+        // parsers that already handle those referents.
+        return None;
     } else {
         // CR 608.2h: In triggered abilities without an explicit referent ("with lesser mana value"),
         // the point of comparison is the spell on the stack that caused the ability to trigger.

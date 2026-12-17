@@ -1961,6 +1961,14 @@ fn parse_cast_permission_constraint_relative_mv() {
             },
         }),
     );
+    // An explicit non-trigger referent is not claimed by the relative rule
+    // (Triple Triad: "... with lesser mana value than it").
+    assert_eq!(
+        parse_cast_permission_constraint(
+            "each other card exiled this way with lesser mana value than it"
+        ),
+        None,
+    );
 }
 
 /// CR 120.2a + CR 608.2h (issue #5923): Kotis, the Fangkeeper's combat-damage
