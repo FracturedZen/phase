@@ -43282,12 +43282,7 @@ fn try_parse_cast_effect(lower: &str, ctx: &ParseContext) -> Option<Effect> {
             && duration.is_none()
             && match &alt_ability_cost {
                 None => {
-                    // #8140 (Rashmi): a constrained free cast of a revealed/tracked
-                    // card resolves now; the singular exiled-card anaphor keeps
-                    // main's rule.
-                    (constraint.is_none()
-                        || without_paying
-                        || !matches!(matched_anaphor, CastAnaphor::SingularExiledCard))
+                    (constraint.is_none() || without_paying)
                         && (without_paying || ctx.parent_target_is_chosen)
                 }
                 Some(_) => {

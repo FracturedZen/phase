@@ -23748,13 +23748,33 @@ fn optional_instruction_is_infeasible(
                             state, ability, id,
                         );
                     }
-                    // #8140 (Rashmi): judge the constraint with dynamic refs frozen,
-                    // as the cast itself will see it.
-                    let frozen_constraint = cast_from_zone::freeze_cast_permission_constraint(
-                        state,
-                        ability,
-                        constraint.clone(),
-                    );
+                    // #8140 (Rashmi) + CR 608.2h: a constraint whose value refers
+                    // to another object's mana value ("lesser mana value" than
+                    // the triggering spell) is resolved against that referent
+                    // here, as the cast itself will see it, so a revealed spell
+                    // with too great a mana value is not offered. Other dynamic
+                    // caps keep main's check. A private looked-at library pick
+                    // ("look at the top X ... cast a spell from among them",
+                    // Kiora) keeps main's deferred check too: CR 401.2 +
+                    // CR 608.2d — the looked-at cards stay hidden, so the
+                    // option is still offered and resolution bottoms them.
+                    let private_looked_at_pick =
+                        target.references_exiled_by_source() && object.zone == Zone::Library;
+                    let frozen_constraint = match constraint {
+                        _ if private_looked_at_pick => constraint.clone(),
+                        Some(crate::types::ability::CastPermissionConstraint::ManaValue {
+                            value:
+                                crate::types::ability::QuantityExpr::Ref {
+                                    qty: crate::types::ability::QuantityRef::ObjectManaValue { .. },
+                                },
+                            ..
+                        }) => cast_from_zone::freeze_cast_permission_constraint(
+                            state,
+                            ability,
+                            constraint.clone(),
+                        ),
+                        _ => constraint.clone(),
+                    };
                     if !crate::game::casting::cast_permission_constraint_allows_cast(
                         state,
                         object,
