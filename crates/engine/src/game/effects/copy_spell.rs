@@ -430,10 +430,12 @@ fn publish(state: &mut GameState, copy: StagedSpellCopy, events: &mut Vec<GameEv
 
     // CR 707.10 + CR 608.2c: Record that `copy_controller` copied a spell during this resolution
     // for "who copied the spell this way" (Tempt with Mayhem).
-    state.player_actions_this_way.insert((
-        copy_controller,
-        crate::types::events::PlayerActionKind::CopiedSpell,
-    ));
+    super::edit_player_actions_this_way(state, |actions| {
+        actions.insert((
+            copy_controller,
+            crate::types::events::PlayerActionKind::CopiedSpell,
+        ));
+    });
     events.push(GameEvent::PlayerPerformedAction {
         player_id: copy_controller,
         action: crate::types::events::PlayerActionKind::CopiedSpell,
