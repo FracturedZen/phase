@@ -2,6 +2,7 @@ import { Factory } from "fishery";
 
 import type {
   CopyTargetSlot,
+  DerivedViews,
   FormatConfig,
   GameAction,
   GameObject,
@@ -22,8 +23,39 @@ import type {
   TargetSelectionProgress,
   TargetSelectionSlot,
   WaitingFor,
+  ViewerInteraction,
 } from "../../adapter/types.ts";
 import { buildObjectMap } from "./gameObjectFactory.ts";
+import type { InteractionId, InteractionChoiceId } from "../../adapter/generated/interaction";
+
+/** The two derived fields a current snapshot publishes for a viewer who may pass. */
+export function buildPassOffer(
+  destination: NonNullable<DerivedViews["pass_destination"]> = { type: "Step", data: "BeginCombat" },
+): Pick<DerivedViews, "pass_destination" | "pass_submission"> {
+  return {
+    pass_destination: destination,
+    pass_submission: {
+      interactionId: "priority" as InteractionId,
+      response: { type: "choose", data: { choiceId: "pass" as InteractionChoiceId } },
+    },
+  };
+}
+
+export function recommendedPassView(token: string, actor = 0): ViewerInteraction {
+  return {
+    waitingForKind: { code: "choose", terminal: false, simultaneous: null },
+    authorizedSubmitters: [actor], canSubmit: true, autoPassRecommended: true,
+    attachmentFans: {}, attachmentViews: {}, availability: { type: "inputRequired" },
+    opportunities: [{
+      interactionId: "priority" as InteractionId, surfaces: [],
+      progress: { selected: 0, minimum: 1, maximum: 1, aggregate: null, confirmable: true },
+      response: { type: "exactChoices", data: { choices: [{
+        id: token as InteractionChoiceId, status: { type: "available" },
+        surfaces: [{ type: "action", data: { code: "passPriority", actionId: null } }],
+      }] } },
+    }],
+  };
+}
 
 type PriorityWaitingFor = Extract<WaitingFor, { type: "Priority" }>;
 type GameOverWaitingFor = Extract<WaitingFor, { type: "GameOver" }>;
@@ -72,6 +104,7 @@ type SeparatePilesPartitionWaitingFor = Extract<WaitingFor, { type: "SeparatePil
 type SeparatePilesChoiceWaitingFor = Extract<WaitingFor, { type: "SeparatePilesChoice" }>;
 type LearnChoiceWaitingFor = Extract<WaitingFor, { type: "LearnChoice" }>;
 type EachPlayerCopyChosenWaitingFor = Extract<WaitingFor, { type: "EachPlayerCopyChosenSelection" }>;
+type RemoveCountersWaitingFor = Extract<WaitingFor, { type: "RemoveCountersChoice" }>;
 type WaitingForWithData = Extract<WaitingFor, { data: object }>;
 
 /**
@@ -513,6 +546,14 @@ export const discardChoiceWaitingForFactory =
       source_id: 1,
       effect_kind: "Discard",
     },
+  }));
+
+export class RemoveCountersWaitingForFactory extends PlayerWaitingForFactory<RemoveCountersWaitingFor> {}
+
+export const removeCountersWaitingForFactory =
+  RemoveCountersWaitingForFactory.define((): RemoveCountersWaitingFor => ({
+    type: "RemoveCountersChoice",
+    data: { player: 0, available: [], pending_effect: {} },
   }));
 
 export class ConniveDiscardWaitingForFactory extends PlayerWaitingForFactory<ConniveDiscardWaitingFor> {}
@@ -995,6 +1036,10 @@ export class WaitingForVariantFactory extends Factory<WaitingFor, WaitingForTran
     return this.variant(discardChoiceWaitingForFactory.withData(data).build());
   }
 
+  removeCounters(data: Partial<RemoveCountersWaitingFor["data"]> = {}) {
+    return this.variant(removeCountersWaitingForFactory.withData(data).build());
+  }
+
   conniveDiscard(data: Partial<ConniveDiscardWaitingFor["data"]> = {}) {
     return this.variant(conniveDiscardWaitingForFactory.withData(data).build());
   }
@@ -1334,6 +1379,10 @@ export class GameStateFactory extends Factory<GameState> {
 
   discardChoice(data: Partial<DiscardChoiceWaitingFor["data"]> = {}) {
     return this.waitingFor(waitingForFactory.discardChoice(data).build());
+  }
+
+  removeCounters(data: Partial<RemoveCountersWaitingFor["data"]> = {}) {
+    return this.waitingFor(waitingForFactory.removeCounters(data).build());
   }
 
   conniveDiscard(data: Partial<ConniveDiscardWaitingFor["data"]> = {}) {

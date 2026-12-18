@@ -1073,11 +1073,17 @@ fn stack_row_of_a_face_down_cast_has_no_printing_and_ignores_cached_lki() {
             "{viewer:?}: no printing from the cached earlier incarnation: {row}"
         );
     }
-    // The opponent's filtered cache still holds the earlier incarnation's name (parity); it
-    // carries no printing.
+    // CR 708.5: the opponent can't look at the face-down spell, so its filtered cache drops
+    // the earlier incarnation's last-known information under the same id. The controller's
+    // view keeps it.
     let p1 = filter_state_for_viewer(board.state(), P1);
-    assert!(json(&p1.lki_cache[&trap]).get("printing").is_none());
-    assert_eq!(p1.lki_cache[&trap].name, MORPH_NAME);
+    assert!(
+        !p1.lki_cache.contains_key(&trap),
+        "the opponent's cache must not name the face-down spell"
+    );
+    let p0_view = filter_state_for_viewer(board.state(), P0);
+    assert_eq!(p0_view.lki_cache[&trap].name, MORPH_NAME);
+    assert!(json(&p0_view.lki_cache[&trap]).get("printing").is_none());
     board.assert_exposure_rule("face-down cast row");
 }
 
@@ -1120,6 +1126,7 @@ fn triggered_stack_rows_follow_their_latched_authority() {
                 description: None,
                 source_name: name.to_string(),
                 subject_match_count: None,
+                damage_total: None,
                 die_result: None,
                 provenance: None,
             },
@@ -2033,7 +2040,7 @@ fn face_down_cast_conceals_the_printing_through_turn_up_and_departure() {
     board.assert_nowhere("BEAST", "resolved face down");
     board.act(GameAction::TurnFaceUp {
         object_id: morph,
-        x: 0,
+        x: Some(0),
     });
     let object = &board.state().objects[&morph];
     assert!(!object.face_down, "reach: turned face up");

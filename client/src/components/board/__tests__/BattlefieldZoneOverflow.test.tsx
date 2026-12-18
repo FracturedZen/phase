@@ -11,6 +11,7 @@ import { usePreferencesStore } from "../../../stores/preferencesStore.ts";
 import { useUiStore } from "../../../stores/uiStore.ts";
 import { buildGameObjectWithCoreTypes, buildObjectMap } from "../../../test/factories/gameObjectFactory.ts";
 import { buildGameState, buildPlayers, buildPriorityWaitingFor } from "../../../test/factories/gameStateFactory.ts";
+import { passTurnEnvelopes } from "../../../test/factories/passTurnEnvelopes.ts";
 import type { GroupedPermanent as GroupedPermanentType } from "../../../viewmodel/battlefieldProps.ts";
 import { BattlefieldZoneOverflow } from "../BattlefieldZoneOverflow.tsx";
 import { BoardInteractionContext } from "../BoardInteractionContext.tsx";
@@ -82,6 +83,7 @@ function makeCreature(id: number, power = 2, toughness = 2): GameObject {
 }
 
 function renderOverflow(options: {
+  capacity?: number;
   groups?: GroupedPermanentType[];
   includePreview?: boolean;
   objects?: Record<string, GameObject>;
@@ -90,6 +92,7 @@ function renderOverflow(options: {
   selectableSacrificeObjectIds?: Set<number>;
   validTargetObjectIds?: Set<number>;
   committedAttackerIds?: Set<number>;
+  showActivationRings?: boolean;
   zone?: "lands" | "support" | "creatures";
 } = {}) {
   const groups = options.groups ?? makeGroups(9);
@@ -97,7 +100,7 @@ function renderOverflow(options: {
     ...groups.flatMap((group) => group.ids).map((id) => makeObject(id)),
   );
   useGameStore.setState({ gameState: makeState(objects) });
-  return render(
+  const view = (capacity?: number) => (
     <BoardInteractionContext.Provider
       value={{
         activatableObjectIds: options.activatableObjectIds ?? new Set(),
@@ -108,6 +111,7 @@ function renderOverflow(options: {
         manaTappableObjectIds: new Set([1]),
         selectableSacrificeObjectIds: options.selectableSacrificeObjectIds ?? new Set(),
         selectableManaCostCreatureIds: new Set(),
+        showActivationRings: options.showActivationRings ?? true,
         undoableTapObjectIds: new Set(),
         validAttackerIds: new Set(),
         validTargetObjectIds: options.validTargetObjectIds ?? new Set(),
@@ -116,11 +120,14 @@ function renderOverflow(options: {
       <BattlefieldZoneOverflow
         groups={groups}
         zone={options.zone ?? "lands"}
+        capacity={capacity}
         side="left"
       />
       {options.includePreview ? <GameCardPreview /> : null}
-    </BoardInteractionContext.Provider>,
+    </BoardInteractionContext.Provider>
   );
+  const rendered = render(view(options.capacity));
+  return { ...rendered, resize: (capacity: number) => rendered.rerender(view(capacity)) };
 }
 
 describe("BattlefieldZoneOverflow", () => {
@@ -179,6 +186,27 @@ describe("BattlefieldZoneOverflow", () => {
     vi.clearAllMocks();
   });
 
+  it.each(["lands", "support"] as const)("keeps %s inline when collapse is off even over capacity", (zone) => {
+    usePreferencesStore.setState({ collapseLands: "off", collapseSupport: "off" });
+    const { container } = renderOverflow({ zone, groups: makeGroups(2), capacity: 1 });
+    expect(container.querySelector("[data-zone-summary]")).toBeNull();
+    expect(container.querySelectorAll("[data-permanent-card]")).toHaveLength(2);
+  });
+
+  it("keeps the open drawer dismissible when its row fits again under auto", () => {
+    usePreferencesStore.setState({ collapseLands: "auto" });
+    const original = document.body.style.overflow;
+    const { resize } = renderOverflow({ groups: makeGroups(2), capacity: 1 });
+    fireEvent.click(screen.getByRole("button", { name: /open lands drawer/i }));
+    expect(document.body.style.overflow).toBe("hidden");
+    resize(2);
+    const dialog = screen.getByRole("dialog", { name: /lands/i });
+    fireEvent.click(within(dialog).getAllByRole("button", { name: "Close" })[0]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.body.style.overflow).toBe(original);
+    expect(screen.queryByRole("button", { name: /open lands drawer/i })).toBeNull();
+  });
+
   it("collapses crowded zones into a summary tile with animation anchor ids", () => {
     const { container } = renderOverflow();
 
@@ -231,6 +259,25 @@ describe("BattlefieldZoneOverflow", () => {
 
     fireEvent.click(screen.getAllByRole("button", { name: "Close" })[1]);
     expect(screen.queryByRole("dialog", { name: /lands/i })).not.toBeInTheDocument();
+  });
+
+  it("keeps active prompt cues and drawer access while passive summary cues are paused", () => {
+    renderOverflow({
+      showActivationRings: false,
+      activatableObjectIds: new Set([1]),
+      boardChoiceObjectIds: new Set([1, 2]),
+      selectableSacrificeObjectIds: new Set([1]),
+      validTargetObjectIds: new Set([2]),
+    });
+    const summary = screen.getByRole("button", { name: /open lands drawer/i });
+    expect(summary.classList.contains("ring-cyan-300/40")).toBe(true);
+    expect(summary.querySelector(".bg-cyan-400")).toBeNull();
+    expect(summary.querySelector(".bg-indigo-400")).toBeNull();
+    expect(summary.querySelector(".bg-lime-300")).not.toBeNull();
+    expect(summary.querySelector(".bg-red-500")).not.toBeNull();
+    expect(summary.querySelector(".bg-sky-400")).not.toBeNull();
+    fireEvent.click(summary);
+    expect(screen.queryByRole("dialog")).not.toBeNull();
   });
 
   describe("global activation boundary", () => {
@@ -312,7 +359,11 @@ describe("BattlefieldZoneOverflow", () => {
       fireEvent.keyDown(outside, { key: " " });
       fireEvent.keyDown(outside, { key: "Enter" });
       act(() => {
-        useGameStore.setState({ gameState: { ...gameState, auto_pass: { 0: { type: "UntilTurnBoundary", until: "EndOfCurrentTurn" } } } });
+        // The engine publishes that the viewer can cancel its own armed request.
+        useGameStore.setState({
+          gameState: { ...gameState, auto_pass: { 0: { type: "UntilTurnBoundary", until: "EndOfCurrentTurn" } } },
+          viewerInteraction: passTurnEnvelopes.plainOwnRequest.viewerInteraction,
+        });
       });
       fireEvent.keyDown(outside, { key: "Enter" });
 

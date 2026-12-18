@@ -26,7 +26,8 @@ use nom::sequence::{pair, preceded, terminated};
 use nom::Parser;
 
 use super::oracle_ir::context::{
-    DepartureSubjectNoun, ParseContext, PlayerAntecedents, TriggerConditionObjects,
+    DemonstrativeObjectPin, DepartureSubjectNoun, ParseContext, PlayerAntecedents,
+    TriggerConditionObjects,
 };
 use super::oracle_nom::bridge::nom_on_lower;
 use super::oracle_nom::condition::{
@@ -269,11 +270,8 @@ pub(crate) fn parse_quantity_ref_with_context(
     // is a dynamic amount from the preceding RemoveCounter effect, not an
     // object count over a battlefield type phrase.
     if let Ok((rest, _)) = tag::<_, _, OracleError<'_>>("the number of ").parse(trimmed) {
-        if try_parse_counters_removed_this_way(rest) {
-            return Some(QuantityRef::PreviousEffectAmount {
-                channel: crate::types::ability::DamageChannel::Total,
-                aggregate: AggregateFunction::Sum,
-            });
+        if let Ok((_, qty)) = parse_counters_removed_this_way(rest) {
+            return Some(qty);
         }
     }
 
@@ -600,6 +598,7 @@ pub(crate) fn parse_quantity_ref_with_context(
         if let Ok((_, (kind, source))) = parse_opponent_dealt_damage_clause(rest) {
             return Some(QuantityRef::PlayerCount {
                 filter: PlayerFilter::OpponentDealtDamage {
+                    window: crate::types::ability::HistoryWindow::ThisTurn,
                     kind,
                     source: source.map(Box::new),
                     // Count context ("for each opponent dealt …") has no
@@ -1580,25 +1579,27 @@ fn parse_dealt_damage_phrase(input: &str) -> nom::IResult<&str, (), OracleError<
 /// a leading group size declines here and is left to the for-each expression
 /// grammar. The `not` guard is required because `parse_counter_type_typed`'s
 /// open `Generic` arm would otherwise accept "five" as a counter type.
-fn parse_counters_removed_phrase(input: &str) -> nom::IResult<&str, (), OracleError<'_>> {
+pub(super) fn parse_counters_removed_phrase(
+    input: &str,
+) -> nom::IResult<&str, Option<CounterType>, OracleError<'_>> {
     fn counter_noun(input: &str) -> nom::IResult<&str, &str, OracleError<'_>> {
         alt((tag("counters"), tag("counter"))).parse(input)
     }
-    value(
-        (),
+    preceded(
         (
             opt(alt((tag("the number of "), tag("number of ")))),
             not(nom_quantity::parse_for_each_group_size),
+        ),
+        terminated(
             alt((
-                value(
-                    (),
-                    (
+                map(
+                    terminated(
                         nom_primitives::parse_counter_type_typed,
-                        tag(" "),
-                        counter_noun,
+                        (tag(" "), counter_noun),
                     ),
+                    Some,
                 ),
-                value((), counter_noun),
+                value(None, counter_noun),
             )),
             tag(" removed"),
         ),
@@ -1626,15 +1627,7 @@ fn parse_opponent_dealt_damage_clause(
     let (input, _) = tag(" ").parse(input)?;
     let (input, _) = alt((tag("were"), tag("was"))).parse(input)?;
     let (input, _) = tag(" dealt ").parse(input)?;
-    // CR 120.2a/120.2b: the damage-kind literal. Order matters — the
-    // combat/noncombat qualifiers precede the bare "damage" so they win; the
-    // three literals start with c/n/d, so no prefix collision.
-    let (input, kind) = alt((
-        value(DamageKindFilter::CombatOnly, tag("combat damage")),
-        value(DamageKindFilter::NoncombatOnly, tag("noncombat damage")),
-        value(DamageKindFilter::Any, tag("damage")),
-    ))
-    .parse(input)?;
+    let (input, kind) = parse_damage_kind_literal(input)?;
     // CR 120.9: optional "by <source>" restriction. The source phrase is
     // isolated from the optional trailing " this turn" with a combinator
     // (`take_until` / `eof`), then parsed via the `parse_target` + " or " +
@@ -1643,6 +1636,15 @@ fn parse_opponent_dealt_damage_clause(
     let (input, _) = opt(tag(" this turn")).parse(input)?;
     let (input, _) = eof.parse(input)?;
     Ok((input, (kind, source)))
+}
+
+pub(super) fn parse_damage_kind_literal(input: &str) -> OracleResult<'_, DamageKindFilter> {
+    alt((
+        value(DamageKindFilter::CombatOnly, tag("combat damage")),
+        value(DamageKindFilter::NoncombatOnly, tag("noncombat damage")),
+        value(DamageKindFilter::Any, tag("damage")),
+    ))
+    .parse(input)
 }
 
 /// CR 120.9 + CR 608.2i: Parse a damage-source phrase ("~", "a Dragon", "~ or a
@@ -1661,21 +1663,33 @@ fn parse_damage_source_chain(input: &str) -> OracleResult<'_, TargetFilter> {
             nom::error::ErrorKind::Tag,
         )));
     }
-    let filter = parse_source_chain_phrase(phrase);
+    let (_, filter) = parse_source_chain_phrase(phrase)?;
     Ok((rest, filter))
 }
 
 /// Recursively parse "X or Y or ..." over a fully-isolated source phrase using
 /// `parse_target` (which maps "~" → `SelfRef` and "a Dragon" → `Typed{Dragon}`)
 /// and `merge_or_filters` to fold the disjunction.
-fn parse_source_chain_phrase(phrase: &str) -> TargetFilter {
-    let (first, rest) = parse_target(phrase);
+fn parse_source_chain_phrase(phrase: &str) -> OracleResult<'_, TargetFilter> {
+    let (rest, first) = parse_damage_source(phrase)?;
     let rest = rest.trim_start();
     if let Ok((after, _)) = tag::<_, _, OracleError<'_>>("or ").parse(rest) {
-        let second = parse_source_chain_phrase(after);
-        return merge_or_filters(first, second);
+        let (rest, second) = parse_source_chain_phrase(after)?;
+        return Ok((rest, merge_or_filters(first, second)));
     }
-    first
+    let (rest, _) = eof.parse(rest)?;
+    Ok((rest, first))
+}
+
+pub(super) fn parse_damage_source(phrase: &str) -> OracleResult<'_, TargetFilter> {
+    let (source, rest) = parse_target(phrase);
+    if source == TargetFilter::None {
+        return Err(nom::Err::Error(OracleError::new(
+            phrase,
+            nom::error::ErrorKind::Tag,
+        )));
+    }
+    Ok((rest, source))
 }
 
 /// CR 508.6: "opponents you attacked [this turn]". Trailing " this turn"
@@ -2011,6 +2025,7 @@ fn anaphoric_power_expr() -> QuantityExpr {
     QuantityExpr::Ref {
         qty: QuantityRef::Power {
             scope: ObjectScope::Anaphoric,
+            target_slot: crate::types::ability::PowerTargetSlot::Derived,
         },
     }
 }
@@ -2059,18 +2074,29 @@ fn parse_anaphoric_power_toughness_sum(
     }
 }
 
+/// Bind the mana-value grammar to the trigger's demonstrative pin if the
+/// current instruction has no nearer object antecedent.
+pub(crate) fn parse_event_context_mana_value<'a>(
+    input: &'a str,
+    ctx: &ParseContext,
+) -> OracleResult<'a, (QuantityRef, Option<ObjectProperty>)> {
+    let Some(DemonstrativeObjectPin::EventManaValue(subject_types)) = ctx.event_mana_value_pin()
+    else {
+        return Err(super::oracle_nom::error::oracle_err(input));
+    };
+    nom_quantity::parse_event_subject_mana_value(input, subject_types)
+}
+
 /// Parse event-context quantity references from Oracle text fragments.
 /// Returns None for unrecognized patterns (caller falls back to Variable).
 pub(crate) fn parse_event_context_quantity(text: &str) -> Option<QuantityExpr> {
     parse_event_context_quantity_with_context(text, &ParseContext::default())
 }
 
-/// `parse_event_context_quantity` under the caller's player antecedents. The
-/// composite branch and the named-quantity fallbacks each parse under an
-/// antecedent-only clone of `ctx` (`clone_player_antecedents`), so a "that
-/// player" / "they" inside the amount binds the player the caller's scope names
-/// (CR 608.2c) and nothing else of the caller's context reaches the sub-parse;
-/// the clone's diagnostics are dropped with it.
+/// `parse_event_context_quantity` under the caller's player antecedents and
+/// singular event mana-value pin. The composite and named-quantity fallbacks
+/// parse under an antecedent-only clone so relative player pronouns can bind
+/// (CR 608.2c). The clone's diagnostics are dropped with it.
 pub(crate) fn parse_event_context_quantity_with_context(
     text: &str,
     ctx: &ParseContext,
@@ -2212,6 +2238,7 @@ pub(crate) fn parse_event_context_quantity_with_context(
             return Some(QuantityExpr::Ref {
                 qty: QuantityRef::Power {
                     scope: ObjectScope::Anaphoric,
+                    target_slot: crate::types::ability::PowerTargetSlot::Derived,
                 },
             })
         }
@@ -2238,6 +2265,12 @@ pub(crate) fn parse_event_context_quantity_with_context(
     // resolves against the triggering event's source (Adamant family,
     // Expressive Firedancer conditional rider).
     if let Some(qty) = parse_mana_spent_to_cast_amount(lower) {
+        return Some(QuantityExpr::Ref { qty });
+    }
+
+    if let Ok((_, (qty, Some(_)))) =
+        all_consuming(|i| parse_event_context_mana_value(i, ctx)).parse(lower)
+    {
         return Some(QuantityExpr::Ref { qty });
     }
 
@@ -2268,7 +2301,13 @@ pub(crate) fn parse_event_context_quantity_with_context(
                         tag("converted mana cost"),
                     )),
                 ),
-                value(QuantityRef::Power { scope }, tag("power")),
+                value(
+                    QuantityRef::Power {
+                        scope,
+                        target_slot: crate::types::ability::PowerTargetSlot::Derived,
+                    },
+                    tag("power"),
+                ),
                 value(QuantityRef::Toughness { scope }, tag("toughness")),
             ))
             .parse(suffix)
@@ -2323,7 +2362,8 @@ pub(crate) fn parse_event_context_quantity_with_context(
         if !matches!(
             qty,
             QuantityRef::Power {
-                scope: crate::types::ability::ObjectScope::Target
+                scope: crate::types::ability::ObjectScope::Target,
+                ..
             } | QuantityRef::LifeTotal {
                 player: PlayerScope::Target
             }
@@ -2821,13 +2861,15 @@ fn parse_destroyed_or_sacrificed_this_way_quantity(lower: &str) -> Option<Quanti
 
 /// CR 122.1 + CR 608.2c: "[<type>] counter[s] removed this way", anchored at
 /// the phrase start (see [`parse_counters_removed_phrase`]).
-fn try_parse_counters_removed_this_way(lower: &str) -> bool {
-    (
-        parse_counters_removed_phrase,
-        tag::<_, _, OracleError<'_>>(" this way"),
+pub(crate) fn parse_counters_removed_this_way(input: &str) -> OracleResult<'_, QuantityRef> {
+    value(
+        QuantityRef::PreviousEffectAmount {
+            channel: DamageChannel::Total,
+            aggregate: AggregateFunction::Sum,
+        },
+        terminated(parse_counters_removed_phrase, tag(" this way")),
     )
-        .parse(lower)
-        .is_ok()
+    .parse(input)
 }
 
 /// Parse the clause after "for each" into a `QuantityExpr`, supporting
@@ -3135,8 +3177,13 @@ pub(crate) fn parse_who_action_this_way(
     input: &str,
 ) -> nom::IResult<&str, PlayerActionKind, OracleError<'_>> {
     let (input, _) = tag("who ").parse(input)?;
-    let (input, action) =
-        alt((parse_searched_arm, parse_investigated_arm, parse_drew_arm)).parse(input)?;
+    let (input, action) = alt((
+        parse_searched_arm,
+        parse_investigated_arm,
+        parse_drew_arm,
+        parse_discarded_arm,
+    ))
+    .parse(input)?;
     let (input, _) = tag(" this way").parse(input)?;
     Ok((input, action))
 }
@@ -3195,6 +3242,11 @@ fn parse_drew_arm(input: &str) -> nom::IResult<&str, PlayerActionKind, OracleErr
     let (input, _) = alt((tag("draws"), tag("drew"), tag("draw"))).parse(input)?;
     let (input, _) = tag(" a card").parse(input)?;
     Ok((input, PlayerActionKind::Draw))
+}
+
+fn parse_discarded_arm(input: &str) -> nom::IResult<&str, PlayerActionKind, OracleError<'_>> {
+    let (input, _) = tag("discarded ").parse(input)?;
+    value(PlayerActionKind::Discard, tag("a card")).parse(input)
 }
 
 /// Normalize the two existing "<object phrase> <verb> this way" tails to a
@@ -3810,10 +3862,9 @@ fn parse_for_each_clause_with_they_controller(
         return Some(qty);
     }
 
-    if let Ok((rest, qty)) = nom_quantity::parse_for_each_clause_ref_with_context(
-        clause,
-        &for_each_anaphor_context(ctx, &antecedents),
-    ) {
+    if let Ok((rest, qty)) =
+        nom_quantity::parse_for_each_clause_ref_with_antecedents(clause, ctx, &antecedents)
+    {
         if rest.is_empty() {
             return Some(qty);
         }
@@ -3953,11 +4004,8 @@ fn parse_for_each_clause_with_they_controller(
         // restatement of the type is a redundant gloss, not a quantity-shape
         // distinction. If a future card needs type-discriminated "removed this
         // way" quantities, this is the right place to extend.
-        if try_parse_counters_removed_this_way(&lower) {
-            return Some(QuantityRef::PreviousEffectAmount {
-                channel: crate::types::ability::DamageChannel::Total,
-                aggregate: AggregateFunction::Sum,
-            });
+        if let Ok((_, qty)) = parse_counters_removed_this_way(&lower) {
+            return Some(qty);
         }
         // CR 608.2c + CR 400.7: "nontoken creature you controlled that was
         // destroyed this way" — tracked set members matching the filter prefix.
@@ -4017,6 +4065,7 @@ fn parse_for_each_clause_with_they_controller(
     if let Ok((_, (kind, source))) = parse_opponent_dealt_damage_clause(clause) {
         return Some(QuantityRef::PlayerCount {
             filter: PlayerFilter::OpponentDealtDamage {
+                window: crate::types::ability::HistoryWindow::ThisTurn,
                 kind,
                 source: source.map(Box::new),
                 // Count context has no "N or more distinct sources" restriction — default 1.
@@ -4250,6 +4299,21 @@ pub(crate) fn parse_for_each_object_filter_clause_with_context(
         QuantityRef::ObjectCount { filter } => Some(filter),
         QuantityRef::EnteredThisTurn { filter } => {
             Some(add_filter_property(filter, FilterProp::EnteredThisTurn))
+        }
+        qty @ QuantityRef::ZoneCardCount {
+            zone: ZoneRef::Graveyard,
+            scope: CountScope::Controller,
+            ..
+        } => {
+            // CR 108.2b + CR 608.2c: Use the controller's graveyard population
+            // as the copy sources. Keep its zone, holder, and qualifier predicates,
+            // and require each source object to be represented by a card.
+            let population = nom_quantity::population_count_filter(&qty)?;
+            let represented =
+                TypedFilter::default().properties(vec![FilterProp::RepresentedByCard]);
+            Some(TargetFilter::And {
+                filters: vec![population, TargetFilter::Typed(represented)],
+            })
         }
         _ => None,
     }
@@ -4580,6 +4644,7 @@ mod tests {
             left: Box::new(QuantityExpr::Ref {
                 qty: QuantityRef::Power {
                     scope: ObjectScope::Recipient,
+                    target_slot: crate::types::ability::PowerTargetSlot::Derived,
                 },
             }),
             right: Box::new(QuantityExpr::Ref {
@@ -4697,7 +4762,7 @@ mod tests {
                 expr,
                 Some(QuantityExpr::Difference { ref left, ref right })
                     if matches!(**left, QuantityExpr::Ref { qty: QuantityRef::Toughness { scope: ObjectScope::Recipient } })
-                    && matches!(**right, QuantityExpr::Ref { qty: QuantityRef::Power { scope: ObjectScope::Recipient } })
+                    && matches!(**right, QuantityExpr::Ref { qty: QuantityRef::Power { scope: ObjectScope::Recipient, .. } })
             ),
             "reversed ordering should still parse to a Difference, got {expr:?}"
         );
@@ -4712,7 +4777,7 @@ mod tests {
             matches!(
                 expr,
                 Some(QuantityExpr::Difference { ref left, ref right })
-                    if matches!(**left, QuantityExpr::Ref { qty: QuantityRef::Power { scope: ObjectScope::Demonstrative } })
+                    if matches!(**left, QuantityExpr::Ref { qty: QuantityRef::Power { scope: ObjectScope::Demonstrative, .. } })
                     && matches!(**right, QuantityExpr::Ref { qty: QuantityRef::Toughness { scope: ObjectScope::Demonstrative } })
             ),
             "bare demonstrative referent must use Demonstrative, got {expr:?}"
@@ -5675,6 +5740,7 @@ mod tests {
                 parse_for_each_clause(phrase),
                 Some(QuantityRef::PlayerCount {
                     filter: PlayerFilter::OpponentDealtDamage {
+                        window: crate::types::ability::HistoryWindow::ThisTurn,
                         kind: DamageKindFilter::CombatOnly,
                         source: None,
                         min_sources: 1,
@@ -5702,6 +5768,7 @@ mod tests {
                 parse_for_each_clause(phrase),
                 Some(QuantityRef::PlayerCount {
                     filter: PlayerFilter::OpponentDealtDamage {
+                        window: crate::types::ability::HistoryWindow::ThisTurn,
                         kind: DamageKindFilter::Any,
                         source: None,
                         min_sources: 1,
@@ -5725,6 +5792,7 @@ mod tests {
                 parse_for_each_clause(phrase),
                 Some(QuantityRef::PlayerCount {
                     filter: PlayerFilter::OpponentDealtDamage {
+                        window: crate::types::ability::HistoryWindow::ThisTurn,
                         kind: DamageKindFilter::NoncombatOnly,
                         source: None,
                         min_sources: 1,
@@ -6772,7 +6840,8 @@ mod tests {
             qty,
             QuantityExpr::Ref {
                 qty: QuantityRef::Power {
-                    scope: crate::types::ability::ObjectScope::Source
+                    scope: crate::types::ability::ObjectScope::Source,
+                    ..
                 }
             }
         ));
@@ -6819,6 +6888,7 @@ mod tests {
             QuantityExpr::Ref {
                 qty: QuantityRef::PlayerCount {
                     filter: PlayerFilter::OpponentDealtDamage {
+                        window: crate::types::ability::HistoryWindow::ThisTurn,
                         kind: DamageKindFilter::CombatOnly,
                         source: None,
                         min_sources: 1,
@@ -6842,6 +6912,7 @@ mod tests {
             QuantityExpr::Ref {
                 qty: QuantityRef::PlayerCount {
                     filter: PlayerFilter::OpponentDealtDamage {
+                        window: crate::types::ability::HistoryWindow::ThisTurn,
                         kind: DamageKindFilter::CombatOnly,
                         source: None,
                         min_sources: 1,
@@ -6877,6 +6948,7 @@ mod tests {
                 QuantityExpr::Ref {
                     qty: QuantityRef::PlayerCount {
                         filter: PlayerFilter::OpponentDealtDamage {
+                            window: crate::types::ability::HistoryWindow::ThisTurn,
                             kind: DamageKindFilter::CombatOnly,
                             source: None,
                             min_sources: 1,
@@ -6907,6 +6979,7 @@ mod tests {
             qty,
             QuantityRef::PlayerCount {
                 filter: PlayerFilter::OpponentDealtDamage {
+                    window: crate::types::ability::HistoryWindow::ThisTurn,
                     kind: DamageKindFilter::CombatOnly,
                     source: Some(Box::new(TargetFilter::Or {
                         filters: vec![
@@ -6937,6 +7010,7 @@ mod tests {
             qty,
             QuantityRef::PlayerCount {
                 filter: PlayerFilter::OpponentDealtDamage {
+                    window: crate::types::ability::HistoryWindow::ThisTurn,
                     kind: DamageKindFilter::CombatOnly,
                     source: Some(Box::new(TargetFilter::SelfRef)),
 
@@ -6962,6 +7036,7 @@ mod tests {
                 parse_quantity_ref(phrase),
                 Some(QuantityRef::PlayerCount {
                     filter: PlayerFilter::OpponentDealtDamage {
+                        window: crate::types::ability::HistoryWindow::ThisTurn,
                         kind: DamageKindFilter::CombatOnly,
                         source: None,
                         min_sources: 1,
@@ -7606,7 +7681,8 @@ mod tests {
             parse_event_context_quantity("its power"),
             Some(QuantityExpr::Ref {
                 qty: QuantityRef::Power {
-                    scope: ObjectScope::Anaphoric
+                    scope: ObjectScope::Anaphoric,
+                    target_slot: crate::types::ability::PowerTargetSlot::Derived,
                 }
             })
         );
@@ -7647,6 +7723,7 @@ mod tests {
                 QuantityExpr::Ref {
                     qty: QuantityRef::Power {
                         scope: ObjectScope::Anaphoric,
+                        target_slot: crate::types::ability::PowerTargetSlot::Derived,
                     },
                 },
                 QuantityExpr::Ref {
@@ -7720,7 +7797,8 @@ mod tests {
             parse_event_context_quantity("that permanent's power"),
             Some(QuantityExpr::Ref {
                 qty: QuantityRef::Power {
-                    scope: ObjectScope::Demonstrative
+                    scope: ObjectScope::Demonstrative,
+                    target_slot: crate::types::ability::PowerTargetSlot::Derived,
                 }
             })
         );
@@ -7828,8 +7906,8 @@ mod tests {
         assert_eq!(
             parse_event_context_quantity("the life you gained this turn"),
             Some(QuantityExpr::Ref {
-                qty: QuantityRef::LifeGainedThisTurn {
-                    player: PlayerScope::Controller
+                qty: QuantityRef::LifeGained {
+                    basis: crate::types::ability::LifeGainBasis::ThisTurn(PlayerScope::Controller)
                 }
             })
         );
@@ -7849,7 +7927,8 @@ mod tests {
             parse_event_context_quantity("the sacrificed creature's power"),
             Some(QuantityExpr::Ref {
                 qty: QuantityRef::Power {
-                    scope: ObjectScope::CostPaidObject
+                    scope: ObjectScope::CostPaidObject,
+                    target_slot: crate::types::ability::PowerTargetSlot::Derived,
                 }
             })
         );
@@ -7908,7 +7987,8 @@ mod tests {
             parse_event_context_quantity("the discarded creature's power"),
             Some(QuantityExpr::Ref {
                 qty: QuantityRef::Power {
-                    scope: ObjectScope::CostPaidObject
+                    scope: ObjectScope::CostPaidObject,
+                    target_slot: crate::types::ability::PowerTargetSlot::Derived,
                 }
             })
         );
@@ -7920,7 +8000,8 @@ mod tests {
             parse_event_context_quantity("the destroyed creature's power"),
             Some(QuantityExpr::Ref {
                 qty: QuantityRef::Power {
-                    scope: ObjectScope::CostPaidObject
+                    scope: ObjectScope::CostPaidObject,
+                    target_slot: crate::types::ability::PowerTargetSlot::Derived,
                 }
             })
         );
@@ -8017,7 +8098,8 @@ mod tests {
             parse_event_context_quantity("the sacrificed legendary creature's power"),
             Some(QuantityExpr::Ref {
                 qty: QuantityRef::Power {
-                    scope: ObjectScope::CostPaidObject
+                    scope: ObjectScope::CostPaidObject,
+                    target_slot: crate::types::ability::PowerTargetSlot::Derived,
                 }
             })
         );
@@ -8032,7 +8114,8 @@ mod tests {
             parse_event_context_quantity("the sacrificed token's power"),
             Some(QuantityExpr::Ref {
                 qty: QuantityRef::Power {
-                    scope: ObjectScope::CostPaidObject
+                    scope: ObjectScope::CostPaidObject,
+                    target_slot: crate::types::ability::PowerTargetSlot::Derived,
                 }
             })
         );
@@ -8095,6 +8178,74 @@ mod tests {
                 scope: CountScope::Controller,
                 filter: None,
             }
+        );
+    }
+
+    #[test]
+    fn grist_copy_uses_its_controllers_graveyard_population() {
+        use crate::parser::oracle::parse_oracle_text;
+        use crate::types::ability::{AbilityCost, ContinuousModification, Effect};
+        use crate::types::card_type::SubtypeSet;
+
+        let parsed = parse_oracle_text(
+            "[−6]: For each creature card in your graveyard, create a token that's a copy of it, except it's a 1/1 black and green Insect.",
+            "Grist, the Plague Swarm",
+            &[],
+            &["Planeswalker".into()],
+            &["Grist".into()],
+        );
+        let [ability] = parsed.abilities.as_slice() else {
+            panic!("expected one loyalty ability, got {:?}", parsed.abilities);
+        };
+        assert_eq!(ability.cost, Some(AbilityCost::Loyalty { amount: -6 }));
+        let Effect::CopyTokenOf {
+            target,
+            owner,
+            source_filter,
+            count,
+            additional_modifications,
+            ..
+        } = &*ability.effect
+        else {
+            panic!("expected a copy-token effect, got {:?}", ability.effect);
+        };
+        let population = TypedFilter::new(TypeFilter::Creature).properties(vec![
+            FilterProp::InZone {
+                zone: ZoneRef::Graveyard.zone(),
+            },
+            FilterProp::Owned {
+                controller: ControllerRef::You,
+            },
+        ]);
+        let represented = TypedFilter::default().properties(vec![FilterProp::RepresentedByCard]);
+        assert_eq!(*target, TargetFilter::None);
+        assert_eq!(*owner, TargetFilter::Controller);
+        assert_eq!(
+            *source_filter,
+            Some(TargetFilter::And {
+                filters: vec![
+                    TargetFilter::Typed(population),
+                    TargetFilter::Typed(represented),
+                ],
+            })
+        );
+        assert_eq!(*count, QuantityExpr::Fixed { value: 1 });
+        assert_eq!(ability.repeat_for, None);
+        assert_eq!(
+            additional_modifications.as_slice(),
+            [
+                ContinuousModification::SetPower { value: 1 },
+                ContinuousModification::SetToughness { value: 1 },
+                ContinuousModification::SetColor {
+                    colors: vec![ManaColor::Black, ManaColor::Green],
+                },
+                ContinuousModification::RemoveAllSubtypes {
+                    set: SubtypeSet::Creature,
+                },
+                ContinuousModification::AddSubtype {
+                    subtype: "Insect".into(),
+                },
+            ]
         );
     }
 
@@ -8504,6 +8655,14 @@ mod tests {
     }
 
     #[test]
+    fn discarded_this_way_preserves_the_consequent() {
+        assert_eq!(
+            parse_who_action_this_way("who discarded a card this way draws a card"),
+            Ok((" draws a card", PlayerActionKind::Discard))
+        );
+    }
+
+    #[test]
     fn parse_action_this_way_binds_plural_draw_arm() {
         assert_eq!(
             parse_action_this_way("players who draw a card this way"),
@@ -8598,16 +8757,16 @@ mod tests {
         assert_eq!(
             parse_event_context_quantity("the life you've gained this turn"),
             Some(QuantityExpr::Ref {
-                qty: QuantityRef::LifeGainedThisTurn {
-                    player: PlayerScope::Controller
+                qty: QuantityRef::LifeGained {
+                    basis: crate::types::ability::LifeGainBasis::ThisTurn(PlayerScope::Controller)
                 }
             })
         );
         assert_eq!(
             parse_event_context_quantity("the life you've gained"),
             Some(QuantityExpr::Ref {
-                qty: QuantityRef::LifeGainedThisTurn {
-                    player: PlayerScope::Controller
+                qty: QuantityRef::LifeGained {
+                    basis: crate::types::ability::LifeGainBasis::ThisTurn(PlayerScope::Controller)
                 }
             })
         );
@@ -10961,7 +11120,7 @@ mod tests {
                 filter: TargetFilter::Typed(
                     TypedFilter::creature()
                         .controller(ControllerRef::Opponent)
-                        .properties(vec![FilterProp::IsChosenColor])
+                        .properties(vec![FilterProp::CHOSEN_COLOR])
                 ),
             })
         );

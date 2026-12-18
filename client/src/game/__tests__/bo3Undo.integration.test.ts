@@ -14,7 +14,7 @@ import { WasmAdapter } from "../../adapter/wasm-adapter";
 import { director, type DirectorInput } from "../../animation/director";
 import { audioManager } from "../../audio/AudioManager";
 import { AdapterError, AdapterErrorCode, persistedGameStateView } from "../../adapter/types";
-import type { ActionResult, EngineSnapshot, GameAction, GameState, LocalCaptureResult, LocalMutationResult, LocalResumeInstall, PersistedGameState, TrustedGameStateEnvelope } from "../../adapter/types";
+import type { ActionResult, EngineSnapshot, GameAction, GameState, LocalCaptureResult, LocalMutationRequest, LocalMutationResult, LocalResumeInstall, PersistedGameState, TrustedGameStateEnvelope } from "../../adapter/types";
 import { DebugPanel } from "../../components/chrome/DebugPanel";
 import { ContestOverlay } from "../../components/contest/ContestOverlay";
 import { BetweenGamesSideboardModal } from "../../components/multiplayer/BetweenGamesSideboardModal";
@@ -26,15 +26,18 @@ import { loadGameStrict } from "../../services/gamePersistence";
 import { gameStateFromImportText } from "../../services/gameStateImport";
 import i18n from "../../i18n";
 import { useAppNotificationStore } from "../../stores/appToastStore";
+import { DEFAULT_AI_DIFFICULTY } from "../../constants/ai";
 import { GAME_CHECKPOINTS_PREFIX, GAME_KEY_PREFIX } from "../../constants/storage";
 import { useContestStore } from "../../stores/contestStore";
 import { getLocalGameBinding, retainsLocalGameBinding, submitLocalMutation, useGameStore } from "../../stores/gameStore";
 import { isEngineRecovering } from "../../stores/engineRecoveryGate";
 import { usePreferencesStore } from "../../stores/preferencesStore";
 import { useUiStore } from "../../stores/uiStore";
+import { FifoWebLocks } from "../../test/helpers/fifoWebLocks";
 import { readIntegrationCards } from "../../test/helpers/integrationCards";
-import { abandonPendingDispatches, dispatchAction, isDispatchIdle, restoreGameState, undoLastAction } from "../dispatch";
+import { abandonPendingDispatches, dispatchAction, dispatchActionWithOutcome, dispatchAiActionProposal, isDispatchIdle, reachedEngine, restoreGameState, undoLastAction } from "../dispatch";
 import { attemptStateRehydrate, onEngineLost, onNonFatalPanic, RECOVERY_DEADLINE_MS, routePanic } from "../engineRecovery";
+import { dispatchPassTurn } from "../passTurnRequest";
 
 // Keep all storage real, including the cleanup lookup held by the writer test.
 vi.mock("idb-keyval", async (original) => ({ ...await original<typeof import("idb-keyval")>() }));
@@ -62,15 +65,15 @@ function apply(actor: number, action: GameAction): ActionResult {
   return outcome.result as ActionResult;
 }
 
-function startMatch(freeformDeck?: string[]): void {
+function startMatch(freeformDeck?: string[], firstPlayer = 0): void {
   const deck = { main_deck: freeformDeck ?? Array<string>(60).fill("Forest"), sideboard: ["Island"], commander: [] };
   const config = freeformDeck ? formatMetadata("Freeform")!.default_config : null;
   const result = initialize_game(
-    { player: deck, opponent: deck, ai_decks: [] }, 42, config, { match_type: "Bo3" }, 2, 0,
+    { player: deck, opponent: deck, ai_decks: [] }, 42, config, { match_type: "Bo3" }, 2, firstPlayer,
   );
   expect(result).toMatchObject({ waiting_for: { type: "MulliganDecision" } });
-  apply(0, keep);
-  apply(1, keep);
+  apply(firstPlayer, keep);
+  apply(1 - firstPlayer, keep);
 }
 
 /** Generate the one-before-loss checkpoint from normal actions with no edited state. */
@@ -116,7 +119,7 @@ beforeAll(async () => {
   const bytes = await readFile(resolve(__dirname, "../../wasm/engine_wasm_bg.wasm"));
   await init({ module_or_path: await WebAssembly.compile(bytes) });
   const faces = await readIntegrationCards();
-  const names = ["forest", "island", "mountain", "lightning bolt", "eye to eye", "memnite", "summoner's pact"];
+  const names = ["forest", "island", "mountain", "lightning bolt", "counterspell", "eye to eye", "memnite", "summoner's pact"];
   const cards = JSON.stringify(Object.fromEntries(names.map((name) => [name, faces[name]])));
   vi.stubGlobal("Worker", undefined);
   vi.stubGlobal("fetch", async () => new Response(cards));
@@ -305,10 +308,12 @@ async function parkFinalDispatch(gameId: string) {
     await release.promise;
     return result;
   });
+  const submission = useGameStore.getState().gameState?.derived?.pass_submission;
+  expect(submission).toBeTruthy();
   const inFlight = dispatchAction(pass, 0);
   await reached.promise;
   expect(held).toHaveBeenCalledWith(expect.objectContaining({
-    command: { kind: "action", action: pass, actor: 0 },
+    command: { kind: "interaction", actor: 0, submission },
   }), expect.anything());
   expect(trusted().state.match_score?.p0_wins).toBe(1);
   expect(trusted().state.waiting_for.type).toBe("BetweenGamesSideboard");
@@ -627,13 +632,12 @@ it("resumes the identical Ready Bolt with current Standard or Full Control in re
   const saved = reachReadyBolt();
   const stop = { phase: "PostCombatMain", scope: "AllTurns" } as const;
   const prior = usePreferencesStore.getState();
-  const fullControl = useUiStore.getState().fullControl;
   const life = saved.state.players[1].life;
   useGameStore.setState({ gameMode: "local" });
   usePreferencesStore.setState({ phaseStops: [stop], priorityPassingMode: "Standard" });
   try {
     for (const full of [false, true]) {
-      useUiStore.setState({ fullControl: full });
+      usePreferencesStore.setState({ priorityPassingMode: full ? "FullControl" : "Standard" });
       const gameId = `bo3-inline-ready-preferences-${full}`;
       await expect(useGameStore.getState().resumeGame(gameId, adapter, saved)).resolves.toBe("installed");
       const current = useGameStore.getState();
@@ -647,7 +651,6 @@ it("resumes the identical Ready Bolt with current Standard or Full Control in re
       }
     }
   } finally {
-    useUiStore.setState({ fullControl });
     usePreferencesStore.setState({ phaseStops: prior.phaseStops, priorityPassingMode: prior.priorityPassingMode });
   }
 }, 30_000);
@@ -723,7 +726,15 @@ async function reachStaringContest(): Promise<number> {
     const current = trusted().state;
     const actor = waitingPlayer(current.waiting_for);
     if (actor === null || !current.stack.length) throw new Error("Eye to Eye did not produce its contest");
-    await dispatchAction(pass, actor);
+    if (actor === 0) {
+      await dispatchAction(pass, actor);
+      continue;
+    }
+    // The local seat passes from its own engine offer; the opponent seat acts
+    // through the engine-issued proposal, as the local AI does.
+    const proposal = await adapter.getAiActionProposal(DEFAULT_AI_DIFFICULTY, actor);
+    expect(proposal).toMatchObject({ actor, action: pass });
+    await expect(dispatchAiActionProposal(proposal!)).resolves.toEqual({ status: "applied" });
   }
   expect(trusted().state.waiting_for.type).toBe("PhysicalContest");
   expect(useGameStore.getState().waitingFor?.type).toBe("PhysicalContest");
@@ -1087,8 +1098,11 @@ it("keeps the pass checkpoint when a real same-game preference is delivered by r
   }
 }, 30_000);
 
-function reachTurnStartingPass(freeformDeck?: string[]): { before: TrustedGameStateEnvelope; actor: number } {
-  startMatch(freeformDeck);
+/** The local seat's pass that starts the next turn. Seat 1 is on the play, so seat 0
+ *  passes last in seat 1's first end step. */
+function reachTurnStartingPass(freeformDeck?: string[]) {
+  startMatch(freeformDeck, 1);
+  const opening = trusted();
   for (let step = 0; step < 60; step++) {
     const before = trusted();
     const waiting = before.state.waiting_for;
@@ -1100,10 +1114,40 @@ function reachTurnStartingPass(freeformDeck?: string[]): { before: TrustedGameSt
         ? { type: "DeclareBlockers", data: { assignments: [] } }
         : pass;
     const result = apply(actor, action);
-    if (action === pass && result.events.some((event) => event.type === "TurnStarted")) return { before, actor };
+    if (action === pass && actor === 0 && result.events.some((event) => event.type === "TurnStarted")) {
+      return { before, actor, opening };
+    }
   }
   throw new Error("Expected real priority to advance to the next turn");
 }
+
+it("keeps the prior turn through resume and the next turn after a refused ring read", async () => {
+  const gameId = "turn-ring-refusal";
+  const { before, actor, opening } = reachTurnStartingPass();
+  expect(opening.state.phase).not.toBe(before.state.phase);
+  await seed(gameId, before);
+  await idb.set(GAME_CHECKPOINTS_PREFIX + gameId, [opening], rawGameStore);
+  const locks = new FifoWebLocks();
+  const request = vi.spyOn(locks, "request");
+  const original = Object.getOwnPropertyDescriptor(navigator, "locks");
+  Object.defineProperty(navigator, "locks", { configurable: true, value: locks });
+  try {
+    const saved = await loadGameStrict(gameId);
+    expect(saved).toBeTruthy();
+    request.mockRejectedValueOnce(new DOMException("Ring lock refused", "SecurityError"));
+    expect(await useGameStore.getState().resumeGame(gameId, adapter, saved!)).toBe("installed");
+    await dispatchAction(pass, actor);
+    await waitFor(async () => {
+      const { game, ring } = await rawLocalSave(gameId);
+      expect(persistedGameStateView(game!).turn_number).toBe(before.state.turn_number + 1);
+      expect(ring).toEqual([opening, game]);
+    });
+    expect(request.mock.calls.slice(0, 3).map(([name]) => name)).toEqual(Array(3).fill(GAME_KEY_PREFIX + gameId));
+  } finally {
+    if (original) Object.defineProperty(navigator, "locks", original);
+    else Reflect.deleteProperty(navigator, "locks");
+  }
+}, 30_000);
 
 it.each(["failed export", "captured", "deadline"] as const)(
   "finishes a healthy turn recovery independently of its save (%s)", async (disposition) => {
@@ -1416,6 +1460,164 @@ it("retries an ordinary proved-unapplied action once at the exact recovered posi
   expect(trusted().state.waiting_for).toEqual({ type: "Priority", data: { player: 1 } });
 }, 30_000);
 
+/**
+ * Printed cards: Lightning Bolt ("Lightning Bolt deals 3 damage to any
+ * target."), Counterspell ("Counter target spell."). P1's Bolt at P0 is on the
+ * stack at P0's window, and P0 holds a castable Counterspell with two Islands.
+ * Returns P0's Counterspell.
+ */
+function reachBoltOverCounterspell(): number {
+  const deck = { main_deck: Array<string>(60).fill("Forest") };
+  const config = { ...formatMetadata("Freeform")!.default_config, allow_debug_actions: true };
+  initialize_game({ player: deck, opponent: deck }, 42, config, null, 2, 0);
+  apply(0, keep);
+  apply(1, keep);
+  for (let count = 0; count < 8; count++) {
+    const state = trusted().state;
+    if (state.waiting_for.type !== "Priority") throw new Error("Expected priority on the way to first main");
+    if (state.phase === "PreCombatMain" && state.waiting_for.data.player === 0) break;
+    apply(state.waiting_for.data.player, pass);
+  }
+  const create = (card_name: string, owner: number, zone: "Hand" | "Battlefield") => apply(0, {
+    type: "Debug", data: { type: "CreateCard", data: {
+      card_name, owner, zone, run_etb: false, nonlegendary: false, creation_kind: "Card", count: 1,
+    } },
+  } as GameAction);
+  create("Island", 0, "Battlefield");
+  create("Island", 0, "Battlefield");
+  create("Counterspell", 0, "Hand");
+  create("Mountain", 1, "Battlefield");
+  create("Lightning Bolt", 1, "Hand");
+  apply(0, pass);
+  let state = trusted().state;
+  const bolt = state.players[1].hand.find((id) => state.objects[id].name === "Lightning Bolt");
+  const counterspell = state.players[0].hand.find((id) => state.objects[id].name === "Counterspell");
+  if (bolt === undefined || counterspell === undefined) throw new Error("Expected the two printed cards");
+  apply(1, { type: "CastSpell", data: { object_id: bolt, card_id: state.objects[bolt].card_id, targets: [] } });
+  if (trusted().state.waiting_for.type === "TargetSelection") {
+    apply(1, { type: "ChooseTarget", data: { target: { Player: 0 } } });
+  }
+  apply(1, pass);
+  state = trusted().state;
+  expect(state.waiting_for).toEqual({ type: "Priority", data: { player: 0 } });
+  expect(state.stack).toHaveLength(1);
+  expect(state.players[0].life).toBe(20);
+  return counterspell;
+}
+
+function counterspellCastable(counterspell: number): boolean {
+  return (get_legal_actions_for_viewer_js(0).actions as GameAction[])
+    .some((action) => action.type === "CastSpell" && action.data.object_id === counterspell);
+}
+
+function priorityPassingModeInEngine(seat: number): unknown {
+  return (trusted().state as unknown as { priority_passing_modes?: Record<number, unknown> })
+    .priority_passing_modes?.[seat];
+}
+
+it("a Standard write queued ahead of a captured Fewer stops press cannot downgrade it in real WASM", async () => {
+  const counterspell = reachBoltOverCounterspell();
+  await seed("bo3-pass-turn-standard-write", trusted());
+  const prior = usePreferencesStore.getState().priorityPassingMode;
+  usePreferencesStore.setState({ priorityPassingMode: "SkipLowUseWindows" });
+  try {
+    const fewerStops = await dispatchActionWithOutcome(
+      { type: "SetPriorityPassingMode", data: { mode: "SkipLowUseWindows" } }, 0);
+    expect(reachedEngine(fewerStops)).toBe(true);
+    expect(priorityPassingModeInEngine(0)).toBe("SkipLowUseWindows");
+    const offered = useGameStore.getState().gameState?.derived?.pass_turn_submission;
+    expect(offered).toBeTruthy();
+
+    // A newer Standard write is in flight when the press captures its offer.
+    // The dispatch queue must admit that write before the captured interaction.
+    const submit = adapter.mutateLocal.bind(adapter);
+    const reached = defer<void>();
+    const release = defer<void>();
+    const mutate = vi.spyOn(adapter, "mutateLocal").mockImplementationOnce(async (request, admit) => {
+      reached.resolve();
+      await release.promise;
+      return submit(request, admit);
+    });
+    const standardWrite = dispatchActionWithOutcome(
+      { type: "SetPriorityPassingMode", data: { mode: "Standard" } }, 0);
+    await reached.promise;
+    const pressed = dispatchPassTurn();
+    expect(mutate).toHaveBeenCalledOnce();
+    expect(mutate.mock.calls[0][0].command).toEqual({
+      kind: "action", actor: 0, action: { type: "SetPriorityPassingMode", data: { mode: "Standard" } },
+    });
+    release.resolve();
+    const standard = await standardWrite;
+    expect(reachedEngine(standard)).toBe(true);
+    // Standard is the default, which the engine stores as no entry.
+    expect(priorityPassingModeInEngine(0) ?? "Standard").toBe("Standard");
+    await pressed;
+
+    const presses = mutate.mock.calls.filter(([request]) => request.command.kind === "interaction");
+    expect(presses.map(([request]) => request.command)).toEqual([{ kind: "interaction", actor: 0, submission: offered }]);
+    const state = trusted().state;
+    expect(state.auto_pass?.[0]).toEqual({ type: "UntilTurnBoundary", until: "EndOfCurrentTurn" });
+    expect(state.waiting_for).toEqual({ type: "Priority", data: { player: 0 } });
+    expect(state.stack).toHaveLength(1);
+    expect(state.players[0].life).toBe(20);
+    expect(counterspellCastable(counterspell)).toBe(true);
+  } finally {
+    usePreferencesStore.setState({ priorityPassingMode: prior });
+  }
+}, 30_000);
+
+it("the unarmed Standard press on the same board keeps its raw request and passes Bolt in real WASM", async () => {
+  reachBoltOverCounterspell();
+  await seed("bo3-pass-turn-unarmed", trusted());
+  const prior = usePreferencesStore.getState().priorityPassingMode;
+  usePreferencesStore.setState({ priorityPassingMode: "Standard" });
+  try {
+    const mutate = vi.spyOn(adapter, "mutateLocal");
+    await dispatchPassTurn();
+
+    expect(mutate.mock.calls.map(([request]) => request.command)).toEqual([expect.objectContaining({
+      kind: "action",
+      actor: 0,
+      action: { type: "SetAutoPass", data: { mode: { type: "UntilTurnBoundary", until: "EndOfCurrentTurn" } } },
+    })]);
+    const state = trusted().state;
+    expect(state.stack).toHaveLength(0);
+    expect(state.players[0].life).toBe(17);
+  } finally {
+    usePreferencesStore.setState({ priorityPassingMode: prior });
+  }
+}, 30_000);
+
+it("a lost bound Pass turn press is recovered without a replay in real WASM", async () => {
+  reachBoltOverCounterspell();
+  await seed("bo3-pass-turn-lost", trusted());
+  const prior = usePreferencesStore.getState().priorityPassingMode;
+  usePreferencesStore.setState({ priorityPassingMode: "SkipLowUseWindows" });
+  try {
+    const offered = useGameStore.getState().gameState?.derived?.pass_turn_submission;
+    expect(offered).toBeTruthy();
+    const mutate = vi.spyOn(adapter, "mutateLocal");
+    const restore = vi.spyOn(adapter, "resumeLocalGame");
+    clear_game_state();
+    await dispatchPassTurn();
+    await waitFor(() => expect(restore).toHaveBeenCalledOnce());
+    await expect(restore.mock.results[0].value).resolves.toMatchObject({ kind: "installed" });
+    await waitFor(() => expect(isDispatchIdle()).toBe(true));
+
+    expect(mutate).toHaveBeenCalledOnce();
+    expect(mutate.mock.calls[0][0].command).toEqual({ kind: "interaction", actor: 0, submission: offered });
+    await expect(mutate.mock.results[0].value).resolves.toMatchObject({ kind: "notApplied", disposition: "lost" });
+    // The recovered decision is untouched: no request, the Bolt still waits.
+    const state = trusted().state;
+    expect(state.auto_pass?.[0]).toBeUndefined();
+    expect(state.waiting_for).toEqual({ type: "Priority", data: { player: 0 } });
+    expect(state.stack).toHaveLength(1);
+    expect(state.players[0].life).toBe(20);
+  } finally {
+    usePreferencesStore.setState({ priorityPassingMode: prior });
+  }
+}, 30_000);
+
 it("an old state-loss recovery waiting on preparation cannot post after a successor explicit import", async () => {
   startMatch();
   apply(0, pass);
@@ -1549,6 +1751,55 @@ it("lets an already-sent typed loss join a held flight and retry only its exact 
   }
 }, 30_000);
 
+it("settles the caller of a recovered typed loss as recovery while the real replay advances the board", async () => {
+  startMatch();
+  await seed("bo3-outcome-loss-replay", trusted());
+  const binding = getLocalGameBinding()!;
+  const original = adapter.mutateLocal.bind(adapter);
+  const heldLoss = defer<LocalMutationResult>();
+  const releaseLoss = defer<void>();
+  const entered = defer<void>();
+  const releaseInstall = defer<void>();
+  const mutate = vi.spyOn(adapter, "mutateLocal").mockImplementationOnce(async (request, admission) => {
+    const result = await original(request, admission);
+    heldLoss.resolve(result);
+    await releaseLoss.promise;
+    return result;
+  });
+  const resume = adapter.resumeLocalGame.bind(adapter);
+  vi.spyOn(adapter, "resumeLocalGame").mockImplementationOnce(async (...args) => {
+    entered.resolve();
+    await releaseInstall.promise;
+    return resume(...args);
+  });
+  clear_game_state();
+  const settled = vi.fn();
+  const first = dispatchActionWithOutcome(pass, 0).then((outcome) => {
+    settled(outcome);
+    return outcome;
+  });
+  try {
+    expect(await heldLoss.promise).toMatchObject({ kind: "notApplied", disposition: "lost" });
+    const installing = attemptStateRehydrate(binding);
+    await entered.promise;
+    releaseLoss.resolve();
+    releaseInstall.resolve();
+    expect((await installing).kind).toBe("installed");
+    // The original caller learns its action was replaced by the recovery, even
+    // though the same action is then replayed against the restored engine.
+    await expect(first).resolves.toEqual({ status: "superseded", cause: "recovery" });
+    await vi.waitFor(() => expect(isDispatchIdle()).toBe(true));
+    expect(mutate).toHaveBeenCalledTimes(2);
+    expect(mutate.mock.calls[1][0].expectedPosition).toBeDefined();
+    expect(trusted().state.waiting_for).toEqual({ type: "Priority", data: { player: 1 } });
+    expect(settled).toHaveBeenCalledOnce();
+  } finally {
+    releaseLoss.resolve();
+    releaseInstall.resolve();
+    await first;
+  }
+}, 30_000);
+
 it.each(["standing-preference", "contest"] as const)(
   "admits an already-sent %s panic into a dispatch-led loss flight",
   async (origin) => {
@@ -1633,11 +1884,15 @@ it("does not borrow a later exact capture for a queued action selected at an old
   const selected = binding.position!;
   const priorStops = usePreferencesStore.getState().phaseStops;
   const initialPrompt = useGameStore.getState().waitingFor;
+  const offered = useGameStore.getState().gameState?.derived?.pass_submission;
+  expect(offered).toBeTruthy();
   const reached = defer<void>();
   const release = defer<void>();
   const real = adapter.mutateLocal.bind(adapter);
-  let passPosts = 0;
-  const mutate = vi.spyOn(adapter, "mutateLocal")
+  // The engine-issued pass is this test's only interaction answer; the
+  // state is lost under the first one the dispatcher posts.
+  const passPosts: LocalMutationRequest[] = [];
+  vi.spyOn(adapter, "mutateLocal")
     .mockImplementationOnce(async (request, admission) => {
       const result = await real(request, admission);
       reached.resolve();
@@ -1645,9 +1900,7 @@ it("does not borrow a later exact capture for a queued action selected at an old
       return result;
     })
     .mockImplementation((request, admission) => {
-      if (request.command.kind === "action" && request.command.action.type === "PassPriority" && ++passPosts === 1) {
-        clear_game_state();
-      }
+      if (request.command.kind === "interaction" && passPosts.push(request) === 1) clear_game_state();
       return real(request, admission);
     });
   const resume = vi.spyOn(adapter, "resumeLocalGame");
@@ -1668,15 +1921,20 @@ it("does not borrow a later exact capture for a queued action selected at an old
     await waitFor(() => expect(binding.trusted?.context.position).toBe(advanced.position));
     release.resolve();
     await Promise.all([blocker, queued]);
-    expect(passPosts).toBe(1);
+    expect(passPosts).toHaveLength(1);
+    expect(passPosts[0]).toMatchObject({
+      command: { kind: "interaction", actor: 0, submission: offered },
+      expectedPosition: advanced.position,
+    });
     expect(resume).toHaveBeenCalledOnce();
     const restored = await resume.mock.results[0].value;
     expect(restored).toMatchObject({ kind: "installed", result: { positionUnchanged: true } });
     expect(trusted().state.waiting_for).toEqual(initialPrompt);
+    const reoffered = useGameStore.getState().gameState?.derived?.pass_submission;
+    expect(reoffered).toBeTruthy();
     await dispatchAction(pass, 0);
-    expect(passPosts).toBe(2);
-    expect(mutate.mock.calls.filter(([request]) => request.command.kind === "action"
-      && request.command.action.type === "PassPriority")).toHaveLength(2);
+    expect(passPosts).toHaveLength(2);
+    expect(passPosts[1].command).toEqual({ kind: "interaction", actor: 0, submission: reoffered });
     expect(trusted().state.waiting_for).toEqual({ type: "Priority", data: { player: 1 } });
   } finally {
     usePreferencesStore.setState({ phaseStops: priorStops });
@@ -1933,7 +2191,6 @@ it("keeps the Debug ring replacement when mounted preferences advance the held i
   const releaseSuccessors = defer<void>();
   const captures = new Map<string, LocalCaptureResult>();
   const priorPreferences = usePreferencesStore.getState();
-  const priorFullControl = useUiStore.getState().fullControl;
   const panel = mountDebugImport();
   const success = "State restored from import";
   const put = IDBObjectStore.prototype.put;
@@ -1959,7 +2216,7 @@ it("keeps the Debug ring replacement when mounted preferences advance the held i
     expect(screen.queryByText(success)).not.toBeInTheDocument();
 
     usePreferencesStore.setState({ phaseStops: [endStop], priorityPassingMode: "Standard" });
-    useUiStore.setState({ fullControl: false });
+    usePreferencesStore.setState({ priorityPassingMode: "Standard" });
     const mutation = vi.spyOn(adapter, "mutateLocal");
     unmountPreferences = renderHook(() => useGameplayPreferencesSync()).unmount;
     await waitFor(() => expect(useGameStore.getState().gameState?.phase_stops?.[0]).toEqual([endStop]));
@@ -1994,7 +2251,6 @@ it("keeps the Debug ring replacement when mounted preferences advance the held i
     usePreferencesStore.setState({
       phaseStops: priorPreferences.phaseStops, priorityPassingMode: priorPreferences.priorityPassingMode,
     });
-    useUiStore.setState({ fullControl: priorFullControl });
     panel.close();
   }
 }, 30_000);
@@ -2055,6 +2311,8 @@ it.each(["turn", "preference", "animated"] as const)("saves the revealed Debug t
     const { binding, position } = await held.reached.promise;
     expect(useGameStore.getState().waitingFor).toEqual(before.state.waiting_for);
     expect(useGameStore.getState().turnCheckpoints).toEqual([]);
+    const submission = useGameStore.getState().gameState?.derived?.pass_submission;
+    expect(submission).toBeTruthy();
 
     dispatch = dispatchAction(pass, actor);
     const receipt = await applied.promise;
@@ -2064,7 +2322,7 @@ it.each(["turn", "preference", "animated"] as const)("saves the revealed Debug t
     }
     const after = receipt.after;
     expect(mutation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      command: { kind: "action", action: pass, actor },
+      command: { kind: "interaction", actor, submission },
     }), expect.anything());
     expect(receipt.before).toMatchObject({ position, installation: binding.installation });
     expect(after).toMatchObject({ installation: binding.installation, scope: receipt.before.scope });
@@ -2962,7 +3220,9 @@ it("denies Show AI Hand's independent pair for a newer import with no retained o
   const gameId = "bo3-import-successor-pair-projection";
   startMatch();
   const first = trusted();
+  // Both seats pass, so the newer import hands priority back to the local seat.
   apply(0, pass);
+  apply(1, pass);
   const second = trusted();
   const raw = await seedGameOneSave(gameId);
   const before = useGameStore.getState();
@@ -3024,7 +3284,8 @@ it("denies Show AI Hand's independent pair for a newer import with no retained o
     expect(acceptedB.localPosition?.installation).not.toBe(acceptedA.localPosition?.installation);
     expect(acceptedB.localPosition?.scope).toEqual(expect.any(String));
     expect(acceptedB.localPosition?.scope).not.toBe(before.localPosition?.scope);
-    expect(acceptedB.state.waiting_for).toEqual({ type: "Priority", data: { player: 1 } });
+    expect(acceptedB.state.waiting_for).toEqual({ type: "Priority", data: { player: 0 } });
+    expect(acceptedB.state.phase).not.toBe(first.state.phase);
     expect(restore).toHaveBeenCalledTimes(2);
 
     unmount = renderHook(() => useDebugHandReveal(true)).unmount;
@@ -3072,8 +3333,12 @@ it("denies Show AI Hand's independent pair for a newer import with no retained o
     expect(getLocalGameBinding()).toBe(owner);
     expect(writes).toHaveBeenCalledTimes(2);
     const mutate = vi.spyOn(adapter, "mutateLocal");
-    await dispatchAction(pass, 1);
-    expect(mutate).toHaveBeenCalledOnce();
+    const submission = published.gameState?.derived?.pass_submission;
+    expect(submission).toBeTruthy();
+    await dispatchAction(pass, 0);
+    expect(mutate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      command: { kind: "interaction", actor: 0, submission },
+    }), expect.anything());
     await expect(mutate.mock.results[0].value).resolves.toMatchObject({
       kind: "completed", after: { installation: owner.installation }, outcome: { status: "applied" },
     });
@@ -3210,7 +3475,7 @@ it.each(["fresh", "resumed"] as const)(
   async (route) => {
     useGameStore.setState({ gameMode: "local" });
     usePreferencesStore.setState({ phaseStops: [endStop] });
-    useUiStore.setState({ fullControl: false });
+    usePreferencesStore.setState({ priorityPassingMode: "Standard" });
     const mutation = vi.spyOn(adapter, "mutateLocal");
     renderHook(() => useGameplayPreferencesSync());
     if (route === "fresh") {
@@ -3321,7 +3586,7 @@ it.each(["undo", "debug"] as const)(
     startMatch();
     await seed(`bo3-preferences-rewind-${origin}`, trusted());
     usePreferencesStore.setState({ phaseStops: [endStop], priorityPassingMode: "Standard" });
-    useUiStore.setState({ fullControl: false });
+    usePreferencesStore.setState({ priorityPassingMode: "Standard" });
     renderHook(() => useGameplayPreferencesSync());
     await waitFor(() => expect(trusted().state.phase_stops?.[0]).toEqual([endStop]));
     await waitFor(() => expect(isDispatchIdle()).toBe(true));
@@ -3331,7 +3596,7 @@ it.each(["undo", "debug"] as const)(
     if (!checkpoint) throw new Error("Expected the real pass to have captured its pre-action state");
     expect(persistedGameStateView(checkpoint.state).priority_passing_modes?.[0]).not.toBe("FullControl");
     expect(before.waitingFor).toEqual({ type: "Priority", data: { player: 1 } });
-    act(() => useUiStore.setState({ fullControl: true }));
+    act(() => usePreferencesStore.setState({ priorityPassingMode: "FullControl" }));
     await waitFor(() => expect(trusted().state.priority_passing_modes?.[0]).toBe("FullControl"));
     await waitFor(() => expect(isDispatchIdle()).toBe(true));
 
@@ -3351,7 +3616,9 @@ it.each(["undo", "debug"] as const)(
     try {
       const read = await restored.promise;
       expect(read.state.waiting_for).toEqual({ type: "Priority", data: { player: 0 } });
-      expect(trusted().state.priority_passing_modes?.[0]).not.toBe("FullControl");
+      // The restore keeps the live preference: the engine already holds Full Control
+      // before the snapshot is published, and the checkpoint's older mode does not return.
+      expect(trusted().state.priority_passing_modes?.[0]).toBe("FullControl");
       expect(get_legal_actions_for_viewer_js(0).actions).toContainEqual(pass);
       expect(useGameStore.getState().rewindCount).toBe(before.rewindCount);
       expect(useGameStore.getState().pendingUndoId).not.toBeNull();
@@ -3386,7 +3653,7 @@ it.each(["undo", "debug"] as const)(
       });
     } finally {
       releasePair.resolve();
-      act(() => useUiStore.setState({ fullControl: false }));
+      act(() => usePreferencesStore.setState({ priorityPassingMode: "Standard" }));
       await rewinding;
       await waitFor(() => expect(isDispatchIdle()).toBe(true));
     }
@@ -3398,7 +3665,7 @@ it("retries a held WASM refusal on the next notification without caching it", as
   startMatch();
   await seed("bo3-preferences-unapplied", trusted());
   usePreferencesStore.setState({ phaseStops: [], priorityPassingMode: "Standard" });
-  useUiStore.setState({ fullControl: false });
+  usePreferencesStore.setState({ priorityPassingMode: "Standard" });
   renderHook(() => useGameplayPreferencesSync());
   await waitFor(() => expect(isDispatchIdle()).toBe(true));
   const realMutate = adapter.mutateLocal.bind(adapter);
@@ -3420,7 +3687,7 @@ it("retries a held WASM refusal on the next notification without caching it", as
     return result;
   });
   try {
-    act(() => useUiStore.setState({ fullControl: true }));
+    act(() => usePreferencesStore.setState({ priorityPassingMode: "FullControl" }));
     expect(await refused.promise).toMatchObject({ kind: "notApplied", disposition: "stale" });
     expect(trusted().state.priority_passing_modes?.[0]).not.toBe("FullControl");
     deliver.resolve();
@@ -3437,7 +3704,7 @@ it("retries a held WASM refusal on the next notification without caching it", as
   } finally {
     deliver.resolve();
     releaseRefresh.resolve();
-    act(() => useUiStore.setState({ fullControl: false }));
+    act(() => usePreferencesStore.setState({ priorityPassingMode: "Standard" }));
     await waitFor(() => expect(isDispatchIdle()).toBe(true));
   }
 }, 30_000);

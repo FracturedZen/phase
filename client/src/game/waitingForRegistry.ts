@@ -32,7 +32,7 @@ export const MANA_PAYMENT_WAITING_FOR_TYPES: ReadonlySet<WaitingFor["type"]> =
  */
 export const HANDLED_WAITING_FOR_TYPES: ReadonlySet<WaitingFor["type"]> =
   new Set<WaitingFor["type"]>([
-    // Active priority — passes via PassButton / mana payment / cast.
+    // Active priority — passes via ActionButton / mana payment / cast.
     "Priority",
     // Resolve All's explicit standing-pass authorization. The final Grant
     // materializes the shared engine session directly; there is no client-side
@@ -182,8 +182,6 @@ export const HANDLED_WAITING_FOR_TYPES: ReadonlySet<WaitingFor["type"]> =
     // (Reverse the Sands, The Doctor's Tomb) — rendered by LifeRedistributionModal.
     "RedistributeLifeTotals",
     "MoveCountersDistribution",
-    // CR 107.1c: "remove any number of counters" (Rhys, Tetravus) — rendered by
-    // MoveCountersDistributionModal in no-destination removal mode.
     "RemoveCountersChoice",
     "RetargetChoice",
     "CopyRetarget",

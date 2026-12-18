@@ -27,7 +27,7 @@ import { stateFingerprint } from "../staleStateWatchdog";
 import { currentEngineClaim, isEngineRecovering } from "../../stores/engineRecoveryGate";
 import type { OpponentController } from "./types";
 
-const beforeRestoreCommit = () => abandonPendingDispatches();
+const beforeRestoreCommit = () => abandonPendingDispatches({ cause: "recovery" });
 
 /**
  * Hard stop on AI controller after this many total consecutive failures on
@@ -471,6 +471,18 @@ export function createAIController(config: AIControllerConfig): AIController {
     // missing (legacy wire paths).
     if (waitingFor.type === "Priority") {
       const bindings = state.derived?.priority_decision_bindings;
+      if (bindings?.length) {
+        return (
+          bindings.find((b) => b.authorized_actor !== PLAYER_ID)?.authorized_actor ?? null
+        );
+      }
+    }
+    // CR 805.10b: the combined attack declaration is team-owned like
+    // priority — drive the first non-local authorized actor among the
+    // engine-authored attack bindings so an AI teammate stays eligible
+    // while the window sits on its representative.
+    if (waitingFor.type === "DeclareAttackers") {
+      const bindings = state.derived?.declare_attackers_decision_bindings;
       if (bindings?.length) {
         return (
           bindings.find((b) => b.authorized_actor !== PLAYER_ID)?.authorized_actor ?? null

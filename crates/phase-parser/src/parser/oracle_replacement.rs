@@ -24,6 +24,7 @@ use super::oracle_effect::{
     parse_effect_chain_with_context_and_provenance, parse_effect_clause, parse_named_choice_object,
     try_parse_named_choice, try_parse_named_choice_conjunction, ChainLoweringMode,
 };
+use super::oracle_ir::ast::DamageSourceSubject;
 use super::oracle_ir::context::ParseContext;
 use super::oracle_ir::doc::OracleNodeIr;
 use super::oracle_ir::history_provenance::{HistoryProvenance, Lowered};
@@ -59,18 +60,18 @@ use super::oracle_util::{
 use crate::types::ability::filter_contains_filter_prop;
 use crate::types::ability::TurnWindow;
 use crate::types::ability::{
-    AbilityCost, AbilityDefinition, AbilityKind, CastVariantPaid, ChoiceType, ChooseOneOfKind,
-    CoinFlipRun, CombatDamageScope, Comparator, ContinuousModification, ControllerRef,
-    CopyManaValueLimit, CountScope, CounterReplacementSubject, DamageModification,
+    AbilityCondition, AbilityCost, AbilityDefinition, AbilityKind, CastVariantPaid, ChoiceType,
+    ChooseOneOfKind, CoinFlipRun, CombatDamageScope, Comparator, ContinuousModification,
+    ControllerRef, CopyManaValueLimit, CountScope, CounterReplacementSubject, DamageModification,
     DamageRedirectTarget, DamageTargetFilter, DamageTargetPlayerScope, DieRollIgnoreRule,
     DrawReplacementScope, Duration, Effect, EffectScope, FilterProp, LibraryInstructionActor,
     LibraryPosition, ManaModification, ManaReplacementScope, ManaSpendPermission,
-    PermissionGrantee, PlayerFilter, PreventionAmount, PreventionFormula, PreventionScope,
-    QuantityExpr, QuantityModification, QuantityRef, RedirectionLifetime,
-    ReplacementChoiceAuthority, ReplacementCondition, ReplacementDefinition, ReplacementMode,
-    ReplacementPlayerScope, RoundingMode, SourceExclusion, StaticCondition, StaticDefinition,
-    SubAbilityLink, TapStateChange, TargetFilter, TokenAttackDestination, TriggerConstraint,
-    TriggerDefinition, TypeFilter, TypedFilter,
+    PermissionGrantee, PlayerFilter, PreventionAmount, PreventionApplicationScope,
+    PreventionFormula, PreventionScope, QuantityExpr, QuantityModification, QuantityRef,
+    RedirectionLifetime, ReplacementChoiceAuthority, ReplacementCondition, ReplacementDefinition,
+    ReplacementMode, ReplacementPlayerScope, RoundingMode, SourceExclusion, StaticCondition,
+    StaticDefinition, SubAbilityLink, TapStateChange, TargetFilter, TokenAttackDestination,
+    TriggerConstraint, TriggerDefinition, TypeFilter, TypedFilter,
 };
 use crate::types::ability::{CardPlayMode, CastingPermission, PlayerScope};
 use crate::types::ability_visit::{visit_ability_def_scoped, ResolutionScope};
@@ -786,11 +787,7 @@ fn parse_replacement_line_inner(
     }
 
     // --- Token creation replacement: "if one or more tokens would be created..." ---
-    if nom_primitives::scan_contains(&lower, "tokens would be created")
-        || nom_primitives::scan_contains(&lower, "token would be created")
-        || nom_primitives::scan_contains(&lower, "would create one or more tokens")
-        || nom_primitives::scan_contains(&lower, "would create a token")
-    {
+    if names_token_creation_event(&lower) {
         // CR 614.1a + CR 614.4: Moonlit Meditation's "the first time … each turn"
         // copy-of-host substitution must be tried first — its specific antecedent
         // tag cannot steal Jinnie ("if you would create…") or Doubling Season
@@ -1140,12 +1137,14 @@ fn parse_search_found_replacement(original: &str, lower: &str) -> Option<Replace
                 // alt-cost grant is a `LandLookCompanion`, which keeps the
                 // one-alternative-cost invariant (CR 118.9a) decidable at
                 // cast election.
+                graveyard_replacement: None,
                 provenance: crate::types::ability::PlayFromExileProvenance::Impulse,
                 mode: parsed.play_permission.mode,
                 duration: parsed.play_permission.duration,
                 granted_to: crate::types::player::PlayerId(0),
                 frequency: CastFrequency::Unlimited,
                 source_id: None,
+                source_name: None,
                 exiled_by_ability_controller: None,
                 mana_spend_permission: Some(parsed.mana_spend_permission),
                 card_filter: None,
@@ -1156,6 +1155,7 @@ fn parse_search_found_replacement(original: &str, lower: &str) -> Option<Replace
                 without_paying_mana_cost: false,
                 land_enter_tapped: crate::types::zones::EtbTapState::Unspecified,
                 invalidation: None,
+                play_window: None,
             },
             target: parsed.play_permission.target,
             grantee: parsed.play_permission.grantee,
@@ -3031,9 +3031,16 @@ fn synthesize_mode_label(spec: &crate::parser::oracle_ir::ast::AnimationSpec) ->
             Err(()) => label.push_str(&format!(" {type_name}")),
         }
     }
-    // Keywords (`AddKeyword` in mode_mods).
-    for keyword in &spec.keywords {
-        label.push_str(&format!(" {keyword}"));
+    // Grant list members (`AddKeyword` / `AddAllCreatureTypes` in mode_mods).
+    for grant in &spec.grants {
+        match grant {
+            crate::parser::oracle_ir::ast::AnimationGrant::Keyword(keyword) => {
+                label.push_str(&format!(" {keyword}"));
+            }
+            crate::parser::oracle_ir::ast::AnimationGrant::AllCreatureTypes => {
+                label.push_str(" all creature types");
+            }
+        }
     }
     label
 }
@@ -5366,7 +5373,8 @@ fn enters_with_counters_outcome(
     // readable "equal to" quantity fails closed instead of publishing one
     // counter ("up to two shoe counters", "each of a … counter", "flying and
     // with X … counters").
-    let (rest, leading_count) = parse_enters_counter_count_head(after_with);
+    let (rest, leading_count) = parse_enters_counter_count_head(after_with)
+        .map_err(|_| EntersWithDecline::FailsClosed(EntersWithGap::Clause))?;
     // CR 107.3 + CR 107.3m + CR 107.1a: Parse the counter count as a full
     // `QuantityExpr`, so "N", "X", "twice X", "three times X", and
     // "half X, rounded up/down" all compose through the same typed arithmetic
@@ -6374,6 +6382,7 @@ fn parse_enters_counter_equal_to_quantity(work_text: &str) -> Option<QuantityExp
         // to the entering object's `CostXPaid`. Require full consumption so a
         // partial parse never silently truncates the quantity.
         crate::parser::oracle_util::parse_count_expr(trimmed)
+            .ok()?
             .filter(|(_, rest_q)| rest_q.trim().is_empty())
             .map(|(qty, _)| qty)
     }
@@ -6395,14 +6404,17 @@ fn parse_enters_counter_equal_to_quantity(work_text: &str) -> Option<QuantityExp
 /// qualifier, so "an additional X +1/+1 counters" (Bloodspore Thrinax) reads
 /// X rather than the article. When no count is read the input is returned
 /// unchanged after any qualifier, with `None`.
-fn parse_enters_counter_count_head(after_with: &str) -> (&str, Option<QuantityExpr>) {
+fn parse_enters_counter_count_head(
+    after_with: &str,
+) -> Result<(&str, Option<QuantityExpr>), super::oracle_nom::quantity::InvalidWhereXPlayerPopulation>
+{
     if let Ok((rest, _)) = (
         tag::<_, _, OracleError<'_>>("a number of "),
         opt(tag("additional ")),
     )
         .parse(after_with)
     {
-        return (rest, None);
+        return Ok((rest, None));
     }
     let (after_qualifier, article_count) = alt((
         value(
@@ -6413,10 +6425,10 @@ fn parse_enters_counter_count_head(after_with: &str) -> (&str, Option<QuantityEx
     ))
     .parse(after_with)
     .unwrap_or((after_with, None));
-    if let Some((count, rest)) = parse_count_expr(after_qualifier) {
-        return (strip_additional_counter_qualifier(rest), Some(count));
+    if let Some((count, rest)) = parse_count_expr(after_qualifier)? {
+        return Ok((strip_additional_counter_qualifier(rest), Some(count)));
     }
-    (after_qualifier, article_count)
+    Ok((after_qualifier, article_count))
 }
 
 /// CR 122.1 + CR 122.1b: Read the counter type of an enters-with counter clause
@@ -7053,7 +7065,7 @@ fn parse_enters_counter_entry(
 
 /// The COUNTED element shape of [`parse_enters_counter_entry`] — see there.
 fn parse_counted_enters_counter_entry(input: &str) -> Option<((CounterType, QuantityExpr), &str)> {
-    let (mut count_expr, rest) = parse_count_expr(input)?;
+    let (mut count_expr, rest) = parse_count_expr(input).ok()??;
     rewrite_variable_x_to_cost_x_paid(&mut count_expr);
     // CR 122.1: strip the "additional" qualifier that follows the count word
     // ("two additional +1/+1 counters") so it doesn't leak into the type.
@@ -7159,9 +7171,13 @@ fn separator_then_counter_placement(after_counter: &str) -> bool {
     else {
         return false;
     };
-    let (after_head, _count) = parse_enters_counter_count_head(after_sep);
+    let Ok((after_head, _count)) = parse_enters_counter_count_head(after_sep) else {
+        return true;
+    };
     parse_enters_counter_type_noun(after_head).is_ok()
         || parse_count_expr(after_sep)
+            .ok()
+            .flatten()
             .is_some_and(|(_count, rest)| parse_counter_noun_within_clause(rest).is_ok())
 }
 
@@ -8242,6 +8258,9 @@ fn replacement_condition_from_static(
         // `ReplacementCondition` carrier — fail closed like the other
         // uncarriable gates.
         | StaticCondition::HasBoon { .. }
+        // CR 500.1: a live phase/step membership gate has no
+        // `ReplacementCondition` carrier; fail closed.
+        | StaticCondition::CurrentPhaseIs { .. }
         // CR 500.8 + CR 506.1 + CR 608.2c: a per-turn phase-occurrence gate is
         // not a replacement condition; fail closed.
         | StaticCondition::FirstCombatPhaseOfTurn
@@ -9073,8 +9092,9 @@ fn graveyard_replacement_subject_is_self_referential(subject: &str) -> bool {
 /// claim a milled, discarded, or countered card of the same description.
 ///
 /// The named-zone half composes the shared `parse_zone_word` building block for
-/// every zone whose bare noun it already owns; only "the battlefield" is added
-/// here, because a bare "battlefield" is not a phrase that combinator accepts.
+/// every zone whose bare noun it already owns. The article belongs to this
+/// grammatical caller, so "from a library" and "from a graveyard" consume
+/// `a ` before delegating to the bare zone-name combinator.
 fn parse_graveyard_move_origin(input: &str) -> OracleResult<'_, Option<Zone>> {
     use crate::parser::oracle_nom::filter::parse_zone_word;
     use nom::combinator::map;
@@ -9087,6 +9107,7 @@ fn parse_graveyard_move_origin(input: &str) -> OracleResult<'_, Option<Zone>> {
             map(
                 alt((
                     value(Zone::Battlefield, tag("the battlefield")),
+                    preceded(tag("a "), parse_zone_word),
                     parse_zone_word,
                 )),
                 Some,
@@ -10199,6 +10220,7 @@ fn damage_target_filter_to_prevent_target(
             DamageTargetPlayerScope::Controller => Some(TargetFilter::Controller),
             DamageTargetPlayerScope::Opponent
             | DamageTargetPlayerScope::SourceChosenPlayer
+            | DamageTargetPlayerScope::InstallTarget
             | DamageTargetPlayerScope::Specific(_) => None,
         },
         Some(DamageTargetFilter::CreatureOnly) => None,
@@ -10228,13 +10250,20 @@ pub(crate) fn parse_oneshot_damage_replacement(
     norm_lower: &str,
     ctx: &ParseContext,
 ) -> Option<Effect> {
+    parse_oneshot_damage_replacement_with_subject(norm_lower, ctx).map(|(effect, _)| effect)
+}
+
+pub(super) fn parse_oneshot_damage_replacement_with_subject(
+    norm_lower: &str,
+    ctx: &ParseContext,
+) -> Option<(Effect, Option<DamageSourceSubject>)> {
     // CR 614.9: passive-voice one-shot redirection — "the next N damage that
     // would be dealt to ~ this turn is dealt to <recipient> instead" (the en-Kor
     // cycle). This "would be dealt to" (passive, recipient-first) spine is not
     // covered by the active "the next time [source] would deal" grammar below,
     // so try it first and fall through on mismatch.
     if let Some(effect) = parse_oneshot_next_n_damage_to_self_redirect(norm_lower) {
-        return Some(effect);
+        return Some((effect, None));
     }
 
     // CR 614.9: the mirror shape — the ORIGINAL recipient is a chosen TARGET and
@@ -10242,7 +10271,7 @@ pub(crate) fn parse_oneshot_damage_replacement(
     // (Daughter of Autumn, Vassal's Duty). Tried after the self-recipient form so
     // the en-Kor "...dealt to ~ this turn..." case is claimed there first.
     if let Some(effect) = parse_oneshot_next_n_damage_to_target_redirect(norm_lower) {
-        return Some(effect);
+        return Some((effect, None));
     }
 
     // CR 614.9 + CR 609.7a: the ACTIVE-voice next-N form — "the next N damage
@@ -10251,7 +10280,7 @@ pub(crate) fn parse_oneshot_damage_replacement(
     // above: they require " damage that would be dealt to ", and this subject
     // slot must parse as a chosen damage source.
     if let Some(effect) = parse_oneshot_next_n_source_damage_redirect(norm_lower) {
-        return Some(effect);
+        return Some((effect, None));
     }
 
     // CR 615.1a + CR 614.1a + CR 115.1: Awe-Strike-class one-shot target-source
@@ -10267,10 +10296,15 @@ pub(crate) fn parse_oneshot_damage_replacement(
     // subject is proven and the result is a complete prevention, an unsupported
     // scope/recipient tail becomes `Effect::unimplemented` rather than falling
     // through to the generic branch below.
-    if let Some(effect) = parse_oneshot_target_source_prevent(norm_lower, ctx) {
-        return Some(effect);
+    if let Some((effect, subject)) =
+        parse_oneshot_target_source_prevent_with_subject(norm_lower, ctx)
+    {
+        return Some((effect, subject));
     }
+    parse_other_oneshot_damage_replacement(norm_lower).map(|effect| (effect, None))
+}
 
+fn parse_other_oneshot_damage_replacement(norm_lower: &str) -> Option<Effect> {
     // CR 611.2a + CR 614.9: the CONTINUOUS class — "[until end of turn,] all
     // damage that would be dealt [this turn] to <victim> is dealt to <recipient>
     // instead" (Heroic Sacrifice, Gideon's Sacrifice, Saving Grace). Its required
@@ -10506,6 +10540,15 @@ fn parse_oneshot_prevent_damage_tail(
     .parse(input)
 }
 
+fn parse_oneshot_source_subject(input: &str) -> OracleResult<'_, (&str, &str)> {
+    nom_primitives::split_once_on(input, "would deal")
+        .map(|(rest, (subject, tail))| (rest, (subject.trim(), tail)))
+}
+
+fn parse_oneshot_source_anaphor(input: &str) -> OracleResult<'_, &str> {
+    tag("that creature").parse(input)
+}
+
 /// CR 615.1a + CR 614.1a + CR 115.1 + CR 609.7a + CR 609.7b: Parse the
 /// Awe-Strike-class one-shot TARGET-SOURCE prevention —
 ///
@@ -10544,7 +10587,15 @@ fn parse_oneshot_prevent_damage_tail(
 ///    `Some(Effect::unimplemented(..))`: the combat-damage pipeline cannot yet
 ///    keep a one-shot shield bound to a whole redirected/split combat damage
 ///    instance or pause for its replacement-ordering choice.
+#[cfg(test)]
 fn parse_oneshot_target_source_prevent(norm_lower: &str, ctx: &ParseContext) -> Option<Effect> {
+    parse_oneshot_target_source_prevent_with_subject(norm_lower, ctx).map(|(effect, _)| effect)
+}
+
+fn parse_oneshot_target_source_prevent_with_subject(
+    norm_lower: &str,
+    ctx: &ParseContext,
+) -> Option<(Effect, Option<DamageSourceSubject>)> {
     // CR 614.1a: "the next time " prefix + the subject slice before "would deal".
     let (after_prefix, _) = preceded(
         tag::<_, _, OracleError<'_>>("the next time "),
@@ -10564,21 +10615,22 @@ fn parse_oneshot_target_source_prevent(norm_lower: &str, ctx: &ParseContext) -> 
 
     // Subject split: the head noun phrase before "would deal"; `post_would` is
     // the "[combat] damage [to X] this turn, <result>" remainder after it.
-    let (_, (subject, post_would)) = nom_primitives::split_once_on(body, "would deal").ok()?;
-    let subject = subject.trim();
+    let (_, (subject, post_would)) = parse_oneshot_source_subject(body).ok()?;
 
     // CR 115.1: declared-target subject — "target creature" / "another target
     // creature" / "other target creature" — or the non-trigger anaphor "that
     // creature". The shared `parse_declared_target_prefix` combinator is the
     // single authority for the target-prefix family. Each arm yields the
     // subject's filter and its unconsumed tail.
-    let Ok((_, (target_filter, subject_tail))) = alt((
+    let Ok((_, (target_filter, subject_tail, subject_kind))) = alt((
         preceded(
             crate::parser::oracle_nom::target::parse_declared_target_prefix,
             rest::<&str, OracleError<'_>>,
         )
         .map(|after_prefix| {
-            parse_target_with_ctx(after_prefix, &mut ctx.clone_player_antecedents())
+            let (filter, tail) =
+                parse_target_with_ctx(after_prefix, &mut ctx.clone_player_antecedents());
+            (filter, tail, DamageSourceSubject::DeclaredTarget)
         }),
         // CR 608.2c: inside a trigger body "that creature" refers back to the object named by the trigger condition, not a target-source capture — only the declared-target arm ("target creature", CR 115.1) is admitted there (Ria Ivor). `cond` yields `None` there, which `map_opt` turns into an arm failure.
         //
@@ -10598,12 +10650,18 @@ fn parse_oneshot_target_source_prevent(norm_lower: &str, ctx: &ParseContext) -> 
         // must be revisited accordingly.
         preceded(
             map_opt(
-                cond(!ctx.in_trigger, tag("that creature")),
+                cond(!ctx.in_trigger, parse_oneshot_source_anaphor),
                 std::convert::identity,
             ),
             rest,
         )
-        .map(|tail| (TargetFilter::Typed(TypedFilter::creature()), tail)),
+        .map(|tail| {
+            (
+                TargetFilter::Typed(TypedFilter::creature()),
+                tail,
+                DamageSourceSubject::ObjectAnaphor,
+            )
+        }),
     ))
     .parse(subject) else {
         return None;
@@ -10633,7 +10691,7 @@ fn parse_oneshot_target_source_prevent(norm_lower: &str, ctx: &ParseContext) -> 
     // could prevent only part of the instance or none of it. Fail closed rather
     // than fall through to the generic branch's unscoped, source-less shield.
     if ctx.in_trigger {
-        return Some(Effect::unimplemented("prevent", norm_lower));
+        return Some((Effect::unimplemented("prevent", norm_lower), None));
     }
 
     // CR 511.2: "this turn" → UntilEndOfTurn (expires at cleanup, CR 514.2);
@@ -10656,7 +10714,7 @@ fn parse_oneshot_target_source_prevent(norm_lower: &str, ctx: &ParseContext) -> 
     // result is a complete prevention, so an unrecognized scope/recipient tail must
     // not fall through to the generic branch (which would emit an unscoped,
     // source-less shield). Keep it an honest parser gap.
-    let fail_closed = || Some(Effect::unimplemented("prevent", norm_lower));
+    let fail_closed = || Some((Effect::unimplemented("prevent", norm_lower), None));
     let Ok((_, (scope, recipient))) = parse_oneshot_prevent_damage_tail(tail) else {
         return fail_closed();
     };
@@ -10665,25 +10723,28 @@ fn parse_oneshot_target_source_prevent(norm_lower: &str, ctx: &ParseContext) -> 
     };
 
     // CR 615.8: "the next time a specific source would deal damage" prevents that source's next damage instance only.
-    Some(Effect::PreventDamage {
-        amount: PreventionAmount::All,
-        amount_dynamic: None,
-        // CR 115.10a + CR 120.1: the recipient phrase ("to one or more players") is a SCOPE, not a target — the only declared target is the source (hosted by damage_source_filter's And, CR 115.1).
-        target,
-        recipient_scope: crate::types::ability::EffectScope::All,
-        scope,
-        damage_source_filter: Some(TargetFilter::And {
-            filters: vec![
-                // CR 609.7a: the chosen target creature is captured as the
-                // damage SOURCE via the first target slot.
-                TargetFilter::ParentTargetSlot { index: 0 },
-                // CR 609.7b: the typed leaf rechecks the source's properties at
-                // damage time ("a creature").
-                target_filter,
-            ],
-        }),
-        prevention_duration: duration,
-    })
+    Some((
+        Effect::PreventDamage {
+            amount: PreventionAmount::All,
+            amount_dynamic: None,
+            // CR 115.10a + CR 120.1: the recipient phrase ("to one or more players") is a SCOPE, not a target — the only declared target is the source (hosted by damage_source_filter's And, CR 115.1).
+            target,
+            recipient_scope: crate::types::ability::EffectScope::All,
+            scope,
+            damage_source_filter: Some(TargetFilter::And {
+                filters: vec![
+                    // CR 609.7a: the chosen target creature is captured as the
+                    // damage SOURCE via the first target slot.
+                    TargetFilter::ParentTargetSlot { index: 0 },
+                    // CR 609.7b: the typed leaf rechecks the source's properties at
+                    // damage time ("a creature").
+                    target_filter,
+                ],
+            }),
+            prevention_duration: duration,
+        },
+        Some(subject_kind),
+    ))
 }
 
 /// CR 614.11 + CR 614.6 + CR 514.2: Parse a one-shot delayed DRAW replacement —
@@ -12085,10 +12146,10 @@ fn parse_damage_source_subject(subject: &str) -> Option<TargetFilter> {
     // is not recognized here and the line fails closed.
     if let Ok((rest, prop)) = alt((
         value(
-            FilterProp::IsChosenCreatureType,
+            FilterProp::CHOSEN_CREATURE_TYPE,
             tag::<_, _, OracleError<'_>>("of the chosen type"),
         ),
-        value(FilterProp::IsChosenColor, tag("of the chosen color")),
+        value(FilterProp::CHOSEN_COLOR, tag("of the chosen color")),
     ))
     .parse(tail)
     {
@@ -12987,8 +13048,9 @@ enum MillReplacementSubject {
     Opponent,
 }
 
+/// CR 614.1a + CR 701.17a: Modify the count of the proposed mill.
 fn parse_mill_count_replacement(lower: &str, original_text: &str) -> Option<ReplacementDefinition> {
-    let ((subject, count), rest) = nom_on_lower(lower, lower, |input| {
+    let ((subject, modification), rest) = nom_on_lower(lower, lower, |input| {
         let (input, _) = tag("if ").parse(input)?;
         let (input, subject) = alt((
             value(MillReplacementSubject::Opponent, tag("an opponent")),
@@ -12998,25 +13060,17 @@ fn parse_mill_count_replacement(lower: &str, original_text: &str) -> Option<Repl
         .parse(input)?;
         let (input, _) = tag(" would mill one or more cards, ").parse(input)?;
         let (input, _) = alt((tag("they mill "), tag("you mill "))).parse(input)?;
-        let (input, count) = parse_mill_replacement_count.parse(input)?;
+        let (input, modification) = parse_mill_replacement_count.parse(input)?;
         let (input, _) = alt((tag(" cards instead"), tag(" instead"))).parse(input)?;
         let (input, _) = opt(char('.')).parse(input)?;
-        Ok((input, (subject, count)))
+        Ok((input, (subject, modification)))
     })?;
     if !rest.trim().is_empty() {
         return None;
     }
 
     let mut def = ReplacementDefinition::new(ReplacementEvent::Mill)
-        .execute(AbilityDefinition::new(
-            AbilityKind::Spell,
-            Effect::Mill {
-                count,
-                target: TargetFilter::Controller,
-                destination: Zone::Graveyard,
-                position: LibraryPosition::Top,
-            },
-        ))
+        .quantity_modification(modification)
         .description(original_text.to_string());
 
     if matches!(subject, MillReplacementSubject::Opponent) {
@@ -13026,31 +13080,14 @@ fn parse_mill_count_replacement(lower: &str, original_text: &str) -> Option<Repl
     Some(def)
 }
 
-fn parse_mill_replacement_count(input: &str) -> nom::IResult<&str, QuantityExpr, OracleError<'_>> {
+fn parse_mill_replacement_count(
+    input: &str,
+) -> nom::IResult<&str, QuantityModification, OracleError<'_>> {
     alt((
-        value(
-            QuantityExpr::Multiply {
-                factor: 2,
-                inner: Box::new(QuantityExpr::Ref {
-                    qty: QuantityRef::EventContextAmount,
-                }),
-            },
-            tag("twice that many"),
-        ),
+        value(QuantityModification::DOUBLE, tag("twice that many")),
         nom::combinator::map(
             preceded(tag("that many cards plus "), nom_primitives::parse_number),
-            |value| QuantityExpr::Offset {
-                inner: Box::new(QuantityExpr::Ref {
-                    qty: QuantityRef::EventContextAmount,
-                }),
-                offset: value as i32,
-            },
-        ),
-        value(
-            QuantityExpr::Ref {
-                qty: QuantityRef::EventContextAmount,
-            },
-            tag("that many"),
+            |value| QuantityModification::Plus { value },
         ),
     ))
     .parse(input)
@@ -14156,6 +14193,40 @@ fn parse_first_time_token_copy_of_host_replacement(
             .mode(ReplacementMode::Optional { decline: None })
             .description(original_text.to_string()),
     )
+}
+
+/// CR 614.1a + CR 111.1: does this clause name a token-creation event as the event
+/// it replaces ("if one or more tokens would be created", "if an effect would
+/// create one or more tokens")? The single gate for both token-replacement routes:
+/// a printed static (`parse_replacement_line`) and a resolution-installed
+/// replacement (`oracle_effect::parse_token_creation_replacement_effect`, Kaya,
+/// Geist Hunter −2). The shape builder `parse_token_replacement` scans for
+/// multiplier/halving phrases anywhere, so it must never run on a clause this
+/// rejects.
+pub(crate) fn names_token_creation_event(lower: &str) -> bool {
+    nom_primitives::scan_at_word_boundaries(lower, |i| {
+        alt((
+            value(
+                (),
+                (
+                    alt((
+                        tag::<_, _, OracleError<'_>>("tokens"),
+                        tag::<_, _, OracleError<'_>>("token"),
+                    )),
+                    tag(" would be created"),
+                ),
+            ),
+            value(
+                (),
+                (
+                    tag::<_, _, OracleError<'_>>("would create "),
+                    alt((tag("one or more tokens"), tag("a token"))),
+                ),
+            ),
+        ))
+        .parse(i)
+    })
+    .is_some()
 }
 
 /// CR 614.1a: Parse token creation replacement effects.
@@ -16600,6 +16671,19 @@ fn parse_damage_prevention_replacement_with_provenance(
         }
     };
 
+    // CR 700.1: read the source-led form from the event clause, even when
+    // its subject is unrestricted ("a source"). A source named after
+    // "would be dealt" only restricts eligibility.
+    let source_led = map_parser(
+        take_till(|c| matches!(c, ',' | '.')),
+        preceded(
+            tag::<_, _, OracleError<'_>>("if "),
+            terminated(take_until(" would deal "), tag(" would deal ")),
+        ),
+    )
+    .parse(working_lower)
+    .is_ok();
+
     // --- 5. Build the replacement definition ---
     let mut def = ReplacementDefinition::new(ReplacementEvent::DamageDone)
         .description(original_text.to_string());
@@ -16724,7 +16808,7 @@ fn parse_damage_prevention_replacement_with_provenance(
     // consumes the damage. Class members: Phyrexian Hydra, Vigor, Stormwild
     // Capridor, Hostility.
     let mut history = Vec::new();
-    if let Some(followup) = extract_prevention_followup(original_text) {
+    if let Some((followup, condition)) = extract_prevention_followup(original_text) {
         // CR 608.2k: Static self-prevention replacements split into two
         // anaphor cohorts depending on what the rider counter/effect targets:
         //
@@ -16756,12 +16840,20 @@ fn parse_damage_prevention_replacement_with_provenance(
         // CR 615.5: the additional effect continues this prevention effect.
         // In particular, a spell-driven shield may already declare a target.
         let lowered = parse_effect_chain_with_context_and_provenance(
-            &followup,
+            followup,
             AbilityKind::Spell,
             &mut followup_ctx,
         );
         history.extend(lowered.history);
         let mut followup_def = lowered.value;
+        let followup_lower = followup.to_lowercase();
+        if condition.is_none()
+            && !nom_primitives::scan_contains(&followup_lower, "prevented this way")
+            && (nom_primitives::scan_contains(&followup_lower, "that many ")
+                || nom_primitives::scan_contains(&followup_lower, "that much "))
+        {
+            bind_offered_prevention_amount(&mut followup_def);
+        }
         // CR 615.5 + CR 609.7: `parse_target` maps "the source's controller" /
         // "that source's controller" to `ParentTargetController` (correct for
         // anaphoric "its controller" in non-prevention contexts). Inside a
@@ -16809,6 +16901,15 @@ fn parse_damage_prevention_replacement_with_provenance(
                 rewrite_self_ref_to_post_replacement_damage_target(&mut followup_def);
             }
         }
+        if let Some(condition) = condition {
+            followup_def.condition = Some(crate::parser::oracle::merge_ability_condition(
+                followup_def.condition.take(),
+                condition,
+            ));
+        }
+        if source_led {
+            def.prevention_application_scope = PreventionApplicationScope::PerSource;
+        }
         def = def.execute(followup_def);
     }
 
@@ -16816,6 +16917,30 @@ fn parse_damage_prevention_replacement_with_provenance(
         value: def,
         history,
     })
+}
+
+/// CR 615.5 + CR 615.12: A bare demonstrative in a prevention rider
+/// refers to the damage offered to the effect.
+fn bind_offered_prevention_amount(def: &mut AbilityDefinition) {
+    let mut rebind = |expr: &mut QuantityExpr| {
+        expr.each_ref_mut(&mut |qty| {
+            if *qty == QuantityRef::EventContextAmount {
+                *qty = QuantityRef::PreventionDamageAmount {
+                    basis: crate::types::ability::PreventionDamageBasis::Offered,
+                };
+            }
+        });
+    };
+    crate::parser::oracle_effect::each_quantity_expr_mut(&mut def.effect, &mut rebind);
+    if let Some(repeat) = &mut def.repeat_for {
+        rebind(repeat);
+    }
+    if let Some(sub) = &mut def.sub_ability {
+        bind_offered_prevention_amount(sub);
+    }
+    if let Some(other) = &mut def.else_ability {
+        bind_offered_prevention_amount(other);
+    }
 }
 
 #[cfg(test)]
@@ -17326,20 +17451,15 @@ fn rewrite_replacement_event_recipient(def: &mut AbilityDefinition, in_player_fa
 /// trimmed and ready for `parse_effect_chain`. Returns `None` when there is no
 /// follow-up (the common case: pure prevention).
 ///
-/// CR 615.5: Strips an optional `"(when|if) damage is prevented this way, "`
-/// prelude before returning the body. The prelude restates the firing condition
-/// the replacement's `execute` hook already encodes — `Prevented` arm at
-/// `replacement.rs:2207` only stashes `post_replacement_continuation` when
-/// prevention actually occurred — so the prelude is semantically a no-op and normalizes
-/// to a bare effect chain. Documenting this here preempts a future contributor
-/// adding a redundant "when damage is prevented" trigger arm in
-/// `oracle_trigger.rs`.
+/// CR 615.5 + CR 615.12: Return the rider body with a condition for an explicit
+/// prevented-this-way prelude. Unpreventable damage can run the replacement's
+/// additional instructions with a prevented amount of zero.
 ///
 /// Out of scope: one-shot prevention spells (Acolyte's Reward, Channel Harm,
 /// Comeuppance, Bandage-style "Prevent the next N damage. Draw a card.") use a
 /// different parser branch (spell-side `parse_effect_chain`) that does not
 /// route through this helper.
-fn extract_prevention_followup(original_text: &str) -> Option<String> {
+fn extract_prevention_followup(original_text: &str) -> Option<(&str, Option<AbilityCondition>)> {
     let lower = original_text.to_lowercase();
     let (_, after) = split_once_on_lower(original_text, &lower, "prevent that damage. ")
         .or_else(|| {
@@ -17367,26 +17487,36 @@ fn extract_prevention_followup(original_text: &str) -> Option<String> {
         return None;
     }
     let after_lower = trimmed.to_lowercase();
-    let body = match nom_on_lower(trimmed, &after_lower, |i| {
+    let (body, condition) = match nom_on_lower(trimmed, &after_lower, |i| {
         value(
             (),
             preceded(
                 alt((
                     tag::<_, _, OracleError<'_>>("when "),
-                    tag::<_, _, OracleError<'_>>("if "),
+                    tag("whenever "),
+                    tag("if "),
                 )),
-                tag::<_, _, OracleError<'_>>("damage is prevented this way, "),
+                tag("damage is prevented this way, "),
             ),
         )
         .parse(i)
     }) {
-        Some((_, rest)) => rest.trim(),
-        None => trimmed,
+        Some((_, rest)) => (rest.trim(), Some(damage_was_prevented_condition())),
+        None => (trimmed, None),
     };
-    if body.is_empty() {
-        return None;
+    (!body.is_empty()).then_some((body, condition))
+}
+
+/// CR 615.12 + CR 608.2c: An explicit prevention rider runs only when its shield
+/// actually prevented damage. The event amount in that rider is the amount prevented.
+pub(super) fn damage_was_prevented_condition() -> AbilityCondition {
+    AbilityCondition::QuantityCheck {
+        lhs: QuantityExpr::Ref {
+            qty: QuantityRef::EventContextAmount,
+        },
+        comparator: Comparator::GT,
+        rhs: QuantityExpr::Fixed { value: 0 },
     }
-    Some(body.to_string())
 }
 
 /// CR 615.5: True when a clause is introduced by a
@@ -18294,7 +18424,7 @@ mod tests {
             // CR 607.2d: the linked chosen color (Charm School, Prismatic Ward).
             (
                 "prevent all damage that would be dealt to you by sources of the chosen color.",
-                typed(vec![], vec![FilterProp::IsChosenColor]),
+                typed(vec![], vec![FilterProp::CHOSEN_COLOR]),
             ),
             // Subjects no filter expresses under a BLANK context — a bare "it"
             // stays unbound (CR 608.2c): these are the armed-context readings
@@ -19058,8 +19188,7 @@ mod tests {
     /// 2. The rider parses to `Effect::RemoveCounter` (not `Unimplemented`),
     ///    so the four-card class (Protean Hydra, Ugin's Conjurant, Polukranos
     ///    Unchained, Underdark Beholder) is unlocked.
-    /// 3. The rider's "that many" count resolves to `EventContextAmount` (the
-    ///    prevented-damage amount), mirroring the Vigor `PutCounter` cohort.
+    /// 3. The rider's "that many" count resolves to the damage offered.
     /// 4. "from it" binds to the shield-bearing permanent (`SelfRef`).
     #[test]
     fn protean_hydra_prevent_and_remove_that_many_counters() {
@@ -19077,23 +19206,25 @@ mod tests {
             "self-scoped prevention must not use a broad damage_target_filter"
         );
 
-        // (2) + (3) + (4) Rider removes EventContextAmount counters from self.
+        // (2) + (3) + (4) Rider removes counters equal to the damage offered.
         let execute = def.execute.as_ref().expect("execute follow-up present");
         match &*execute.effect {
             Effect::RemoveCounter {
                 counter_type,
                 count,
                 target,
-                scope: crate::types::ability::EffectScope::Single,
+                scope: crate::types::ability::CounterRemovalScope::Single,
             } => {
                 assert_eq!(*counter_type, Some(CounterType::Plus1Plus1));
                 assert_eq!(*target, TargetFilter::SelfRef, "\"from it\" = the source");
                 assert_eq!(
                     *count,
                     QuantityExpr::Ref {
-                        qty: QuantityRef::EventContextAmount
+                        qty: QuantityRef::PreventionDamageAmount {
+                            basis: crate::types::ability::PreventionDamageBasis::Offered,
+                        }
                     },
-                    "\"that many\" must bind the prevented-damage amount"
+                    "\"that many\" must bind the offered damage"
                 );
             }
             other => panic!("expected Effect::RemoveCounter, got {other:?}"),
@@ -19950,9 +20081,11 @@ mod tests {
             extract_prevention_followup(
                 "If damage would be dealt to ~, prevent that damage. \
                  Put a -1/-1 counter on ~ for each 1 damage prevented this way."
-            )
-            .as_deref(),
-            Some("Put a -1/-1 counter on ~ for each 1 damage prevented this way.")
+            ),
+            Some((
+                "Put a -1/-1 counter on ~ for each 1 damage prevented this way.",
+                None
+            ))
         );
     }
 
@@ -19962,9 +20095,11 @@ mod tests {
             extract_prevention_followup(
                 "Prevent the next 3 damage that would be dealt to target creature this turn. \
                  For each 1 damage prevented this way, put a +1/+1 counter on that creature."
-            )
-            .as_deref(),
-            Some("For each 1 damage prevented this way, put a +1/+1 counter on that creature.")
+            ),
+            Some((
+                "For each 1 damage prevented this way, put a +1/+1 counter on that creature.",
+                None
+            ))
         );
     }
 
@@ -19974,9 +20109,11 @@ mod tests {
             extract_prevention_followup(
                 "Prevent all damage target spell would deal this turn. \
                  You gain life equal to the damage prevented this way."
-            )
-            .as_deref(),
-            Some("You gain life equal to the damage prevented this way.")
+            ),
+            Some((
+                "You gain life equal to the damage prevented this way.",
+                None
+            ))
         );
     }
 
@@ -20591,6 +20728,66 @@ mod tests {
             def.damage_target_filter.is_none(),
             "must not use broad CreatureOnly damage_target_filter: {text}"
         );
+    }
+
+    #[test]
+    fn prevention_rider_application_scope_follows_the_printed_subject() {
+        let cases = [
+            (
+                "Nine Lives",
+                "If a source would deal damage to you, prevent that damage and put an incarnation counter on this enchantment.",
+                PreventionApplicationScope::PerSource,
+            ),
+            (
+                "Ironscale Hydra",
+                "If a creature would deal combat damage to this creature, prevent that damage and put a +1/+1 counter on this creature.",
+                PreventionApplicationScope::PerSource,
+            ),
+            (
+                "Swans of Bryn Argoll",
+                "If a source would deal damage to this creature, prevent that damage. The source's controller draws cards equal to the damage prevented this way.",
+                PreventionApplicationScope::PerSource,
+            ),
+            (
+                "The Mindskinner",
+                "If a source you control would deal damage to an opponent, prevent that damage and each opponent mills that many cards.",
+                PreventionApplicationScope::PerSource,
+            ),
+            (
+                "Weeping Angel",
+                "If this creature would deal combat damage to a creature, prevent that damage and that creature's owner shuffles it into their library.",
+                PreventionApplicationScope::PerSource,
+            ),
+            (
+                "Hostility",
+                "If a spell you control would deal damage to an opponent, prevent that damage. Create a 3/1 red Elemental Shaman creature token with haste for each 1 damage prevented this way.",
+                PreventionApplicationScope::PerSource,
+            ),
+            (
+                "Undergrowth Champion",
+                "If damage would be dealt to this creature while it has a +1/+1 counter on it, prevent that damage and remove a +1/+1 counter from this creature.",
+                PreventionApplicationScope::PerRecipient,
+            ),
+            (
+                "Unbreathing Horde",
+                "If this creature would be dealt damage, prevent that damage and remove a +1/+1 counter from it.",
+                PreventionApplicationScope::PerRecipient,
+            ),
+            (
+                "Vigor",
+                "If damage would be dealt to another creature you control, prevent that damage. Put a +1/+1 counter on that creature for each 1 damage prevented this way.",
+                PreventionApplicationScope::PerRecipient,
+            ),
+        ];
+        for (name, text, expected) in cases {
+            let def = parse_replacement_line(text, name)
+                .unwrap_or_else(|| panic!("{name}: prevention replacement should parse"));
+            assert!(
+                def.execute.is_some(),
+                "{name}: expected an additional effect"
+            );
+            assert_eq!(def.prevention_application_scope, expected, "{name}");
+        }
     }
 
     /// CR 615.1a + CR 615.5: Ironscale Hydra (verbatim Oracle text) — the
@@ -21478,10 +21675,12 @@ mod tests {
                     matches!(
                         count,
                         QuantityExpr::Ref {
-                            qty: QuantityRef::EventContextAmount
+                            qty: QuantityRef::PreventionDamageAmount {
+                                basis: crate::types::ability::PreventionDamageBasis::Offered,
+                            }
                         }
                     ),
-                    "counter count must be the prevented amount; got {count:?}"
+                    "counter count must be the offered damage; got {count:?}"
                 );
             }
             other => panic!("expected Effect::PutCounter, got {other:?}"),
@@ -21571,9 +21770,11 @@ mod tests {
             extract_prevention_followup(
                 "If damage would be dealt to ~, prevent that damage. \
                  When damage is prevented this way, sacrifice an Equipment attached to ~."
-            )
-            .as_deref(),
-            Some("sacrifice an Equipment attached to ~.")
+            ),
+            Some((
+                "sacrifice an Equipment attached to ~.",
+                Some(damage_was_prevented_condition())
+            ))
         );
     }
 
@@ -21583,9 +21784,8 @@ mod tests {
             extract_prevention_followup(
                 "If a source would deal damage to ~, prevent that damage. \
                  If damage is prevented this way, you draw a card."
-            )
-            .as_deref(),
-            Some("you draw a card.")
+            ),
+            Some(("you draw a card.", Some(damage_was_prevented_condition())))
         );
     }
 
@@ -21597,7 +21797,13 @@ mod tests {
             "If damage would be dealt to ~, prevent that damage. \
              When damage is prevented this way, ~ deals 2 damage to any target.",
         );
-        assert_eq!(result.as_deref(), Some("~ deals 2 damage to any target."));
+        assert_eq!(
+            result,
+            Some((
+                "~ deals 2 damage to any target.",
+                Some(damage_was_prevented_condition())
+            ))
+        );
     }
 
     #[test]
@@ -21832,26 +22038,17 @@ mod tests {
             ),
             "Channel Harm's \"by sources you don't control\" filter must not be dropped"
         );
-        // The bare rider has no source-type gate (it is not qualified).
         let rider = parsed.abilities[0]
             .sub_ability
             .as_ref()
             .expect("Channel Harm rider present");
-        assert!(
-            rider.condition.is_none()
-                || !matches!(
-                    rider.condition.as_ref(),
-                    Some(crate::types::ability::AbilityCondition::PostReplacementDamageSourceMatchesFilter { .. })
-                ),
-            "bare rider must not carry a source-type gate"
-        );
+        assert_eq!(rider.condition, Some(damage_was_prevented_condition()));
     }
 
-    /// CR 615.5: Deflecting Palm's unqualified rider parse is unchanged — a bare
-    /// prevented-this-way rider that reflects to the source's controller, with no
-    /// source-type gate (regression guard for the qualifier extension).
+    /// CR 615.5 + CR 615.12: Deflecting Palm's unqualified rider reflects to
+    /// the source's controller only if its shield prevented damage.
     #[test]
-    fn deflecting_palm_unqualified_rider_unchanged() {
+    fn deflecting_palm_unqualified_rider_requires_prevention() {
         use crate::types::ability::SubAbilityLink;
         let parsed = parse_oracle_text(
             "The next time a source of your choice would deal damage to you this turn, \
@@ -21866,10 +22063,7 @@ mod tests {
         assert!(matches!(*prevent.effect, Effect::PreventDamage { .. }));
         let rider = prevent.sub_ability.as_ref().expect("rider present");
         assert_eq!(rider.sub_link, SubAbilityLink::ContinuationStep);
-        assert!(
-            rider.condition.is_none(),
-            "Deflecting Palm's bare rider carries no source-type gate"
-        );
+        assert_eq!(rider.condition, Some(damage_was_prevented_condition()));
         assert!(matches!(
             &*rider.effect,
             Effect::DealDamage {
@@ -24828,6 +25022,7 @@ mod tests {
                 "your companion's power.",
                 QuantityRef::Power {
                     scope: ObjectScope::Source,
+                    target_slot: crate::types::ability::PowerTargetSlot::Derived,
                 },
             ),
             (
@@ -25347,30 +25542,36 @@ mod tests {
         const QT: &str = "\"If one or more tokens would be created under your control, twice that many of those tokens are created instead.\"";
         const DOUBLER: &str = "If one or more counters would be put on this creature, twice that many of those counters are put on it instead.";
         let lines = [
-            format!("This creature enters with a +1/+1 counter on it and a lifelink counter on target creature and with {Q2}"),
-            format!("This creature enters with a +1/+1 counter on it and a number of charge counters on it equal to the number of creatures you control and with {Q2}"),
-            format!("This creature enters with a +1/+1 counter on it and a lifelink counter on it and with {Q2}"),
+            format!("This creature enters with a +1/+1 counter on it and a lifelink counter on target creature and with {QT}"),
+            format!("This creature enters with a +1/+1 counter on it and a number of charge counters on it equal to the number of creatures you control and with {QT}"),
             format!("This creature enters with a +1/+1 counter on it and a lifelink counter on it and with {QT}"),
             format!("{DOUBLER} This creature enters with a +1/+1 counter on it and a lifelink counter on it."),
             format!("{DOUBLER} This creature enters with a +1/+1 counter on it and a lifelink counter on target creature."),
-            format!("This creature enters with a +1/+1 counter and a lifelink counter on him and with {Q2}"),
-            format!("This creature enters with two +1/+1 counters and a lifelink counter on it and a trample counter on it and with {Q2}"),
-            format!("This creature enters with half X +1/+1 counters and a lifelink counter on it, rounded up, and with {Q2}"),
+            format!("This creature enters with a +1/+1 counter and a lifelink counter on him and with {QT}"),
+            format!("This creature enters with two +1/+1 counters and a lifelink counter on it and a trample counter on it and with {QT}"),
+            format!("This creature enters with half X +1/+1 counters and a lifelink counter on it, rounded up, and with {QT}"),
         ];
+        let mut unexpected = Vec::new();
         for line in &lines {
-            assert_eq!(
-                enters_with_fails_closed(line, "Test Creature"),
-                Some(EntersWithGap::Clause),
-                "{line:?}"
-            );
-            assert!(
-                parse_replacement_line(line, "Test Creature").is_none(),
-                "{line:?}: the general replacement boundary preserves the Clause decline"
-            );
+            let gap = enters_with_fails_closed(line, "Test Creature");
+            let claimed = parse_replacement_line(line, "Test Creature").is_some();
+            if gap != Some(EntersWithGap::Clause) || claimed {
+                unexpected.push((line, gap, claimed));
+            }
         }
+        assert!(
+            unexpected.is_empty(),
+            "unread placements must fail closed and the general replacement boundary \
+             must preserve the Clause decline (line, gap, claimed): {unexpected:#?}"
+        );
         // Reach guards: the rider's and sentence's own replacement parsers fire
-        // on those fragments alone, and a fully read clause with the same rider
-        // keeps its enters-with reading.
+        // on those fragments alone, and a fully read clause with the same
+        // token-creation rider keeps its enters-with reading, so each
+        // quoted-rider decline above is the unread placement's. The two
+        // sibling-sentence lines decline here as multi-sentence lines
+        // (`multi_sentence_enters_with_decline`) whatever their placement;
+        // `issue_9662_enters_with_second_placement.rs` pins their placement
+        // declines through the whole parse.
         for fragment in [
             DOUBLER,
             "If one or more tokens would be created under your control, twice that many of those tokens are created instead.",
@@ -25379,11 +25580,25 @@ mod tests {
             assert_eq!(enters_with_fails_closed(fragment, "Test Creature"), None);
         }
         let read = parse_replacement_line(
-            &format!("This creature enters with a +1/+1 counter on it and with {Q2}"),
+            &format!("This creature enters with a +1/+1 counter on it and with {QT}"),
             "Test Creature",
         )
         .expect("reach guard: a single placement with a rider parses");
         assert_eq!(read.event, ReplacementEvent::Moved);
+        // The rider's own decline, not a placement decline: a counter-doubling
+        // rider names no token-creation event (CR 614.1a + CR 111.1), so the
+        // token-replacement builder refuses it, the quoted rider is unreadable,
+        // and a fully read placement carrying it fails closed on the rider
+        // alone. That is why the unread-placement lines above carry the
+        // token-creation rider. SYNTHETIC: no printed card has an enters-with
+        // clause with a quoted counter-doubling rider.
+        assert_eq!(
+            enters_with_fails_closed(
+                &format!("This creature enters with a +1/+1 counter on it and with {Q2}"),
+                "Test Creature"
+            ),
+            Some(EntersWithGap::Clause)
+        );
         // A where-X definition the enters-with reader cannot read is not an
         // unread placement and keeps base's dispatch.
         assert_eq!(
@@ -25706,34 +25921,36 @@ mod tests {
             })
         };
         assert_eq!(
-            parse_enters_counter_count_head("two +1/+1 counters on it"),
+            parse_enters_counter_count_head("two +1/+1 counters on it").unwrap(),
             ("+1/+1 counters on it", fixed(2))
         );
         assert_eq!(
-            parse_enters_counter_count_head("an additional +1/+1 counter on it"),
+            parse_enters_counter_count_head("an additional +1/+1 counter on it").unwrap(),
             ("+1/+1 counter on it", fixed(1))
         );
         // Bloodspore Thrinax: the count follows the qualifier.
         assert_eq!(
-            parse_enters_counter_count_head("an additional x +1/+1 counters on it"),
+            parse_enters_counter_count_head("an additional x +1/+1 counters on it").unwrap(),
             ("+1/+1 counters on it", x())
         );
         assert_eq!(
-            parse_enters_counter_count_head("x additional +1/+1 counters on it"),
+            parse_enters_counter_count_head("x additional +1/+1 counters on it").unwrap(),
             ("+1/+1 counters on it", x())
         );
         assert_eq!(
             parse_enters_counter_count_head(
                 "a number of additional +1/+1 counters on it equal to ~'s power"
-            ),
+            )
+            .unwrap(),
             ("+1/+1 counters on it equal to ~'s power", None)
         );
         assert_eq!(
-            parse_enters_counter_count_head("+1/+1 counters on it equal to the amount of mana"),
+            parse_enters_counter_count_head("+1/+1 counters on it equal to the amount of mana")
+                .unwrap(),
             ("+1/+1 counters on it equal to the amount of mana", None)
         );
         assert_eq!(
-            parse_enters_counter_count_head("up to two shoe counters on it"),
+            parse_enters_counter_count_head("up to two shoe counters on it").unwrap(),
             ("up to two shoe counters on it", None)
         );
     }
@@ -26264,6 +26481,7 @@ mod tests {
         let cost_paid_power = QuantityExpr::Ref {
             qty: QuantityRef::Power {
                 scope: crate::types::ability::ObjectScope::CostPaidObject,
+                target_slot: crate::types::ability::PowerTargetSlot::Derived,
             },
         };
         let rows: Vec<(&str, Vec<Keyword>, CounterPlacements)> = vec![
@@ -26655,7 +26873,7 @@ mod tests {
                 assert!(tf.type_filters.contains(&TypeFilter::Creature));
                 assert_eq!(tf.controller, Some(ControllerRef::You));
                 assert!(tf.properties.contains(&FilterProp::Another));
-                assert!(tf.properties.contains(&FilterProp::IsChosenCreatureType));
+                assert!(tf.properties.contains(&FilterProp::CHOSEN_CREATURE_TYPE));
             }
             other => panic!("Expected Typed filter, got {other:?}"),
         }
@@ -28670,7 +28888,8 @@ Escape—{4}{B}{G}, Exile six other cards from your graveyard.";
             Some(DamageModification::Plus {
                 value: QuantityExpr::Ref {
                     qty: QuantityRef::Power {
-                        scope: crate::types::ability::ObjectScope::Source
+                        scope: crate::types::ability::ObjectScope::Source,
+                        target_slot: crate::types::ability::PowerTargetSlot::Derived,
                     }
                 }
             }),
@@ -28789,7 +29008,8 @@ Escape—{4}{B}{G}, Exile six other cards from your graveyard.";
             DamageModification::Plus {
                 value: QuantityExpr::Ref {
                     qty: QuantityRef::Power {
-                        scope: ObjectScope::Source
+                        scope: ObjectScope::Source,
+                        target_slot: crate::types::ability::PowerTargetSlot::Derived,
                     }
                 }
             }
@@ -29004,7 +29224,7 @@ Escape—{4}{B}{G}, Exile six other cards from your graveyard.";
         match def.damage_source_filter.unwrap() {
             TargetFilter::Typed(tf) => {
                 assert_eq!(tf.controller, Some(ControllerRef::You));
-                assert!(tf.properties.contains(&FilterProp::IsChosenCreatureType));
+                assert!(tf.properties.contains(&FilterProp::CHOSEN_CREATURE_TYPE));
             }
             other => panic!("Expected Typed filter with IsChosenCreatureType, got {other:?}"),
         }
@@ -33810,28 +34030,11 @@ Escape—{4}{B}{G}, Exile six other cards from your graveyard.";
 
         assert_eq!(def.event, ReplacementEvent::Mill);
         assert_eq!(def.valid_player, Some(ReplacementPlayerScope::Opponent));
-        let execute = def.execute.as_ref().expect("mill replacement must execute");
-        match &*execute.effect {
-            Effect::Mill {
-                count,
-                target,
-                destination,
-                ..
-            } => {
-                assert_eq!(target, &TargetFilter::Controller);
-                assert_eq!(destination, &Zone::Graveyard);
-                assert_eq!(
-                    count,
-                    &QuantityExpr::Multiply {
-                        factor: 2,
-                        inner: Box::new(QuantityExpr::Ref {
-                            qty: QuantityRef::EventContextAmount
-                        })
-                    }
-                );
-            }
-            other => panic!("expected Mill execute, got {other:?}"),
-        }
+        assert_eq!(
+            def.quantity_modification,
+            Some(QuantityModification::DOUBLE)
+        );
+        assert!(def.execute.is_none());
     }
 
     #[test]
@@ -33842,19 +34045,11 @@ Escape—{4}{B}{G}, Exile six other cards from your graveyard.";
 
         assert_eq!(def.event, ReplacementEvent::Mill);
         assert_eq!(def.valid_player, Some(ReplacementPlayerScope::Opponent));
-        let execute = def.execute.as_ref().expect("mill replacement must execute");
-        match &*execute.effect {
-            Effect::Mill { count, .. } => assert_eq!(
-                count,
-                &QuantityExpr::Offset {
-                    inner: Box::new(QuantityExpr::Ref {
-                        qty: QuantityRef::EventContextAmount
-                    }),
-                    offset: 4
-                }
-            ),
-            other => panic!("expected Mill execute, got {other:?}"),
-        }
+        assert_eq!(
+            def.quantity_modification,
+            Some(QuantityModification::Plus { value: 4 })
+        );
+        assert!(def.execute.is_none());
     }
 
     /// CR 614.1a: Rain of Gore — "If a spell or ability would cause its
@@ -40038,6 +40233,7 @@ mod opposition_agent_parser_tests {
                     granted_to: crate::types::player::PlayerId(0),
                     frequency: CastFrequency::Unlimited,
                     source_id: None,
+                    source_name: None,
                     exiled_by_ability_controller: None,
                     mana_spend_permission: Some(ManaSpendPermission::AnyColor),
                     card_filter: None,
