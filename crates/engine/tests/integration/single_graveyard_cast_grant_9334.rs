@@ -19,6 +19,7 @@ use engine::game::casting::{can_cast_object_now, spell_objects_available_to_cast
 use engine::game::combat::AttackTarget;
 use engine::game::effects::attach::attach_to;
 use engine::game::game_object::AttachTarget;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameScenario, P0, P1};
 use engine::types::ability::{AbilityCost, AdditionalCost};
 use engine::types::actions::{AlternativeCastDecision, GameAction};
@@ -722,7 +723,11 @@ fn whispersteel_concession_prices_an_additional_cost_choice() {
     .expect("Bayou Groff's additional cost");
     assert!(matches!(
         &groff_cost,
-        AdditionalCost::Choice(AbilityCost::Sacrifice(_), AbilityCost::Mana { .. })
+        AdditionalCost::Choice(costs)
+            if matches!(
+                costs.as_slice(),
+                [AbilityCost::Sacrifice(_), AbilityCost::Mana { .. }]
+            )
     ));
     let groff_mana = ManaCost::Cost {
         shards: vec![ManaCostShard::Green],
@@ -774,7 +779,7 @@ fn whispersteel_concession_prices_an_additional_cost_choice() {
     );
     // CR 601.2b: declining the preferred sacrifice picks "pay {3}".
     runner
-        .act(GameAction::DecideOptionalCost { pay: false })
+        .act(GameAction::DecideOptionalCost { index: 1 })
         .expect("red mana pays {1}{G} plus {3} under the concession");
     assert_eq!(runner.state().objects[&theirs].zone, Zone::Stack);
     assert_eq!(
@@ -944,7 +949,7 @@ fn used_tomb_grant_retirement_replays() {
     let outcome = runner.cast(growth).target_object(corpse).resolve();
     let state = outcome.state();
     assert_eq!(
-        state.objects[&corpse].power,
+        state.objects[&corpse].power(Reader::Outside),
         Some(5),
         "the later Giant Growth installed and applied"
     );

@@ -65,6 +65,10 @@ PROBE_PIN_TRIGGER = TRIGGER_MODE_AUTO if IS_LINUX else TRIGGER_MODE_MANUAL
 ENGINE_SRC = [
     'crates/engine/src/',
     'crates/engine/Cargo.toml',
+    # `database/bracket_lists.rs` `include_str!`s this file from the repo root.
+    'data/bracket_lists.json',
+    # `ai_deck_manifest.rs` `include_str!`s the bundled AI Commander deck feed from here.
+    'crates/engine/data/',
     'crates/phase-ast/src/',
     'crates/phase-ast/data/',
     'crates/phase-ast/build.rs',
@@ -394,6 +398,19 @@ local_resource('prelowered-ratchet',
     cmd = 'bash scripts/lib/prelowered_ratchet_tests.sh',
     deps = ['scripts/check-prelowered-ratchet.sh',
             'scripts/lib/prelowered_ratchet_tests.sh'],
+    ignore = TMP_IGNORE,
+    allow_parallel = True,
+    auto_init = 'lint' in enabled,
+    labels = ['lint'],
+)
+
+# gen-card-data.sh must hash on a macOS PATH with shasum but no sha256sum, and on
+# non-login Git Bash (the reverse). These tests run its hashing code with only one of the
+# two on PATH. Local-only for the same reason as pnpm-preflight above.
+local_resource('sha256-command',
+    cmd = 'bash scripts/lib/sha256_tests.sh',
+    deps = ['scripts/lib/sha256.sh', 'scripts/lib/sha256_tests.sh',
+            'scripts/gen-card-data.sh', 'scripts/card-data-provenance.test.sh'],
     ignore = TMP_IGNORE,
     allow_parallel = True,
     auto_init = 'lint' in enabled,

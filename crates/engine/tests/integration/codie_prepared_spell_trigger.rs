@@ -14,6 +14,7 @@
 //! the full activate-then-cast end-to-end flow are covered at the end of the
 //! file without any Debug action.
 
+use engine::game::object_reads::Reader;
 use engine::types::game_state::CastPaymentMode;
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ use engine::game::filter::{matches_target_filter, spell_record_matches_filter, F
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::game::zones::create_object;
+use engine::types::ability::TurnWindow;
 use engine::types::ability::{
     AbilityDefinition, AbilityKind, ContinuousModification, ControllerRef, CountScope, Effect,
     FilterProp, QuantityExpr, QuantityRef, ResolvedAbility, StaticCondition, TargetFilter,
@@ -384,9 +386,10 @@ fn spells_cast_this_turn(state: &GameState, source: ObjectId, filter: Option<Tar
     engine::game::quantity::resolve_quantity(
         state,
         &QuantityExpr::Ref {
-            qty: QuantityRef::SpellsCastThisTurn {
+            qty: QuantityRef::SpellsCast {
                 scope: CountScope::Controller,
                 filter,
+                window: TurnWindow::ThisTurn,
             },
         },
         P0,
@@ -1546,7 +1549,7 @@ fn codie_activation_then_prepared_cast_copies_and_retargets() {
     );
 }
 
-/// CR 601.2i + CR 722.3c: backing out of the prepared cast at its target
+/// CR 601.2 + CR 733.1 + CR 722.3c: backing out of the prepared cast at its target
 /// prompt restores the designation and leaves the same copy waiting in exile,
 /// through the state-based actions, for a later cast.
 #[test]
@@ -1580,7 +1583,7 @@ fn codie_activation_then_cancelled_prepared_cast_keeps_the_same_copy() {
     assert!(state.stack.is_empty());
     assert!(
         state.objects[&emeritus].prepared.is_some(),
-        "CR 601.2i: the cancelled cast restores the prepared designation"
+        "CR 601.2 + CR 733.1: the cancelled cast restores the prepared designation"
     );
     assert_eq!(
         exact_linked_copy(state, emeritus, P0, "Swords to Plowshares"),
@@ -2251,7 +2254,7 @@ fn reads_exile_card_count(expr: &QuantityExpr) -> bool {
 
 fn power(runner: &mut GameRunner, id: ObjectId) -> Option<i32> {
     engine::game::layers::evaluate_layers(runner.state_mut());
-    runner.state().objects[&id].power
+    runner.state().objects[&id].power(Reader::Outside)
 }
 
 fn exile_ids(state: &GameState) -> Vec<ObjectId> {
@@ -2553,7 +2556,12 @@ fn exile_card_population_leave_the_game_sweep_still_reaches_objects() {
     let copy = exact_linked_copy(runner.state(), emeritus, P0, "Swords to Plowshares");
 
     let state = runner.state_mut();
-    engine::game::elimination::eliminate_player(state, P0, &mut Vec::new());
+    engine::game::elimination::eliminate_player(
+        state,
+        P0,
+        engine::types::events::LossReason::Conceded,
+        &mut Vec::new(),
+    );
     engine::game::sba::check_state_based_actions(state, &mut Vec::new());
 
     assert!(state.exile.contains(&bolt));
@@ -2689,7 +2697,13 @@ fn cast_counterpart(
     assert_eq!(token.owner, P0);
     assert_eq!(token.controller, P0);
     // CR 707.9b: "except it's a 1/1 green Frog".
-    assert_eq!((token.power, token.toughness), (Some(1), Some(1)));
+    assert_eq!(
+        (
+            token.power(Reader::Outside),
+            token.toughness(Reader::Outside)
+        ),
+        (Some(1), Some(1))
+    );
     assert_eq!(token.color, vec![engine::types::mana::ManaColor::Green]);
     assert_eq!(token.card_types.subtypes, vec!["Frog"]);
     tokens[0]
@@ -2803,7 +2817,11 @@ fn counterpart_token_prepared_by_codie(
     assert_eq!(copy.card_types.core_types, vec![CoreType::Instant]);
     assert!(copy.card_types.subtypes.is_empty(), "not a Frog");
     assert_eq!(copy.color, vec![color], "not green");
-    assert_eq!((copy.power, copy.toughness), (None, None), "not a 1/1");
+    assert_eq!(
+        (copy.power(Reader::Outside), copy.toughness(Reader::Outside)),
+        (None, None),
+        "not a 1/1"
+    );
     assert_eq!(
         copy.mana_cost,
         ManaCost::Cost {
@@ -2823,7 +2841,13 @@ fn counterpart_token_prepared_by_codie(
 
     // Being prepared changes nothing about the token itself.
     let token_obj = &state.objects[&token];
-    assert_eq!((token_obj.power, token_obj.toughness), (Some(1), Some(1)));
+    assert_eq!(
+        (
+            token_obj.power(Reader::Outside),
+            token_obj.toughness(Reader::Outside)
+        ),
+        (Some(1), Some(1))
+    );
     assert_eq!(token_obj.card_types.subtypes, vec!["Frog"]);
 
     // CR 722.3c + CR 704.5e: the copies survive further state-based actions.
@@ -3173,8 +3197,8 @@ fn face(state: &GameState, id: ObjectId) -> Face {
         object.name.clone(),
         object.card_types.core_types.clone(),
         object.card_types.subtypes.clone(),
-        object.power,
-        object.toughness,
+        object.power(Reader::Outside),
+        object.toughness(Reader::Outside),
         object.transformed,
         object.back_face.as_ref().map(|back| back.name.clone()),
     )

@@ -8,9 +8,12 @@
 //! wrapping `TargetMatchesFilter`. At runtime, `apply_instead_swap` checks the
 //! target's characteristics: artifact creatures take 4 damage, non-artifact creatures take 2.
 
+use engine::game::object_reads::Reader;
 use engine::game::scenario::GameScenario;
 use engine::parser::oracle::parse_oracle_text;
-use engine::types::ability::{AbilityCondition, Effect, EffectKind, TargetFilter, TypeFilter};
+use engine::types::ability::{
+    AbilityCondition, Effect, EffectKind, ObjectScope, TargetFilter, TypeFilter,
+};
 use engine::types::actions::GameAction;
 use engine::types::events::PlayerActionKind;
 use engine::types::game_state::WaitingFor;
@@ -81,6 +84,7 @@ fn electrostatic_bolt_parses_without_unimplemented() {
         filter,
         use_lki,
         subject_slot,
+        subject: ObjectScope::Target,
     } = inner.as_ref()
     else {
         panic!("expected TargetMatchesFilter inside ConditionInstead, got {inner:?}");
@@ -116,7 +120,7 @@ fn electrostatic_bolt_deals_2_damage_to_non_artifact_creature() {
     runner.cast(bolt).target_object(target).resolve();
 
     assert_eq!(
-        runner.state().objects[&target].damage_marked,
+        runner.state().objects[&target].damage_marked(Reader::Outside),
         2,
         "Electrostatic Bolt must deal 2 damage to non-artifact creature"
     );
@@ -144,7 +148,7 @@ fn electrostatic_bolt_deals_4_damage_to_artifact_creature() {
     runner.cast(bolt).target_object(target).resolve();
 
     assert_eq!(
-        runner.state().objects[&target].damage_marked,
+        runner.state().objects[&target].damage_marked(Reader::Outside),
         4,
         "Electrostatic Bolt must deal 4 damage to artifact creature"
     );
@@ -182,7 +186,10 @@ fn electrostatic_bolt_destroys_4_toughness_artifact_creature_but_not_non_artifac
         Zone::Battlefield,
         "0/4 non-artifact creature survives 2 damage"
     );
-    assert_eq!(runner.state().objects[&non_artifact].damage_marked, 2);
+    assert_eq!(
+        runner.state().objects[&non_artifact].damage_marked(Reader::Outside),
+        2
+    );
 
     // Cast 2 on artifact 0/4: takes 4 damage, lethal damage moves it to graveyard
     runner.cast(bolt2).target_object(artifact).resolve();

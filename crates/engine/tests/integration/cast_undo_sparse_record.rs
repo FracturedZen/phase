@@ -208,7 +208,13 @@ fn tap_land(runner: &mut GameRunner, land: ObjectId) -> CastUndoRecordCounters {
             .into_iter()
             .find(|selection| selection.source.object_id == land)
             .expect("the land offers its mana");
-    act_counted(runner, GameAction::TapLandForMana { selection })
+    act_counted(
+        runner,
+        GameAction::TapLandForMana {
+            selection,
+            payment_mode: CastPaymentMode::Auto,
+        },
+    )
 }
 
 struct TriumphBoard {
@@ -300,7 +306,9 @@ fn announce_triumph(board: &mut TriumphBoard, pay_discard: bool) -> CastUndoReco
 
     act_counted(
         &mut board.runner,
-        GameAction::DecideOptionalCost { pay: pay_discard },
+        GameAction::DecideOptionalCost {
+            index: if pay_discard { 0 } else { 1 },
+        },
     )
 }
 
@@ -617,7 +625,7 @@ fn an_alternative_cost_election_records_like_the_complete_record_and_cancel_refu
     ));
     assert_not_recorded(delta, "CastSpell");
 
-    let delta = act_counted(&mut runner, GameAction::DecideOptionalCost { pay: true });
+    let delta = act_counted(&mut runner, GameAction::DecideOptionalCost { index: 0 });
     assert_recorded(delta, "the alternative-cost election");
     assert_eq!(runner.life(P0), 19);
     assert!(matches!(
@@ -743,13 +751,13 @@ fn tap_offered(
         .find(|action| {
             matches!(
                 action,
-                GameAction::TapLandForMana { selection }
+                GameAction::TapLandForMana { selection, .. }
                     if selection.output == ManaSourceOutput::Concrete(mana)
             )
         })
         .cloned()
         .unwrap_or_else(|| panic!("{source:?} is offered as a {mana:?} source"));
-    let GameAction::TapLandForMana { selection } = &action else {
+    let GameAction::TapLandForMana { selection, .. } = &action else {
         unreachable!("the offered action is a land tap");
     };
     let penalty = selection.penalty;

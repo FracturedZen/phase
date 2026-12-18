@@ -13,6 +13,7 @@ import {
   buildPlayer,
 } from "../../../test/factories/gameStateFactory.ts";
 import { PlayerArea } from "../PlayerArea.tsx";
+import { inlineGroupCapacity, ROW_GAP_PX } from "../boardSizing.ts";
 
 vi.mock("../../../hooks/useCardImage", () => ({
   useCardImage: () => ({ src: null, isLoading: false }),
@@ -46,6 +47,50 @@ describe("PlayerArea", () => {
 
   afterEach(() => {
     cleanup();
+  });
+
+  it("accounts for card size, command space and the last row gap in a fitted lane", () => {
+    expect(inlineGroupCapacity(208, 148, 64, 70, ROW_GAP_PX)).toBe(6);
+    expect(inlineGroupCapacity(208, 147, 64, 70, ROW_GAP_PX)).toBe(3);
+    expect(inlineGroupCapacity(208 - 48, 148, 64, 70, ROW_GAP_PX)).toBe(4);
+    expect(inlineGroupCapacity(208, 148, 82, 90, ROW_GAP_PX)).toBe(2);
+  });
+
+  it("marks the turn owner's area with a seat-colour glow and dims the others", () => {
+    const state = useGameStore.getState().gameState!;
+    useGameStore.setState({ gameState: { ...state, active_player: 1, turn_number: 3, derived: { turn: { owner: { type: "Individual" as const, data: 1 } } } } });
+
+    const { rerender } = render(<PlayerArea playerId={1} mode="focused" />);
+    const active = document.querySelector<HTMLElement>('[data-testid="player-area-1"]')!;
+    expect(active).toHaveAttribute("data-turn-active", "true");
+    expect(active.style.boxShadow).toContain("inset 0 0 34px 6px");
+    expect(active.className).not.toContain("opacity-[0.82]");
+
+    rerender(<PlayerArea playerId={0} mode="focused" />);
+    const idle = document.querySelector<HTMLElement>('[data-testid="player-area-0"]')!;
+    expect(idle).not.toHaveAttribute("data-turn-active");
+    expect(idle.style.boxShadow).toBe("");
+    expect(idle.className).toContain("opacity-[0.82]");
+  });
+
+  it("puts no glow on the viewer's own area, which the hand reaches up over", () => {
+    const state = useGameStore.getState().gameState!;
+    useGameStore.setState({ gameState: { ...state, active_player: 0, turn_number: 3, derived: { turn: { owner: { type: "Individual" as const, data: 0 } } } } });
+
+    render(<PlayerArea playerId={0} mode="full" />);
+    const own = document.querySelector<HTMLElement>('[data-testid="player-area-0"]')!;
+    expect(own).toHaveAttribute("data-turn-active", "true");
+    expect(own.style.boxShadow).toBe("");
+  });
+
+  it("dims nothing before the first turn", () => {
+    const state = useGameStore.getState().gameState!;
+    useGameStore.setState({ gameState: { ...state, turn_number: 0 } });
+
+    render(<PlayerArea playerId={0} mode="focused" />);
+
+    const area = document.querySelector<HTMLElement>('[data-testid="player-area-0"]')!;
+    expect(area.className).not.toContain("opacity-[0.82]");
   });
 
   it("renders an opponent commander as a command-zone card", () => {

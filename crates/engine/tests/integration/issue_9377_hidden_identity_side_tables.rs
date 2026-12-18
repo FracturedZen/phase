@@ -26,6 +26,7 @@ use engine::game::casting::display_spell_cost;
 use engine::game::combat::AttackTarget;
 use engine::game::derived_views::{derive_views, ClientGameStateRef};
 use engine::game::mana_abilities::is_mana_ability;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::game::visibility::{filter_state_for_unseated_viewer, filter_state_for_viewer};
@@ -102,7 +103,7 @@ fn commit_cast(runner: &mut GameRunner, spell: ObjectId, target: Option<TargetRe
             // Capsize's Buyback is an optional additional cost; decline it.
             WaitingFor::OptionalCostChoice { .. } => {
                 runner
-                    .act(GameAction::DecideOptionalCost { pay: false })
+                    .act(GameAction::DecideOptionalCost { index: 1 })
                     .expect("declining an optional cost must be accepted");
             }
             other => panic!("unexpected waiting_for while committing cast: {other:?}"),
@@ -795,6 +796,7 @@ fn hideaway_source_leaving_blanks_hidden_linked_exile_member() {
         exiled_id: lapse,
         source_id: windbrisk,
         kind: ExileLinkKind::TrackedBySource,
+        supplier: None,
     });
     fund(&mut runner, P0, &[(ManaType::Red, 3)]);
     runner.cast(rain).target_objects(&[windbrisk]).resolve();
@@ -1340,8 +1342,9 @@ fn damage_source_bounced_to_hand_blanks_damage_record_source() {
     let record = p1
         .damage_dealt_this_turn
         .iter()
-        .find(|r| r.source_id == mawcor)
-        .expect("the hidden record is kept");
+        .find(|r| r.source_id == ObjectId(0))
+        .expect("the hidden record is kept anonymously");
+    assert_eq!(record.source_incarnation, None);
     assert_eq!(record.source_name, HIDDEN);
     assert!(record.source_core_types.is_empty());
     assert_eq!(record.source_mana_value, 0);
@@ -1479,9 +1482,20 @@ fn assert_counter_record_blanked(raw: &CounterAddedRecord, view: &CounterAddedRe
     assert!(view.supertypes.is_empty(), "{label}: supertypes kept");
     assert!(view.keywords.is_empty(), "{label}: keywords kept");
     assert!(view.colors.is_empty(), "{label}: colors kept");
-    assert!(view.counters.is_empty(), "{label}: counters kept");
-    assert_eq!(view.power, None, "{label}: power kept");
-    assert_eq!(view.toughness, None, "{label}: toughness kept");
+    assert!(
+        view.counters.read(Reader::Outside).is_empty(),
+        "{label}: counters kept"
+    );
+    assert_eq!(
+        view.power.read(Reader::Outside),
+        None,
+        "{label}: power kept"
+    );
+    assert_eq!(
+        view.toughness.read(Reader::Outside),
+        None,
+        "{label}: toughness kept"
+    );
     assert_eq!(view.mana_value, 0, "{label}: mana value kept");
     assert_eq!(
         (
@@ -2981,6 +2995,7 @@ fn frost_titan_tax_prompt_blanks_hidden_mana_source() {
         trigger_event,
         effect_description,
         remaining,
+        affected_object,
         ..
     } = &raw.waiting_for
     else {
@@ -3032,6 +3047,7 @@ fn frost_titan_tax_prompt_blanks_hidden_mana_source() {
             trigger_event: view_event,
             effect_description: view_description,
             remaining: view_remaining,
+            affected_object: view_affected,
             ..
         } = &view.waiting_for
         else {
@@ -3045,6 +3061,10 @@ fn frost_titan_tax_prompt_blanks_hidden_mana_source() {
             "{label}: description kept"
         );
         assert_eq!(view_remaining, remaining, "{label}: remaining kept");
+        assert_eq!(
+            view_affected, affected_object,
+            "{label}: affected object kept"
+        );
         assert_eq!(view_effect.source_id, pending_effect.source_id, "{label}");
         assert_eq!(view_effect.controller, pending_effect.controller, "{label}");
         assert_eq!(view_effect.effect, pending_effect.effect, "{label}");

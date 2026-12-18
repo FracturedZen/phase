@@ -8,7 +8,7 @@ use super::ability::{
 };
 use super::card_type::CardType;
 use super::confirmed_misparse::MisparseClass;
-use super::format::DeckCopyLimit;
+use super::format::{DeckCopyLimit, DeckSizeOverride, PregameColorChoice};
 use super::keywords::Keyword;
 use super::mana::{ManaColor, ManaCost};
 use super::oracle_diagnostic::OracleDiagnostic;
@@ -56,9 +56,11 @@ pub struct CardMetadata {
     /// `spellbook` so the `DraftFromSpellbook` resolver can present the list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spellbook: Vec<String>,
-    /// CR 202.3d + CR 709.4b: The card's OFF-STACK mana value when it differs from
-    /// this face's own `mana_cost.mana_value()` — i.e. the COMBINED mana value of
-    /// both halves for a SPLIT card (Fire // Ice is MV 4, not one half's 2).
+    /// CR 202.3d + CR 709.4b + CR 712.8a: The card's OFF-STACK mana value when it
+    /// differs from this face's own `mana_cost.mana_value()` — the COMBINED mana
+    /// value of both halves for a SPLIT card (Fire // Ice is MV 4, not one half's
+    /// 2), or the front face's for a card named by another face (Bala Ged
+    /// Sanctuary is MV 3, its front Bala Ged Recovery's).
     /// Precomputed at deck-load time (`deck_loading::resolve_names`, where the
     /// `CardDatabase` is available) so runtime deck checks that have only a single
     /// `CardFace` — notably companion validation, which has no database — can read
@@ -67,15 +69,37 @@ pub struct CardMetadata {
     /// so no `CardFace`/`DeckEntry` construction site needs to change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off_stack_mana_value_override: Option<u32>,
-    /// CR 709.4b: Each half's own mana cost for a SPLIT card, in face order,
+    /// CR 709.4b + CR 712.8a: The card's OFF-STACK mana costs when they differ
+    /// from this face's own `mana_cost` — each half's own cost for a SPLIT card,
+    /// in face order, or the front face's cost for a card named by another face —
     /// stamped alongside `off_stack_mana_value_override` by
     /// `DeckEntry::from_resolved_face`. An effect that refers to the symbols in a
     /// split card's mana cost sees the separate symbols of every half rather than
     /// the whole mana cost (Jegantha sees {1} twice in Fire // Ice), and a
-    /// deck-level check has only one `CardFace`. Empty for every non-split card
-    /// (read the face's own `mana_cost`).
+    /// deck-level check has only one `CardFace`. Empty when this face's own
+    /// `mana_cost` is the off-stack one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub off_stack_mana_costs: Vec<crate::types::mana::ManaCost>,
+    /// CR 709.4c: A SPLIT card's combined OFF-STACK type line — a split card
+    /// "has each card type specified on either of its halves", so Cease // Desist
+    /// is an instant and a sorcery whichever half this face is. Stamped by
+    /// `DeckEntry::from_resolved_face` when it differs from this half's own
+    /// `card_type`. A card named by another face of a double-faced, flip or
+    /// adventurer card carries its front face in `off_stack_face` instead.
+    /// `None` means use `DeckEntry::off_stack_face().card_type`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_stack_card_type: Option<crate::types::card_type::CardType>,
+    /// CR 712.8a + CR 710.2 + CR 715.4: The card's recorded FRONT face when this
+    /// face is another face of a double-faced, flip or adventurer card — the face
+    /// whose characteristics (types, abilities, keywords, statics) the whole card
+    /// has off the battlefield and stack. Stamped by
+    /// `DeckEntry::from_resolved_face` so deck-level checks (companion
+    /// conditions) read the whole card while the entry keeps the face it was
+    /// named by. `None` when this face is already the off-stack face (a front
+    /// face, a single-faced card, or a split card half, whose combined
+    /// characteristics are the other `off_stack_*` fields).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_stack_face: Option<Box<CardFace>>,
     /// Curated support classification only; never projected onto a game object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed_misparse: Option<MisparseClass>,
@@ -92,6 +116,8 @@ impl CardMetadata {
             && self.spellbook.is_empty()
             && self.off_stack_mana_value_override.is_none()
             && self.off_stack_mana_costs.is_empty()
+            && self.off_stack_card_type.is_none()
+            && self.off_stack_face.is_none()
             && self.confirmed_misparse.is_none()
     }
 }
@@ -216,6 +242,30 @@ pub struct CleaveVariant {
     pub replacements: Vec<ReplacementDefinition>,
 }
 
+/// CR 903.5a: compat reader for the `no_maximum_deck_size` key. Corpus
+/// payloads stamped before the typed retype carry a bare bool (`true` on the
+/// two stamped faces); current payloads carry the tagged [`DeckSizeOverride`]
+/// union under the same key. A missing key is handled by `default`, not here.
+fn deserialize_deck_size_override<'de, D>(
+    deserializer: D,
+) -> Result<Option<DeckSizeOverride>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Compat {
+        Legacy(bool),
+        Typed(DeckSizeOverride),
+    }
+    Ok(match Option::<Compat>::deserialize(deserializer)? {
+        None => None,
+        Some(Compat::Legacy(true)) => Some(DeckSizeOverride::NoMaximum),
+        Some(Compat::Legacy(false)) => None,
+        Some(Compat::Typed(override_value)) => Some(override_value),
+    })
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardFace {
     pub name: String,
@@ -291,6 +341,33 @@ pub struct CardFace {
     /// singleton) limit applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deck_copy_limit: Option<DeckCopyLimit>,
+    /// CR 903.5a: Deck-construction override — "A deck with this commander has
+    /// no maximum deck size" (Whtz, the Bibliophile) and the "your starting
+    /// deck can contain any number of cards beyond the maximum deck size"
+    /// class (The Covert Blue Mage). Read at deck-validation time by
+    /// `effective_deck_size_rule`, never at runtime. `None` for every other
+    /// face, keeping serialized card data byte-identical for the corpus.
+    ///
+    /// Serialized under the legacy `no_maximum_deck_size` key: current
+    /// payloads carry the tagged [`DeckSizeOverride`] union, while corpus
+    /// payloads stamped before the retype carry a bare `true`. The custom
+    /// reader accepts both; a missing key still means `None`. Keeping the key
+    /// (rather than renaming it) turns an old peer reading a new payload
+    /// into a loud type error instead of a silently dropped marker.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "no_maximum_deck_size",
+        deserialize_with = "deserialize_deck_size_override"
+    )]
+    pub deck_size_override: Option<DeckSizeOverride>,
+    /// CR 903.4b: this commander's player chooses its color before the game begins (Clara
+    /// Oswald, The Prismatic Piper, Faceless One). The choice applies during deck construction
+    /// and throughout the game, and it affects the commander's color identity. Stamped from the
+    /// face's own Oracle text by the card-data build. `None` for every other face, keeping
+    /// serialized card data byte-identical for the corpus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pregame_color_choice: Option<PregameColorChoice>,
     /// CR 717.1: Lit-up roll numbers for Attraction card variants (d6 values 1–6).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attraction_lights: Vec<u8>,
@@ -389,5 +466,110 @@ impl CardRules {
                 names
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod deck_size_override_compat_tests {
+    use super::*;
+
+    fn face_json_with_marker(value: serde_json::Value) -> serde_json::Value {
+        // Serialize a full default face first: most fields carry no
+        // `#[serde(default)]`, so a hand-written minimal object would not
+        // deserialize. Mutating the one key keeps the payload realistic.
+        let mut json = serde_json::to_value(CardFace::default()).expect("face serializes");
+        json["no_maximum_deck_size"] = value;
+        json
+    }
+
+    /// CR 903.5a: the typed override serializes under the legacy
+    /// `no_maximum_deck_size` key — the key is preserved, only the value
+    /// shape changes. `None` omits the key exactly as before.
+    #[test]
+    fn typed_override_keeps_the_legacy_key() {
+        let face = CardFace {
+            deck_size_override: Some(DeckSizeOverride::NoMaximum),
+            ..CardFace::default()
+        };
+        let json = serde_json::to_value(&face).expect("face serializes");
+        assert_eq!(
+            json["no_maximum_deck_size"],
+            serde_json::json!({"type": "NoMaximum"}),
+            "the override must keep the legacy key, got: {json}"
+        );
+
+        let plain = CardFace::default();
+        let json = serde_json::to_value(&plain).expect("face serializes");
+        assert!(
+            json.get("no_maximum_deck_size").is_none(),
+            "an unmarked face must omit the key, got: {json}"
+        );
+        assert!(
+            json.get("deck_size_override").is_none(),
+            "the new field name must never leak onto the wire, got: {json}"
+        );
+    }
+
+    /// CR 903.5a: corpus payloads stamped before the retype (`true` / `false`
+    /// / `null` / missing key) still read — never silently dropped.
+    #[test]
+    fn legacy_bool_marker_parses_to_the_typed_override() {
+        let face: CardFace = serde_json::from_value(face_json_with_marker(serde_json::json!(true)))
+            .expect("legacy true parses");
+        assert_eq!(face.deck_size_override, Some(DeckSizeOverride::NoMaximum));
+
+        let face: CardFace =
+            serde_json::from_value(face_json_with_marker(serde_json::json!(false)))
+                .expect("legacy false parses");
+        assert_eq!(face.deck_size_override, None);
+
+        let face: CardFace = serde_json::from_value(face_json_with_marker(serde_json::Value::Null))
+            .expect("explicit null parses");
+        assert_eq!(face.deck_size_override, None);
+
+        let mut missing = face_json_with_marker(serde_json::json!(true));
+        missing
+            .as_object_mut()
+            .expect("object")
+            .remove("no_maximum_deck_size");
+        let face: CardFace = serde_json::from_value(missing).expect("missing key parses");
+        assert_eq!(face.deck_size_override, None);
+    }
+}
+
+#[cfg(test)]
+mod pregame_color_choice_field_tests {
+    use std::num::NonZeroU8;
+
+    use super::*;
+
+    /// CR 903.4b: a marked face serializes the pre-game color choice under its own key.
+    #[test]
+    fn marked_face_serializes_the_choice_under_its_own_key() {
+        let face = CardFace {
+            pregame_color_choice: Some(PregameColorChoice::Colors(NonZeroU8::MIN)),
+            ..CardFace::default()
+        };
+        let json = serde_json::to_value(&face).expect("face serializes");
+        assert_eq!(
+            json["pregame_color_choice"],
+            serde_json::json!({"type": "Colors", "data": 1}),
+            "the marker must serialize under its own key, got: {json}"
+        );
+    }
+
+    /// An unmarked face omits the key, so the rest of the corpus serializes byte-identically,
+    /// and card data without the key (the integration fixture, older exports) reads `None`.
+    #[test]
+    fn unmarked_face_omits_the_key_and_reads_back_as_none() {
+        let json = serde_json::to_value(CardFace::default()).expect("face serializes");
+        assert!(
+            json.get("pregame_color_choice").is_none(),
+            "an unmarked face must omit the key, got: {json}"
+        );
+
+        let face: CardFace =
+            serde_json::from_value(json).expect("a face without the key deserializes");
+        assert_eq!(face.pregame_color_choice, None);
     }
 }

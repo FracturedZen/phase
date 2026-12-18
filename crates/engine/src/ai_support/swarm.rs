@@ -4,6 +4,7 @@
 //! the normal engine reducer without making a choice for either player. Every
 //! omitted combat branch returns [`SwarmWitnessResult::Indeterminate`].
 
+use crate::game::object_reads::Reader;
 use std::ops::ControlFlow;
 
 use crate::game::combat::{self, AttackTarget};
@@ -491,7 +492,7 @@ fn has_applicable_combat_damage_replacement(state: &GameState) -> bool {
         let Some(attacker_object) = state.objects.get(&attacker.object_id) else {
             return true;
         };
-        let damage = attacker_object.power.unwrap_or(0).max(0) as u32;
+        let damage = attacker_object.power(Reader::Outside).unwrap_or(0).max(0) as u32;
         let blockers = combat
             .blocker_assignments
             .get(&attacker.object_id)
@@ -509,7 +510,7 @@ fn has_applicable_combat_damage_replacement(state: &GameState) -> bool {
                         state,
                         blocker_id,
                         TargetRef::Object(attacker.object_id),
-                        blocker.power.unwrap_or(0).max(0) as u32,
+                        blocker.power(Reader::Outside).unwrap_or(0).max(0) as u32,
                     )
                 })
             })
@@ -532,6 +533,8 @@ fn replacement_applies(
             target,
             amount,
             is_combat: true,
+            source_name: None,
+            source_incarnation: None,
             applied: Default::default(),
         },
         replacement_registry(),

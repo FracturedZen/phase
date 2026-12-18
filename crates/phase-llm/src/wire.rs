@@ -696,6 +696,7 @@ mod tests {
             LlmProvider::OpenAi,
             LlmProvider::DeepSeek,
             LlmProvider::OpenRouter,
+            LlmProvider::Opper,
         ] {
             let spec = build_chat_request(&config(provider), &prompt()).unwrap();
             assert_eq!(spec.redirect, RedirectPolicy::Follow, "{provider:?}");
@@ -986,7 +987,7 @@ mod tests {
     }
 
     /// The fence the chat prompt draws with delimiters is drawn structurally
-    /// here: the position (which carries Oracle text and player names) is the
+    /// here: the position (which carries Oracle text and log lines) is the
     /// question's `state`, and only engine-authored text is its instructions.
     #[test]
     fn jev_keeps_the_position_in_state_and_out_of_the_instructions() {
@@ -1478,6 +1479,7 @@ mod tests {
             LlmProvider::Gemini,
             LlmProvider::Jev,
             LlmProvider::OpenRouter,
+            LlmProvider::Opper,
         ] {
             let config = golden_config(provider, DecisionContext::MessageThread);
             assert!(

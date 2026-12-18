@@ -24,6 +24,7 @@
 
 use engine::ai_support::legal_actions;
 use engine::game::layers::evaluate_layers;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0};
 use engine::types::ability::TapCreaturesSelectionMode;
 use engine::types::actions::GameAction;
@@ -64,7 +65,7 @@ fn cast_and_reach_tap_paycost(runner: &mut GameRunner, spell: ObjectId) -> i32 {
         match runner.state().waiting_for.clone() {
             WaitingFor::OptionalCostChoice { .. } => {
                 runner
-                    .act(GameAction::DecideOptionalCost { pay: true })
+                    .act(GameAction::DecideOptionalCost { index: 0 })
                     .expect("opting to pay teamwork must be accepted");
             }
             WaitingFor::ManaPayment { .. } => {
@@ -186,7 +187,7 @@ fn teamwork_aggregate_subset_counts_current_not_base_power() {
     runner.state_mut().layers_dirty.mark_full();
     evaluate_layers(runner.state_mut());
     assert_eq!(
-        runner.state().objects[&c0].power,
+        runner.state().objects[&c0].power(Reader::Outside),
         Some(3),
         "current power must reflect the +1/+1 counter (base 2 + 1)"
     );

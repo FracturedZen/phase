@@ -25,6 +25,7 @@
 //! either card.
 
 use engine::game::combat::{build_declare_attackers_waiting_for, AttackTarget};
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::triggers::drain_order_triggers_with_identity;
 use engine::types::ability::{EffectKind, TargetRef};
@@ -80,7 +81,7 @@ fn drain_stack_collecting_events(runner: &mut GameRunner) -> Vec<GameEvent> {
 
 fn counters(runner: &GameRunner, id: ObjectId, kind: CounterType) -> u32 {
     runner.state().objects[&id]
-        .counters
+        .counters(Reader::Outside)
         .get(&kind)
         .copied()
         .unwrap_or(0)
@@ -552,7 +553,7 @@ fn chong_and_lily_mode_one_places_lore_on_each_declared_saga_only() {
         );
     }
     assert_eq!(
-        board.runner.state().objects[&board.chong].power,
+        board.runner.state().objects[&board.chong].power(Reader::Outside),
         Some(3),
         "mode two did not apply, so Chong's power must be unchanged"
     );
@@ -2047,7 +2048,8 @@ fn kenku_artificer_declared_artifact_becomes_the_creature() {
         declared
             .card_types
             .subtypes
-            .contains(&"Homunculus".to_string()),
+            .iter()
+            .any(|i| i == "Homunculus"),
         "the declared artifact gains the Homunculus subtype, got {:?}",
         declared.card_types.subtypes
     );
@@ -2061,7 +2063,10 @@ fn kenku_artificer_declared_artifact_becomes_the_creature() {
         "the declared artifact carries the three +1/+1 counters"
     );
     assert_eq!(
-        (declared.power, declared.toughness),
+        (
+            declared.power(Reader::Outside),
+            declared.toughness(Reader::Outside)
+        ),
         (Some(3), Some(3)),
         "base 0/0 plus three +1/+1 counters is 3/3"
     );
@@ -2242,7 +2247,7 @@ fn magitek_scythe_declined_attach_grants_nothing() {
         "CR 118.12: a declined gate installs no continuous effect"
     );
     assert_eq!(
-        live(&board.runner, c2).power,
+        live(&board.runner, c2).power(Reader::Outside),
         Some(2),
         "the creature is unchanged"
     );
@@ -2253,8 +2258,9 @@ fn magitek_scythe_declined_attach_grants_nothing() {
 /// the declared target, which exists whether or not the cost was paid
 /// (CR 603.3d).
 ///
-/// RED AT BASE: only the doubling registers; the must-be-blocked requirement is
-/// lost to the trigger's source.
+/// P0 is funded for the {2}{R/G} offer below (CR 118.3 + CR 608.2d):
+/// without the mana the fixed-cost feasibility gate auto-declines and neither
+/// the doubling nor the must-be-blocked requirement registers.
 #[test]
 fn neyith_if_you_do_that_creature_must_be_blocked_is_the_target() {
     let mut scenario = GameScenario::new();
@@ -2262,6 +2268,11 @@ fn neyith_if_you_do_that_creature_must_be_blocked_is_the_target() {
     scenario.add_creature_from_oracle(P0, "Neyith of the Dire Hunt", 3, 3, NEYITH_ORACLE);
     scenario.add_creature(P0, "c1", 2, 2);
     let c2 = scenario.add_creature(P0, "c2", 2, 2).id();
+    // CR 118.3 + CR 608.2d: fund P0 (the "you" / payer of the {2}{R/G} offer)
+    // so the fixed-mana feasibility gate keeps the offer genuine.
+    scenario.add_basic_land(P0, engine::types::mana::ManaColor::Green);
+    scenario.add_basic_land(P0, engine::types::mana::ManaColor::Green);
+    scenario.add_basic_land(P0, engine::types::mana::ManaColor::Red);
     let mut runner = scenario.build();
     runner.advance_to_phase(Phase::BeginCombat);
 
@@ -2284,7 +2295,7 @@ fn neyith_if_you_do_that_creature_must_be_blocked_is_the_target() {
         "CR 608.2c + CR 509.1c: so does the must-be-blocked requirement"
     );
     assert_eq!(
-        live(&runner, c2).power,
+        live(&runner, c2).power(Reader::Outside),
         Some(4),
         "reach guard: the payment happened, so the declared creature's power doubled"
     );
@@ -2478,7 +2489,7 @@ fn rootwise_survivor_it_gains_haste_is_the_declared_land() {
         land.card_types.core_types
     );
     assert!(
-        land.card_types.subtypes.contains(&"Elemental".to_string()),
+        land.card_types.subtypes.iter().any(|i| i == "Elemental"),
         "the declared land gains the Elemental subtype, got {:?}",
         land.card_types.subtypes
     );
@@ -2488,7 +2499,7 @@ fn rootwise_survivor_it_gains_haste_is_the_declared_land() {
         "reach guard: the counters were placed on the declared land"
     );
     assert_eq!(
-        (land.power, land.toughness),
+        (land.power(Reader::Outside), land.toughness(Reader::Outside)),
         (Some(3), Some(3)),
         "base 0/0 plus three +1/+1 counters is 3/3"
     );
@@ -2576,7 +2587,7 @@ fn legion_leadership_it_gains_first_strike_is_the_target() {
         "the spell card gains nothing"
     );
     assert_eq!(
-        live(&runner, fixtures.c1).power,
+        live(&runner, fixtures.c1).power(Reader::Outside),
         Some(4),
         "reach guard: the declared creature's power was doubled"
     );
@@ -2795,7 +2806,7 @@ fn cast_novel_nunchaku(mine_refuses: bool) -> NunchakuOutcome {
         attach_resolutions,
         fights,
         attached: live(&runner, nunchaku).attached_to.is_some(),
-        theirs_damage: live(&runner, theirs).damage_marked,
+        theirs_damage: live(&runner, theirs).damage_marked(Reader::Outside),
     }
 }
 
@@ -2877,7 +2888,7 @@ fn cast_novel_nunchaku_without_a_host() -> NunchakuOutcome {
         attach_resolutions,
         fights,
         attached: live(&runner, nunchaku).attached_to.is_some(),
-        theirs_damage: live(&runner, theirs).damage_marked,
+        theirs_damage: live(&runner, theirs).damage_marked(Reader::Outside),
     }
 }
 

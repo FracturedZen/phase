@@ -1,4 +1,4 @@
-//! Mass counter removal (`Effect::RemoveCounter { scope: EffectScope::All }`,
+//! Mass counter removal (`Effect::RemoveCounter { scope: engine::types::ability::CounterRemovalScope::All }`,
 //! phase-rs/phase#9899): "remove all counters from all permanents" (Aether
 //! Snap), "remove all fate counters from all permanents" (Oblivion Stone),
 //! "remove all gold counters from all creatures" (Aurification), "remove two
@@ -16,6 +16,7 @@ use engine::database::synthesis::build_oracle_face;
 use engine::game::coverage::card_face_gaps;
 use engine::game::game_object::{PhaseOutCause, PhaseStatus};
 use engine::game::log::resolve_log_entries;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::parser::parse_oracle_text;
 use engine::types::ability::{AbilityKind, CounterTriggerFilter, Effect, TargetFilter};
@@ -62,7 +63,7 @@ fn gold() -> CounterType {
 
 fn count_of(runner: &GameRunner, id: ObjectId, kind: &CounterType) -> u32 {
     runner.state().objects[&id]
-        .counters
+        .counters(Reader::Outside)
         .get(kind)
         .copied()
         .unwrap_or(0)
@@ -77,6 +78,7 @@ fn removals(events: &[GameEvent]) -> Vec<(ObjectId, CounterType, u32)> {
                 object_id,
                 counter_type,
                 count,
+                ..
             } => Some((*object_id, counter_type.clone(), *count)),
             _ => None,
         })
@@ -137,9 +139,11 @@ fn aether_snap_removes_every_counter_from_every_phased_in_permanent() {
 
     for id in [multi, land, theirs, phased_in] {
         assert!(
-            runner.state().objects[&id].counters.is_empty(),
+            runner.state().objects[&id]
+                .counters(Reader::Outside)
+                .is_empty(),
             "every counter is removed from {id:?}: {:?}",
-            runner.state().objects[&id].counters
+            runner.state().objects[&id].counters(Reader::Outside)
         );
     }
     assert_eq!(
@@ -844,33 +848,50 @@ fn search_for_tomorrow() -> serde_json::Value {
     })
 }
 
-/// F3 (review of f1cf70cf3; CR 603.2c): the four printed batched ("one or
-/// more counters are removed") and last-counter clauses are not modelled. Each
-/// lowers to an honest `TriggerMode::Unknown` with the exact printed payload,
-/// and that trigger is the card face's only coverage gap, so the card stays
-/// unsupported. A changed mode, a changed label or a missing definition fails.
+/// CR 603.2c + CR 122.1: the four printed batched ("one or more counters are
+/// removed") and last-counter clauses lower to live `CounterRemoved` triggers,
+/// not `Unknown` gaps: the "one or more" forms are batched (one occurrence per
+/// recipient per simultaneous batch), and Orcish Mine's "the last ore counter" is a single
+/// threshold-0 occurrence. No face keeps a trigger gap.
 #[test]
-fn batched_and_last_counter_clauses_are_unsupported_with_exact_gaps() {
-    for (record, payload) in [
+fn batched_and_last_counter_clauses_lower_to_live_counter_removed_triggers() {
+    // (record, expected counter filter, batched)
+    for (record, filter, batched) in [
         (
             chandra_fire_artisan(),
-            "Whenever one or more loyalty counters are removed from ~",
+            Some(CounterTriggerFilter {
+                counter_type: CounterType::Loyalty,
+                threshold: None,
+            }),
+            true,
         ),
-        (
-            cloudsculpt_armorer(),
-            "Whenever one or more counters are removed from a permanent you control",
-        ),
+        (cloudsculpt_armorer(), None, true),
         (
             regenerations_restored(),
-            "Whenever one or more time counters are removed from ~",
+            Some(CounterTriggerFilter {
+                counter_type: CounterType::Time,
+                threshold: None,
+            }),
+            true,
         ),
-        (orcish_mine(), "When the last ore counter is removed from ~"),
+        (
+            orcish_mine(),
+            Some(CounterTriggerFilter {
+                counter_type: engine::types::counter::parse_counter_type("ore"),
+                threshold: Some(0),
+            }),
+            false,
+        ),
     ] {
         let face = printed_face(record);
         let name = face.name.clone();
-        let unknown = TriggerMode::Unknown(payload.to_string());
         assert_eq!(
-            face.triggers.iter().filter(|t| t.mode == unknown).count(),
+            face.triggers
+                .iter()
+                .filter(|t| t.mode == TriggerMode::CounterRemoved
+                    && t.counter_filter == filter
+                    && t.batched == batched)
+                .count(),
             1,
             "{name}: {:?}",
             face.triggers
@@ -879,14 +900,14 @@ fn batched_and_last_counter_clauses_are_unsupported_with_exact_gaps() {
             !face
                 .triggers
                 .iter()
-                .any(|t| matches!(t.mode, TriggerMode::Unknown(_)) && t.mode != unknown),
-            "{name}: no other unknown trigger: {:?}",
+                .any(|t| matches!(t.mode, TriggerMode::Unknown(_))),
+            "{name}: no unknown trigger: {:?}",
             face.triggers
         );
-        assert_eq!(
-            card_face_gaps(&face),
-            vec![format!("Trigger:{payload}")],
-            "{name}"
+        assert!(
+            card_face_gaps(&face).is_empty(),
+            "{name}: gap_count 0 is the claimed parse impact: {:?}",
+            card_face_gaps(&face)
         );
     }
 
@@ -1249,12 +1270,12 @@ fn aether_snap_clears_hydra_at_two_to_the_thirty_one_with_a_bounded_firing() {
 fn aether_snap_clears_a_full_counter_stack_plus_one() {
     let (mut runner, _vorel, relics, snap) = cornucopia_board(1);
     {
-        let counters = &mut runner
+        let counters = runner
             .state_mut()
             .objects
             .get_mut(&relics[0])
             .unwrap()
-            .counters;
+            .counters_mut(Reader::Outside);
         counters.insert(charge(), u32::MAX);
         counters.insert(ice(), 1);
     }
@@ -1270,7 +1291,9 @@ fn aether_snap_clears_a_full_counter_stack_plus_one() {
         removed,
         vec![(relics[0], ice(), 1), (relics[0], charge(), u32::MAX)]
     );
-    assert!(runner.state().objects[&relics[0]].counters.is_empty());
+    assert!(runner.state().objects[&relics[0]]
+        .counters(Reader::Outside)
+        .is_empty());
     let lines = log_text(&resolve_log_entries(
         outcome.events(),
         runner.state(),

@@ -10,6 +10,7 @@ use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::keywords;
 use engine::game::life_safety::{preview_candidate_life_safety, CandidateLifeSafety};
 use engine::game::mana_abilities;
+use engine::game::object_reads::Reader;
 use engine::game::quantity::resolve_quantity;
 #[cfg(test)]
 use engine::game::scenario::GameScenario;
@@ -361,6 +362,10 @@ fn effect_loses_game_for_controller(effect: &Effect) -> bool {
                     phase: Phase::End,
                     ..
                 } | DelayedTriggerCondition::AtNextPhase { phase: Phase::End }
+                    | DelayedTriggerCondition::AtBeginningOfGrantedTurn {
+                        phase: Phase::End,
+                        ..
+                    }
             ) && ability_tree_any(effect, effect_loses_game_for_controller)
         }
         _ => false,
@@ -614,7 +619,7 @@ fn copy_source_whiff_penalty(
     if !facts.is_creature()
         || !facts
             .object
-            .base_toughness
+            .copiable_base_toughness(Reader::Outside)
             .is_some_and(|toughness| toughness <= 0)
     {
         return 0.0;
@@ -1416,8 +1421,8 @@ fn score_target_object(ctx: &PolicyContext<'_>, object_id: ObjectId, beneficial:
                     damage,
                 );
 
-                if let Some(toughness) = object.toughness {
-                    let remaining = toughness - object.damage_marked as i32;
+                if let Some(toughness) = object.toughness(Reader::Outside) {
+                    let remaining = toughness - object.damage_marked(Reader::Outside) as i32;
                     // Graduated non-lethal penalty: almost-lethal burn (leaves 1
                     // toughness) is less wasteful than burn that barely scratches a
                     // large creature.
@@ -1445,7 +1450,7 @@ fn score_target_object(ctx: &PolicyContext<'_>, object_id: ObjectId, beneficial:
             // from sources with the protected quality. Targeting a creature with
             // protection from the spell's qualities wastes the spell entirely.
             if let Some(source) = ctx.source_object() {
-                if keywords::protection_prevents_from(object, source) {
+                if keywords::protection_prevents_from(ctx.state, object, source) {
                     score -= 100.0;
                 }
             }
@@ -1470,8 +1475,10 @@ fn score_target_object(ctx: &PolicyContext<'_>, object_id: ObjectId, beneficial:
                 && matches!(ctx.state.phase, Phase::PreCombatMain)
             {
                 let is_lethal_burn = extract_damage_amount(&effects)
-                    .zip(object.toughness)
-                    .is_some_and(|(dmg, t)| dmg >= t - object.damage_marked as i32);
+                    .zip(object.toughness(Reader::Outside))
+                    .is_some_and(|(dmg, t)| {
+                        dmg >= t - object.damage_marked(Reader::Outside) as i32
+                    });
                 let is_destroy = effects.iter().any(|e| matches!(e, Effect::Destroy { .. }));
                 if !is_lethal_burn && !is_destroy {
                     score += ctx.penalties().tapped_removal_no_urgency_penalty;
@@ -1544,9 +1551,10 @@ fn score_target_object(ctx: &PolicyContext<'_>, object_id: ObjectId, beneficial:
                 WardCost::Mana(cost) => (cost.mana_value() as f64 / 2.0).min(2.0),
                 WardCost::PayLife(amount) => (*amount as f64 / 3.0).min(2.0),
                 WardCost::PayLifeEqualToPower => {
-                    (object.power.unwrap_or(0).max(0) as f64 / 3.0).min(2.0)
+                    (object.power(Reader::Outside).unwrap_or(0).max(0) as f64 / 3.0).min(2.0)
                 }
                 WardCost::Discard { count, .. } => *count as f64 * 1.5,
+                WardCost::Blight(count) => f64::from(*count),
                 WardCost::Sacrifice { count, .. } => *count as f64 * 2.0,
                 WardCost::Waterbend(cost) => (cost.mana_value() as f64 / 2.0).min(2.0),
                 // CR 702.21a + CR 122.1 + CR 728.1: giving yourself
@@ -1587,9 +1595,11 @@ fn score_target_object(ctx: &PolicyContext<'_>, object_id: ObjectId, beneficial:
                         WardCost::Mana(cost) => (cost.mana_value() as f64 / 2.0).min(2.0),
                         WardCost::PayLife(amount) => (*amount as f64 / 3.0).min(2.0),
                         WardCost::PayLifeEqualToPower => {
-                            (object.power.unwrap_or(0).max(0) as f64 / 3.0).min(2.0)
+                            (object.power(Reader::Outside).unwrap_or(0).max(0) as f64 / 3.0)
+                                .min(2.0)
                         }
                         WardCost::Discard { count, .. } => *count as f64 * 1.5,
+                        WardCost::Blight(count) => f64::from(*count),
                         WardCost::Sacrifice { count, .. } => *count as f64 * 2.0,
                         WardCost::Waterbend(cost) => (cost.mana_value() as f64 / 2.0).min(2.0),
                         WardCost::GetPlayerCounters {
@@ -1961,7 +1971,7 @@ mod tests {
         let candidate = engine::ai_support::candidate_actions(&state)
             .into_iter()
             .find(|candidate| {
-                matches!(candidate.action, GameAction::DecideOptionalCost { pay: selected } if selected == pay)
+                matches!(candidate.action, GameAction::DecideOptionalCost { index: selected } if (selected == 0) == pay)
             })
             .expect("the generated candidate set must contain the selected optional-cost action");
         (state, candidate)
@@ -1972,6 +1982,7 @@ mod tests {
             cost: AbilityCost::PayLife {
                 amount: QuantityExpr::Fixed { value: 2 },
             },
+            printed_additional_cost_ordinal: None,
             repeatability: AdditionalCostRepeatability::Once,
         }
     }
@@ -2051,7 +2062,7 @@ mod tests {
         let candidate = engine::ai_support::candidate_actions(&state)
             .into_iter()
             .find(|candidate| {
-                matches!(candidate.action, GameAction::DecideOptionalCost { pay: selected } if selected == pay)
+                matches!(candidate.action, GameAction::DecideOptionalCost { index: selected } if (selected == 0) == pay)
             })
             .expect("the generated candidate set must contain the selected Defiler decision");
         (state, candidate)
@@ -2121,7 +2132,7 @@ mod tests {
             .find(|candidate| {
                 matches!(
                     candidate.action,
-                    GameAction::DecideOptionalCost { pay: true }
+                    GameAction::DecideOptionalCost { index: 0 }
                 )
             })
             .expect("the queued prompt must generate its accept candidate");
@@ -2218,8 +2229,8 @@ mod tests {
         );
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(power);
-        obj.toughness = Some(toughness);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
         id
     }
 
@@ -2268,6 +2279,7 @@ mod tests {
                 current_slot: 0,
                 selected_slots: Vec::new(),
                 current_legal_targets: legal_targets,
+                repair: None,
             },
         };
         let decision = AiDecisionContext {
@@ -2487,8 +2499,8 @@ mod tests {
         );
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
 
         let mut creature_card = TypedFilter::creature();
         creature_card.controller = Some(ControllerRef::You);
@@ -2635,10 +2647,10 @@ mod tests {
         );
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(0);
-        obj.toughness = Some(printed_toughness);
-        obj.base_power = Some(0);
-        obj.base_toughness = Some(printed_toughness);
+        obj.set_power(Some(0));
+        obj.set_toughness(Some(printed_toughness));
+        obj.set_copiable_base_power(Some(0));
+        obj.set_copiable_base_toughness(Some(printed_toughness));
         obj.replacement_definitions.push(
             ReplacementDefinition::new(ReplacementEvent::Moved)
                 .execute(AbilityDefinition::new(
@@ -3610,7 +3622,13 @@ mod tests {
         let forest = &runner.state().objects[&forest];
         assert!(forest.card_types.core_types.contains(&CoreType::Creature));
         assert!(forest.card_types.core_types.contains(&CoreType::Land));
-        assert_eq!((forest.power, forest.toughness), (Some(3), Some(3)));
+        assert_eq!(
+            (
+                forest.power(Reader::Outside),
+                forest.toughness(Reader::Outside)
+            ),
+            (Some(3), Some(3))
+        );
     }
 
     const PLEDGE_OF_UNITY: &str = "Put a +1/+1 counter on each creature you control. You gain 1 life for each creature you control.";
@@ -4035,6 +4053,7 @@ mod tests {
                 selection: CardSelectionMode::Chosen,
                 unless_filter: None,
                 filter: None,
+                min_count: 0,
             },
         );
         let definition = AbilityDefinition::new(
@@ -4139,6 +4158,7 @@ mod tests {
                     filter: None,
                     selection: CardSelectionMode::Chosen,
                     unless_filter: None,
+                    min_count: 0,
                 },
                 true,
             ),
@@ -4338,6 +4358,7 @@ mod tests {
                 filter: None,
                 selection: CardSelectionMode::Chosen,
                 unless_filter: None,
+                min_count: 0,
             },
         );
         assert_fallback("unknown Draw", unknown_draw.clone(), false);
@@ -4367,6 +4388,7 @@ mod tests {
                         filter,
                         selection,
                         unless_filter,
+                        min_count: 0,
                     },
                 ),
                 true,
@@ -4464,6 +4486,7 @@ mod tests {
                 filter: None,
                 selection: CardSelectionMode::Chosen,
                 unless_filter: None,
+                min_count: 0,
             },
         );
         let definition = AbilityDefinition::new(
@@ -4545,12 +4568,19 @@ mod tests {
                     Some("anti_self_harm_wrong_player_target")
                 );
             }
+            // CR 115.1 + CR 601.2c: slot 0 is already announced, so a flat list
+            // is rejected at the one-slot-at-a-time gate before the target count
+            // is ever checked. The fresh-prompt count rejection for the same
+            // incomplete list is covered by
+            // `exact_unavailable_cases_keep_legacy_player_verdicts_for_both_action_forms`.
             let error = engine::game::apply_as_current(&mut state.clone(), bulk)
-                .expect_err("one bulk target cannot satisfy two required target slots");
-            assert!(
-                matches!(error, engine::game::EngineError::InvalidAction(ref message)
-                    if message == "Expected between 2 and 2 targets, got 1"),
-                "the real reducer must reject an incomplete bulk declaration: {error:?}"
+                .expect_err("bulk input cannot answer an in-progress announcement");
+            let engine::game::EngineError::InvalidAction(message) = error else {
+                panic!("the real reducer must reject the bulk declaration as an invalid action");
+            };
+            assert_eq!(
+                message, "An in-progress target announcement must be answered one slot at a time",
+                "the real reducer must reject bulk input while an earlier slot is answered"
             );
         }
     }
@@ -4725,7 +4755,7 @@ mod tests {
             counter_type: Some(CounterType::Plus1Plus1),
             count: QuantityExpr::Fixed { value: 1 },
             target: TargetFilter::Any,
-            scope: engine::types::ability::EffectScope::Single,
+            scope: engine::types::ability::CounterRemovalScope::Single,
         };
         assert_eq!(effect_polarity(&effect), EffectPolarity::Harmful);
     }
@@ -4736,7 +4766,7 @@ mod tests {
             counter_type: Some(CounterType::Minus1Minus1),
             count: QuantityExpr::Fixed { value: 1 },
             target: TargetFilter::Any,
-            scope: engine::types::ability::EffectScope::Single,
+            scope: engine::types::ability::CounterRemovalScope::Single,
         };
         assert_eq!(effect_polarity(&effect), EffectPolarity::Beneficial);
     }
@@ -4769,8 +4799,8 @@ mod tests {
         let obj = state.objects.get_mut(&existing).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.card_types.supertypes.push(Supertype::Legendary);
-        obj.power = Some(2);
-        obj.toughness = Some(1);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(1));
 
         // AI tries to cast a second copy from hand
         let spell_id = create_object(
@@ -4783,8 +4813,8 @@ mod tests {
         let obj2 = state.objects.get_mut(&spell_id).unwrap();
         obj2.card_types.core_types.push(CoreType::Creature);
         obj2.card_types.supertypes.push(Supertype::Legendary);
-        obj2.power = Some(2);
-        obj2.toughness = Some(1);
+        obj2.set_power(Some(2));
+        obj2.set_toughness(Some(1));
         obj2.abilities = Arc::new(vec![engine::types::ability::AbilityDefinition::new(
             engine::types::ability::AbilityKind::Spell,
             Effect::Draw {
@@ -4843,8 +4873,8 @@ mod tests {
         let obj = state.objects.get_mut(&spell_id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.card_types.supertypes.push(Supertype::Legendary);
-        obj.power = Some(2);
-        obj.toughness = Some(1);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(1));
         obj.abilities = Arc::new(vec![engine::types::ability::AbilityDefinition::new(
             engine::types::ability::AbilityKind::Spell,
             Effect::Draw {
@@ -4909,8 +4939,8 @@ mod tests {
         let obj = state.objects.get_mut(&existing).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.card_types.supertypes.push(Supertype::Legendary);
-        obj.power = Some(2);
-        obj.toughness = Some(1);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(1));
 
         // A Mirror-Gallery-class permanent grants a GLOBAL legend-rule exemption
         // (affected = None => applies to every legendary permanent).
@@ -4939,8 +4969,8 @@ mod tests {
         let obj2 = state.objects.get_mut(&spell_id).unwrap();
         obj2.card_types.core_types.push(CoreType::Creature);
         obj2.card_types.supertypes.push(Supertype::Legendary);
-        obj2.power = Some(2);
-        obj2.toughness = Some(1);
+        obj2.set_power(Some(2));
+        obj2.set_toughness(Some(1));
         obj2.abilities = Arc::new(vec![engine::types::ability::AbilityDefinition::new(
             engine::types::ability::AbilityKind::Spell,
             Effect::Draw {
@@ -6227,6 +6257,7 @@ mod tests {
             description: None,
             may_trigger_origin: None,
             subject_match_count: None,
+            damage_total: None,
             die_result: None,
             provenance: None,
         }));
@@ -6364,7 +6395,6 @@ mod tests {
         source_object.materialize_base_trigger_definitions();
         let mut events = Vec::new();
         engine::game::turns::auto_advance(&mut state, &mut events);
-        engine::game::apply_as_current(&mut state, GameAction::PassPriority).unwrap();
 
         let WaitingFor::TriggerTargetSelection {
             target_slots,
@@ -6907,6 +6937,7 @@ mod tests {
             description: None,
             may_trigger_origin: None,
             subject_match_count: None,
+            damage_total: None,
             die_result: None,
             provenance: None,
         }));
@@ -7133,6 +7164,7 @@ mod tests {
             description: None,
             may_trigger_origin: None,
             subject_match_count: None,
+            damage_total: None,
             die_result: None,
             provenance: None,
         }));
@@ -7566,8 +7598,8 @@ mod tests {
             );
             let object = state.objects.get_mut(&creature).unwrap();
             object.card_types.core_types.push(CoreType::Creature);
-            object.power = Some(3);
-            object.toughness = Some(3);
+            object.set_power(Some(3));
+            object.set_toughness(Some(3));
         }
 
         let effect = Effect::DealDamage {
@@ -7724,11 +7756,9 @@ mod tests {
     fn extra_turn_spell(state: &mut GameState, self_loss: bool) -> ObjectId {
         extra_turn_spell_with_self_loss_phase(
             state,
-            self_loss.then_some(DelayedTriggerCondition::AtNextPhaseForPlayer {
+            self_loss.then_some(DelayedTriggerCondition::AtBeginningOfGrantedTurn {
                 phase: Phase::End,
-                player: PlayerId(0),
-                gate: engine::types::ability::TurnGate::None,
-                binding: DelayedTriggerPlayerBinding::Controller,
+                turn: None,
             }),
         )
     }
@@ -8003,6 +8033,55 @@ mod tests {
             pre_cast_verdict_for_spell(&state, spell_id),
             PolicyVerdict::Reject { reason }
                 if reason.kind == "anti_self_harm_extra_turn_self_loss"
+        ));
+    }
+
+    /// CR 500.7 + CR 603.7a: the production parse of Final Fortune ("At the
+    /// beginning of that turn's end step, you lose the game") is rejected, and
+    /// Time Warp's parse (no loss clause) is allowed.
+    #[test]
+    fn production_parsed_final_fortune_is_rejected_and_time_warp_allowed() {
+        let parsed_spell = |state: &mut GameState, name: &str, text: &str| {
+            let abilities = engine::parser::oracle::parse_oracle_text(
+                text,
+                name,
+                &[],
+                &["Instant".to_string()],
+                &[],
+            )
+            .abilities;
+            let id = create_object(
+                state,
+                CardId(state.next_object_id),
+                PlayerId(0),
+                name.to_string(),
+                Zone::Hand,
+            );
+            let obj = state.objects.get_mut(&id).unwrap();
+            obj.card_types.core_types.push(CoreType::Instant);
+            obj.abilities = Arc::new(abilities);
+            id
+        };
+        let mut state = make_state();
+        state.players[0].life = 38;
+        let final_fortune = parsed_spell(
+            &mut state,
+            "Final Fortune",
+            "Take an extra turn after this one. At the beginning of that turn's end step, you lose the game.",
+        );
+        let time_warp = parsed_spell(
+            &mut state,
+            "Time Warp",
+            "Target player takes an extra turn after this one.",
+        );
+        assert!(matches!(
+            pre_cast_verdict_for_spell(&state, final_fortune),
+            PolicyVerdict::Reject { reason }
+                if reason.kind == "anti_self_harm_extra_turn_self_loss"
+        ));
+        assert!(matches!(
+            pre_cast_verdict_for_spell(&state, time_warp),
+            PolicyVerdict::Score { .. }
         ));
     }
 
@@ -8573,7 +8652,7 @@ mod tests {
             cost: ManaCost::zero(),
         };
         let (mut accepted_state, accepted) =
-            live_additional_cost_candidate(AdditionalCost::Choice(life, mana), true);
+            live_additional_cost_candidate(AdditionalCost::Choice(vec![life, mana]), true);
         assert!(shared_registry_verdicts_for(&accepted_state, &accepted)
             .into_iter()
             .any(|(id, verdict)| {
@@ -8589,14 +8668,14 @@ mod tests {
         assert_eq!(accepted_state.players[0].life, 0);
 
         let (mut fallback_state, fallback) = live_additional_cost_candidate(
-            AdditionalCost::Choice(
+            AdditionalCost::Choice(vec![
                 AbilityCost::PayLife {
                     amount: QuantityExpr::Fixed { value: 2 },
                 },
                 AbilityCost::Mana {
                     cost: ManaCost::zero(),
                 },
-            ),
+            ]),
             false,
         );
         assert!(shared_registry_verdicts_for(&fallback_state, &fallback)
@@ -8685,6 +8764,7 @@ mod tests {
         state.waiting_for = WaitingFor::OptionalEffectChoice {
             player: PlayerId(0),
             source_id,
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             may_trigger_key: None,
@@ -8743,6 +8823,7 @@ mod tests {
         state.waiting_for = WaitingFor::OptionalEffectChoice {
             player: PlayerId(0),
             source_id,
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             may_trigger_key: None,
@@ -8767,6 +8848,7 @@ mod tests {
         state.waiting_for = WaitingFor::OptionalEffectChoice {
             player: PlayerId(0),
             source_id,
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             may_trigger_key: None,
@@ -8791,6 +8873,7 @@ mod tests {
         state.waiting_for = WaitingFor::OptionalEffectChoice {
             player: PlayerId(0),
             source_id,
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             may_trigger_key: None,
@@ -8826,6 +8909,7 @@ mod tests {
         state.waiting_for = WaitingFor::OptionalEffectChoice {
             player: PlayerId(0),
             source_id,
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             may_trigger_key: None,

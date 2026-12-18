@@ -6,6 +6,8 @@
 //! `SacrificeLandProtectionPolicy` (land-sacrifice defensive outlets such as
 //! Sylvan Safekeeper — issue #771).
 
+use super::stack_awareness::StackForecast;
+use engine::game::object_reads::Reader;
 use engine::types::ability::{
     AbilityCost, AbilityDefinition, ContinuousModification, ControllerRef, Effect,
     StaticDefinition, TargetFilter,
@@ -15,15 +17,15 @@ use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
-use engine::types::statics::StaticMode;
+use engine::types::statics::{ProhibitionScope, StaticMode};
 
 use engine::game::ability_utils::declared_targets_in_chain;
 use engine::game::combat::get_valid_block_targets_for_player;
 use engine::game::combat_damage::participates_in_pending_combat_damage_substep;
 use engine::game::effects::effect::generic_effect_application_filter;
 use engine::game::filter::{matches_target_filter, FilterContext};
-use engine::game::functioning_abilities::active_static_definitions;
 use engine::game::keywords::{object_has_effective_keyword_kind, source_matches_protection_target};
+use engine::game::static_abilities::prohibition_scope_matches_player_anchored;
 use engine::game::targeting::find_legal_targets;
 use engine::types::ability::TargetRef;
 use engine::types::keywords::{HexproofFilter, KeywordKind, ProtectionTarget};
@@ -36,8 +38,8 @@ use crate::policies::effect_classify::{
     effect_polarity, extract_target_filter, lethal_to_creature, EffectPolarity,
 };
 use crate::policies::stack_awareness::{
-    damage_kills, is_creature_permanent_controlled_by, is_damage, is_harmful, judged_reaches,
-    node_damage, nodes_acting_on,
+    damage_kills, is_creature_permanent_controlled_by, is_damage, is_harmful, nodes_acting_on,
+    stack_damage,
 };
 
 /// Threat-level threshold above which protection casts/activations are unblocked.
@@ -148,7 +150,7 @@ fn static_definition_is_self_protection(
 fn static_mode_is_defensive(mode: &StaticMode) -> bool {
     matches!(
         mode,
-        StaticMode::CantBeTargeted
+        StaticMode::CantBeTargeted { .. }
             | StaticMode::CantBeBlocked
             | StaticMode::CantLoseLife
             | StaticMode::Protection
@@ -161,6 +163,10 @@ fn modification_is_defensive(m: &ContinuousModification) -> bool {
     match m {
         ContinuousModification::AddKeyword { keyword } => keyword_is_defensive(keyword),
         ContinuousModification::AddStaticMode { mode } => static_mode_is_defensive(mode),
+        ContinuousModification::GrantStaticAbility { definition } => {
+            definition.has_legacy_static_mode_shape()
+                && definition.mode == StaticMode::CantBeBlocked
+        }
         // CR 613.1f: Layer 6 applies ability-adding effects — inner static defs often
         // omit `affected` because the granted payload applies to ~.
         ContinuousModification::GrantAbility { definition } => {
@@ -183,6 +189,10 @@ fn modification_has_defensive_payload(m: &ContinuousModification) -> bool {
     match m {
         ContinuousModification::AddKeyword { keyword } => keyword_is_defensive(keyword),
         ContinuousModification::AddStaticMode { mode } => static_mode_is_defensive(mode),
+        ContinuousModification::GrantStaticAbility { definition } => {
+            definition.has_legacy_static_mode_shape()
+                && definition.mode == StaticMode::CantBeBlocked
+        }
         ContinuousModification::GrantAbility { definition } => {
             ability_has_defensive_payload(definition)
         }
@@ -290,8 +300,15 @@ fn any_stack_targets_ai_or_ai_permanent(state: &GameState, ai_player: PlayerId) 
 /// grant can actually answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DefensiveGrant {
-    /// CR 702.18a / CR 702.11a: shroud or unqualified hexproof.
-    CantBeTargeted,
+    /// CR 702.18a / CR 702.11b / CR 109.5: a restriction on being targeted by
+    /// the players `who` names, read relative to `anchor` (the player the grant
+    /// is for, whose "your opponents" it means; CR 102.3 makes that team-aware).
+    /// Shroud names every player; hexproof and Vines of Vastwood name only the
+    /// anchor's opponents, so a teammate's targeted effect is not answered.
+    CantBeTargeted {
+        who: ProhibitionScope,
+        anchor: PlayerId,
+    },
     /// CR 702.11d: hexproof from a specific quality.
     HexproofFrom(HexproofFilter),
     /// CR 702.16: protection from a specific quality.
@@ -302,7 +319,7 @@ enum DefensiveGrant {
     PreventDamage,
 }
 
-fn extract_defensive_grants(ability: &AbilityDefinition) -> Vec<DefensiveGrant> {
+fn extract_defensive_grants(ability: &AbilityDefinition, anchor: PlayerId) -> Vec<DefensiveGrant> {
     let mut grants = Vec::new();
     for effect in collect_chain_effects(ability) {
         match effect {
@@ -316,9 +333,9 @@ fn extract_defensive_grants(ability: &AbilityDefinition) -> Vec<DefensiveGrant> 
                     if !static_definition_affects_self_grant(sd, target.as_ref()) {
                         continue;
                     }
-                    grants.extend(grant_from_static_mode(&sd.mode));
+                    grants.extend(grant_from_static_mode(&sd.mode, anchor));
                     for m in &sd.modifications {
-                        grants.extend(grants_from_modification(m));
+                        grants.extend(grants_from_modification(m, anchor));
                     }
                 }
             }
@@ -339,22 +356,42 @@ fn static_definition_affects_self_grant(
     }
 }
 
-fn grant_from_static_mode(mode: &StaticMode) -> Vec<DefensiveGrant> {
+fn grant_from_static_mode(mode: &StaticMode, anchor: PlayerId) -> Vec<DefensiveGrant> {
     match mode {
-        StaticMode::CantBeTargeted | StaticMode::Shroud | StaticMode::Hexproof => {
-            vec![DefensiveGrant::CantBeTargeted]
-        }
+        StaticMode::CantBeTargeted { who } => vec![DefensiveGrant::CantBeTargeted {
+            who: who.clone(),
+            anchor,
+        }],
+        StaticMode::Shroud => vec![shroud_grant(anchor)],
+        StaticMode::Hexproof => vec![hexproof_grant(anchor)],
         StaticMode::Protection => Vec::new(),
         _ => Vec::new(),
     }
 }
 
-fn grants_from_modification(m: &ContinuousModification) -> Vec<DefensiveGrant> {
+/// CR 702.18a: shroud means the object can't be the target of any spell or ability.
+fn shroud_grant(anchor: PlayerId) -> DefensiveGrant {
+    DefensiveGrant::CantBeTargeted {
+        who: ProhibitionScope::AllPlayers,
+        anchor,
+    }
+}
+
+/// CR 702.11b: hexproof means the object can't be the target of spells or
+/// abilities opponents control.
+fn hexproof_grant(anchor: PlayerId) -> DefensiveGrant {
+    DefensiveGrant::CantBeTargeted {
+        who: ProhibitionScope::Opponents,
+        anchor,
+    }
+}
+
+fn grants_from_modification(m: &ContinuousModification, anchor: PlayerId) -> Vec<DefensiveGrant> {
     match m {
-        ContinuousModification::AddKeyword { keyword } => grant_from_keyword(keyword),
-        ContinuousModification::AddStaticMode { mode } => grant_from_static_mode(mode),
+        ContinuousModification::AddKeyword { keyword } => grant_from_keyword(keyword, anchor),
+        ContinuousModification::AddStaticMode { mode } => grant_from_static_mode(mode, anchor),
         ContinuousModification::GrantAbility { definition } => {
-            extract_defensive_payload_grants(definition)
+            extract_defensive_payload_grants(definition, anchor)
         }
         _ => Vec::new(),
     }
@@ -362,7 +399,10 @@ fn grants_from_modification(m: &ContinuousModification) -> Vec<DefensiveGrant> {
 
 /// Extract defensive grants from a granted ability without re-requiring self-scope
 /// on inner static definitions (see `modification_is_defensive` GrantAbility arm).
-fn extract_defensive_payload_grants(ability: &AbilityDefinition) -> Vec<DefensiveGrant> {
+fn extract_defensive_payload_grants(
+    ability: &AbilityDefinition,
+    anchor: PlayerId,
+) -> Vec<DefensiveGrant> {
     let mut grants = Vec::new();
     for effect in collect_chain_effects(ability) {
         match effect {
@@ -371,9 +411,9 @@ fn extract_defensive_payload_grants(ability: &AbilityDefinition) -> Vec<Defensiv
                 static_abilities, ..
             } => {
                 for sd in static_abilities {
-                    grants.extend(grant_from_static_mode(&sd.mode));
+                    grants.extend(grant_from_static_mode(&sd.mode, anchor));
                     for m in &sd.modifications {
-                        grants.extend(grants_from_modification(m));
+                        grants.extend(grants_from_modification(m, anchor));
                     }
                 }
             }
@@ -383,9 +423,10 @@ fn extract_defensive_payload_grants(ability: &AbilityDefinition) -> Vec<Defensiv
     grants
 }
 
-fn grant_from_keyword(keyword: &Keyword) -> Vec<DefensiveGrant> {
+fn grant_from_keyword(keyword: &Keyword, anchor: PlayerId) -> Vec<DefensiveGrant> {
     match keyword {
-        Keyword::Shroud | Keyword::Hexproof => vec![DefensiveGrant::CantBeTargeted],
+        Keyword::Shroud => vec![shroud_grant(anchor)],
+        Keyword::Hexproof => vec![hexproof_grant(anchor)],
         Keyword::HexproofFrom(filter) => vec![DefensiveGrant::HexproofFrom(filter.clone())],
         Keyword::Protection(pt) => vec![DefensiveGrant::Protection(pt.clone())],
         Keyword::Indestructible => vec![DefensiveGrant::Indestructible],
@@ -397,10 +438,11 @@ fn grant_from_keyword(keyword: &Keyword) -> Vec<DefensiveGrant> {
 /// that select the protected permanent as a target — not player burn, beneficial
 /// buffs, or untargeted mass removal.
 fn any_stack_harmful_answerable_by_grants(
-    state: &GameState,
+    stack: &mut StackForecast<'_>,
     ai_player: PlayerId,
     grants: &[DefensiveGrant],
 ) -> bool {
+    let state = stack.state();
     if grants.is_empty() {
         return false;
     }
@@ -411,7 +453,7 @@ fn any_stack_harmful_answerable_by_grants(
         // Only a harmful node is answered (`harmful_effect_answerable_by_grants`),
         // so only the harmful nodes are read: an entry without one is skipped
         // before its reach is built.
-        let harmful = judged_reaches(state, entry, is_harmful);
+        let harmful = stack.reaches(entry, is_harmful);
         if harmful.is_empty() {
             return false;
         }
@@ -433,19 +475,15 @@ fn any_stack_harmful_answerable_by_grants(
                 if !is_creature_permanent_controlled_by(obj, ai_player) {
                     return false;
                 }
-                // Whether the stack's damage kills the creature: `None` when a
-                // damage node's amount is not fixed.
-                let lethal = nodes_acting_on(state, *obj_id, is_damage)
-                    .iter()
-                    .map(|other| node_damage(state, other.node, obj))
-                    .collect::<Option<Vec<_>>>()
-                    .map(|dealt| damage_kills(obj, &dealt, 0));
+                let hits = nodes_acting_on(stack, *obj_id, is_damage);
+                let lethal =
+                    stack_damage(stack, obj, hits).map(|dealt| damage_kills(obj, &dealt, 0));
                 harmful_effect_answerable_by_grants(
                     state,
                     &reach.node.effect,
                     grants,
                     obj,
-                    state.objects.get(&entry.source_id),
+                    entry,
                     lethal,
                     &declared_targets,
                 )
@@ -466,43 +504,73 @@ fn harmful_effect_answerable_by_grants(
     effect: &Effect,
     grants: &[DefensiveGrant],
     protected: &engine::game::game_object::GameObject,
-    source: Option<&engine::game::game_object::GameObject>,
+    entry: &engine::types::game_state::StackEntry,
     lethal: Option<bool>,
     declared_targets: &[TargetRef],
 ) -> bool {
     if !is_harmful(effect) {
         return false;
     }
+    let source = state.objects.get(&entry.source_id);
+    let threat_controller = entry.controller;
     grants
         .iter()
-        .filter(|grant| !grant_already_effective(state, protected.id, grant))
+        .filter(|grant| {
+            !grant_already_effective(state, protected.id, grant, Some(threat_controller))
+        })
         .filter(|grant| !matches!(grant, DefensiveGrant::PreventDamage) || lethal != Some(false))
         .any(|grant| {
-            grant_answers_harmful_effect(grant, effect, protected, source, declared_targets)
+            grant_answers_harmful_effect(
+                state,
+                grant,
+                effect,
+                protected,
+                source,
+                declared_targets,
+                threat_controller,
+            )
         })
 }
 
 fn grant_answers_harmful_effect(
+    state: &GameState,
     grant: &DefensiveGrant,
     effect: &Effect,
     protected: &engine::game::game_object::GameObject,
     source: Option<&engine::game::game_object::GameObject>,
     declared_targets: &[TargetRef],
+    threat_controller: PlayerId,
 ) -> bool {
     let targeted = effect_targets(effect, protected.id, declared_targets);
     match grant {
-        DefensiveGrant::CantBeTargeted => targeted,
+        DefensiveGrant::CantBeTargeted { who, anchor } => {
+            targeted
+                && cant_be_targeted_covers_threat(state, who, *anchor, protected, threat_controller)
+        }
         DefensiveGrant::HexproofFrom(filter) => {
             targeted
                 && source.is_some_and(|src| hexproof_from_blocks_source(filter, protected, src))
         }
         DefensiveGrant::Protection(pt) => {
-            source.is_some_and(|src| source_matches_protection_target(pt, protected, src))
+            source.is_some_and(|src| source_matches_protection_target(state, pt, protected, src))
                 && protection_stops(effect, targeted)
         }
         DefensiveGrant::Indestructible => matches!(effect, Effect::Destroy { .. }),
         DefensiveGrant::PreventDamage => matches!(effect, Effect::DealDamage { .. }),
     }
+}
+
+/// CR 109.5 + CR 102.3: whether a `CantBeTargeted` grant (`who`, read from
+/// `anchor`) prohibits `threat_controller` from targeting `protected`, decided by
+/// the engine's scope authority so a teammate in a team game is not an opponent.
+fn cant_be_targeted_covers_threat(
+    state: &GameState,
+    who: &ProhibitionScope,
+    anchor: PlayerId,
+    protected: &engine::game::game_object::GameObject,
+    threat_controller: PlayerId,
+) -> bool {
+    prohibition_scope_matches_player_anchored(who, threat_controller, protected, anchor, state)
 }
 
 /// CR 115.10a: an object the effect acts on is a target only if the entry
@@ -562,21 +630,22 @@ struct DefensiveOpportunity {
 /// allowing exact gating for the self-indestructible/shroud/hexproof/protection
 /// family.
 pub(crate) fn self_protection_effect_payoff(
-    state: &GameState,
+    stack: &mut StackForecast<'_>,
     ai_player: PlayerId,
     source_id: ObjectId,
     effect: &Effect,
 ) -> Option<bool> {
+    let state = stack.state();
     let opportunities = defensive_opportunities(state, ai_player, source_id, effect)?;
     let mut ambiguous = false;
 
     for opportunity in &opportunities {
-        match stack_payoff_for_opportunity(state, ai_player, opportunity) {
+        match stack_payoff_for_opportunity(stack, ai_player, opportunity) {
             Some(true) => return Some(true),
             Some(false) => {}
             None => ambiguous = true,
         }
-        match combat_payoff_for_opportunity(state, opportunity) {
+        match combat_payoff_for_opportunity(stack, opportunity) {
             Some(true) => return Some(true),
             Some(false) => {}
             None => ambiguous = true,
@@ -595,7 +664,7 @@ pub(crate) fn self_protection_effect_payoff(
 /// unsupported branches fail open because the activation candidate has not yet
 /// selected which branch will resolve.
 pub(crate) fn self_protection_activation_payoff(
-    state: &GameState,
+    stack: &mut StackForecast<'_>,
     ai_player: PlayerId,
     source_id: ObjectId,
     ability: &AbilityDefinition,
@@ -622,7 +691,7 @@ pub(crate) fn self_protection_activation_payoff(
 
     let mut ambiguous = false;
     for effect in effects {
-        match self_protection_effect_payoff(state, ai_player, source_id, effect) {
+        match self_protection_effect_payoff(stack, ai_player, source_id, effect) {
             Some(true) => return Some(true),
             Some(false) => {}
             None => ambiguous = true,
@@ -664,7 +733,7 @@ fn defensive_opportunities(
         if !matches!(
             &static_def.mode,
             StaticMode::Continuous
-                | StaticMode::CantBeTargeted
+                | StaticMode::CantBeTargeted { .. }
                 | StaticMode::Shroud
                 | StaticMode::Hexproof
         ) && static_mode_is_defensive(&static_def.mode)
@@ -686,9 +755,9 @@ fn defensive_opportunities(
             target.as_ref(),
             static_def.affected.as_ref(),
         )?;
-        let mut grants = grant_from_static_mode(&static_def.mode);
+        let mut grants = grant_from_static_mode(&static_def.mode, ai_player);
         for modification in &static_def.modifications {
-            grants.extend(grants_from_modification(modification));
+            grants.extend(grants_from_modification(modification, ai_player));
         }
         if grants.is_empty() {
             return None;
@@ -751,10 +820,11 @@ fn generic_effect_object_recipients(
 }
 
 fn stack_payoff_for_opportunity(
-    state: &GameState,
+    stack: &mut StackForecast<'_>,
     ai_player: PlayerId,
     opportunity: &DefensiveOpportunity,
 ) -> Option<bool> {
+    let state = stack.state();
     let mut ambiguous = false;
     for entry in &state.stack {
         if entry.controller == ai_player {
@@ -775,17 +845,23 @@ fn stack_payoff_for_opportunity(
                         continue;
                     };
                     if !opportunity.recipients.contains(recipient_id)
-                        || grant_already_effective(state, *recipient_id, &opportunity.grant)
+                        || grant_already_effective(
+                            state,
+                            *recipient_id,
+                            &opportunity.grant,
+                            Some(entry.controller),
+                        )
                     {
                         continue;
                     }
                     match grant_answers_targeted_effect(
-                        state,
+                        stack,
                         &opportunity.grant,
                         &ability.effect,
                         *recipient_id,
                         source,
                         &declared_targets,
+                        entry.controller,
                     ) {
                         Some(true) => return Some(true),
                         Some(false) => {}
@@ -799,13 +875,17 @@ fn stack_payoff_for_opportunity(
                         entry.controller,
                     );
                     for recipient_id in &opportunity.recipients {
-                        if grant_already_effective(state, *recipient_id, &opportunity.grant)
-                            || !matches_target_filter(state, *recipient_id, filter, &ctx)
+                        if grant_already_effective(
+                            state,
+                            *recipient_id,
+                            &opportunity.grant,
+                            Some(entry.controller),
+                        ) || !matches_target_filter(state, *recipient_id, filter, &ctx)
                         {
                             continue;
                         }
                         match grant_answers_mass_effect(
-                            state,
+                            stack,
                             &opportunity.grant,
                             &ability.effect,
                             *recipient_id,
@@ -829,13 +909,15 @@ fn stack_payoff_for_opportunity(
 }
 
 fn grant_answers_targeted_effect(
-    state: &GameState,
+    stack: &mut StackForecast<'_>,
     grant: &DefensiveGrant,
     effect: &Effect,
     recipient_id: ObjectId,
     source: Option<&engine::game::game_object::GameObject>,
     declared_targets: &[TargetRef],
+    threat_controller: PlayerId,
 ) -> Option<bool> {
+    let state = stack.state();
     if matches!(
         effect,
         Effect::Fight { .. }
@@ -861,13 +943,22 @@ fn grant_answers_targeted_effect(
             }
             let aimed = declared_targets.contains(&TargetRef::Object(recipient_id));
             return match grant {
-                DefensiveGrant::CantBeTargeted => Some(aimed),
+                DefensiveGrant::CantBeTargeted { who, anchor } => Some(
+                    aimed
+                        && cant_be_targeted_covers_threat(
+                            state,
+                            who,
+                            *anchor,
+                            protected,
+                            threat_controller,
+                        ),
+                ),
                 DefensiveGrant::HexproofFrom(filter) => {
                     Some(aimed && hexproof_from_blocks_source(filter, protected, source))
                 }
-                DefensiveGrant::Protection(protection) => {
-                    Some(aimed && source_matches_protection_target(protection, protected, source))
-                }
+                DefensiveGrant::Protection(protection) => Some(
+                    aimed && source_matches_protection_target(state, protection, protected, source),
+                ),
                 DefensiveGrant::Indestructible | DefensiveGrant::PreventDamage => None,
             };
         }
@@ -875,7 +966,16 @@ fn grant_answers_targeted_effect(
     }
     let targeted = effect_targets(effect, recipient_id, declared_targets);
     match grant {
-        DefensiveGrant::CantBeTargeted => Some(targeted),
+        DefensiveGrant::CantBeTargeted { who, anchor } => Some(
+            targeted
+                && cant_be_targeted_covers_threat(
+                    state,
+                    who,
+                    *anchor,
+                    protected,
+                    threat_controller,
+                ),
+        ),
         DefensiveGrant::HexproofFrom(filter) => Some(
             targeted
                 && source
@@ -884,7 +984,7 @@ fn grant_answers_targeted_effect(
         DefensiveGrant::Protection(protection) => {
             let answer = protection_stops(effect, targeted)
                 && source.is_some_and(|source| {
-                    source_matches_protection_target(protection, protected, source)
+                    source_matches_protection_target(state, protection, protected, source)
                 });
             if answer {
                 Some(true)
@@ -907,15 +1007,13 @@ fn grant_answers_targeted_effect(
                 ..
             } => None,
             Effect::DealDamage { .. } => {
-                if damage_becomes_marked(state, source) == Some(false) {
-                    return if source_has_effective_deathtouch(state, source) {
-                        None
-                    } else {
-                        Some(false)
-                    };
+                let marked = damage_becomes_marked(stack, source, recipient_id);
+                if marked == Some(false) {
+                    return (!counter_damage_may_destroy(state, source, recipient_id))
+                        .then_some(false);
                 }
                 match lethal_to_creature(state, recipient_id, &[effect]) {
-                    Some(true) if damage_becomes_marked(state, source) == Some(true) => Some(true),
+                    Some(true) if marked == Some(true) => Some(true),
                     Some(true) | Some(false) | None => None,
                 }
             }
@@ -937,11 +1035,26 @@ pub(super) fn source_has_effective_deathtouch(
 }
 
 fn damage_may_make_indestructible_relevant(
+    stack: &mut StackForecast<'_>,
+    source: Option<&engine::game::game_object::GameObject>,
+    recipient_id: ObjectId,
+) -> bool {
+    let state = stack.state();
+    damage_becomes_marked(stack, source, recipient_id) != Some(false)
+        || counter_damage_may_destroy(state, source, recipient_id)
+}
+
+/// CR 704.5g: shrinking toughness can make already-marked damage lethal.
+fn counter_damage_may_destroy(
     state: &GameState,
     source: Option<&engine::game::game_object::GameObject>,
+    recipient_id: ObjectId,
 ) -> bool {
-    damage_becomes_marked(state, source) != Some(false)
-        || source_has_effective_deathtouch(state, source)
+    source_has_effective_deathtouch(state, source)
+        || state
+            .objects
+            .get(&recipient_id)
+            .is_some_and(|object| object.damage_marked(Reader::Outside) > 0)
 }
 
 /// Whether damage from this source uses ordinary marked-damage semantics.
@@ -949,15 +1062,15 @@ fn damage_may_make_indestructible_relevant(
 /// CR 120.3d-e: wither/infect damage to creatures becomes -1/-1 counters;
 /// other creature damage is marked. CR 702.12b does not let indestructible
 /// prevent a creature from dying for having toughness 0 or less.
-pub(super) fn damage_becomes_marked(
-    state: &GameState,
+fn damage_becomes_marked(
+    stack: &mut StackForecast<'_>,
     source: Option<&engine::game::game_object::GameObject>,
+    recipient_id: ObjectId,
 ) -> Option<bool> {
-    let source = source?;
-    Some(
-        !object_has_effective_keyword_kind(state, source.id, KeywordKind::Wither)
-            && !object_has_effective_keyword_kind(state, source.id, KeywordKind::Infect),
-    )
+    stack
+        .damage
+        .results_in_counters(source?.id, &TargetRef::Object(recipient_id), None)
+        .map(|counters| !counters)
 }
 
 fn harmful_mass_filter(effect: &Effect) -> Option<&TargetFilter> {
@@ -976,12 +1089,13 @@ fn harmful_mass_filter(effect: &Effect) -> Option<&TargetFilter> {
 }
 
 fn grant_answers_mass_effect(
-    state: &GameState,
+    stack: &mut StackForecast<'_>,
     grant: &DefensiveGrant,
     effect: &Effect,
     recipient_id: ObjectId,
     source: Option<&engine::game::game_object::GameObject>,
 ) -> Option<bool> {
+    let state = stack.state();
     let protected = state.objects.get(&recipient_id)?;
     match (grant, effect) {
         (DefensiveGrant::Indestructible, Effect::DestroyAll { .. }) => Some(true),
@@ -993,15 +1107,12 @@ fn grant_answers_mass_effect(
             },
         ) => None,
         (DefensiveGrant::Indestructible, Effect::DamageAll { .. }) => {
-            if damage_becomes_marked(state, source) == Some(false) {
-                return if source_has_effective_deathtouch(state, source) {
-                    None
-                } else {
-                    Some(false)
-                };
+            let marked = damage_becomes_marked(stack, source, recipient_id);
+            if marked == Some(false) {
+                return (!counter_damage_may_destroy(state, source, recipient_id)).then_some(false);
             }
             match lethal_to_creature(state, recipient_id, &[effect]) {
-                Some(true) if damage_becomes_marked(state, source) == Some(true) => Some(true),
+                Some(true) if marked == Some(true) => Some(true),
                 Some(true) | Some(false) | None => None,
             }
         }
@@ -1012,28 +1123,36 @@ fn grant_answers_mass_effect(
                 ..
             },
         ) => None,
-        (DefensiveGrant::Protection(protection), Effect::DamageAll { .. }) => {
-            source.map(|source| source_matches_protection_target(protection, protected, source))
-        }
+        (DefensiveGrant::Protection(protection), Effect::DamageAll { .. }) => source
+            .map(|source| source_matches_protection_target(state, protection, protected, source)),
         (DefensiveGrant::PreventDamage, Effect::DamageAll { .. }) => None,
         _ => Some(false),
     }
 }
 
+/// Whether `recipient_id` already has `grant`'s protection against the threat.
+///
+/// `threat_controller` is the controller of the stack object (or other source)
+/// that threatens the recipient. A scoped `StaticMode::CantBeTargeted` (Vines
+/// of Vastwood: "your opponents" anchored to the granting controller, CR 109.5)
+/// protects only against the controllers it actually names, so it counts as
+/// already-effective only when the engine's targeting authority says it
+/// prohibits `threat_controller`. With no known threat controller the check
+/// fails open (not protected). Shroud and hexproof keywords are unchanged.
 fn grant_already_effective(
     state: &GameState,
     recipient_id: ObjectId,
     grant: &DefensiveGrant,
+    threat_controller: Option<PlayerId>,
 ) -> bool {
     let Some(object) = state.objects.get(&recipient_id) else {
         return false;
     };
     match grant {
-        DefensiveGrant::CantBeTargeted => {
+        DefensiveGrant::CantBeTargeted { .. } => {
             object.has_keyword(&Keyword::Shroud)
                 || object.has_keyword(&Keyword::Hexproof)
-                || active_static_definitions(state, object)
-                    .any(|def| matches!(&def.mode, StaticMode::CantBeTargeted))
+                || restriction_blocks_threat(state, object, threat_controller)
         }
         DefensiveGrant::HexproofFrom(filter) => {
             object.has_keyword(&Keyword::Shroud)
@@ -1041,8 +1160,7 @@ fn grant_already_effective(
                 || object
                     .keywords
                     .contains(&Keyword::HexproofFrom(filter.clone()))
-                || active_static_definitions(state, object)
-                    .any(|def| matches!(&def.mode, StaticMode::CantBeTargeted))
+                || restriction_blocks_threat(state, object, threat_controller)
         }
         DefensiveGrant::Protection(protection) => object.keywords.iter().any(|keyword| {
             matches!(
@@ -1054,6 +1172,19 @@ fn grant_already_effective(
         DefensiveGrant::Indestructible => object.has_keyword(&Keyword::Indestructible),
         DefensiveGrant::PreventDamage => false,
     }
+}
+
+/// CR 702.18a + CR 109.5: whether a `CantBeTargeted` restriction on `object`
+/// prohibits targeting by `threat_controller`, decided by the engine's targeting
+/// authority. Fails open when the threat's controller is unknown.
+fn restriction_blocks_threat(
+    state: &GameState,
+    object: &engine::game::game_object::GameObject,
+    threat_controller: Option<PlayerId>,
+) -> bool {
+    threat_controller.is_some_and(|controller| {
+        engine::game::targeting::own_cant_be_targeted_prohibits(object, controller, state)
+    })
 }
 
 fn combat_pair_ids(
@@ -1077,9 +1208,10 @@ fn combat_pair_ids(
 }
 
 fn combat_payoff_for_opportunity(
-    state: &GameState,
+    stack: &mut StackForecast<'_>,
     opportunity: &DefensiveOpportunity,
 ) -> Option<bool> {
+    let state = stack.state();
     let Some(combat) = state.combat.as_ref() else {
         return Some(false);
     };
@@ -1091,7 +1223,7 @@ fn combat_payoff_for_opportunity(
                 return Some(false);
             };
             for recipient_id in &opportunity.recipients {
-                if grant_already_effective(state, *recipient_id, &opportunity.grant) {
+                if grant_already_effective(state, *recipient_id, &opportunity.grant, None) {
                     continue;
                 }
                 let Some(attacker) = combat
@@ -1110,7 +1242,7 @@ fn combat_payoff_for_opportunity(
                         continue;
                     };
                     if state.objects.get(&blocker_id).is_some_and(|blocker| {
-                        source_matches_protection_target(protection, protected, blocker)
+                        source_matches_protection_target(state, protection, protected, blocker)
                     }) {
                         return Some(true);
                     }
@@ -1124,7 +1256,7 @@ fn combat_payoff_for_opportunity(
         Phase::DeclareBlockers => {
             let mut saw_indestructible_pair = false;
             for recipient_id in &opportunity.recipients {
-                if grant_already_effective(state, *recipient_id, &opportunity.grant) {
+                if grant_already_effective(state, *recipient_id, &opportunity.grant, None) {
                     continue;
                 }
                 let paired_ids = combat_pair_ids(combat, *recipient_id);
@@ -1138,7 +1270,9 @@ fn combat_payoff_for_opportunity(
                         };
                         if paired_ids.iter().any(|paired_id| {
                             state.objects.get(paired_id).is_some_and(|paired| {
-                                source_matches_protection_target(protection, protected, paired)
+                                source_matches_protection_target(
+                                    state, protection, protected, paired,
+                                )
                             })
                         }) {
                             return Some(true);
@@ -1147,12 +1281,13 @@ fn combat_payoff_for_opportunity(
                     DefensiveGrant::Indestructible => {
                         saw_indestructible_pair |= paired_ids.iter().any(|paired_id| {
                             damage_may_make_indestructible_relevant(
-                                state,
+                                stack,
                                 state.objects.get(paired_id),
+                                *recipient_id,
                             )
                         });
                     }
-                    DefensiveGrant::CantBeTargeted
+                    DefensiveGrant::CantBeTargeted { .. }
                     | DefensiveGrant::HexproofFrom(_)
                     | DefensiveGrant::PreventDamage => {}
                 }
@@ -1169,7 +1304,7 @@ fn combat_payoff_for_opportunity(
         Phase::CombatDamage if !combat.regular_damage_done => {
             let mut ambiguous = false;
             for recipient_id in &opportunity.recipients {
-                if grant_already_effective(state, *recipient_id, &opportunity.grant) {
+                if grant_already_effective(state, *recipient_id, &opportunity.grant, None) {
                     continue;
                 }
                 let paired_ids: Vec<_> = combat_pair_ids(combat, *recipient_id)
@@ -1188,7 +1323,9 @@ fn combat_payoff_for_opportunity(
                         };
                         if paired_ids.iter().any(|paired_id| {
                             state.objects.get(paired_id).is_some_and(|paired| {
-                                source_matches_protection_target(protection, protected, paired)
+                                source_matches_protection_target(
+                                    state, protection, protected, paired,
+                                )
                             })
                         }) {
                             return Some(true);
@@ -1197,13 +1334,14 @@ fn combat_payoff_for_opportunity(
                     DefensiveGrant::Indestructible => {
                         ambiguous |= paired_ids.iter().any(|paired_id| {
                             damage_may_make_indestructible_relevant(
-                                state,
+                                stack,
                                 state.objects.get(paired_id),
+                                *recipient_id,
                             )
                         });
                     }
                     DefensiveGrant::PreventDamage => ambiguous = true,
-                    DefensiveGrant::CantBeTargeted | DefensiveGrant::HexproofFrom(_) => {}
+                    DefensiveGrant::CantBeTargeted { .. } | DefensiveGrant::HexproofFrom(_) => {}
                 }
             }
             if ambiguous {
@@ -1223,12 +1361,13 @@ fn combat_payoff_for_opportunity(
 /// excludes low life, board pressure, and untargeted mass effects — sacrificing
 /// a land to shroud one creature does not answer those threats.
 pub(crate) fn any_land_sacrifice_protection_payoff(
-    state: &GameState,
+    stack: &mut StackForecast<'_>,
     ai_player: PlayerId,
     ability: &AbilityDefinition,
 ) -> bool {
-    let grants = extract_defensive_grants(ability);
-    if any_stack_harmful_answerable_by_grants(state, ai_player, &grants) {
+    let state = stack.state();
+    let grants = extract_defensive_grants(ability, ai_player);
+    if any_stack_harmful_answerable_by_grants(stack, ai_player, &grants) {
         return true;
     }
     if ability_grants_combat_step_protection(ability) && combat_step_allows_protection(state) {
@@ -1274,6 +1413,48 @@ mod tests {
     use engine::types::ability::{AbilityKind, ControllerRef, TypedFilter};
     use engine::types::card_type::CoreType;
     use engine::types::keywords::ProtectionTarget;
+
+    #[test]
+    fn surge_engine_reaches_both_defensive_classifiers() {
+        let parsed = engine::parser::oracle::parse_oracle_text(
+            r#"Defender
+{U}: This creature loses defender and gains "This creature can't be blocked."
+{2}{U}: This creature becomes blue and has base power and toughness 5/4. Activate only if this creature doesn't have defender.
+{4}{U}{U}: Draw three cards. Activate only if this creature is blue and only once."#,
+            "Surge Engine",
+            &["Defender".into()],
+            &["Artifact".into(), "Creature".into()],
+            &["Construct".into()],
+        );
+        use engine::types::ability::AbilityCost;
+        use engine::types::mana::{ManaCost, ManaCostShard};
+
+        let activation = parsed
+            .abilities
+            .iter()
+            .find(|ability| {
+                ability.kind == AbilityKind::Activated
+                    && matches!(
+                        &ability.cost,
+                        Some(AbilityCost::Mana { cost: ManaCost::Cost { generic: 0, shards } })
+                            if shards.as_slice() == [ManaCostShard::Blue]
+                    )
+            })
+            .expect("Surge Engine's blue-mana activation");
+        assert!(ability_grants_self_protection(activation));
+        assert!(ability_has_defensive_payload(activation));
+
+        let draw = parsed
+            .abilities
+            .iter()
+            .find(|ability| {
+                ability.kind == AbilityKind::Activated
+                    && matches!(ability.effect.as_ref(), Effect::Draw { .. })
+            })
+            .expect("Surge Engine's draw activation");
+        assert!(!ability_grants_self_protection(draw));
+        assert!(!ability_has_defensive_payload(draw));
+    }
 
     fn grant_effect(
         affected: Option<TargetFilter>,
@@ -1478,7 +1659,7 @@ mod tests {
         });
 
         assert!(!any_land_sacrifice_protection_payoff(
-            &state,
+            &mut StackForecast::new(&state),
             ai,
             &safekeeper
         ));
@@ -1539,7 +1720,7 @@ mod tests {
         });
 
         assert!(!any_land_sacrifice_protection_payoff(
-            &state,
+            &mut StackForecast::new(&state),
             ai,
             &safekeeper
         ));
@@ -1599,7 +1780,7 @@ mod tests {
         });
 
         assert!(any_land_sacrifice_protection_payoff(
-            &state,
+            &mut StackForecast::new(&state),
             ai,
             &safekeeper
         ));
@@ -1691,12 +1872,16 @@ mod tests {
         let mut state = GameState::new_two_player(42);
         let ai = PlayerId(0);
         let recipient = create_test_creature(&mut state, ai);
-        state.objects.get_mut(&recipient).unwrap().toughness = Some(3);
+        state
+            .objects
+            .get_mut(&recipient)
+            .unwrap()
+            .set_toughness(Some(3));
         push_opponent_damage(&mut state, recipient, &[Keyword::Infect], false, 3);
         let effect = grant_effect(Some(TargetFilter::SelfRef), None, Keyword::Indestructible);
 
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, recipient, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, recipient, &effect),
             Some(false)
         );
     }
@@ -1706,12 +1891,16 @@ mod tests {
         let mut state = GameState::new_two_player(42);
         let ai = PlayerId(0);
         let recipient = create_test_creature(&mut state, ai);
-        state.objects.get_mut(&recipient).unwrap().toughness = Some(3);
+        state
+            .objects
+            .get_mut(&recipient)
+            .unwrap()
+            .set_toughness(Some(3));
         push_opponent_damage(&mut state, recipient, &[Keyword::Wither], true, 3);
         let effect = grant_effect(Some(TargetFilter::SelfRef), None, Keyword::Indestructible);
 
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, recipient, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, recipient, &effect),
             Some(false)
         );
     }
@@ -1721,7 +1910,11 @@ mod tests {
         let mut state = GameState::new_two_player(42);
         let ai = PlayerId(0);
         let recipient = create_test_creature(&mut state, ai);
-        state.objects.get_mut(&recipient).unwrap().toughness = Some(3);
+        state
+            .objects
+            .get_mut(&recipient)
+            .unwrap()
+            .set_toughness(Some(3));
         push_opponent_damage(
             &mut state,
             recipient,
@@ -1732,7 +1925,7 @@ mod tests {
         let effect = grant_effect(Some(TargetFilter::SelfRef), None, Keyword::Indestructible);
 
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, recipient, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, recipient, &effect),
             None,
             "deathtouch destruction can be stopped even when infect uses counters"
         );
@@ -1743,7 +1936,11 @@ mod tests {
         let mut state = GameState::new_two_player(42);
         let ai = PlayerId(0);
         let recipient = create_test_creature(&mut state, ai);
-        state.objects.get_mut(&recipient).unwrap().toughness = Some(3);
+        state
+            .objects
+            .get_mut(&recipient)
+            .unwrap()
+            .set_toughness(Some(3));
         push_opponent_damage(
             &mut state,
             recipient,
@@ -1754,7 +1951,7 @@ mod tests {
         let effect = grant_effect(Some(TargetFilter::SelfRef), None, Keyword::Indestructible);
 
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, recipient, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, recipient, &effect),
             None,
             "deathtouch destruction can be stopped even when wither uses counters"
         );
@@ -1775,12 +1972,14 @@ mod tests {
         assert!(grant_already_effective(
             &state,
             recipient,
-            &DefensiveGrant::HexproofFrom(HexproofFilter::Color(ManaColor::Red))
+            &DefensiveGrant::HexproofFrom(HexproofFilter::Color(ManaColor::Red)),
+            None
         ));
         assert!(grant_already_effective(
             &state,
             recipient,
-            &DefensiveGrant::Protection(ProtectionTarget::Color(ManaColor::Red))
+            &DefensiveGrant::Protection(ProtectionTarget::Color(ManaColor::Red)),
+            None
         ));
     }
 
@@ -1796,12 +1995,13 @@ mod tests {
 
         assert_eq!(
             grant_answers_targeted_effect(
-                &state,
+                &mut StackForecast::new(&state),
                 &DefensiveGrant::Indestructible,
                 &effect,
                 recipient,
                 state.objects.get(&source),
                 &[],
+                PlayerId(1),
             ),
             None
         );
@@ -1848,7 +2048,7 @@ mod tests {
         let effect = grant_effect(Some(TargetFilter::SelfRef), None, Keyword::Shroud);
 
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, recipient, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, recipient, &effect),
             Some(true)
         );
     }
@@ -1876,13 +2076,13 @@ mod tests {
         );
 
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, attacker, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, attacker, &effect),
             Some(true)
         );
 
         state.objects.get_mut(&blocker).unwrap().tapped = true;
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, attacker, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, attacker, &effect),
             Some(false),
             "the engine's legal-blocker population excludes tapped creatures"
         );
@@ -1905,7 +2105,7 @@ mod tests {
         let effect = grant_effect(Some(TargetFilter::SelfRef), None, Keyword::Indestructible);
 
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, attacker, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, attacker, &effect),
             Some(false)
         );
     }
@@ -1918,10 +2118,14 @@ mod tests {
         let ai = PlayerId(0);
         let opp = PlayerId(1);
         let attacker = create_test_creature(&mut state, ai);
-        state.objects.get_mut(&attacker).unwrap().toughness = Some(3);
+        state
+            .objects
+            .get_mut(&attacker)
+            .unwrap()
+            .set_toughness(Some(3));
         let blocker = create_test_creature(&mut state, opp);
         let blocker_object = state.objects.get_mut(&blocker).unwrap();
-        blocker_object.power = Some(1);
+        blocker_object.set_power(Some(1));
         blocker_object.keywords.push(Keyword::Infect);
         state.phase = Phase::DeclareBlockers;
         let mut combat = CombatState {
@@ -1935,7 +2139,7 @@ mod tests {
         let effect = grant_effect(Some(TargetFilter::SelfRef), None, Keyword::Indestructible);
 
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, attacker, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, attacker, &effect),
             Some(false)
         );
 
@@ -1946,7 +2150,7 @@ mod tests {
             .keywords
             .push(Keyword::Deathtouch);
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, attacker, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, attacker, &effect),
             None,
             "deathtouch destruction remains preventable by indestructible"
         );
@@ -1973,7 +2177,7 @@ mod tests {
         let effect = grant_effect(Some(TargetFilter::SelfRef), None, Keyword::Indestructible);
 
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, attacker, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, attacker, &effect),
             Some(false)
         );
     }
@@ -1999,7 +2203,7 @@ mod tests {
         let effect = grant_effect(Some(TargetFilter::SelfRef), None, Keyword::Indestructible);
 
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, recipient, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, recipient, &effect),
             Some(false)
         );
     }
@@ -2024,7 +2228,7 @@ mod tests {
         let effect = grant_effect(Some(TargetFilter::SelfRef), None, Keyword::Shroud);
 
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, attacker, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, attacker, &effect),
             Some(false)
         );
     }
@@ -2039,7 +2243,7 @@ mod tests {
         let attacker = create_test_creature(&mut state, ai);
         let blocker = create_test_creature(&mut state, opp);
         let blocker_object = state.objects.get_mut(&blocker).unwrap();
-        blocker_object.power = Some(3);
+        blocker_object.set_power(Some(3));
         blocker_object.keywords.push(Keyword::FirstStrike);
         state.phase = Phase::CombatDamage;
         let mut combat = CombatState {
@@ -2054,7 +2258,7 @@ mod tests {
         let effect = grant_effect(Some(TargetFilter::SelfRef), None, Keyword::Indestructible);
 
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, attacker, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, attacker, &effect),
             Some(false),
             "first-strike-only blocker has no pending regular damage"
         );
@@ -2062,7 +2266,7 @@ mod tests {
         let blocker_object = state.objects.get_mut(&blocker).unwrap();
         blocker_object.keywords.clear();
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, attacker, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, attacker, &effect),
             Some(false),
             "losing first strike does not add the source to regular damage"
         );
@@ -2076,7 +2280,7 @@ mod tests {
             .keywords
             .push(Keyword::FirstStrike);
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, attacker, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, attacker, &effect),
             None,
             "gaining first strike does not remove a normal source from regular damage"
         );
@@ -2087,7 +2291,7 @@ mod tests {
         blocker_object.keywords.clear();
         blocker_object.keywords.push(Keyword::DoubleStrike);
         assert_eq!(
-            self_protection_effect_payoff(&state, ai, attacker, &effect),
+            self_protection_effect_payoff(&mut StackForecast::new(&state), ai, attacker, &effect),
             None,
             "double strike blocker still participates in regular damage"
         );
@@ -2129,10 +2333,124 @@ mod tests {
             "reach guard: the root does not target the AI's creature"
         );
         assert!(any_stack_harmful_answerable_by_grants(
-            state,
+            &mut StackForecast::new(state),
             P0,
-            &[DefensiveGrant::CantBeTargeted]
+            &[shroud_grant(PlayerId(0))]
         ));
+    }
+
+    /// A Two-Headed Giant game (teams: P0+P1 vs P2+P3) in which `caster` has
+    /// a zero-cost spell with `oracle` at P0's creature on the stack.
+    fn two_headed_giant_spell_at_p0_creature(
+        caster: PlayerId,
+        oracle: &str,
+    ) -> (engine::game::scenario::GameRunner, ObjectId) {
+        use engine::types::game_state::WaitingFor;
+        use engine::types::mana::ManaCost;
+        let mut scenario = engine::game::scenario::GameScenario::new_with_format(
+            engine::types::format::FormatConfig::two_headed_giant(),
+            4,
+            42,
+        );
+        scenario.at_phase(Phase::PreCombatMain);
+        let creature = scenario
+            .add_creature(PlayerId(0), "Protected Bear", 2, 2)
+            .id();
+        let spell = scenario
+            .add_spell_to_hand_from_oracle(caster, "Probe Spell", true, oracle)
+            .with_mana_cost(ManaCost::generic(0))
+            .id();
+        let mut runner = scenario.build();
+        {
+            let state = runner.state_mut();
+            state.active_player = caster;
+            state.priority_player = caster;
+            state.waiting_for = WaitingFor::Priority { player: caster };
+        }
+        runner.cast(spell).target_object(creature).commit();
+        (runner, creature)
+    }
+
+    /// CR 102.3 + CR 109.5: a grant that stops "spells or abilities your
+    /// opponents control" from targeting (Vines of Vastwood) answers an
+    /// opponent's targeted removal, but not a teammate's: in Two-Headed Giant
+    /// the teammate is not an opponent.
+    #[test]
+    fn opponent_scoped_cant_be_targeted_grant_answers_opponent_not_teammate() {
+        const DOOM_BLADE: &str = "Destroy target nonblack creature.";
+        let grant = grant_from_static_mode(
+            &StaticMode::CantBeTargeted {
+                who: ProhibitionScope::Opponents,
+            },
+            PlayerId(0),
+        );
+        assert_eq!(grant.len(), 1);
+
+        let (runner, _) = two_headed_giant_spell_at_p0_creature(PlayerId(2), DOOM_BLADE);
+        assert!(
+            any_stack_harmful_answerable_by_grants(
+                &mut StackForecast::new(runner.state()),
+                PlayerId(0),
+                &grant
+            ),
+            "an opponent's Doom Blade is answered"
+        );
+
+        let (runner, _) = two_headed_giant_spell_at_p0_creature(PlayerId(1), DOOM_BLADE);
+        assert!(
+            !any_stack_harmful_answerable_by_grants(
+                &mut StackForecast::new(runner.state()),
+                PlayerId(0),
+                &grant
+            ),
+            "a teammate's Doom Blade is not stopped by an opponents-only grant"
+        );
+
+        // Shroud names every player, so it answers the teammate's removal too.
+        assert!(any_stack_harmful_answerable_by_grants(
+            &mut StackForecast::new(runner.state()),
+            PlayerId(0),
+            &[shroud_grant(PlayerId(0))]
+        ));
+    }
+
+    /// CR 611.2c + CR 109.5 + CR 102.3: after the real Vines of Vastwood resolves
+    /// (a transient rule effect, never grafted onto the creature), the restriction
+    /// is already effective against an opponent but not against the caster's
+    /// teammate in Two-Headed Giant.
+    #[test]
+    fn resolved_vines_is_effective_against_opponent_not_teammate() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::game_state::WaitingFor;
+        use engine::types::mana::ManaCost;
+        const VINES_OF_VASTWOOD: &str = "Kicker {G}\nTarget creature can't be the target of spells or abilities your opponents control this turn. If this spell was kicked, that creature gets +4/+4 until end of turn.";
+        let mut scenario = GameScenario::new_with_format(
+            engine::types::format::FormatConfig::two_headed_giant(),
+            4,
+            42,
+        );
+        scenario.at_phase(Phase::PreCombatMain);
+        let creature = scenario.add_creature(P0, "Protected Bear", 2, 2).id();
+        scenario.add_creature(P0, "Bystander Bear", 2, 2);
+        scenario.add_creature(P0, "Second Bystander", 2, 2);
+        let vines = scenario
+            .add_spell_to_hand(P0, "Vines of Vastwood", true)
+            .with_mana_cost(ManaCost::generic(0))
+            .from_oracle_text(VINES_OF_VASTWOOD)
+            .id();
+        let mut runner = scenario.build();
+        runner.state_mut().waiting_for = WaitingFor::Priority { player: P0 };
+        runner.cast(vines).target_object(creature).resolve();
+        let state = runner.state();
+        let grant = shroud_grant(P0);
+        assert!(
+            grant_already_effective(state, creature, &grant, Some(PlayerId(2))),
+            "an opponent can't target the creature"
+        );
+        assert!(
+            !grant_already_effective(state, creature, &grant, Some(PlayerId(1))),
+            "the teammate is not one of Vines' caster's opponents"
+        );
     }
 
     /// P1 casts `text` at P0's creature (`toughness`, `keywords`).
@@ -2204,7 +2522,7 @@ mod tests {
             );
             assert_eq!(
                 any_stack_harmful_answerable_by_grants(
-                    runner.state(),
+                    &mut StackForecast::new(runner.state()),
                     P0,
                     &[DefensiveGrant::Indestructible]
                 ),
@@ -2219,7 +2537,7 @@ mod tests {
         use engine::types::mana::ManaCost;
         let answerable = |runner: &engine::game::scenario::GameRunner| {
             any_stack_harmful_answerable_by_grants(
-                runner.state(),
+                &mut StackForecast::new(runner.state()),
                 P0,
                 &[DefensiveGrant::PreventDamage],
             )
@@ -2296,7 +2614,11 @@ mod tests {
                 "reach guard: each Shock is its own stack entry acting on the creature"
             );
             assert_eq!(
-                any_stack_harmful_answerable_by_grants(state, P0, &[DefensiveGrant::PreventDamage]),
+                any_stack_harmful_answerable_by_grants(
+                    &mut StackForecast::new(state),
+                    P0,
+                    &[DefensiveGrant::PreventDamage]
+                ),
                 toughness == 3,
                 "4 damage kills a 3-toughness creature and not a 5-toughness one"
             );
@@ -2308,7 +2630,11 @@ mod tests {
         use crate::test_support::{reading_with_reach_count, with_landfall_triggers};
         use engine::game::scenario::{P0, P1};
         let answerable = |state: &GameState| {
-            any_stack_harmful_answerable_by_grants(state, P0, &[DefensiveGrant::PreventDamage])
+            any_stack_harmful_answerable_by_grants(
+                &mut StackForecast::new(state),
+                P0,
+                &[DefensiveGrant::PreventDamage],
+            )
         };
         for toughness in [3, 5] {
             let (runner, _) = two_shocks_at_ai_creature(toughness);
@@ -2464,12 +2790,16 @@ mod tests {
             )
         };
         let answers = |runner: &engine::game::scenario::GameRunner, grant: DefensiveGrant| {
-            any_stack_harmful_answerable_by_grants(runner.state(), P0, &[grant])
+            any_stack_harmful_answerable_by_grants(
+                &mut StackForecast::new(runner.state()),
+                P0,
+                &[grant],
+            )
         };
         let blue = ProtectionTarget::Color(ManaColor::Blue);
 
         let (runner, entity) = entity_aimed_at(false);
-        assert!(!answers(&runner, DefensiveGrant::CantBeTargeted));
+        assert!(!answers(&runner, shroud_grant(PlayerId(0))));
         assert!(!answers(
             &runner,
             DefensiveGrant::HexproofFrom(HexproofFilter::Color(ManaColor::Blue))
@@ -2492,7 +2822,7 @@ mod tests {
 
         let (runner, _) = entity_aimed_at(true);
         assert!(
-            answers(&runner, DefensiveGrant::CantBeTargeted),
+            answers(&runner, shroud_grant(PlayerId(0))),
             "control: the Entity is the ability's target"
         );
     }
@@ -2515,7 +2845,7 @@ mod tests {
         let red = ProtectionTarget::Color(ManaColor::Red);
         let (runner, id) = yeti();
         assert!(!any_stack_harmful_answerable_by_grants(
-            runner.state(),
+            &mut StackForecast::new(runner.state()),
             P0,
             &[DefensiveGrant::Protection(red.clone())]
         ));
@@ -2581,10 +2911,14 @@ mod tests {
         use engine::types::zones::Zone;
         let (runner, ai_creature) = ghyrson_starn_trigger_at_the_ai_creature();
         let answers = |grant: DefensiveGrant| {
-            any_stack_harmful_answerable_by_grants(runner.state(), P0, &[grant])
+            any_stack_harmful_answerable_by_grants(
+                &mut StackForecast::new(runner.state()),
+                P0,
+                &[grant],
+            )
         };
         let red = ProtectionTarget::Color(ManaColor::Red);
-        assert!(!answers(DefensiveGrant::CantBeTargeted));
+        assert!(!answers(shroud_grant(PlayerId(0))));
         assert!(!answers(DefensiveGrant::HexproofFrom(
             HexproofFilter::Color(ManaColor::Red)
         )));
@@ -2621,7 +2955,11 @@ mod tests {
             ManaColor::Red,
         ))];
         assert!(
-            any_stack_harmful_answerable_by_grants(runner.state(), P0, &red),
+            any_stack_harmful_answerable_by_grants(
+                &mut StackForecast::new(runner.state()),
+                P0,
+                &red
+            ),
             "control: protection from red answers the trigger's damage to the phased-in creature"
         );
         // The creature phases out with the trigger waiting, as an effect
@@ -2646,7 +2984,11 @@ mod tests {
         );
         // CR 702.26b: a phased-out creature is treated as though it does not
         // exist, so no grant reaches it.
-        assert!(!any_stack_harmful_answerable_by_grants(state, P0, &red));
+        assert!(!any_stack_harmful_answerable_by_grants(
+            &mut StackForecast::new(state),
+            P0,
+            &red
+        ));
     }
 
     #[test]
@@ -2694,17 +3036,21 @@ mod tests {
             "reach guard: P1's trigger holds the attacker"
         );
         for grant in [
-            DefensiveGrant::CantBeTargeted,
+            shroud_grant(PlayerId(0)),
             DefensiveGrant::HexproofFrom(HexproofFilter::Color(ManaColor::Blue)),
             DefensiveGrant::Protection(ProtectionTarget::Color(ManaColor::Blue)),
         ] {
             assert!(
-                !any_stack_harmful_answerable_by_grants(state, P0, std::slice::from_ref(&grant)),
+                !any_stack_harmful_answerable_by_grants(
+                    &mut StackForecast::new(state),
+                    P0,
+                    std::slice::from_ref(&grant)
+                ),
                 "{grant:?}"
             );
             assert_eq!(
                 stack_payoff_for_opportunity(
-                    state,
+                    &mut StackForecast::new(state),
                     P0,
                     &DefensiveOpportunity {
                         grant: grant.clone(),
@@ -2725,7 +3071,7 @@ mod tests {
         runner.state_mut().layers_dirty.mark_full();
         runner.advance_until_stack_empty();
         assert_eq!(
-            runner.state().objects[&attacker].power,
+            runner.state().objects[&attacker].power(Reader::Outside),
             Some(1),
             "engine: shroud does not stop the -1/-0"
         );
@@ -2759,13 +3105,13 @@ mod tests {
         let black = ProtectionTarget::Color(ManaColor::Black);
         let (runner, ai_creature) = murder_at_the_ai_creature();
         for grant in [
-            DefensiveGrant::CantBeTargeted,
+            shroud_grant(PlayerId(0)),
             DefensiveGrant::HexproofFrom(HexproofFilter::Color(ManaColor::Black)),
             DefensiveGrant::Protection(black.clone()),
         ] {
             assert!(
                 any_stack_harmful_answerable_by_grants(
-                    runner.state(),
+                    &mut StackForecast::new(runner.state()),
                     P0,
                     std::slice::from_ref(&grant)
                 ),
@@ -2773,7 +3119,7 @@ mod tests {
             );
             assert_eq!(
                 stack_payoff_for_opportunity(
-                    runner.state(),
+                    &mut StackForecast::new(runner.state()),
                     P0,
                     &DefensiveOpportunity {
                         grant: grant.clone(),
@@ -2841,13 +3187,13 @@ mod tests {
                 },
             });
             for grant in [
-                DefensiveGrant::CantBeTargeted,
+                shroud_grant(PlayerId(0)),
                 DefensiveGrant::HexproofFrom(HexproofFilter::Color(ManaColor::Blue)),
                 DefensiveGrant::Protection(ProtectionTarget::Color(ManaColor::Blue)),
             ] {
                 assert_eq!(
                     stack_payoff_for_opportunity(
-                        &board,
+                        &mut StackForecast::new(&board),
                         ai,
                         &DefensiveOpportunity {
                             grant: grant.clone(),
@@ -2859,5 +3205,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn torment_counter_damage_can_make_marked_damage_lethal_to_adanto_vanguard() {
+        use engine::game::combat::{AttackerInfo, CombatState};
+        use engine::game::scenario::{GameScenario, P0, P1};
+        use engine::types::counter::CounterType;
+
+        let mut scenario = GameScenario::new();
+        scenario.add_enchantment_from_oracle(
+            P0,
+            "Everlasting Torment",
+            "Players can't gain life.\nDamage can't be prevented.\nAll damage is dealt as though its source had wither. (A source with wither deals damage to creatures in the form of -1/-1 counters.)",
+        );
+        let recipient = scenario.add_creature_from_oracle(
+            P0, "Adanto Vanguard", 1, 1,
+            "As long as this creature is attacking, it gets +2/+0.\nPay 4 life: This creature gains indestructible until end of turn. (Damage and effects that say \"destroy\" don't destroy it.)",
+        ).with_damage_marked(1).id();
+        let attacker = scenario.add_creature(P1, "Eager Cadet", 1, 1).id();
+        scenario.with_counter(recipient, CounterType::Plus1Plus1, 1);
+        let mut runner = scenario.build();
+        let state = runner.state_mut();
+        engine::game::layers::evaluate_layers(state);
+        assert_eq!(
+            state.objects[&recipient].toughness(Reader::Outside),
+            Some(2)
+        );
+        let effect = grant_effect(Some(TargetFilter::SelfRef), None, Keyword::Indestructible);
+        let spell_payoffs = [false, true].map(|mass| {
+            push_opponent_damage(state, recipient, &[], mass, 1);
+            let payoff = self_protection_effect_payoff(
+                &mut StackForecast::new(state),
+                P0,
+                recipient,
+                &effect,
+            );
+            state.stack.clear();
+            payoff
+        });
+        let mut combat = CombatState {
+            attackers: vec![AttackerInfo::attacking_player(attacker, P0)],
+            blockers_declared_by: vec![P0],
+            ..Default::default()
+        };
+        combat.blocker_assignments.insert(attacker, vec![recipient]);
+        combat.blocker_to_attacker.insert(recipient, vec![attacker]);
+        state.combat = Some(combat);
+        let combat_payoffs = [Phase::DeclareBlockers, Phase::CombatDamage].map(|phase| {
+            state.phase = phase;
+            self_protection_effect_payoff(&mut StackForecast::new(state), P0, recipient, &effect)
+        });
+        assert_eq!((spell_payoffs, combat_payoffs), ([None; 2], [None; 2]));
     }
 }

@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use engine::game::object_reads::Reader;
 use engine::types::ability::{DelayedTriggerCondition, Effect};
 
 fn tap_land_action(runner: &GameRunner, object_id: ObjectId) -> GameAction {
@@ -13,7 +14,7 @@ fn tap_land_action(runner: &GameRunner, object_id: ObjectId) -> GameAction {
     )
     .into_iter()
     .find(|action| {
-        matches!(action, GameAction::TapLandForMana { selection }
+        matches!(action, GameAction::TapLandForMana { selection, .. }
             if selection.source.object_id == object_id)
     })
     .expect("land must expose semantic mana action")
@@ -61,7 +62,8 @@ fn blocked_creature_and_blocker_exchange_damage() {
     // Attacker (3/3) took 2 damage -- survives
     let attacker = &state.objects[&attacker_id];
     assert_eq!(
-        attacker.damage_marked, 2,
+        attacker.damage_marked(Reader::Outside),
+        2,
         "3/3 attacker should have 2 damage marked"
     );
     assert!(
@@ -105,10 +107,16 @@ fn bushido_becomes_blocked_pumps_attacker_not_blocker() {
     runner.resolve_top();
 
     let state = runner.state();
-    assert_eq!(state.objects[&attacker_id].power, Some(4));
-    assert_eq!(state.objects[&attacker_id].toughness, Some(4));
-    assert_eq!(state.objects[&blocker_id].power, Some(2));
-    assert_eq!(state.objects[&blocker_id].toughness, Some(2));
+    assert_eq!(state.objects[&attacker_id].power(Reader::Outside), Some(4));
+    assert_eq!(
+        state.objects[&attacker_id].toughness(Reader::Outside),
+        Some(4)
+    );
+    assert_eq!(state.objects[&blocker_id].power(Reader::Outside), Some(2));
+    assert_eq!(
+        state.objects[&blocker_id].toughness(Reader::Outside),
+        Some(2)
+    );
 }
 
 /// CR 509.3c: "Whenever this creature becomes blocked" triggers ONLY ONCE per
@@ -151,8 +159,11 @@ fn bushido_becomes_blocked_fires_once_when_double_blocked() {
     runner.resolve_top();
 
     let state = runner.state();
-    assert_eq!(state.objects[&attacker_id].power, Some(4));
-    assert_eq!(state.objects[&attacker_id].toughness, Some(4));
+    assert_eq!(state.objects[&attacker_id].power(Reader::Outside), Some(4));
+    assert_eq!(
+        state.objects[&attacker_id].toughness(Reader::Outside),
+        Some(4)
+    );
 }
 
 /// CR 509.3d: "Whenever this creature becomes blocked by a creature" triggers
@@ -204,8 +215,8 @@ fn becomes_blocked_by_creature_fires_for_each_blocker() {
     runner.advance_until_stack_empty();
 
     let state = runner.state();
-    assert_eq!(state.objects[&blocker_a].damage_marked, 2);
-    assert_eq!(state.objects[&blocker_b].damage_marked, 2);
+    assert_eq!(state.objects[&blocker_a].damage_marked(Reader::Outside), 2);
+    assert_eq!(state.objects[&blocker_b].damage_marked(Reader::Outside), 2);
 }
 
 /// CR 509.1h + CR 509.3d + CR 603.7: Venom's "blocks or becomes blocked by a
@@ -576,7 +587,7 @@ fn quagmire_lamprey_puts_minus_counter_on_blocker_not_itself() {
     let state = runner.state();
     assert_eq!(
         state.objects[&blocker]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Minus1Minus1)
             .copied(),
         Some(1),
@@ -584,7 +595,7 @@ fn quagmire_lamprey_puts_minus_counter_on_blocker_not_itself() {
     );
     assert_eq!(
         state.objects[&attacker]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Minus1Minus1)
             .copied(),
         None,
@@ -663,7 +674,8 @@ fn first_strike_kills_before_regular_damage() {
         "Blocker should die to first strike damage before dealing regular damage"
     );
     assert_eq!(
-        state.objects[&attacker_id].damage_marked, 0,
+        state.objects[&attacker_id].damage_marked(Reader::Outside),
+        0,
         "First strike attacker should take 0 damage (blocker died before regular step)"
     );
 
@@ -759,7 +771,8 @@ fn multiple_attackers_mixed_blocking() {
         "2/2 blocker should die to 3/3 attacker"
     );
     assert_eq!(
-        state.objects[&attacker1].damage_marked, 2,
+        state.objects[&attacker1].damage_marked(Reader::Outside),
+        2,
         "3/3 attacker should have 2 damage from blocker"
     );
 
@@ -1270,6 +1283,36 @@ fn onakke_oathkeeper_scales_per_attacker_and_tracks_live_source_controller() {
         runner.state().waiting_for,
         WaitingFor::CombatTaxPayment { .. }
     ));
+}
+
+/// CR 508.1h: the counted population is the "for each" rider's — creatures
+/// attacking a planeswalker the Oathkeeper's controller controls. A mixed
+/// declaration (one protected-planeswalker attacker, one player attacker)
+/// owes {1} total: the player attacker never joins the count.
+/// REVERT-FAIL (counted scope lost): the total is {2}.
+#[test]
+fn onakke_oathkeeper_counts_only_planeswalker_attackers() {
+    let (mut runner, _, attacker, second_attacker, protected, _) =
+        build_3p_onakke_oathkeeper_scenario();
+    runner
+        .act(GameAction::DeclareAttackers {
+            attacks: vec![
+                (attacker, AttackTarget::Planeswalker(protected)),
+                (second_attacker, AttackTarget::Player(P1)),
+            ],
+            bands: vec![],
+        })
+        .expect("the mixed declaration must open the tax prompt");
+    match &runner.state().waiting_for {
+        WaitingFor::CombatTaxPayment { total_cost, .. } => {
+            assert_eq!(
+                total_cost.mana_value(),
+                1,
+                "only the planeswalker attacker is counted, got {total_cost:?}"
+            );
+        }
+        other => panic!("expected CombatTaxPayment for the mixed declaration, got {other:?}"),
+    }
 }
 
 fn add_enchantment(scenario: &mut GameScenario, player: PlayerId, name: &str) -> ObjectId {
@@ -2758,6 +2801,239 @@ fn shared_scaled_tax_taxes_each_attacker_independently() {
     );
 }
 
+/// CR 508.3d: A player-led attack head without a named defender has one
+/// occurrence even when that player's attackers attack different players.
+#[test]
+fn player_led_attack_fires_once_across_multiple_defenders() {
+    let mut scenario = GameScenario::new_n_player(3, 42);
+    scenario.at_phase(Phase::PreCombatMain);
+    let watcher = scenario
+        .add_creature_from_oracle(
+            P1,
+            "Avatar Roku, Firebender",
+            6,
+            6,
+            "Whenever a player attacks, add six {R}. Until end of combat, you don't lose this mana as steps end.\n{R}{R}{R}: Target creature gets +3/+0 until end of turn.",
+        )
+        .id();
+    let first = scenario.add_creature(P0, "First attacker", 2, 2).id();
+    let second = scenario.add_creature(P0, "Second attacker", 2, 2).id();
+    let mut runner = scenario.build();
+    runner.advance_to_combat();
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::DeclareAttackers { player: P0, .. }
+    ));
+
+    runner
+        .declare_attackers(&[
+            (first, AttackTarget::Player(P1)),
+            (second, AttackTarget::Player(P2)),
+        ])
+        .expect("one player can declare attacks on both opponents");
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::Priority { .. }
+    ));
+    assert_eq!(runner.state().stack.len(), 1);
+    assert_eq!(runner.state().stack[0].source_id, watcher);
+    runner.resolve_top();
+    assert!(runner.state().stack.is_empty());
+    assert_eq!(
+        runner.state().players[usize::from(P1.0)].mana_pool.total(),
+        6
+    );
+}
+
+/// CR 508.3e: a head naming the attacked player fires once per attacked opponent.
+#[test]
+fn player_led_attack_with_a_defender_fires_for_each_defender() {
+    let mut scenario = GameScenario::new_n_player(3, 42);
+    scenario.at_phase(Phase::PreCombatMain);
+    let calligrapher = scenario
+        .add_creature_from_oracle(
+            P0,
+            "Combat Calligrapher",
+            3,
+            3,
+            "Flying\nInklings can't attack you or planeswalkers you control.\nWhenever a player attacks one of your opponents, that attacking player creates a tapped 2/1 white and black Inkling creature token with flying that's attacking that opponent.",
+        )
+        .id();
+    let first = scenario.add_creature(P0, "First attacker", 2, 2).id();
+    let second = scenario.add_creature(P0, "Second attacker", 2, 2).id();
+    let third = scenario.add_creature(P0, "Third attacker", 2, 2).id();
+    let mut runner = scenario.build();
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[
+            (first, AttackTarget::Player(P1)),
+            (second, AttackTarget::Player(P1)),
+            (third, AttackTarget::Player(P2)),
+        ])
+        .expect("one player can declare attacks on both opponents");
+    // CR 603.3b: the triggers may still be waiting for their controller to
+    // order them; count them wherever they are.
+    let triggers = match &runner.state().waiting_for {
+        WaitingFor::OrderTriggers { triggers, .. } => triggers
+            .iter()
+            .filter(|t| t.source_id == calligrapher)
+            .count(),
+        _ => runner
+            .state()
+            .stack
+            .iter()
+            .filter(|entry| entry.source_id == calligrapher)
+            .count(),
+    };
+    assert_eq!(triggers, 2);
+}
+
+/// CR 508.3d + CR 805.10b: a combined team declaration gives each actor
+/// their own occurrence and their own set of "those creatures".
+#[test]
+fn tomik_counts_and_drains_the_qualifying_attacking_teammate() {
+    use engine::types::format::FormatConfig;
+
+    for qualifies in [false, true] {
+        let mut scenario = GameScenario::new_with_format(FormatConfig::two_headed_giant(), 4, 42);
+        scenario.at_phase(Phase::PreCombatMain);
+        let tomik = scenario
+            .add_creature_from_oracle(
+                P2,
+                "Tomik, Wielder of Law",
+                2,
+                4,
+                "Affinity for planeswalkers (This spell costs {1} less to cast for each planeswalker you control.)\nFlying, vigilance\nWhenever an opponent attacks with creatures, if two or more of those creatures are attacking you and/or planeswalkers you control, that opponent loses 3 life and you draw a card.",
+            )
+            .id();
+        let planeswalker = scenario
+            .add_planeswalker_from_oracle(P2, "Defending planeswalker", "Jace", 3, "")
+            .id();
+        let draw = scenario.add_card_to_library_top(P2, "Card to draw");
+        let lone_attacker = scenario.add_creature(P0, "Lone attacker", 2, 2).id();
+        let first = scenario.add_creature(P1, "First attacker", 2, 2).id();
+        let second = scenario.add_creature(P1, "Second attacker", 2, 2).id();
+        let mut runner = scenario.build();
+        runner.advance_to_combat();
+        assert!(matches!(
+            runner.state().waiting_for,
+            WaitingFor::DeclareAttackers { player: P0, .. }
+        ));
+
+        let defender = AttackTarget::Player(P2);
+        let attacker_life = runner.life(P1);
+        let defending_life = runner.life(P2);
+        runner
+            .declare_attackers(&[
+                (lone_attacker, defender),
+                (first, defender),
+                (
+                    second,
+                    if qualifies {
+                        AttackTarget::Planeswalker(planeswalker)
+                    } else {
+                        AttackTarget::Player(PlayerId(3))
+                    },
+                ),
+            ])
+            .expect("shared team declares one combined attack");
+        assert!(matches!(
+            runner.state().waiting_for,
+            WaitingFor::Priority { .. }
+        ));
+        if !qualifies {
+            assert!(runner.state().stack.is_empty());
+            assert_eq!(runner.life(P1), attacker_life);
+            assert_eq!(runner.life(P2), defending_life);
+            assert_eq!(
+                runner.state().objects.get(&draw).unwrap().zone,
+                Zone::Library
+            );
+            continue;
+        }
+        assert_eq!(runner.state().stack.len(), 1);
+        assert_eq!(runner.state().stack[0].source_id, tomik);
+        runner.resolve_top();
+        assert_eq!(
+            runner.state().players[usize::from(P0.0)].life_lost_this_turn,
+            0
+        );
+        assert_eq!(
+            runner.state().players[usize::from(P1.0)].life_lost_this_turn,
+            3
+        );
+        assert!(runner.state().stack.is_empty());
+        assert!(matches!(
+            runner.state().waiting_for,
+            WaitingFor::Priority { .. }
+        ));
+        assert_eq!(runner.life(P1), attacker_life - 3);
+        assert_eq!(runner.life(P2), defending_life);
+        assert_eq!(runner.state().objects.get(&draw).unwrap().zone, Zone::Hand);
+    }
+}
+
+/// CR 508.3d + CR 805.10b: when both teammates qualify in one combined
+/// declaration, each gets their own trigger and loses their own 3 life.
+#[test]
+fn tomik_triggers_once_for_each_qualifying_attacking_teammate() {
+    use engine::types::format::FormatConfig;
+
+    let mut scenario = GameScenario::new_with_format(FormatConfig::two_headed_giant(), 4, 42);
+    scenario.at_phase(Phase::PreCombatMain);
+    let tomik = scenario
+        .add_creature_from_oracle(
+            P2,
+            "Tomik, Wielder of Law",
+            2,
+            4,
+            "Affinity for planeswalkers (This spell costs {1} less to cast for each planeswalker you control.)\nFlying, vigilance\nWhenever an opponent attacks with creatures, if two or more of those creatures are attacking you and/or planeswalkers you control, that opponent loses 3 life and you draw a card.",
+        )
+        .id();
+    let first_draw = scenario.add_card_to_library_top(P2, "First card to draw");
+    let second_draw = scenario.add_card_to_library_top(P2, "Second card to draw");
+    let attackers: Vec<_> = [P0, P0, P1, P1]
+        .into_iter()
+        .enumerate()
+        .map(|(i, player)| {
+            scenario
+                .add_creature(player, &format!("Attacker {i}"), 2, 2)
+                .id()
+        })
+        .collect();
+    let mut runner = scenario.build();
+    runner.advance_to_combat();
+    let declaration: Vec<_> = attackers
+        .iter()
+        .map(|&id| (id, AttackTarget::Player(P2)))
+        .collect();
+    runner
+        .declare_attackers(&declaration)
+        .expect("shared team declares one combined attack");
+    let pending = match &runner.state().waiting_for {
+        WaitingFor::OrderTriggers { triggers, .. } => {
+            triggers.iter().filter(|t| t.source_id == tomik).count()
+        }
+        _ => runner
+            .state()
+            .stack
+            .iter()
+            .filter(|entry| entry.source_id == tomik)
+            .count(),
+    };
+    assert_eq!(pending, 2);
+    runner.advance_until_stack_empty();
+    for player in [P0, P1] {
+        assert_eq!(
+            runner.state().players[usize::from(player.0)].life_lost_this_turn,
+            3
+        );
+    }
+    for card in [first_draw, second_draw] {
+        assert_eq!(runner.state().objects[&card].zone, Zone::Hand);
+    }
+}
+
 /// CR 805.10a: during a Two-Headed Giant turn the active team is the attacking
 /// team, so a teammate's creature is a legal attacker in the same declaration and
 /// caps/requirements apply to the COMBINED attacker set. The team-bug fix
@@ -2917,6 +3193,7 @@ fn temporary_attack_prohibition_bars_only_the_protected_player() {
                 activity: ProhibitedActivity::Attack {
                     defended: AttackTargetFilter::PlayerOrPlaneswalker,
                     protected_player: None,
+                    protected_scope: None,
                 },
             });
         park_3p_declare(&mut runner, &[attacker]);

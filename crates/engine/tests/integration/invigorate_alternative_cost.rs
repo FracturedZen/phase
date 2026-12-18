@@ -15,11 +15,13 @@ use engine::ai_support::{
     PaymentContinuationBatchStatus, PaymentContinuationRoot, PaymentContinuationState,
 };
 use engine::game::casting::can_cast_object_now;
+use engine::game::object_reads::Reader;
 use engine::game::players::team_life_total;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::turn_control::authorized_submitter;
 use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
+use engine::types::events::GameEvent;
 use engine::types::format::FormatConfig;
 use engine::types::game_state::{
     CastOpponentChoicePurpose, CastPaymentMode, DeferredLifeGainCost, StackEntryKind, WaitingFor,
@@ -175,7 +177,9 @@ fn cast_loop(
             WaitingFor::OptionalCostChoice { .. } => {
                 trace.saw_optional_cost = true;
                 runner
-                    .act(GameAction::DecideOptionalCost { pay: pay_alt })
+                    .act(GameAction::DecideOptionalCost {
+                        index: if pay_alt { 0 } else { 1 },
+                    })
                     .expect("optional cost decision should succeed");
             }
             WaitingFor::ChooseGiftRecipient {
@@ -219,9 +223,11 @@ fn cast_loop(
                 return trace;
             }
             WaitingFor::Priority { .. } if runner.state().stack.is_empty() => return trace,
+            // CR 805.5b: pass the whole holding team; a holder-only pass
+            // never advances a shared team.
             WaitingFor::Priority { .. } => {
                 runner
-                    .act(GameAction::PassPriority)
+                    .pass_holding_team()
                     .expect("priority pass should succeed");
             }
             other => panic!("unexpected prompt: {other:?}"),
@@ -234,7 +240,7 @@ fn cast_loop(
 }
 
 fn power(runner: &GameRunner, id: ObjectId) -> Option<i32> {
-    runner.state().objects[&id].power
+    runner.state().objects[&id].power(Reader::Outside)
 }
 
 fn tapped(runner: &GameRunner, id: ObjectId) -> bool {
@@ -409,7 +415,12 @@ fn v7cd_single_remaining_recipient_auto_binds_without_prompt() {
     scenario.add_basic_land(P0, ManaColor::Green);
     let mut runner = scenario.build();
     let mut events = Vec::new();
-    engine::game::elimination::eliminate_player(runner.state_mut(), P2, &mut events);
+    engine::game::elimination::eliminate_player(
+        runner.state_mut(),
+        P2,
+        engine::types::events::LossReason::Conceded,
+        &mut events,
+    );
     assert!(
         runner.state().players[2].is_eliminated,
         "setup: P2 eliminated"
@@ -649,7 +660,7 @@ fn v9c_recipient_prompt_stays_affiliated_with_payer_cast() {
             }
             WaitingFor::OptionalCostChoice { .. } => {
                 f.runner
-                    .act(GameAction::DecideOptionalCost { pay: true })
+                    .act(GameAction::DecideOptionalCost { index: 0 })
                     .expect("accept alt cost");
             }
             WaitingFor::ReplacementChoice { .. } => break,
@@ -693,7 +704,8 @@ fn v9c_recipient_prompt_stays_affiliated_with_payer_cast() {
             .expect("Doctor Strange candidate"),
         _ => unreachable!(),
     };
-    f.runner
+    let answered = f
+        .runner
         .act(GameAction::ChooseReplacement {
             index: strange_index,
         })
@@ -706,6 +718,28 @@ fn v9c_recipient_prompt_stays_affiliated_with_payer_cast() {
     );
     assert!(state.stack.iter().any(|e| e.id == f.inv));
     assert!(state.pending_deferred_life_cost_resume.is_none());
+
+    // CR 119.3 + CR 120.3f: the cost's gain is not lifelink damage, so the gain the
+    // replacement prompt's answer settles names no damage source.
+    let gains: Vec<_> = answered
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            GameEvent::LifeChanged {
+                player_id,
+                amount,
+                damage_source,
+                ..
+            } if *player_id == P1 && *amount > 0 => Some(damage_source.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        gains,
+        vec![None],
+        "one unnamed gain for the recipient: {:?}",
+        answered.events
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -735,7 +769,7 @@ fn to_recipient_prompt(runner: &mut GameRunner, inv: ObjectId, target: ObjectId)
             }
             WaitingFor::OptionalCostChoice { .. } => {
                 runner
-                    .act(GameAction::DecideOptionalCost { pay: true })
+                    .act(GameAction::DecideOptionalCost { index: 0 })
                     .expect("accept the alternative cost");
             }
             prompt @ WaitingFor::ChooseGiftRecipient { .. } => return prompt,
@@ -750,10 +784,18 @@ fn finish_resolution(runner: &mut GameRunner) {
     for _ in 0..16 {
         match runner.state().waiting_for.clone() {
             WaitingFor::Priority { .. } if runner.state().stack.is_empty() => return,
-            WaitingFor::Priority { .. } | WaitingFor::ManaPayment { .. } => {
+            // CR 805.5b: pass the whole holding team through a live stack. A
+            // ManaPayment PassPriority finalizes payment instead and keeps
+            // its own arm.
+            WaitingFor::Priority { .. } => {
+                runner
+                    .pass_holding_team()
+                    .expect("priority pass should succeed");
+            }
+            WaitingFor::ManaPayment { .. } => {
                 runner
                     .act(GameAction::PassPriority)
-                    .expect("priority pass should succeed");
+                    .expect("mana payment should finalize");
             }
             other => panic!("unexpected prompt while resolving: {other:?}"),
         }
@@ -1081,7 +1123,12 @@ fn v11_non_candidate_answer_is_refused_without_mutation() {
     scenario.add_basic_land(P0, ManaColor::Green);
     let mut runner = scenario.build();
     let mut events = Vec::new();
-    engine::game::elimination::eliminate_player(runner.state_mut(), P3, &mut events);
+    engine::game::elimination::eliminate_player(
+        runner.state_mut(),
+        P3,
+        engine::types::events::LossReason::Conceded,
+        &mut events,
+    );
     let prompt = to_recipient_prompt(&mut runner, inv, bear);
     let WaitingFor::ChooseGiftRecipient { candidates, .. } = &prompt else {
         unreachable!()
@@ -1345,7 +1392,9 @@ fn manual_cast_to_next_prompt(
             WaitingFor::OptionalCostChoice { .. } => {
                 offered = true;
                 runner
-                    .act(GameAction::DecideOptionalCost { pay: accept_alt })
+                    .act(GameAction::DecideOptionalCost {
+                        index: if accept_alt { 0 } else { 1 },
+                    })
                     .expect("answer the alternative cost");
             }
             _ => return offered,
@@ -1559,12 +1608,15 @@ fn v20_alternative_cast_owes_spheres_tax() {
         .into_iter()
         .flatten()
         .find_map(|action| match action {
-            GameAction::TapLandForMana { selection } => Some(selection.clone()),
+            GameAction::TapLandForMana { selection, .. } => Some(selection.clone()),
             _ => None,
         })
         .expect("the engine authors the Forest's mana selection");
     runner
-        .act(GameAction::TapLandForMana { selection })
+        .act(GameAction::TapLandForMana {
+            selection,
+            payment_mode: CastPaymentMode::Auto,
+        })
         .expect("tap the Forest for mana");
     assert_eq!(runner.state().players[0].mana_pool.total(), 1);
     assert_eq!(runner.life(P1), p1_before, "not paid before the commit");
@@ -1812,7 +1864,7 @@ fn v26_recipient_replacement_choices_follow_apnap_order() {
         match runner.state().waiting_for.clone() {
             WaitingFor::OptionalCostChoice { .. } => {
                 runner
-                    .act(GameAction::DecideOptionalCost { pay: true })
+                    .act(GameAction::DecideOptionalCost { index: 0 })
                     .expect("accept the alternative cost");
             }
             WaitingFor::ReplacementChoice {
@@ -1884,7 +1936,7 @@ fn v27_substituted_gain_does_not_change_the_life_later_recipients_read() {
             WaitingFor::OptionalCostChoice { .. } => {
                 saw_optional_cost = true;
                 runner
-                    .act(GameAction::DecideOptionalCost { pay: true })
+                    .act(GameAction::DecideOptionalCost { index: 0 })
                     .expect("accept the alternative cost");
             }
             WaitingFor::ManaPayment { .. } => {
@@ -1954,7 +2006,7 @@ fn v28_answered_substitute_does_not_change_the_life_later_recipients_read() {
             WaitingFor::OptionalCostChoice { .. } => {
                 saw_optional_cost = true;
                 runner
-                    .act(GameAction::DecideOptionalCost { pay: true })
+                    .act(GameAction::DecideOptionalCost { index: 0 })
                     .expect("accept the alternative cost");
             }
             WaitingFor::ReplacementChoice {
