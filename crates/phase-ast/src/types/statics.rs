@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use strum::EnumCount;
 
 use super::ability::{
-    AbilityCost, AbilityTag, CardPlayMode, CastTimingPermission, ControllerRef, CostCategory,
-    ManaSpendPermission, PlayerFilter, QuantityExpr, QuantityRef, TargetFilter,
+    AbilityCost, AbilityTag, CardPlayMode, CastTimingPermission, CombatDamageScope, ControllerRef,
+    CostCategory, ManaSpendPermission, PlayerFilter, QuantityExpr, QuantityRef, TargetFilter,
 };
 use super::event_kinds::ActivatedAbilityKind;
 use super::identifiers::ObjectIncarnationRef;
@@ -772,7 +772,6 @@ pub enum PlayerCauseAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(from = "TriggerCauseWire")]
 pub enum TriggerCause {
     /// Unrestricted doubler — matches any trigger cause.
     Any,
@@ -847,115 +846,6 @@ pub enum TriggerCause {
 fn default_true() -> bool {
     true
 }
-
-/// Deserialize-only mirror of [`TriggerCause`] that also accepts the legacy
-/// unit `"ControlledCreatureDealtDamage"` written before the "creature you
-/// control" causes were parameterized into `ControlledCreature { event }`
-/// (persisted games and card exports). Tripwired by
-/// `_LEGACY_DESER_TRIGGER_CAUSE_CONTROLLED_CREATURE_2026Q4`; see
-/// docs/LEGACY-COMPAT.md.
-#[derive(Deserialize)]
-#[serde(rename = "TriggerCause")]
-enum TriggerCauseWire {
-    Any,
-    EntersBattlefield {
-        #[serde(default)]
-        core_types: Vec<super::card_type::CoreType>,
-        #[serde(default)]
-        entrant: CausingObject,
-    },
-    CreatureAttacking,
-    CreatureDying,
-    ControlledCreature {
-        event: ControlledCreatureEvent,
-    },
-    ControllerCastOrCopiedSpell {
-        #[serde(default)]
-        core_types: Vec<super::card_type::CoreType>,
-    },
-    RoomEntered,
-    BattlefieldTransition {
-        #[serde(default = "default_true")]
-        enter: bool,
-        #[serde(default)]
-        leave: bool,
-        #[serde(default)]
-        qualifiers: Vec<ZoneChangeQualifier>,
-    },
-    PlayerAction {
-        player: super::ability::PlayerRelation,
-        action: PlayerCauseAction,
-    },
-    TurnedFaceUp,
-    /// LEGACY_DESER_TRIGGER_CAUSE_CONTROLLED_CREATURE_2026Q4: the pre-2026-Q4
-    /// shape of `ControlledCreature { event: DealtDamage }`.
-    ControlledCreatureDealtDamage,
-}
-
-impl From<TriggerCauseWire> for TriggerCause {
-    fn from(wire: TriggerCauseWire) -> Self {
-        match wire {
-            TriggerCauseWire::Any => TriggerCause::Any,
-            TriggerCauseWire::EntersBattlefield {
-                core_types,
-                entrant,
-            } => TriggerCause::EntersBattlefield {
-                core_types,
-                entrant,
-            },
-            TriggerCauseWire::CreatureAttacking => TriggerCause::CreatureAttacking,
-            TriggerCauseWire::CreatureDying => TriggerCause::CreatureDying,
-            TriggerCauseWire::ControlledCreature { event } => {
-                TriggerCause::ControlledCreature { event }
-            }
-            TriggerCauseWire::ControlledCreatureDealtDamage => TriggerCause::ControlledCreature {
-                event: ControlledCreatureEvent::DealtDamage,
-            },
-            TriggerCauseWire::ControllerCastOrCopiedSpell { core_types } => {
-                TriggerCause::ControllerCastOrCopiedSpell { core_types }
-            }
-            TriggerCauseWire::RoomEntered => TriggerCause::RoomEntered,
-            TriggerCauseWire::PlayerAction { player, action } => {
-                TriggerCause::PlayerAction { player, action }
-            }
-            TriggerCauseWire::TurnedFaceUp => TriggerCause::TurnedFaceUp,
-            TriggerCauseWire::BattlefieldTransition {
-                enter,
-                leave,
-                qualifiers,
-            } => TriggerCause::BattlefieldTransition {
-                enter,
-                leave,
-                qualifiers,
-            },
-        }
-    }
-}
-
-const fn parse_legacy_version_component(text: &str) -> u32 {
-    let bytes = text.as_bytes();
-    let mut value = 0;
-    let mut index = 0;
-    while index < bytes.len() {
-        value = value * 10 + (bytes[index] - b'0') as u32;
-        index += 1;
-    }
-    value
-}
-
-/// Tripwire: fails to compile once the workspace ships past 0.140.x, the
-/// removal point for the legacy `ControlledCreatureDealtDamage` shape.
-/// Clippy sees the version comparisons as constant; that is the point of a
-/// compile-time tripwire.
-#[allow(dead_code, clippy::absurd_extreme_comparisons)]
-const _LEGACY_DESER_TRIGGER_CAUSE_CONTROLLED_CREATURE_2026Q4: () = {
-    const MAJOR: u32 = parse_legacy_version_component(env!("CARGO_PKG_VERSION_MAJOR"));
-    const MINOR: u32 = parse_legacy_version_component(env!("CARGO_PKG_VERSION_MINOR"));
-    assert!(
-        !(MAJOR > 0 || MINOR > 140),
-        "LEGACY_DESER_TRIGGER_CAUSE_CONTROLLED_CREATURE_2026Q4: remove the legacy arm of TriggerCauseWire and this tripwire; see docs/LEGACY-COMPAT.md."
-    );
-};
 
 impl fmt::Display for TriggerCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1299,6 +1189,13 @@ impl<'de> Deserialize<'de> for RequiredDefender {
     }
 }
 
+/// CR 120.3b + CR 120.3d: Source keywords that substitute counters for a damage result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, strum::EnumCount)]
+pub enum DamageResultKeyword {
+    Wither,
+    Infect,
+}
+
 /// All static ability modes from Forge's static ability registry.
 /// Matched case-sensitively against Forge mode strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1311,12 +1208,24 @@ pub enum StaticMode {
     /// Adamantoise, Patient Zero, Uthgardt Fury, …), so their marked damage
     /// persists across turns.
     DamageNotRemovedDuringCleanup,
+    /// CR 615.12: Damage within the specified scope can't be prevented.
+    /// An absent combat scope covers both kinds of damage. The definition’s
+    /// affected filter selects damage sources, or every source when absent.
+    DamagePreventionDisabled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        combat_scope: Option<CombatDamageScope>,
+    },
     /// CR 120.6 + CR 704.5g + CR 613.11: "Lethal damage dealt to [filter] is determined by
     /// their power rather than their toughness" (Zilortha, Strength Incarnate). A rule
     /// modification read at query time: for creatures matched by the definition's `affected`
     /// filter, marked damage is checked against power instead of toughness wherever the game
     /// checks for lethal damage. Reader: `game::lethal_damage::lethal_damage_basis`.
     LethalDamageDeterminedByPower,
+    /// CR 609.4 + CR 120.3b + CR 120.3d: Treat damage to the recipients in `affected`
+    /// as though its source had this keyword, for damage results only.
+    DamageAsThoughSourceHad {
+        keyword: DamageResultKeyword,
+    },
     CantAttack,
     CantBlock,
     CantAttackOrBlock,
@@ -2225,9 +2134,13 @@ pub enum StaticMode {
     /// Distinct from `CantBeActivated`:
     /// - `CantBeActivated` narrows by **permanent** (which permanent's abilities
     ///   are blocked) and has no time axis.
-    /// - `CantActivateDuring` narrows by **time** (which turn condition the
-    ///   prohibition is active under) and has no permanent narrowing — every
-    ///   activated ability is blocked when the timing predicate matches.
+    /// - `CantActivateDuring` narrows by **time** (which turn or phase condition
+    ///   the prohibition is active under). Optional permanent/zone narrowing
+    ///   rides `StaticDefinition.affected` (e.g., Grand Abolisher / Myrel, Shield
+    ///   of Argive carrying `Artifact | Creature | Enchantment` with CR 109.2
+    ///   `FilterProp::InZone { zone: Zone::Battlefield }`), while `affected: None`
+    ///   prohibits activating any ability regardless of source or zone (City of
+    ///   Solitude, Yuriko, Blade of the Mighty, Hand to Hand).
     ///
     /// `exemption: ActivationExemption` carries CR 605.1a's "unless they're mana
     /// abilities" exemption. City of Solitude per its 2009-10-01 ruling
@@ -2602,6 +2515,9 @@ pub enum StaticMode {
     /// `AnyColor` (the default, omitted on the wire), "type" → `AnyTypeOrColor`
     /// (Vizier of the Menagerie).
     SpendManaAsAnyColor {
+        /// CR 609.4b: The actual mana type covered by the concession. None covers every type.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_type: Option<crate::types::mana::ManaType>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spell_filter: Option<TargetFilter>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2808,7 +2724,9 @@ pub enum StaticMode {
 pub enum StaticModeKind {
     Continuous,
     DamageNotRemovedDuringCleanup,
+    DamagePreventionDisabled,
     LethalDamageDeterminedByPower,
+    DamageAsThoughSourceHad,
     CantAttack,
     CantBlock,
     CantAttackOrBlock,
@@ -2967,12 +2885,16 @@ impl StaticMode {
     pub fn kind(&self) -> StaticModeKind {
         match self {
             StaticMode::Continuous => StaticModeKind::Continuous,
+            StaticMode::DamagePreventionDisabled { combat_scope: _ } => {
+                StaticModeKind::DamagePreventionDisabled
+            }
             StaticMode::DamageNotRemovedDuringCleanup => {
                 StaticModeKind::DamageNotRemovedDuringCleanup
             }
             StaticMode::LethalDamageDeterminedByPower => {
                 StaticModeKind::LethalDamageDeterminedByPower
             }
+            StaticMode::DamageAsThoughSourceHad { .. } => StaticModeKind::DamageAsThoughSourceHad,
             StaticMode::CantAttack => StaticModeKind::CantAttack,
             StaticMode::CantBlock => StaticModeKind::CantBlock,
             StaticMode::CantAttackOrBlock => StaticModeKind::CantAttackOrBlock,
@@ -3269,8 +3191,10 @@ impl StaticMode {
             | StaticMode::CountersCantBeRemoved { .. }
             | StaticMode::CountsAsNamed { .. }
             | StaticMode::LinkedCollectionCounterPlayPermission
+            | StaticMode::DamagePreventionDisabled { combat_scope: _ }
             | StaticMode::DamageNotRemovedDuringCleanup
             | StaticMode::LethalDamageDeterminedByPower
+            | StaticMode::DamageAsThoughSourceHad { .. }
             | StaticMode::CantSetSchemeInMotion
             | StaticMode::Other(_) => None,
         }
@@ -3281,13 +3205,19 @@ impl StaticMode {
 /// layers pipeline. Answers "does any functioning static of kind K exist?" without an
 /// O(battlefield) scan. Backed by a fixed-size `bool` array indexed by `kind as usize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StaticModePresence([bool; StaticModeKind::COUNT]);
+pub struct StaticModePresence {
+    kinds: [bool; StaticModeKind::COUNT],
+    damage_keywords: [bool; DamageResultKeyword::COUNT],
+}
 
 impl StaticModePresence {
     /// All-false. Only used inside the layers-pipeline refresh fold, which rebuilds the index
     /// wholesale from the same iterator its consumers would scan.
     pub fn empty() -> Self {
-        StaticModePresence([false; StaticModeKind::COUNT])
+        Self {
+            kinds: [false; StaticModeKind::COUNT],
+            damage_keywords: [false; DamageResultKeyword::COUNT],
+        }
     }
 
     /// All-true conservative default. Used before the first layers flush makes the index
@@ -3296,17 +3226,32 @@ impl StaticModePresence {
     /// costs at most one redundant scan; a false negative would be a correctness bug and is
     /// impossible in the all-true state.
     pub fn all_present() -> Self {
-        StaticModePresence([true; StaticModeKind::COUNT])
+        Self {
+            kinds: [true; StaticModeKind::COUNT],
+            damage_keywords: [true; DamageResultKeyword::COUNT],
+        }
+    }
+
+    /// Record both the mode and the keyword that can affect damage results.
+    pub fn insert_mode(&mut self, mode: &StaticMode) {
+        self.insert(mode.kind());
+        if let StaticMode::DamageAsThoughSourceHad { keyword } = mode {
+            self.damage_keywords[*keyword as usize] = true;
+        }
+    }
+
+    pub fn contains_damage_keyword(&self, keyword: DamageResultKeyword) -> bool {
+        self.damage_keywords[keyword as usize]
     }
 
     /// Marks `kind` as present.
     pub fn insert(&mut self, kind: StaticModeKind) {
-        self.0[kind as usize] = true;
+        self.kinds[kind as usize] = true;
     }
 
     /// Returns whether any functioning static of `kind` is currently indexed as present.
     pub fn contains(&self, kind: StaticModeKind) -> bool {
-        self.0[kind as usize]
+        self.kinds[kind as usize]
     }
 }
 
@@ -3318,6 +3263,8 @@ impl Hash for StaticMode {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
         match self {
+            StaticMode::DamageAsThoughSourceHad { keyword } => keyword.hash(state),
+            StaticMode::DamagePreventionDisabled { combat_scope } => combat_scope.hash(state),
             StaticMode::ReduceAbilityCost {
                 mode,
                 keyword,
@@ -3660,8 +3607,10 @@ impl StaticMode {
             | StaticMode::CountersCantBeRemoved { .. }
             | StaticMode::CountsAsNamed { .. }
             | StaticMode::LinkedCollectionCounterPlayPermission
+            | StaticMode::DamagePreventionDisabled { combat_scope: _ }
             | StaticMode::DamageNotRemovedDuringCleanup
             | StaticMode::LethalDamageDeterminedByPower
+            | StaticMode::DamageAsThoughSourceHad { .. }
             | StaticMode::CantSetSchemeInMotion
             | StaticMode::Other(_) => None,
         }
@@ -3672,11 +3621,17 @@ impl fmt::Display for StaticMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StaticMode::Continuous => write!(f, "Continuous"),
+            StaticMode::DamagePreventionDisabled { combat_scope: _ } => {
+                write!(f, "DamagePreventionDisabled")
+            }
             StaticMode::DamageNotRemovedDuringCleanup => {
                 write!(f, "DamageNotRemovedDuringCleanup")
             }
             StaticMode::LethalDamageDeterminedByPower => {
                 write!(f, "LethalDamageDeterminedByPower")
+            }
+            StaticMode::DamageAsThoughSourceHad { keyword } => {
+                write!(f, "DamageAsThoughSourceHad({keyword:?})")
             }
             StaticMode::CantAttack => write!(f, "CantAttack"),
             StaticMode::CantBlock => write!(f, "CantBlock"),
@@ -4193,6 +4148,12 @@ impl FromStr for StaticMode {
         let mode = match s {
             "Continuous" => StaticMode::Continuous,
             "LethalDamageDeterminedByPower" => StaticMode::LethalDamageDeterminedByPower,
+            "DamageAsThoughSourceHad(Wither)" => StaticMode::DamageAsThoughSourceHad {
+                keyword: DamageResultKeyword::Wither,
+            },
+            "DamageAsThoughSourceHad(Infect)" => StaticMode::DamageAsThoughSourceHad {
+                keyword: DamageResultKeyword::Infect,
+            },
             "CantAttack" => StaticMode::CantAttack,
             "CantBlock" => StaticMode::CantBlock,
             "CantAttackOrBlock" => StaticMode::CantAttackOrBlock,
@@ -5220,18 +5181,22 @@ mod tests {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
-    /// LEGACY_DESER_TRIGGER_CAUSE_CONTROLLED_CREATURE_2026Q4: a persisted
-    /// pre-parameterization Wayta cause still decodes, and every current shape
-    /// round-trips through the deserialize mirror.
+    /// Every current `TriggerCause` shape round-trips through the derived deserializer, and the
+    /// pre-0.131 unit `ControlledCreatureDealtDamage` is refused.
     #[test]
-    fn trigger_cause_decodes_the_legacy_controlled_creature_shape() {
-        let legacy: TriggerCause =
-            serde_json::from_str("\"ControlledCreatureDealtDamage\"").expect("legacy decodes");
+    fn trigger_cause_round_trips_every_shape_and_refuses_the_pre_parameterization_tag() {
         assert_eq!(
-            legacy,
+            serde_json::from_str::<TriggerCause>(
+                r#"{"ControlledCreature":{"event":"DealtDamage"}}"#
+            )
+            .unwrap(),
             TriggerCause::ControlledCreature {
                 event: ControlledCreatureEvent::DealtDamage
             }
+        );
+        assert!(
+            serde_json::from_str::<TriggerCause>("\"ControlledCreatureDealtDamage\"").is_err(),
+            "the pre-parameterization unit tag is no longer accepted"
         );
         for cause in [
             TriggerCause::Any,
@@ -6090,6 +6055,7 @@ mod tests {
         let board_wide = StaticMode::SpendManaAsAnyColor {
             spell_filter: None,
             activation_source_filter: None,
+            input_type: None,
             concession: crate::types::ability::ManaSpendPermission::AnyColor,
         };
         let json = serde_json::to_string(&board_wide).unwrap();
@@ -6105,6 +6071,7 @@ mod tests {
         let filtered = StaticMode::SpendManaAsAnyColor {
             spell_filter: Some(TargetFilter::Typed(TypedFilter::creature())),
             activation_source_filter: None,
+            input_type: None,
             concession: crate::types::ability::ManaSpendPermission::AnyTypeOrColor,
         };
         let json = serde_json::to_string(&filtered).unwrap();
@@ -6125,9 +6092,21 @@ mod tests {
             StaticMode::SpendManaAsAnyColor {
                 spell_filter: Some(TargetFilter::Typed(TypedFilter::creature())),
                 activation_source_filter: None,
+                input_type: None,
                 concession: crate::types::ability::ManaSpendPermission::AnyColor,
             }
         );
+
+        let input_filtered = StaticMode::SpendManaAsAnyColor {
+            spell_filter: None,
+            activation_source_filter: Some(TargetFilter::SelfRef),
+            input_type: Some(crate::types::mana::ManaType::Blue),
+            concession: crate::types::ability::ManaSpendPermission::AnyColor,
+        };
+        let json = serde_json::to_string(&input_filtered).unwrap();
+        assert!(json.contains(r#""input_type":"Blue""#));
+        let back: StaticMode = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, input_filtered);
 
         // (c) legacy bare string downgrades to Other through the fwd-compat path.
         #[derive(serde::Deserialize, PartialEq, Debug)]
@@ -6222,51 +6201,6 @@ mod tests {
             assert!(!canonical.contains(r#""dynamic_count":null"#));
             assert!(!canonical.contains(r#""type":"Aggregate""#));
             assert!(!canonical.contains("TrackedSetAggregate"));
-        }
-    }
-
-    /// C1 (LEGACY_SPELLS_CAST_LAST_TURN_2026Q4), the three `StaticMode` carriers: the pre-window
-    /// unit tag `SpellsCastLastTurn` in `dynamic_count` loads as the table-wide
-    /// `SpellsCast { All, None, LastTurn }` through `ModifyCost`, `ReduceAbilityCost` and the
-    /// legacy `ReduceCost` payload.
-    #[test]
-    fn legacy_spells_cast_last_turn_tag_loads_through_the_static_mode_carriers() {
-        #[derive(serde::Deserialize)]
-        struct Wrapper {
-            #[serde(deserialize_with = "deserialize_static_mode_fwd")]
-            mode: StaticMode,
-        }
-        let legacy = r#"{"type":"SpellsCastLastTurn"}"#;
-        let current_modify = format!(
-            r#"{{"ModifyCost":{{"mode":"Reduce","amount":{{"type":"Cost","shards":[],"generic":1}},"spell_filter":null,"dynamic_count":{legacy}}}}}"#
-        );
-        let current_ability = format!(
-            r#"{{"ReduceAbilityCost":{{"keyword":"activated","amount":2,"dynamic_count":{legacy}}}}}"#
-        );
-        let legacy_reduce = format!(
-            r#"{{"mode":{{"ReduceCost":{{"amount":{{"type":"Cost","shards":[],"generic":3}},"spell_filter":null,"dynamic_count":{legacy}}}}}}}"#
-        );
-        let modes = [
-            serde_json::from_str::<StaticMode>(&current_modify).unwrap(),
-            serde_json::from_str::<StaticMode>(&current_ability).unwrap(),
-            serde_json::from_str::<Wrapper>(&legacy_reduce)
-                .unwrap()
-                .mode,
-        ];
-        for mode in modes {
-            let dynamic_count = match &mode {
-                StaticMode::ModifyCost { dynamic_count, .. }
-                | StaticMode::ReduceAbilityCost { dynamic_count, .. } => dynamic_count,
-                other => panic!("expected a cost modifier, got {other:?}"),
-            };
-            assert_eq!(
-                dynamic_count,
-                &Some(QuantityRef::SpellsCast {
-                    scope: crate::types::ability::CountScope::All,
-                    filter: None,
-                    window: crate::types::ability::TurnWindow::LastTurn,
-                })
-            );
         }
     }
 

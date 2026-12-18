@@ -93,6 +93,8 @@ pub enum PlayerActionKind {
     Draw,
     /// CR 707.10: A player copied a spell onto the stack.
     CopiedSpell,
+    /// CR 701.9a: A player actually discarded at least one card.
+    Discard,
     /// A player chose one or more modes for a spell or ability. The
     /// face-a-dilemma rule (absent from the pinned rules edition) counts one
     /// action per mode-choice announcement, not per mode. CR 700.2a, CR 700.2b,

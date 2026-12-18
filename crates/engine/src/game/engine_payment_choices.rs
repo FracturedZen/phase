@@ -1,4 +1,5 @@
 use crate::game::game_object::ObjectIncarnationRefExt;
+use crate::game::object_reads::Reader;
 use crate::game::replacement::{self, ReplacementResult};
 use crate::types::ability::{
     AbilityCondition, AbilityCost, BlightCount, Effect, EffectKind, ResolvedAbility,
@@ -6,10 +7,11 @@ use crate::types::ability::{
 };
 use crate::types::events::{GameEvent, PlayerActionKind};
 use crate::types::game_state::{
-    ActionResult, AutoMayChoice, CastPaymentMode, GameState, MayTriggerAutoChoiceScope,
-    MayTriggerAutoChoiceSelector, PendingContinuation, PendingCostMoveResume,
-    PendingPlayerScopeUnlessPayment, ResolutionOptionalPaymentOption, UnlessBlightPlacement,
-    UnpaidCostRemainder, UnpaidCostSuffix, WaitingFor, WardSacrificePaymentResume,
+    ActionResult, AutoMayChoice, CastPaymentMode, GameState, ManaAbilityResume,
+    MayTriggerAutoChoiceScope, MayTriggerAutoChoiceSelector, PendingContinuation,
+    PendingCostMoveResume, PendingPlayerScopeUnlessPayment, ResolutionOptionalPaymentOption,
+    UnlessBlightPlacement, UnpaidCostRemainder, UnpaidCostSuffix, WaitingFor,
+    WardSacrificePaymentResume,
 };
 use crate::types::identifiers::ObjectId;
 use crate::types::keywords::Keyword;
@@ -17,7 +19,10 @@ use crate::types::mana::ManaCost;
 use crate::types::mana::ManaSourceSelection;
 use crate::types::player::PlayerId;
 use crate::types::proposed_event::ProposedEvent;
-use crate::types::resolution::{OptionalEffectFrame, ParkedOpponentMayPoll};
+use crate::types::resolution::{
+    OptionalEffectFrame, OptionalEffectPromptOwner, ParkedOpponentMayPoll,
+};
+use crate::types::un_actions::{SayPhraseDisposition, SayPhraseObservation};
 use crate::types::zones::Zone;
 use crate::types::ResolutionOptionalPaymentChoice;
 
@@ -54,7 +59,7 @@ pub(super) fn handle_optional_effect_choice(
         // This arm falls through to the reducer's ordinary epilogue, which owns
         // release for the resumed frame; no settled-Priority convergence here.
         let wait = *wait;
-        state.waiting_for = wait.clone();
+        state.set_waiting_for(wait.clone());
         return Ok(wait);
     }
     Ok(produced)
@@ -117,17 +122,51 @@ pub(super) fn handle_resolution_optional_payment_choice(
             granting_object,
             &cost.target,
         );
-        state.waiting_for = WaitingFor::PayCost {
+        state.set_waiting_for(WaitingFor::PayCost {
             player: live_player,
             kind: crate::types::game_state::PayCostKind::Sacrifice,
             choices,
             count,
             min_count: count,
             resume: crate::types::game_state::CostResume::Resolution,
-        };
+        });
         return Ok(state.waiting_for.clone());
     }
     handle_optional_effect_choice(state, true, events)
+}
+
+/// The continuation that will consume the answer, borrowed for presentation
+/// before any cursor advances or the live prompt is replaced by priority.
+pub(super) enum OptionalPromptOwner<'a> {
+    ScopedSearch(PlayerId, &'a ResolvedAbility),
+    RepeatedPayment(&'a ResolvedAbility),
+    Frame(&'a OptionalEffectFrame),
+    ModalTrigger(&'a ResolvedAbility),
+}
+
+pub(super) fn optional_prompt_owner(state: &GameState) -> Option<OptionalPromptOwner<'_>> {
+    if let Some((player, ability)) = effects::scoped_library_search::acceptance_offer(state) {
+        return Some(OptionalPromptOwner::ScopedSearch(player, ability));
+    }
+    // CR 603.12a: only an outstanding iteration of the repeated payment
+    // owns an answer before the once-after-loop reflexive trigger.
+    if let Some(pending) = state
+        .active_repeated_optional_payment_frame()
+        .and_then(|frame| frame.pending.as_ref())
+    {
+        return Some(OptionalPromptOwner::RepeatedPayment(&pending.payment_unit));
+    }
+    if let Some(frame) = state.active_optional_effect_frame() {
+        return Some(OptionalPromptOwner::Frame(frame));
+    }
+    // An unexpected top must fail the frame take, never fall through to
+    // a trigger still under construction.
+    if !state.resolution_stack.is_empty() {
+        return None;
+    }
+    let trigger = state.pending_trigger.as_ref()?;
+    (trigger.ability.optional && trigger.modal.is_some() && !trigger.mode_abilities.is_empty())
+        .then_some(OptionalPromptOwner::ModalTrigger(&trigger.ability))
 }
 
 fn handle_optional_effect_choice_inner(
@@ -138,33 +177,31 @@ fn handle_optional_effect_choice_inner(
     let events_before = events.len();
     state.cost_payment_failed_flag = false;
 
-    // CR 603.12a: a repeated-optional-payment process (Hawkeye, Master Marksman)
-    // drives its own per-iteration payment + once-after-loop reflexive modal,
-    // distinct from the generic single up-front optional effect below.
-    if effects::scoped_library_search::handle_optional_decision(state, accept, events)
-        .map_err(|e| EngineError::InvalidAction(format!("{e:?}")))?
-    {
-        // CR 101.4 + CR 701.23i: This optional decision belongs to the
-        // simultaneous scoped-library-search protocol. It owns the next APNAP
-        // prompt / final delivery and must not be mistaken for a normal
-        // optional-effect frame continuation.
-    } else {
-        set_active_priority(state);
-        if state
-            .active_repeated_optional_payment_frame()
-            .is_some_and(|frame| frame.pending.is_some())
-        {
+    match optional_prompt_owner(state) {
+        Some(OptionalPromptOwner::ScopedSearch(player, _)) => {
+            // CR 101.4 + CR 701.23i: the search protocol owns the next APNAP
+            // prompt or final delivery.
+            effects::scoped_library_search::handle_optional_decision(state, player, accept, events)
+                .map_err(|e| EngineError::InvalidAction(format!("{e:?}")))?;
+        }
+        Some(OptionalPromptOwner::RepeatedPayment(_)) => {
+            set_active_priority(state);
             effects::resolve_repeated_optional_payment_choice(state, accept, events)
                 .map_err(|e| EngineError::InvalidAction(format!("{e:?}")))?;
-        } else if let Some(frame) = state
-            .take_active_optional_effect_frame()
-            .map_err(|error| EngineError::InvalidAction(error.to_string()))?
-        {
+        }
+        Some(OptionalPromptOwner::Frame(_)) => {
+            set_active_priority(state);
+            let frame = state
+                .take_active_optional_effect_frame()
+                .map_err(|error| EngineError::InvalidAction(error.to_string()))?
+                .expect("selected the active optional-effect frame");
             let OptionalEffectFrame {
+                completed_look: _,
                 ability,
                 trigger_event: pending_event,
                 trigger_events: pending_events,
                 trigger_match_count: pending_count,
+                damage_total: pending_damage_total,
                 return_result_occurrence,
                 replacement_action,
                 // A parked poll cursor owns no prompt, so it cannot be the frame
@@ -173,6 +210,11 @@ fn handle_optional_effect_choice_inner(
                 // parked cursor's gate is `AfterChild`. Bound rather than elided
                 // so a later field forces this re-audit.
                 parked_poll: _,
+                // CR 605.3a + CR 608.2d: a mana ability's ownership of the
+                // prompt ends when its root restores the offer, so a live offer
+                // being answered here is owned by the frame (the stack
+                // validator refuses a `ManaAbility` owner at this prompt).
+                prompt_owner: _,
             } = frame;
             let choice = if accept {
                 AutoMayChoice::Accept
@@ -197,6 +239,10 @@ fn handle_optional_effect_choice_inner(
             // resolution would have observed.
             let previous_trigger_match_count = state.current_trigger_match_count;
             state.current_trigger_match_count = pending_count;
+            let previous_damage_total = std::mem::replace(
+                &mut state.current_trigger_damage_total,
+                pending_damage_total,
+            );
             // CR 608.2c: this choice resumes the same resolving instruction,
             // including its named-result frame. A nested resolution may have
             // its own selector; restore that exact prior value afterwards.
@@ -217,13 +263,11 @@ fn handle_optional_effect_choice_inner(
             state.current_trigger_event = previous_trigger_event;
             state.current_trigger_events = previous_trigger_events;
             state.current_trigger_match_count = previous_trigger_match_count;
+            state.current_trigger_damage_total = previous_damage_total;
             result.map_err(|e| EngineError::InvalidAction(format!("{e:?}")))?;
-        } else if state.pending_trigger.as_ref().is_some_and(|t| {
-            t.ability.optional
-                && t.modal
-                    .as_ref()
-                    .is_some_and(|_| !t.mode_abilities.is_empty())
-        }) {
+        }
+        Some(OptionalPromptOwner::ModalTrigger(_)) => {
+            set_active_priority(state);
             // CR 608.2c + CR 700.2b: Optional triggered modal ("you may choose N") —
             // the decline/accept gate runs before mode selection while the stack
             // entry is still mid-construction.
@@ -252,8 +296,16 @@ fn handle_optional_effect_choice_inner(
             // finisher returns `produced` byte-for-byte, preserving baseline's
             // `Priority { player: state.active_player }` fallback exactly — the
             // active player, not the trigger controller.
-            state.waiting_for =
-                super::triggers::finish_trigger_construction_action(state, events, produced);
+            let next = super::triggers::finish_trigger_construction_action(state, events, produced);
+            state.set_waiting_for(next);
+        }
+        None => {
+            set_active_priority(state);
+            // An empty stack is a no-op. Preserve the stack's UnexpectedTop
+            // error for any other unclaimed continuation.
+            state
+                .take_active_optional_effect_frame()
+                .map_err(|error| EngineError::InvalidAction(error.to_string()))?;
         }
     }
 
@@ -429,7 +481,7 @@ pub(super) fn handle_opponent_may_choice(
             );
             wait
         };
-        state.waiting_for = wait.clone();
+        state.set_waiting_for(wait.clone());
         return Ok(action_result(events, wait));
     }
     Ok(action_result(events, produced))
@@ -451,6 +503,7 @@ fn handle_opponent_may_choice_inner(
         remaining,
         decision_subject_id,
         source_id,
+        source_display_name,
         description,
     } = waiting_for
     else {
@@ -472,9 +525,12 @@ fn handle_opponent_may_choice_inner(
                 return advance_opponent_may_offer(
                     state,
                     &remaining,
-                    decision_subject_id,
-                    source_id,
-                    description,
+                    OpponentMayPrompt {
+                        decision_subject_id,
+                        source_id,
+                        source_display_name,
+                        description,
+                    },
                     events,
                     events_before,
                 );
@@ -501,9 +557,9 @@ fn handle_opponent_may_choice_inner(
                     .map_err(|error| EngineError::InvalidAction(error.to_string()))?
                     .expect("cloned optional-effect frame remains active until target selection");
                 ability.context.optional_effect_performed = true;
-                state
-                    .player_actions_this_way
-                    .insert((promptee, PlayerActionKind::AcceptedOptionalEffect));
+                crate::game::effects::edit_player_actions_this_way(state, |set| {
+                    set.insert((promptee, PlayerActionKind::AcceptedOptionalEffect))
+                });
                 if let Some(mut sub) = ability.sub_ability.take() {
                     // CR 608.2c + CR 608.2d: the "If a player does, …"
                     // consequence runs because the player accepted. Carry the
@@ -528,13 +584,13 @@ fn handle_opponent_may_choice_inner(
                     };
                     state.park_ability_continuation(pending);
                 }
-                state.waiting_for = WaitingFor::MultiTargetSelection {
+                state.set_waiting_for(WaitingFor::MultiTargetSelection {
                     player: promptee,
                     legal_targets: legal,
                     min_targets: required,
                     max_targets: required,
                     pending_ability: ability,
-                };
+                });
                 return Ok(state.waiting_for.clone());
             }
 
@@ -543,9 +599,9 @@ fn handle_opponent_may_choice_inner(
                 .map_err(|error| EngineError::InvalidAction(error.to_string()))?
                 .expect("cloned optional-effect frame remains active until final decision");
             ability.context.optional_effect_performed = true;
-            state
-                .player_actions_this_way
-                .insert((promptee, PlayerActionKind::AcceptedOptionalEffect));
+            crate::game::effects::edit_player_actions_this_way(state, |set| {
+                set.insert((promptee, PlayerActionKind::AcceptedOptionalEffect))
+            });
             if matches!(ability.effect, Effect::DealDamage { .. }) {
                 ability.set_unpinned_targets(vec![TargetRef::Player(promptee)]);
             }
@@ -599,6 +655,7 @@ fn handle_opponent_may_choice_inner(
                 // replacement action it was made in included, rather than capturing the
                 // context now (this action's guard has already dropped).
                 let mut offer = OptionalEffectFrame {
+                    completed_look: Default::default(),
                     parked_poll: None,
                     ability: reoffered,
                     ..frame.clone()
@@ -621,6 +678,7 @@ fn handle_opponent_may_choice_inner(
                                     player: next,
                                     decision_subject_id,
                                     source_id,
+                                    source_display_name,
                                     description,
                                     remaining: rest,
                                 },
@@ -640,6 +698,7 @@ fn handle_opponent_may_choice_inner(
                         remaining: rest.to_vec(),
                         decision_subject_id,
                         source_id,
+                        source_display_name,
                         description,
                     }));
                     state
@@ -652,9 +711,12 @@ fn handle_opponent_may_choice_inner(
         return advance_opponent_may_offer(
             state,
             &remaining,
-            decision_subject_id,
-            source_id,
-            description,
+            OpponentMayPrompt {
+                decision_subject_id,
+                source_id,
+                source_display_name,
+                description,
+            },
             events,
             events_before,
         );
@@ -665,6 +727,16 @@ fn handle_opponent_may_choice_inner(
     Ok(state.waiting_for.clone())
 }
 
+/// The prompt fields carried from one opponent-may offer to the next. Grouped
+/// so the re-offer forwards the captured source name instead of re-deriving it
+/// from a source that may have changed since the trigger fired.
+struct OpponentMayPrompt {
+    decision_subject_id: Option<ObjectId>,
+    source_id: ObjectId,
+    source_display_name: crate::types::display_only::DisplayOnly<Option<String>>,
+    description: Option<String>,
+}
+
 /// CR 608.2d + CR 101.4: the handler's single advance past the seat that just
 /// declined or could not accept. The next seat in `remaining` that can be offered
 /// is asked (`effects::next_offerable_seat`, which judges each seat at its own
@@ -673,9 +745,7 @@ fn handle_opponent_may_choice_inner(
 fn advance_opponent_may_offer(
     state: &mut GameState,
     remaining: &[PlayerId],
-    decision_subject_id: Option<ObjectId>,
-    source_id: ObjectId,
-    description: Option<String>,
+    prompt: OpponentMayPrompt,
     events: &mut Vec<GameEvent>,
     events_before: usize,
 ) -> Result<WaitingFor, EngineError> {
@@ -688,13 +758,14 @@ fn advance_opponent_may_offer(
             .map(|(&next, rest)| (next, rest.to_vec())),
     };
     if let Some((next, rest)) = next {
-        state.waiting_for = WaitingFor::OpponentMayChoice {
+        state.set_waiting_for(WaitingFor::OpponentMayChoice {
             player: next,
-            decision_subject_id,
-            source_id,
-            description,
+            decision_subject_id: prompt.decision_subject_id,
+            source_id: prompt.source_id,
+            source_display_name: prompt.source_display_name,
+            description: prompt.description,
             remaining: rest,
-        };
+        });
         return Ok(state.waiting_for.clone());
     }
 
@@ -790,13 +861,14 @@ pub(crate) fn arm_parked_opponent_may_poll(
     if let Some(frame) = state.active_optional_effect_frame_mut() {
         frame.parked_poll = None;
     }
-    state.waiting_for = WaitingFor::OpponentMayChoice {
+    state.set_waiting_for(WaitingFor::OpponentMayChoice {
         player: next,
         decision_subject_id: poll.decision_subject_id,
         source_id: poll.source_id,
+        source_display_name: poll.source_display_name,
         description: poll.description,
         remaining: rest,
-    };
+    });
     Ok(())
 }
 
@@ -991,6 +1063,19 @@ pub(super) fn handle_unless_payment_choose_cost(
                     "Player has not opted in to Un-card spoken actions".to_string(),
                 ));
             }
+            // strict-failure: Un-card (no CR entry) + CR 702.24a: a TIMED spoken
+            // branch is paid only through its own timed prompt, one host-stamped
+            // saying at a time. It cannot ride inside a `Composite` collapse with
+            // other picks (the whole set is paid at once, CR 702.24a), so it is
+            // refused at the pick when this prompt is one of several or follows
+            // an earlier pick, rather than accepted and then silently unpaid.
+            if crate::game::un_actions::is_timed_saying(&picked)
+                && (!chosen.is_empty() || !remaining_choices.is_empty())
+            {
+                return Err(EngineError::InvalidAction(
+                    "A timed spoken payment cannot be combined with other unless-costs".to_string(),
+                ));
+            }
             // strict-failure: CR 118.12a disjunctive unless-costs with a counter branch are
             // refused at the pick, not removed from the offered `costs` list;
             // `legal_actions` already excludes the refused index.
@@ -1003,7 +1088,7 @@ pub(super) fn handle_unless_payment_choose_cost(
             chosen.push(picked);
             if !remaining_choices.is_empty() {
                 let next_costs = remaining_choices.remove(0);
-                state.waiting_for = WaitingFor::UnlessPaymentChooseCost {
+                state.set_waiting_for(WaitingFor::UnlessPaymentChooseCost {
                     player,
                     costs: next_costs,
                     pending_effect,
@@ -1012,7 +1097,7 @@ pub(super) fn handle_unless_payment_choose_cost(
                     remaining_choices,
                     chosen,
                     affected_object,
-                };
+                });
                 return Ok(action_result(events, state.waiting_for.clone()));
             }
             // All choices made — collapse into a single cost and re-enter
@@ -1024,6 +1109,14 @@ pub(super) fn handle_unless_payment_choose_cost(
             } else {
                 AbilityCost::Composite { costs: chosen }
             };
+            // Un-card (no CR entry): a TIMED spoken branch cannot be paid with
+            // a boolean answer (`handle_unless_payment` treats that as unpaid),
+            // so it surfaces its own timed prompt — the same one a top-level
+            // quick phrase gets — and is paid by host-stamped sayings.
+            let timed = crate::game::un_actions::is_timed_saying(&final_cost);
+            if timed {
+                crate::game::un_actions::arm_say_payment(state, &final_cost);
+            }
             let next = WaitingFor::UnlessPayment {
                 player,
                 cost: final_cost,
@@ -1036,6 +1129,10 @@ pub(super) fn handle_unless_payment_choose_cost(
                 affected_object,
                 repeat: None,
             };
+            if timed {
+                state.set_waiting_for(next);
+                return Ok(action_result(events, state.waiting_for.clone()));
+            }
             handle_unless_payment(state, next, true, events)
         }
         UnlessCostBranch::Decline => {
@@ -1229,7 +1326,7 @@ fn set_player_scope_unless_payment_waiting_for(state: &mut GameState) {
         .pending_player_scope_unless_payment
         .as_ref()
         .expect("player-scope unless prompt requires aggregate state");
-    state.waiting_for = WaitingFor::UnlessPayment {
+    state.set_waiting_for(WaitingFor::UnlessPayment {
         player: pending.current_player,
         cost: pending.cost.clone(),
         pending_effect: Box::new(pending.pending_effect.ability.clone().into()),
@@ -1238,7 +1335,7 @@ fn set_player_scope_unless_payment_waiting_for(state: &mut GameState) {
         remaining: Vec::new(),
         affected_object: None,
         repeat: None,
-    };
+    });
 }
 
 fn advance_player_scope_token_unless_payment(
@@ -1404,14 +1501,14 @@ fn handle_player_scope_token_unless_payment(
     if eligible.is_empty() {
         return finish_player_scope_token_unless_payment(state, player, false, events);
     }
-    state.waiting_for = WaitingFor::WardSacrificeChoice {
+    state.set_waiting_for(WaitingFor::WardSacrificeChoice {
         player,
         permanents: eligible,
         pending_effect,
         remaining: 1,
         min_total_power: None,
         trigger_event,
-    };
+    });
     Ok(action_result(events, state.waiting_for.clone()))
 }
 
@@ -1538,7 +1635,7 @@ pub(super) fn handle_unless_payment(
                     *poll = remaining.clone();
                     *affected = affected_object;
                 }
-                state.waiting_for = *prompt;
+                state.set_waiting_for(*prompt);
                 return Ok(action_result(events, state.waiting_for.clone()));
             }
             return finish_unless_payment(
@@ -1582,32 +1679,90 @@ pub(super) fn handle_unless_payment(
             // Phase 3). Resolution scope auto-taps via `pay_effect_mana_cost`
             // — the same final mana path the old `pay_unless_cost` shim used —
             // and maps an unpayable cost to the "unless" branch fall-through.
-            // Un-card: `SayPhrase` pays through the same authority (no resources move).
-            AbilityCost::Mana { .. } | AbilityCost::SayPhrase { .. } => {
-                // Un-card: SayPhrase requires the player to have opted in. If they
-                // have not, the cost is unpaid and the "unless" branch fires
-                // exactly as if they had declined (CR 118.12a). Otherwise pay
-                // through the single payment authority.
-                if crate::game::un_actions::cost_requires_unavailable_speech(
+            AbilityCost::Mana { .. } => {
+                match costs::pay_ability_cost_for_resolution(
                     state,
                     player,
                     &cost,
-                ) {
+                    pending_effect.as_ref(),
+                    events,
+                )? {
+                    PaymentOutcome::Paid => {}
+                    PaymentOutcome::Failed { .. } => payment_failed = true,
+                    // CR 118.12 + CR 605.3b + CR 616.1: An auto-tapped mana
+                    // ability can pause on a replacement-aware zone cost.
+                    // Its cursor owns the exact UnlessPayment continuation;
+                    // preserve that choice instead of resolving the effect.
+                    PaymentOutcome::Paused { .. } => {
+                        return Ok(action_result(events, state.waiting_for.clone()));
+                    }
+                }
+            }
+            // Un-card (no CR entry) + CR 702.24a: a spoken cost is paid one
+            // saying at a time. The engine owns how many sayings have actually
+            // been reported: each `PayUnlessCost { pay: true }` reports exactly
+            // ONE saying, and while sayings remain owed the prompt re-surfaces
+            // carrying the still-unpaid count (the same one-item-per-round-trip
+            // shape as the unless-discard loop above). Only the last saying
+            // completes the payment, so no caller can satisfy a five-saying
+            // upkeep with a single action.
+            AbilityCost::SayPhrase {
+                phrase,
+                pace,
+                repetitions,
+            } => {
+                // Un-card: SayPhrase requires the player to have opted in. If
+                // they have not, the cost is unpaid and the "unless" branch
+                // fires exactly as if they had declined (CR 118.12a).
+                if !crate::game::un_actions::player_can_say_phrases(state, player) {
+                    payment_failed = true;
+                } else if pace.is_quick() {
+                    // Un-card (no CR entry): a TIMED payment cannot be bought
+                    // with a boolean answer. Without a host-stamped saying
+                    // (`GameAction::SayPhrase`) the engine has no evidence the
+                    // phrase was said inside the window it stores, so the cost
+                    // is unpaid and the ordinary unless-branch happens
+                    // (CR 118.12a). This is what stops a direct client from
+                    // paying Toy Boat's upkeep after an arbitrarily long pause.
                     payment_failed = true;
                 } else {
+                    // One saying through the single payment authority.
+                    let one_saying = AbilityCost::SayPhrase {
+                        phrase: phrase.clone(),
+                        pace,
+                        repetitions: 1,
+                    };
                     match costs::pay_ability_cost_for_resolution(
                         state,
                         player,
-                        &cost,
+                        &one_saying,
                         pending_effect.as_ref(),
                         events,
                     )? {
-                        PaymentOutcome::Paid => {}
+                        PaymentOutcome::Paid => {
+                            let owed = repetitions.max(1);
+                            if owed > 1 {
+                                state.set_waiting_for(WaitingFor::UnlessPayment {
+                                    player,
+                                    cost: AbilityCost::SayPhrase {
+                                        phrase,
+                                        pace,
+                                        repetitions: owed - 1,
+                                    },
+                                    repeat: None,
+                                    pending_effect: pending_effect.clone(),
+                                    trigger_event: trigger_event.clone(),
+                                    effect_description: effect_description.clone(),
+                                    remaining: remaining.clone(),
+                                    affected_object: None,
+                                });
+                                return Ok(action_result(events, state.waiting_for.clone()));
+                            }
+                        }
                         PaymentOutcome::Failed { .. } => payment_failed = true,
-                        // CR 118.12 + CR 605.3b + CR 616.1: An auto-tapped mana
-                        // ability can pause on a replacement-aware zone cost.
-                        // Its cursor owns the exact UnlessPayment continuation;
-                        // preserve that choice instead of resolving the effect.
+                        // A spoken cost moves no resources, so there is nothing
+                        // to pause on; kept exhaustive so a future pause path
+                        // cannot silently resolve the pending effect.
                         PaymentOutcome::Paused { .. } => {
                             return Ok(action_result(events, state.waiting_for.clone()));
                         }
@@ -1746,7 +1901,7 @@ pub(super) fn handle_unless_payment(
                     trigger_event.as_ref(),
                 )? {
                     UnlessSelectionPrep::Prompt(wf) => {
-                        state.waiting_for = *wf;
+                        state.set_waiting_for(*wf);
                         return Ok(action_result(events, state.waiting_for.clone()));
                     }
                     UnlessSelectionPrep::ZeroDiscard => {}
@@ -1825,7 +1980,7 @@ pub(super) fn handle_unless_payment(
                     trigger_event.as_ref(),
                 )? {
                     UnlessSelectionPrep::Prompt(wf) => {
-                        state.waiting_for = *wf;
+                        state.set_waiting_for(*wf);
                         return Ok(action_result(events, state.waiting_for.clone()));
                     }
                     UnlessSelectionPrep::Unpayable => payment_failed = true,
@@ -1924,12 +2079,12 @@ pub(super) fn handle_unless_payment(
                 if eligible.len() < count as usize {
                     payment_failed = true;
                 } else {
-                    state.waiting_for = WaitingFor::UnlessBounceChoice {
+                    state.set_waiting_for(WaitingFor::UnlessBounceChoice {
                         player,
                         permanents: eligible,
                         pending_effect: pending_effect.clone(),
                         remaining: count,
-                    };
+                    });
                     return Ok(action_result(events, state.waiting_for.clone()));
                 }
             }
@@ -2156,7 +2311,7 @@ pub(super) fn handle_unless_payment(
                             state
                                 .objects
                                 .get(&source_id)?
-                                .counters
+                                .counters(Reader::Ability)
                                 .get(ct)
                                 .copied()
                         })
@@ -2172,7 +2327,7 @@ pub(super) fn handle_unless_payment(
                         .objects
                         .get(&source_id)
                         .map(|obj| {
-                            obj.counters
+                            obj.counters(Reader::Ability)
                                 .iter()
                                 .map(|(ty, n)| (ty.clone(), *n))
                                 .collect()
@@ -2188,7 +2343,7 @@ pub(super) fn handle_unless_payment(
                         state
                             .objects
                             .get(&source_id)
-                            .and_then(|obj| obj.counters.get(&resolved))
+                            .and_then(|obj| obj.counters(Reader::Ability).get(&resolved))
                             .copied()
                             .unwrap_or(0)
                     } else {
@@ -2291,6 +2446,182 @@ pub(super) fn handle_unless_payment(
     )
 }
 
+/// Un-card (no CR entry) + CR 118.12a + CR 702.24a: accept ONE host-stamped
+/// saying of a timed spoken unless-cost (Toy Boat's "Say \"Toy Boat\"
+/// quickly").
+///
+/// This is the engine-owned half of the payment: the host reports what the human
+/// did (a monotonic instant and sequence, exactly as `WaitingFor::PhysicalContest`
+/// does), and this function — never the client — decides whether the saying fell
+/// inside the window stored on [`crate::types::un_actions::SayPhrasePayment`]. A
+/// saying after the deadline is a pause, so the cost is unpaid and the ordinary
+/// unless-branch (the sacrifice) happens. The decision does not depend on
+/// delivery latency: the gap is measured between the host's stamps.
+pub(super) fn handle_say_phrase(
+    state: &mut GameState,
+    waiting_for: WaitingFor,
+    payment_id: u64,
+    observation: SayPhraseObservation,
+    events: &mut Vec<GameEvent>,
+) -> Result<ActionResult, EngineError> {
+    let WaitingFor::UnlessPayment {
+        player,
+        cost,
+        pending_effect,
+        trigger_event,
+        effect_description,
+        remaining,
+        affected_object,
+        repeat,
+    } = waiting_for
+    else {
+        return Err(EngineError::InvalidAction(
+            "Not waiting for unless payment".to_string(),
+        ));
+    };
+    let AbilityCost::SayPhrase {
+        phrase,
+        pace,
+        repetitions,
+    } = cost.clone()
+    else {
+        return Err(EngineError::InvalidAction(
+            "Not waiting for a spoken payment".to_string(),
+        ));
+    };
+    // Only a TIMED payment needs host-stamped sayings; a phrase said at the
+    // payer's own pace is still paid with the ordinary boolean answer.
+    if !pace.is_quick() {
+        return Err(EngineError::InvalidAction(
+            "A spoken payment without a timed pace is paid through PayUnlessCost".to_string(),
+        ));
+    }
+    // Un-card: only an opted-in player is offered a spoken payment at all, so a
+    // saying from a player who has not opted in is not a payment. An authoritative
+    // expiry report does not require opt-in: opting out while a payment is armed
+    // lets the timer settle the payment unpaid rather than hanging the game.
+    if matches!(
+        observation.report,
+        crate::types::un_actions::SayPhraseReport::Saying
+    ) && !crate::game::un_actions::player_can_say_phrases(state, player)
+    {
+        return Err(EngineError::InvalidAction(
+            "Player has not opted in to Un-card spoken actions".to_string(),
+        ));
+    }
+
+    // Bind the observation to the engine-authored instance. A frame addressed to
+    // an instance that is no longer live (a delayed delivery from an earlier
+    // upkeep or discarded takeback branch) is ignored exactly as a stale contest
+    // click is. The engine requires the concrete current ID: zero is never an alias.
+    let is_bound = state
+        .say_payment
+        .as_ref()
+        .is_some_and(|payment| payment.id == payment_id);
+    if !is_bound {
+        return Ok(action_result(events, state.waiting_for.clone()));
+    }
+
+    let payment = state.say_payment.as_mut().expect("spoken payment ensured");
+    let disposition = payment.observe(observation, pace.max_gap_ms().map(u64::from));
+    match disposition {
+        SayPhraseDisposition::Stale => {
+            // Duplicate or reordered delivery, or an expiry report that arrived
+            // before the window closed: the payment does not move.
+            return Ok(action_result(events, state.waiting_for.clone()));
+        }
+        SayPhraseDisposition::Lapsed => {
+            // CR 118.12a: a pause leaves the cost unpaid, so the engine applies
+            // the "unless" branch instead of accepting the late saying.
+            return finish_unless_payment(
+                state,
+                true,
+                true,
+                AbilityCost::SayPhrase {
+                    phrase,
+                    pace,
+                    repetitions,
+                },
+                pending_effect,
+                trigger_event,
+                effect_description,
+                remaining,
+                affected_object,
+                None,
+                events,
+            );
+        }
+        SayPhraseDisposition::Accepted => {}
+    }
+
+    // One saying through the single payment authority — the only place that
+    // announces `PhraseSaid` and records the tell.
+    let one_saying = AbilityCost::SayPhrase {
+        phrase: phrase.clone(),
+        pace,
+        repetitions: 1,
+    };
+    match costs::pay_ability_cost_for_resolution(
+        state,
+        player,
+        &one_saying,
+        pending_effect.as_ref(),
+        events,
+    )? {
+        PaymentOutcome::Paid => {}
+        // A spoken cost moves no resources, so a failure or pause leaves it
+        // unpaid; the ordinary unless-branch follows.
+        PaymentOutcome::Failed { .. } | PaymentOutcome::Paused { .. } => {
+            return finish_unless_payment(
+                state,
+                true,
+                true,
+                AbilityCost::SayPhrase {
+                    phrase,
+                    pace,
+                    repetitions,
+                },
+                pending_effect,
+                trigger_event,
+                effect_description,
+                remaining,
+                affected_object,
+                None,
+                events,
+            );
+        }
+    }
+
+    let still_owed = state
+        .say_payment
+        .as_ref()
+        .map_or(1, |payment| payment.owed.saturating_sub(payment.said));
+    if still_owed > 0 {
+        // Ask for exactly the sayings still owed, carrying the same instance so
+        // its identity, progress and deadline survive the round trip.
+        state.set_waiting_for(WaitingFor::UnlessPayment {
+            player,
+            cost: AbilityCost::SayPhrase {
+                phrase,
+                pace,
+                repetitions: still_owed,
+            },
+            pending_effect,
+            trigger_event,
+            effect_description,
+            remaining,
+            affected_object,
+            repeat,
+        });
+        return Ok(action_result(events, state.waiting_for.clone()));
+    }
+
+    state.say_payment = None;
+    let settled =
+        finish_successful_unless_payment(state, pending_effect, &trigger_event, events, None)?;
+    Ok(action_result(events, settled))
+}
+
 /// CR 118.12 + CR 118.12a: The DECLINED-or-FAILED epilogue for every
 /// unless-cost shape — poll re-emit for "unless any player pays", resolve the
 /// guarded ability's chain when the cost is unpaid/failed, and settle
@@ -2316,6 +2647,9 @@ fn finish_unless_payment(
     mut post_action_event_start: Option<usize>,
     events: &mut Vec<GameEvent>,
 ) -> Result<ActionResult, EngineError> {
+    // Un-card (no CR entry): this prompt is over, so its timed spoken-payment
+    // instance must not outlive it (a later prompt starts from zero).
+    state.say_payment = None;
     let boundary = state.resolution_stack.capture_child_boundary();
     if !pay || payment_failed {
         // CR 614.17b + CR 614.17a: the CR 118.12a poll re-emit re-asks eligibility on
@@ -2341,7 +2675,7 @@ fn finish_unless_payment(
             })
             .and_then(|head| remaining[head..].split_first())
         {
-            state.waiting_for = WaitingFor::UnlessPayment {
+            state.set_waiting_for(WaitingFor::UnlessPayment {
                 player: next,
                 cost: poll_cost,
                 pending_effect: pending_effect.clone(),
@@ -2350,7 +2684,7 @@ fn finish_unless_payment(
                 remaining: rest.to_vec(),
                 affected_object,
                 repeat: None,
-            };
+            });
             return Ok(action_result(events, state.waiting_for.clone()));
         }
 
@@ -2389,7 +2723,7 @@ fn finish_unless_payment(
             false,
             false,
         )?;
-        state.waiting_for = wf;
+        state.set_waiting_for(wf);
     }
     Ok(action_result(events, state.waiting_for.clone()))
 }
@@ -2501,7 +2835,7 @@ fn pay_repeated_draw_unless_cost(
             park_owed_instructions(state, payment, owed, payment_event_start, events);
             let prompt = payment_continuation_prompt(state)
                 .expect("the owed instructions were just parked under their owner");
-            state.waiting_for = prompt.clone();
+            state.set_waiting_for(prompt.clone());
             return Ok(prompt);
         }
         quiet_before = quiet.then(|| state.clone());
@@ -2883,6 +3217,9 @@ pub(crate) fn finish_successful_unless_payment(
     events: &mut Vec<GameEvent>,
     payment_event_start: Option<usize>,
 ) -> Result<WaitingFor, EngineError> {
+    // Un-card (no CR entry): a completed payment retires its timed spoken
+    // instance; nothing may keep counting sayings for a closed prompt.
+    state.say_payment = None;
     // CR 118.12: a completed successful payment owns this result even when
     // a previous instruction failed. Clear before every child/no-child route.
     let boundary = state.resolution_stack.capture_child_boundary();
@@ -2952,7 +3289,7 @@ pub(crate) fn finish_successful_unless_payment(
                 report.after_unless_instruction(state, boundary, events);
             }
             let default_wf = state.waiting_for.clone();
-            state.waiting_for = engine_priority::run_post_action_pipeline_from(
+            let next = engine_priority::run_post_action_pipeline_from(
                 state,
                 events,
                 post_action_event_start.expect("paid child event range"),
@@ -2960,6 +3297,7 @@ pub(crate) fn finish_successful_unless_payment(
                 false,
                 false,
             )?;
+            state.set_waiting_for(next);
             return Ok(state.waiting_for.clone());
         }
     }
@@ -2970,7 +3308,7 @@ pub(crate) fn finish_successful_unless_payment(
     resume_pending_continuation_if_priority(state, events)?;
     if let Some(event_start) = post_action_event_start {
         let default_wf = state.waiting_for.clone();
-        state.waiting_for = engine_priority::run_post_action_pipeline_from(
+        let next = engine_priority::run_post_action_pipeline_from(
             state,
             events,
             event_start,
@@ -2978,10 +3316,11 @@ pub(crate) fn finish_successful_unless_payment(
             false,
             false,
         )?;
+        state.set_waiting_for(next);
     } else if let Some(payment_start) = payment_event_start {
         if matches!(state.waiting_for, WaitingFor::Priority { .. }) {
             let default_wf = state.waiting_for.clone();
-            state.waiting_for = engine_priority::run_post_action_pipeline_from(
+            let next = engine_priority::run_post_action_pipeline_from(
                 state,
                 events,
                 payment_start,
@@ -2989,6 +3328,7 @@ pub(crate) fn finish_successful_unless_payment(
                 false,
                 false,
             )?;
+            state.set_waiting_for(next);
         }
     }
     Ok(state.waiting_for.clone())
@@ -3166,6 +3506,7 @@ pub(super) fn handle_unless_payment_tap_land_for_mana(
     state: &mut GameState,
     waiting_for: WaitingFor,
     selection: &ManaSourceSelection,
+    payment_mode: CastPaymentMode,
     events: &mut Vec<GameEvent>,
 ) -> Result<WaitingFor, EngineError> {
     refuse_mana_where_none_is_asked(state)?;
@@ -3190,6 +3531,7 @@ pub(super) fn handle_unless_payment_tap_land_for_mana(
         state,
         player,
         selection,
+        payment_mode,
         crate::types::game_state::ManaAbilityResume::UnlessPayment {
             outer_player: Some(player),
             cost: Box::new(cost.clone()),
@@ -3311,6 +3653,378 @@ pub(super) fn handle_unless_payment_activate_ability(
         None,
         payment_mode,
     )
+}
+
+/// CR 605.3a + CR 608.2d: the single predicate for "this optional effect pays
+/// mana". A `WaitingFor::OptionalEffectChoice` prompt whose parked
+/// `OptionalEffectFrame` resolves a single `Effect::PayCost` that asks for mana
+/// (Extort's "you may pay {W/B}. If you do, ...", Mentor of the Meek, the
+/// Decree of Justice class) admits mana abilities at its offer; every other
+/// "you may X" prompt ("you may draw a card") asks for no mana and refuses
+/// them. Gates the action preflight (`mana_sources::preflight_tap_land_action`),
+/// the grouped board legal-action map (`ai_support::mana_action_player`), and
+/// the mana-ability dispatch arms below.
+///
+/// Scope note: only the single-cost `OptionalEffectFrame` shape is covered.
+/// Two sibling prompt shapes of the same "may pay {cost}" class are
+/// intentionally deferred — a `ResolutionOptionalPaymentChoice` root (an
+/// optional `PayCost { OneOf { .. } }` whose branches include a mana cost) and
+/// a `RepeatedOptionalPayment` frame (a repeated optional payment, CR 603.12a)
+/// park different frames and are not gated here; both still auto-select mana
+/// on accept. Extend this predicate and its three gated sites together when
+/// either sibling gains a mana window.
+pub(crate) fn optional_effect_pays_mana(state: &GameState) -> bool {
+    matches!(&state.waiting_for, WaitingFor::OptionalEffectChoice { .. })
+        && state.active_optional_effect_frame().is_some_and(|frame| {
+            matches!(
+                &frame.ability.effect,
+                Effect::PayCost { cost, .. } if costs::cost_asks_for_mana(cost)
+            )
+        })
+}
+
+/// CR 605.3a: refuse a mana action at an optional-effect prompt whose "may"
+/// does not pay mana ([`optional_effect_pays_mana`]).
+fn refuse_mana_outside_optional_effect_payment(state: &GameState) -> Result<(), EngineError> {
+    if matches!(&state.waiting_for, WaitingFor::OptionalEffectChoice { .. })
+        && !optional_effect_pays_mana(state)
+    {
+        return Err(EngineError::InvalidAction(
+            "CR 605.3a: this optional effect asks for no mana".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// CR 608.2d: the `ManaAbilityResume::OptionalEffectPayment` root a mana
+/// ability activated at the live optional-effect offer parks, with the offer's
+/// player. It carries the prompt's fields verbatim, so the completed ability
+/// returns to the exact offer through `mana_abilities::resume_waiting_for`,
+/// the single restoration authority. The resolution authority stays in the
+/// parked `OptionalEffectFrame` on the resolution stack.
+fn optional_effect_payment_resume(
+    waiting_for: WaitingFor,
+) -> Result<(PlayerId, crate::types::game_state::ManaAbilityResume), EngineError> {
+    let WaitingFor::OptionalEffectChoice {
+        player,
+        decision_subject_id,
+        source_id,
+        source_display_name,
+        description,
+        may_trigger_key,
+        same_card_may_trigger_choice_available,
+    } = waiting_for
+    else {
+        return Err(EngineError::InvalidAction(
+            "Not waiting for an optional effect choice".to_string(),
+        ));
+    };
+    Ok((
+        player,
+        crate::types::game_state::ManaAbilityResume::OptionalEffectPayment {
+            player,
+            decision_subject_id,
+            source_id,
+            source_display_name,
+            description,
+            may_trigger_key,
+            same_card_may_trigger_choice_available,
+        },
+    ))
+}
+
+/// CR 605.3a + CR 608.2d: a mana ability activated while an optional
+/// "you may pay {cost}" decision is pending. The tap builds the payer's pool;
+/// the prompt survives it and the payment is spent from that pool when the
+/// player answers.
+pub(super) fn handle_optional_effect_payment_tap_land_for_mana(
+    state: &mut GameState,
+    waiting_for: WaitingFor,
+    selection: &ManaSourceSelection,
+    payment_mode: CastPaymentMode,
+    events: &mut Vec<GameEvent>,
+) -> Result<WaitingFor, EngineError> {
+    refuse_mana_outside_optional_effect_payment(state)?;
+    let (player, resume) = optional_effect_payment_resume(waiting_for)?;
+
+    let events_before = events.len();
+    let waiting_for =
+        handle_tap_land_for_mana(state, player, selection, payment_mode, resume, events)?;
+    hand_offer_prompt_to_mana_ability_child(state, &waiting_for);
+    // CR 605.4a: Triggered mana abilities coupled to a semantic land tap
+    // resolve inline even while an optional-effect prompt owns the waiting
+    // state.
+    super::triggers::resolve_tap_mana_triggers_inline(state, events, events_before);
+    Ok(waiting_for)
+}
+
+/// CR 605.3b: Reverse a manual land tap made during an optional-effect
+/// payment window; the prompt survives the undo.
+pub(super) fn handle_optional_effect_payment_untap_land_for_mana(
+    state: &mut GameState,
+    waiting_for: WaitingFor,
+    object_id: ObjectId,
+    events: &mut Vec<GameEvent>,
+) -> Result<WaitingFor, EngineError> {
+    refuse_mana_outside_optional_effect_payment(state)?;
+    let (player, resume) = optional_effect_payment_resume(waiting_for)?;
+
+    handle_untap_land_for_mana(state, player, object_id, events)?;
+    Ok(mana_abilities::resume_waiting_for(player, resume))
+}
+
+/// CR 605.3a + CR 608.2d: activate a mana ability while an optional
+/// "you may pay {cost}" decision is pending. Only mana abilities are
+/// accepted; the prompt survives the activation and the payment is spent
+/// from the built pool when the player answers.
+pub(super) fn handle_optional_effect_payment_activate_ability(
+    state: &mut GameState,
+    waiting_for: WaitingFor,
+    mana_source_id: ObjectId,
+    ability_index: usize,
+    payment_mode: CastPaymentMode,
+    events: &mut Vec<GameEvent>,
+) -> Result<WaitingFor, EngineError> {
+    refuse_mana_outside_optional_effect_payment(state)?;
+    let (player, resume) = optional_effect_payment_resume(waiting_for)?;
+
+    let object = state
+        .objects
+        .get(&mana_source_id)
+        .ok_or_else(|| EngineError::InvalidAction("Object not found".to_string()))?;
+    if ability_index >= object.abilities.len()
+        || !mana_abilities::is_mana_ability(&object.abilities[ability_index])
+    {
+        return Err(EngineError::ActionNotAllowed(
+            "Only mana abilities can be activated during an optional effect choice".to_string(),
+        ));
+    }
+
+    let ability_def = object.abilities[ability_index].clone();
+    let waiting_for = mana_abilities::activate_mana_ability_with_payment_mode(
+        state,
+        mana_source_id,
+        player,
+        ability_index,
+        &ability_def,
+        events,
+        resume,
+        None,
+        payment_mode,
+    )?;
+    hand_offer_prompt_to_mana_ability_child(state, &waiting_for);
+    Ok(waiting_for)
+}
+
+/// CR 605.3a + CR 608.2d: after a mana ability activated at an optional
+/// "you may pay {cost}" offer returns, decide who owns the live prompt. An
+/// ability that completed synchronously has already restored the offer, so the
+/// frame keeps it. One that asks its own question (an any-color source's
+/// `ChooseManaColor`, its own `ManaAbilityManaPayment` window, a paused cost
+/// move) owns the prompt until its root completes or is cancelled; that root
+/// hands the offer back to the frame
+/// (`mana_abilities::restore_optional_effect_offer`). Set only after the
+/// activation succeeded, so a refused activation leaves the frame untouched.
+fn hand_offer_prompt_to_mana_ability_child(state: &mut GameState, waiting_for: &WaitingFor) {
+    let owner = match waiting_for {
+        WaitingFor::OptionalEffectChoice { .. } => OptionalEffectPromptOwner::Frame,
+        _ => OptionalEffectPromptOwner::ManaAbility,
+    };
+    state.set_optional_effect_prompt_owner(owner, waiting_for);
+}
+
+/// CR 800.4f + CR 605.3a + CR 608.2g: a payer who leaves the game while a mana
+/// ability they activated at a "you may pay {cost}" offer is asking its own
+/// question (an any-color source's `ChooseManaColor`, its own
+/// `ManaAbilityManaPayment` window, a cost selection) can neither finish that
+/// activation nor answer the offer, and "that cost is not paid". Retire the
+/// child activation and hand the live offer back to its frame
+/// (`mana_abilities::restore_optional_effect_offer`, the same restoration a
+/// completed or cancelled activation uses), so the departure reconcilers that
+/// answer a departed chooser's open offer as a decline
+/// (`elimination::settle_departed_optional_effect_choice_after_departure`,
+/// `engine_resolution_choices::settle_departed_seat_optional_offer_after_departure`)
+/// settle it exactly as they settle an offer the payer left at. Without it the
+/// generic dead-actor repoint gives priority over the stranded frame and the
+/// surviving controller's "if the player doesn't" rider never runs.
+///
+/// The activation is found wherever it is parked
+/// ([`optional_offer_activation_root`]): the live prompt itself, a triggered
+/// mana ability it raised (Kinnan, Bonder Prodigy's colour choice, CR 605.4a),
+/// or one of its cost payments paused at a replacement choice (CR 616.1).
+///
+/// A no-op unless the active offer's prompt is owned by a mana ability whose
+/// activation is rooted at this offer, and its payer has left. Runs after the
+/// departure sweep and before those reconcilers.
+pub(crate) fn return_departed_payer_to_optional_offer(state: &mut GameState) {
+    let Some((carrier, root)) =
+        optional_offer_activation_root(state).map(|(carrier, root)| (carrier, root.clone()))
+    else {
+        return;
+    };
+    let ManaAbilityResume::OptionalEffectPayment { player, .. } = root else {
+        return;
+    };
+    if super::players::is_alive(state, player) {
+        return;
+    }
+    // CR 800.4f: retire the departed payer's unfinished activation and return
+    // the offer to its frame, so the departure handler answers it as a decline.
+    // What happens to the mana source itself is the departure sweep's call
+    // (CR 800.4a), since a source the payer controlled may have another owner.
+    match carrier {
+        OfferActivationCarrier::LivePrompt => {}
+        OfferActivationCarrier::TriggeredMana => {
+            super::triggers::retire_triggered_mana_carrier(state);
+        }
+        OfferActivationCarrier::TriggeredManaOverCostMove => {
+            super::triggers::retire_triggered_mana_carrier(state);
+            state.pending_cost_move_resume = None;
+        }
+        OfferActivationCarrier::CostMove => {
+            state.pending_cost_move_resume = None;
+            retire_paused_replacement_choice(state);
+        }
+        OfferActivationCarrier::DeferredLife => {
+            state.pending_deferred_life_cost_resume = None;
+            retire_paused_replacement_choice(state);
+        }
+    }
+    let offer = mana_abilities::restore_optional_effect_offer(state, player, root);
+    state.set_waiting_for(offer);
+}
+
+pub(super) fn optional_offer_owns_live_mana_prompt(state: &GameState) -> bool {
+    matches!(
+        optional_offer_activation_root(state),
+        Some((
+            OfferActivationCarrier::LivePrompt,
+            ManaAbilityResume::OptionalEffectPayment { .. }
+        ))
+    )
+}
+
+/// CR 616.1: the replacement choice a retired activation's cost payment was
+/// paused on has no event left to modify; a departure reconciler may already
+/// have torn it down.
+fn retire_paused_replacement_choice(state: &mut GameState) {
+    if matches!(state.waiting_for, WaitingFor::ReplacementChoice { .. }) {
+        state.pending_replacement = None;
+        state.replacement_may_cost_paused = false;
+    }
+}
+
+/// Where the mana ability activated at the active optional offer is parked
+/// while it is not finished ([`optional_offer_activation_root`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfferActivationCarrier {
+    /// CR 605.3a: the live prompt continues the activation itself — its colour
+    /// choice, its own mana payment window, a cost selection.
+    LivePrompt,
+    /// CR 605.4a: the activation completed and a triggered mana ability it
+    /// raised is paused on its own question
+    /// (`GameState::pending_triggered_mana_resume`).
+    TriggeredMana,
+    /// CR 605.4a + CR 605.3b: as [`Self::TriggeredMana`], raised by a nested
+    /// sub-cost whose enclosing activation is parked in
+    /// `GameState::pending_cost_move_resume`.
+    TriggeredManaOverCostMove,
+    /// CR 605.3b + CR 616.1: one of the activation's cost moves (a sacrifice,
+    /// a discard) is paused at a replacement choice.
+    CostMove,
+    /// CR 119.4 + CR 616.1: the activation's life payment is paused at a
+    /// replacement choice (`GameState::pending_deferred_life_cost_resume`).
+    DeferredLife,
+}
+
+/// CR 605.3a + CR 605.4a + CR 616.1: the outermost resume root of the
+/// unfinished mana ability the live state continues, with the carrier that
+/// holds it. Read in the order the carriers nest: a paused triggered mana
+/// ability owns the live prompt over the frame that raised it, then the live
+/// prompt's own activation, then a cost payment parked at a replacement choice.
+/// For a mana ability activated at an optional "you may pay {cost}" offer, the
+/// root is that offer's `ManaAbilityResume::OptionalEffectPayment`.
+fn optional_offer_activation_root(
+    state: &GameState,
+) -> Option<(OfferActivationCarrier, &ManaAbilityResume)> {
+    use crate::types::game_state::{
+        DeferredLifeCostResume, ManaChoiceContext, ManaTriggerFixedPointResume,
+    };
+    let frame = state.active_optional_effect_frame()?;
+    if frame.prompt_owner != OptionalEffectPromptOwner::ManaAbility {
+        return None;
+    }
+    if let Some(carrier) = state.pending_triggered_mana_resume.as_deref() {
+        return match &carrier.outer_resume {
+            ManaTriggerFixedPointResume::Root { resume, .. } => Some((
+                OfferActivationCarrier::TriggeredMana,
+                outermost_mana_root(resume),
+            )),
+            ManaTriggerFixedPointResume::ColorChoice(choice) => match &choice.context {
+                ManaChoiceContext::ManaAbility(pending) => Some((
+                    OfferActivationCarrier::TriggeredMana,
+                    outermost_suspended_root(pending),
+                )),
+                ManaChoiceContext::ResolvingEffect(_) => None,
+            },
+            ManaTriggerFixedPointResume::RecipientChoice(choice) => Some((
+                OfferActivationCarrier::TriggeredMana,
+                outermost_suspended_root(&choice.pending),
+            )),
+            ManaTriggerFixedPointResume::Parent => parked_cost_move_mana_root(state)
+                .map(|root| (OfferActivationCarrier::TriggeredManaOverCostMove, root)),
+        };
+    }
+    if let Some(pending) = state.waiting_for.continued_mana_ability() {
+        return Some((
+            OfferActivationCarrier::LivePrompt,
+            outermost_suspended_root(pending),
+        ));
+    }
+    if let Some(root) = parked_cost_move_mana_root(state) {
+        return Some((OfferActivationCarrier::CostMove, root));
+    }
+    match state.pending_deferred_life_cost_resume.as_ref() {
+        Some(DeferredLifeCostResume::ManaRoot { resume, .. }) => Some((
+            OfferActivationCarrier::DeferredLife,
+            outermost_mana_root(resume),
+        )),
+        _ => None,
+    }
+}
+
+/// CR 605.3a: the root of a mana ability activated inside another mana
+/// ability's own payment window is the outer activation's root.
+fn outermost_mana_root(resume: &ManaAbilityResume) -> &ManaAbilityResume {
+    match resume {
+        ManaAbilityResume::ManaAbilityManaPayment {
+            pending_mana_ability,
+        } => outermost_suspended_root(pending_mana_ability),
+        resume => resume,
+    }
+}
+
+fn outermost_suspended_root(
+    pending: &crate::types::game_state::PendingManaAbility,
+) -> &ManaAbilityResume {
+    &pending.suspended_chain().last().unwrap_or(pending).resume
+}
+
+/// CR 605.3b + CR 616.1: the root of a mana ability whose cost move is parked
+/// — the outermost suspended parent's resume, which a pause promotes into
+/// place (`mana_abilities::promote_cost_move_resume_chain`).
+fn parked_cost_move_mana_root(state: &GameState) -> Option<&ManaAbilityResume> {
+    let Some(PendingCostMoveResume::ManaAbilityPayment { pending, cursor }) =
+        state.pending_cost_move_resume.as_ref()
+    else {
+        return None;
+    };
+    let (mut pending, mut cursor) = (pending.as_ref(), cursor);
+    while let Some(parent) = cursor.parent.as_deref() {
+        pending = parent.pending.as_ref();
+        cursor = &parent.cursor;
+    }
+    Some(outermost_suspended_root(pending))
 }
 
 pub(super) fn handle_ward_discard_choice(
@@ -3445,14 +4159,14 @@ fn finish_chosen_discard_payment(
                 events,
             );
         }
-        state.waiting_for = WaitingFor::WardDiscardChoice {
+        state.set_waiting_for(WaitingFor::WardDiscardChoice {
             player: payer,
             cards,
             pending_effect,
             remaining: remaining - 1,
             filter,
             trigger_event,
-        };
+        });
         return Ok(state.waiting_for.clone());
     }
 
@@ -3952,12 +4666,15 @@ fn sacrifice_pool_meets_aggregate_constraint(
 ) -> bool {
     // CR 701.21: The maximum power obtainable from any subset is the sum of all positive powers.
     let total_positive_power: i32 = match stat {
-        crate::types::ability::SacrificeAggregateStat::TotalPower => eligible
-            .iter()
-            .filter_map(|id| state.objects.get(id))
-            .map(|obj| obj.power.unwrap_or(0))
-            .filter(|&p| p > 0)
-            .sum(),
+        crate::types::ability::SacrificeAggregateStat::TotalPower => {
+            crate::game::arithmetic::sum_saturating_i32(
+                eligible
+                    .iter()
+                    .filter_map(|id| state.objects.get(id))
+                    .map(|obj| obj.power(Reader::Ability).unwrap_or(0))
+                    .filter(|&p| p > 0),
+            )
+        }
     };
     comparator.evaluate(total_positive_power, value)
 }
@@ -4079,7 +4796,7 @@ fn settle_unless_selection_unpaid(
     resume_pending_continuation_if_priority(state, events)?;
     if let Some(event_start) = event_start {
         let default_wf = state.waiting_for.clone();
-        state.waiting_for = engine_priority::run_post_action_pipeline_from(
+        let next = engine_priority::run_post_action_pipeline_from(
             state,
             events,
             event_start,
@@ -4087,6 +4804,7 @@ fn settle_unless_selection_unpaid(
             false,
             false,
         )?;
+        state.set_waiting_for(next);
     }
     Ok(state.waiting_for.clone())
 }
@@ -4206,14 +4924,14 @@ pub(super) fn resume_ward_sacrifice_payment(
                         events,
                     );
                 }
-                state.waiting_for = WaitingFor::WardSacrificeChoice {
+                state.set_waiting_for(WaitingFor::WardSacrificeChoice {
                     player,
                     permanents: eligible,
                     pending_effect,
                     remaining: remaining - 1,
                     min_total_power: None,
                     trigger_event,
-                };
+                });
                 Ok(state.waiting_for.clone())
             } else {
                 finish_ward_sacrifice_payment(state, *pending_effect, events)
@@ -4831,14 +5549,14 @@ pub(super) fn handle_ward_sacrifice_choice(
                     events,
                 );
             }
-            state.waiting_for = WaitingFor::WardSacrificeChoice {
+            state.set_waiting_for(WaitingFor::WardSacrificeChoice {
                 player,
                 permanents: eligible,
                 pending_effect,
                 remaining: remaining - 1,
                 min_total_power: None,
                 trigger_event,
-            };
+            });
             return Ok(state.waiting_for.clone());
         }
     }
@@ -4918,12 +5636,12 @@ fn finish_unless_bounce_payment(
             .into_iter()
             .filter(|&id| id != moved && state.objects.contains_key(&id))
             .collect();
-        state.waiting_for = WaitingFor::UnlessBounceChoice {
+        state.set_waiting_for(WaitingFor::UnlessBounceChoice {
             player,
             permanents: eligible,
             pending_effect,
             remaining: remaining - 1,
-        };
+        });
         return Ok(state.waiting_for.clone());
     }
 
@@ -4979,7 +5697,7 @@ pub(super) fn resume_unless_bounce_cost_move(
 /// instead, and `priority_player` names the same seat.
 pub(crate) fn set_active_priority(state: &mut GameState) {
     let player = living_priority_seat(state);
-    state.waiting_for = WaitingFor::Priority { player };
+    state.set_waiting_for(WaitingFor::Priority { player });
     state.priority_player = player;
 }
 
@@ -5071,7 +5789,7 @@ fn settle_simultaneous_unless(
             false,
             false,
         )?;
-        state.waiting_for = wf;
+        state.set_waiting_for(wf);
     }
     Ok(state.waiting_for.clone())
 }
@@ -5413,7 +6131,7 @@ mod tests {
                             .objects
                             .get_mut(&subject)
                             .unwrap()
-                            .counters
+                            .counters_mut(Reader::Outside)
                             .insert(CounterType::Plus1Plus1, 1);
                     }
                     let filter = if binding == 1 {
@@ -5470,7 +6188,7 @@ mod tests {
                     let result = payment_action(&mut state, pay);
                     assert_eq!(
                         state.objects[&subject]
-                            .counters
+                            .counters(Reader::Outside)
                             .get(&CounterType::Plus1Plus1)
                             .copied()
                             .unwrap_or(0),
@@ -6710,7 +7428,7 @@ mod tests {
             // Every firing resolved once, with its own occurrence's amount.
             assert_eq!(
                 runner.state().objects[&observer]
-                    .counters
+                    .counters(Reader::Outside)
                     .get(&crate::types::counter::CounterType::Plus1Plus1)
                     .copied()
                     .unwrap_or(0),
@@ -6944,7 +7662,7 @@ mod tests {
             assert_eq!(runner.state().players[2].hand.len(), hand + gains);
             assert_eq!(
                 runner.state().objects[&sentinel]
-                    .counters
+                    .counters(Reader::Outside)
                     .get(&CounterType::Plus1Plus1)
                     .copied()
                     .unwrap_or(0),
@@ -6952,7 +7670,7 @@ mod tests {
             );
             assert_eq!(
                 runner.state().objects[&cost]
-                    .counters
+                    .counters(Reader::Outside)
                     .get(&CounterType::Plus1Plus1)
                     .copied()
                     .unwrap_or(0),
@@ -6976,18 +7694,22 @@ mod tests {
         ability.optional = true;
         ability.optional_for = Some(crate::types::ability::OpponentMayScope::AnyPlayer);
         state.push_optional_effect_frame(OptionalEffectFrame {
+            completed_look: Default::default(),
             parked_poll: None,
             ability: Box::new(ability),
             trigger_event: None,
             trigger_events: Vec::new(),
             trigger_match_count: None,
+            damage_total: None,
             return_result_occurrence: None,
             replacement_action: None,
+            prompt_owner: crate::types::OptionalEffectPromptOwner::Frame,
         });
         state.waiting_for = WaitingFor::OpponentMayChoice {
             player: PlayerId(0),
             decision_subject_id: Some(ObjectId(44)),
             source_id: ObjectId(100),
+            source_display_name: Default::default(),
             description: Some("optional test effect".to_string()),
             remaining,
         };
@@ -7384,17 +8106,21 @@ mod tests {
         });
         optional.sub_ability = Some(Box::new(decline_branch));
         state.push_optional_effect_frame(OptionalEffectFrame {
+            completed_look: Default::default(),
             parked_poll: None,
             ability: Box::new(optional),
             trigger_event: None,
             trigger_events: Vec::new(),
             trigger_match_count: None,
+            damage_total: None,
             return_result_occurrence: None,
             replacement_action: None,
+            prompt_owner: crate::types::OptionalEffectPromptOwner::Frame,
         });
         state.waiting_for = WaitingFor::OptionalEffectChoice {
             player: PlayerId(0),
             source_id: ObjectId(100),
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             may_trigger_key: None,
@@ -7420,17 +8146,21 @@ mod tests {
         });
         optional.sub_ability = Some(Box::new(decline_branch));
         state.push_optional_effect_frame(OptionalEffectFrame {
+            completed_look: Default::default(),
             parked_poll: None,
             ability: Box::new(optional),
             trigger_event: None,
             trigger_events: Vec::new(),
             trigger_match_count: None,
+            damage_total: None,
             return_result_occurrence: None,
             replacement_action: None,
+            prompt_owner: crate::types::OptionalEffectPromptOwner::Frame,
         });
         state.waiting_for = WaitingFor::OptionalEffectChoice {
             player: PlayerId(0),
             source_id: ObjectId(100),
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             may_trigger_key: None,
@@ -7462,17 +8192,21 @@ mod tests {
         });
         optional.sub_ability = Some(Box::new(decline_branch));
         state.push_optional_effect_frame(OptionalEffectFrame {
+            completed_look: Default::default(),
             parked_poll: None,
             ability: Box::new(optional),
             trigger_event: None,
             trigger_events: Vec::new(),
             trigger_match_count: None,
+            damage_total: None,
             return_result_occurrence: None,
             replacement_action: None,
+            prompt_owner: crate::types::OptionalEffectPromptOwner::Frame,
         });
         state.waiting_for = WaitingFor::OptionalEffectChoice {
             player: PlayerId(0),
             source_id: ObjectId(100),
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             may_trigger_key: None,
@@ -7501,17 +8235,21 @@ mod tests {
         )));
         optional.sub_ability = Some(Box::new(if_you_do));
         state.push_optional_effect_frame(OptionalEffectFrame {
+            completed_look: Default::default(),
             parked_poll: None,
             ability: Box::new(optional),
             trigger_event: None,
             trigger_events: Vec::new(),
             trigger_match_count: None,
+            damage_total: None,
             return_result_occurrence: None,
             replacement_action: None,
+            prompt_owner: crate::types::OptionalEffectPromptOwner::Frame,
         });
         state.waiting_for = WaitingFor::OptionalEffectChoice {
             player: PlayerId(0),
             source_id: ObjectId(100),
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             may_trigger_key: None,
@@ -7538,17 +8276,21 @@ mod tests {
         continuation_sub.sub_link = SubAbilityLink::ContinuationStep;
         optional.sub_ability = Some(Box::new(continuation_sub));
         state.push_optional_effect_frame(OptionalEffectFrame {
+            completed_look: Default::default(),
             parked_poll: None,
             ability: Box::new(optional),
             trigger_event: None,
             trigger_events: Vec::new(),
             trigger_match_count: None,
+            damage_total: None,
             return_result_occurrence: None,
             replacement_action: None,
+            prompt_owner: crate::types::OptionalEffectPromptOwner::Frame,
         });
         state.waiting_for = WaitingFor::OptionalEffectChoice {
             player: PlayerId(0),
             source_id: ObjectId(100),
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             may_trigger_key: None,
@@ -7574,17 +8316,21 @@ mod tests {
         });
         optional.sub_ability = Some(Box::new(decline_branch));
         state.push_optional_effect_frame(OptionalEffectFrame {
+            completed_look: Default::default(),
             parked_poll: None,
             ability: Box::new(optional),
             trigger_event: None,
             trigger_events: Vec::new(),
             trigger_match_count: None,
+            damage_total: None,
             return_result_occurrence: None,
             replacement_action: None,
+            prompt_owner: crate::types::OptionalEffectPromptOwner::Frame,
         });
         state.waiting_for = WaitingFor::OptionalEffectChoice {
             player: PlayerId(0),
             source_id: ObjectId(100),
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             may_trigger_key: None,
@@ -7610,17 +8356,21 @@ mod tests {
         let mut optional = ResolvedAbility::new(gain_life(2), vec![], source_id, PlayerId(0));
         optional.optional = true;
         state.push_optional_effect_frame(OptionalEffectFrame {
+            completed_look: Default::default(),
             parked_poll: None,
             ability: Box::new(optional),
             trigger_event: None,
             trigger_events: Vec::new(),
             trigger_match_count: None,
+            damage_total: None,
             return_result_occurrence: None,
             replacement_action: None,
+            prompt_owner: crate::types::OptionalEffectPromptOwner::Frame,
         });
         state.waiting_for = WaitingFor::OptionalEffectChoice {
             player: PlayerId(0),
             source_id,
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             may_trigger_key: Some(key.clone()),
@@ -7633,6 +8383,7 @@ mod tests {
             WaitingFor::OptionalEffectChoice {
                 player: PlayerId(0),
                 source_id,
+                source_display_name: Default::default(),
                 decision_subject_id: None,
                 description: None,
                 may_trigger_key: Some(key.clone()),
@@ -7659,6 +8410,7 @@ mod tests {
             WaitingFor::OptionalEffectChoice {
                 player: PlayerId(0),
                 source_id: ObjectId(100),
+                source_display_name: Default::default(),
                 decision_subject_id: None,
                 description: None,
                 may_trigger_key: None,
@@ -9025,7 +9777,7 @@ mod tests {
             .objects
             .get_mut(&source)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Plus1Plus1, 2);
 
         let pending = ResolvedAbility::new(gain_life(4), vec![], source, PlayerId(0));
@@ -9053,7 +9805,7 @@ mod tests {
         let remaining = state
             .objects
             .get(&source)
-            .and_then(|o| o.counters.get(&CounterType::Plus1Plus1))
+            .and_then(|o| o.counters(Reader::Outside).get(&CounterType::Plus1Plus1))
             .copied()
             .unwrap_or(0);
         assert_eq!(remaining, 1, "1 +1/+1 counter removed, 1 remains");
@@ -9792,7 +10544,7 @@ mod tests {
 
     fn ward_rock_powered(state: &mut GameState, name: &str, card: u64, power: i32) -> ObjectId {
         let id = ward_rock(state, name, card);
-        state.objects.get_mut(&id).unwrap().power = Some(power);
+        state.objects.get_mut(&id).unwrap().set_power(Some(power));
         id
     }
 

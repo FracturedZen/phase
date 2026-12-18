@@ -27,6 +27,7 @@ import type {
   DeathClone,
   PendingDeath,
 } from "../../animation/presenters/types.ts";
+import { stepLandings } from "../../animation/stepLandings.ts";
 import type { StepEffect } from "../../animation/types.ts";
 import { usePresentationPace } from "../../hooks/usePresentationPace.ts";
 import { useAnimationStore } from "../../stores/animationStore.ts";
@@ -35,6 +36,7 @@ import { usePreferencesStore } from "../../stores/preferencesStore.ts";
 import { cancelCardSlams } from "./CardSlamAnimation.tsx";
 import { CardRevealBurst } from "./CardRevealBurst.tsx";
 import { CastArcAnimation } from "./CastArcAnimation.tsx";
+import { CommanderCastBurstLayer } from "./CommanderCastAffordance.tsx";
 import { DamageVignette } from "./DamageVignette.tsx";
 import { DeathShatter } from "./DeathShatter.tsx";
 import { FloatingNumber } from "./FloatingNumber.tsx";
@@ -96,11 +98,11 @@ function PendingDeathImage({
 export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
   const activeStep = useAnimationStore((s) => s.activeStep);
   const activeGeneration = useAnimationStore((s) => s.activeGeneration);
-  const gameSessionGeneration = useGameStore((s) => s.gameSessionGeneration);
   const getPosition = useAnimationStore((s) => s.getPosition);
   const particleRef = useRef<ParticleCanvasHandle>(null);
   const cardVfxRef = useRef<CardVfxLayerHandle>(null);
   const stepTimeoutsRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const presentationLifetimeRef = useRef<AbortController | null>(null);
   const [activeFloats, setActiveFloats] = useState<ActiveFloat[]>([]);
   const [activeDeathClones, setActiveDeathClones] = useState<DeathClone[]>([]);
   const [activeVignette, setActiveVignette] = useState<{
@@ -249,38 +251,69 @@ export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
     ],
   );
 
-  useEffect(() => director.attachPresenter(), []);
+  const latestPresentation = useRef({ context, classicPresenter });
+  useLayoutEffect(() => {
+    latestPresentation.current = { context, classicPresenter };
+  }, [context, classicPresenter]);
 
-  // The overlay owns every lifted swing for the life of its run. A cleared
-  // queue (skip/abandon), a replaced game session, or this overlay going away
-  // ends them here, so no copy outlives the presentation that started it.
-  // Layout timing runs these before the next paint (and so before the next
-  // animation frame), not a passive effect later.
+  // Explicit invalidation is independent of natural step promotion/drain. It
+  // also ends every live swing, so none outlives a skipped, abandoned or
+  // replaced presentation. A run that plays out leaves its swings to finish:
+  // at fast combat pacing a beat ends before the card is home.
   useLayoutEffect(() => {
-    if (!activeStep) cancelCardSlams();
-  }, [activeStep]);
-  useLayoutEffect(() => {
-    cancelCardSlams();
-  }, [gameSessionGeneration]);
-  useLayoutEffect(() => cancelCardSlams, []);
+    const cancel = () => {
+      const step = useAnimationStore.getState().activeStep;
+      if (step) stepLandings(step.effects).cancel();
+      presentationLifetimeRef.current?.abort();
+      presentationLifetimeRef.current = null;
+      cancelCardSlams();
+    };
+    const unsubscribeAnimation = useAnimationStore.subscribe((next, previous) => {
+      if (next.presentationCancellationGeneration !== previous.presentationCancellationGeneration
+          || next.abandonedSnapshotSeq !== previous.abandonedSnapshotSeq) cancel();
+    });
+    const unsubscribeGame = useGameStore.subscribe((next, previous) => {
+      if (next.pendingUndoId !== previous.pendingUndoId
+          || next.rewindCount !== previous.rewindCount
+          || next.gameSessionGeneration !== previous.gameSessionGeneration) cancel();
+    });
+    return () => {
+      unsubscribeAnimation();
+      unsubscribeGame();
+      cancel();
+    };
+  }, []);
+
+  useEffect(() => director.attachPresenter(), []);
 
   // Present the active step's effects, then start the Director's clock for it.
   // The cleanup only drops this step's own sub-step timers (impacts, flashes)
   // so they cannot outlive it.
   useEffect(() => {
     if (!activeStep) return;
+    const { context, classicPresenter } = latestPresentation.current;
+    presentationLifetimeRef.current ??= new AbortController();
+    const landings = stepLandings(activeStep.effects);
+    const cancelLandings = () => landings.cancel();
+    presentationLifetimeRef.current.signal.addEventListener("abort", cancelLandings, { once: true });
+    const capturedContext = {
+      ...context,
+      presentationLifetime: presentationLifetimeRef.current.signal,
+    };
 
     for (const effect of activeStep.effects) {
-      presentEffect(effect, context);
+      presentEffect(effect, capturedContext);
     }
     director.presented(activeStep);
 
     return () => {
+      presentationLifetimeRef.current?.signal.removeEventListener("abort", cancelLandings);
+      landings.cancel();
       for (const stepTimeout of stepTimeoutsRef.current) clearTimeout(stepTimeout);
       stepTimeoutsRef.current = [];
       classicPresenter.clearVignette();
     };
-  }, [activeStep, context, classicPresenter]);
+  }, [activeStep]);
 
   const handleFloatComplete = useCallback((id: number) => {
     setActiveFloats((prev) => prev.filter((f) => f.id !== id));
@@ -316,6 +349,7 @@ export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
 
   return (
     <>
+      <CommanderCastBurstLayer />
       {/* Death clones overlay (z-45) */}
       <div
         style={{

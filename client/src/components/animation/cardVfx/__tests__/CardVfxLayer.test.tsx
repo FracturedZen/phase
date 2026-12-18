@@ -1,7 +1,7 @@
 import { sleeveAsset } from "../../../../services/sleeves";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { createRef, StrictMode } from "react";
-import type { Mesh, Object3D, Points, Scene, ShaderMaterial, Texture } from "three";
+import { type Mesh, type Object3D, type Points, type Scene, type ShaderMaterial, Texture } from "three";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useCardBackImage, useCardImage } from "../../../../hooks/useCardImage.ts";
@@ -42,6 +42,9 @@ import type {
   ExileDissolveSpec,
 } from "../cardVfxSpecs.ts";
 import { HIT_S } from "../damageStrike.ts";
+import * as damageStrike from "../damageStrike.ts";
+import { applyCardSlam, cancelCardSlams } from "../../CardSlamAnimation.tsx";
+import { COMBAT_STRIKE_BANDS } from "../../../../animation/combatStrike.ts";
 import { DISSOLVE_CROSS_S, DISSOLVE_LIFT_S, DISSOLVE_TRAVEL_S } from "../exileDissolve.ts";
 
 interface RecordedChild {
@@ -469,6 +472,65 @@ describe("CardVfxLayer present contract", () => {
     );
     expect(firstYRender).toBeGreaterThan(faceUpload);
     expect(classic).not.toHaveBeenCalled();
+  });
+
+  const zoneCard = (zone: "Hand" | "Graveyard" | "Stack", objectId: number) => zone === "Hand"
+    ? handCard(objectId)
+    : zone === "Stack"
+      ? anchor({ "data-stack-entry": String(objectId) })
+      : anchor({ "data-zone-fan-card": zone, "data-object-id": String(objectId) });
+
+  it.each([
+    ["a hand cast", "Hand", false],
+    ["a graveyard wing cast", "Graveyard", false],
+    ["a cast joined by its resolution", "Hand", true],
+  ] as const)("V3-1f: %s takes off from where its card settled while the face loaded", async (_name, zone, joined) => {
+    const { present } = await readyLayer();
+    // X settles 200px to the right while its face loads; Y's card is gone by
+    // then, so Y keeps the pose it was offered from, which is where X began.
+    const moving = zoneCard(zone, X);
+    const leaving = zoneCard(zone, Y);
+    for (const [id, name] of [[X, "Llanowar Elves"], [Y, "Grizzly Bears"]] as const) {
+      const faces = { startFace: face(id, name), endFace: face(id, name) };
+      present(spec(id, { ...CAST, from: zone }, faces));
+      if (joined) present(spec(id, RESOLVE, faces));
+    }
+
+    moving.getBoundingClientRect = () => new DOMRect(240, 600, CARD_W, CARD_H);
+    leaving.remove();
+    await act(async () => {
+      for (const name of ["Llanowar Elves", "Grizzly Bears"]) {
+        const loader = faceLoader(name);
+        if (loader) fireEvent.load(loader);
+      }
+    });
+    await frames(1);
+
+    const flights = last(flightRenders())?.children?.filter((child) => child.name === "card-flight") ?? [];
+    expect(flights).toHaveLength(2);
+    expect(flights[0].position[0] - flights[1].position[0]).toBeGreaterThan(100);
+  });
+
+  it("V3-1f: a resolving spell keeps its offered pose when the stack moves while its face loads", async () => {
+    const { present } = await readyLayer();
+    const moving = zoneCard("Stack", X);
+    zoneCard("Stack", Y);
+    for (const [id, name] of [[X, "Llanowar Elves"], [Y, "Grizzly Bears"]] as const) {
+      present(spec(id, RESOLVE, { startFace: face(id, name), endFace: face(id, name) }));
+    }
+
+    moving.getBoundingClientRect = () => new DOMRect(1040, 600, CARD_W, CARD_H);
+    await act(async () => {
+      for (const name of ["Llanowar Elves", "Grizzly Bears"]) {
+        const loader = faceLoader(name);
+        if (loader) fireEvent.load(loader);
+      }
+    });
+    await frames(1);
+
+    const flights = last(flightRenders())?.children?.filter((child) => child.name === "card-flight") ?? [];
+    expect(flights).toHaveLength(2);
+    expect(Math.abs(flights[0].position[0] - flights[1].position[0])).toBeLessThan(100);
   });
 
   it("V3-1g (i): a second present for a flying object hands off from its pose with no unveil between", async () => {
@@ -1729,6 +1791,96 @@ describe("CardVfxLayer damage strike", () => {
     expect(veiled(Y)).toBe(false);
   });
 
+  it("uses the resolved combat point for a blow rather than the clipped card centre", async () => {
+    const { present } = await readyLayer();
+    const create = vi.spyOn(damageStrike, "createDamageBlow");
+    anchor({ "data-permanent-card": String(Y) }, 300, 400);
+    const canvas = document.querySelector("canvas")!;
+    canvas.getBoundingClientRect = () => new DOMRect(10, 30, 800, 600);
+    present({
+      kind: "blow", sourceId: X, target: { Object: Y }, amount: 3, pace: 1,
+      startMs: performance.now(), impactDelayMs: 300, impactPosition: { x: 331.5, y: 409 },
+    });
+    expect(create.mock.calls.at(-1)?.[1].to).toMatchObject({ x: 321.5, y: 379 });
+  });
+
+  it("does not replay a slam's blow on a frame after the slam has settled", async () => {
+    const { present } = await readyLayer();
+    anchor({ "data-permanent-card": String(X) }, 40, 600);
+    anchor({ "data-player-hud": "1" }, 400, 40);
+    await advance(10_000);
+    const drawn = calls("render").length;
+    const classic = present({
+      kind: "blow",
+      sourceId: X,
+      target: { Player: 1 },
+      amount: 3,
+      pace: 1,
+      startMs: performance.now() - 5_000,
+      impactDelayMs: 300,
+    });
+    await frames(1);
+    expect(classic).not.toHaveBeenCalled();
+    expect(calls("render").length).toBeGreaterThan(drawn);
+    expect(last(calls("render"))?.children?.filter((child) => child.name === "damage-blow")).toHaveLength(0);
+  });
+
+  it.each([true, false])("uses the swinging attacker as the mask and declines a second knockback during return (lifted: %s)", async (lifted) => {
+    const { present } = await readyLayer();
+    const create = vi.spyOn(damageStrike, "createDamageKnockback");
+    const attacker = anchor({ "data-permanent-card": String(X) }, 40, 400);
+    if (lifted) anchor({ "data-card-swing-clip": "" }).append(attacker);
+    addFace(attacker);
+    attacker.style.borderTopLeftRadius = "4px";
+    addFace(anchor({ "data-permanent-card": String(Y) }, 300, 400));
+    const knock = (sourceId: number, objectId: number) => present({
+      kind: "knockback", objectId, face: face(objectId), sourceId, amount: 2, pace: 1,
+      owningStepMs: 510, startMs: performance.now(), impactDelayMs: 360,
+    });
+    try {
+      applyCardSlam(attacker, 330, 440, 1, vi.fn(), performance.now(), COMBAT_STRIKE_BANDS.medium);
+      const sprite = lifted ? document.querySelector<HTMLElement>("[data-card-swing-surface]")! : attacker;
+      // A lifted copy is sized in screen pixels, here of a seat drawn at double size.
+      if (lifted) stubBox(sprite, 2 * CARD_W, 2 * CARD_H);
+      knock(X, Y);
+      const loader = faceLoader();
+      await act(async () => { if (loader) fireEvent.load(loader); });
+      await frames(2);
+      sprite.getBoundingClientRect = () => new DOMRect(300, 400, CARD_W, CARD_H);
+      const mask = create.mock.calls.at(-1)?.[1].occluder;
+      const masked = mask?.(new DOMRect(0, 0, 800, 600));
+      expect(masked?.pose.x).toBeCloseTo(300 + CARD_W / 2);
+      expect(masked?.radius).toBeCloseTo((4 * masked!.pose.w) / CARD_W);
+      await advance(510);
+      expect(knock(Y, X)).toHaveBeenCalledOnce();
+      expect(veiled(X)).toBe(false);
+    } finally {
+      cancelCardSlams();
+    }
+  });
+
+  it("disposes a loaded knockback face if its target began swinging during decode", async () => {
+    const { present } = await readyLayer();
+    const target = anchor({ "data-permanent-card": String(Y) }, 300, 400);
+    addFace(target);
+    const classic = present({
+      kind: "knockback", objectId: Y, face: face(Y), sourceId: X, amount: 2, pace: 1,
+      owningStepMs: 510, startMs: performance.now(), impactDelayMs: 360,
+    });
+    const dispose = vi.spyOn(Texture.prototype, "dispose");
+    try {
+      applyCardSlam(target, 40, 400, 1, vi.fn(), performance.now());
+      await act(async () => { fireEvent.load(faceLoader()!); });
+      await frames(2);
+      expect(classic).toHaveBeenCalledOnce();
+      const uploaded = last(calls("initTexture"))?.arg;
+      expect(dispose.mock.contexts.filter((instance) => instance === uploaded)).toHaveLength(1);
+      expect(veiled(Y)).toBe(false);
+    } finally {
+      cancelCardSlams();
+    }
+  });
+
   it("V16-7: a struck permanent stays itself until the slam lands, then its copy rocks back in its place", async () => {
     const { present } = await readyLayer();
     anchor({ "data-permanent-card": String(X) }, 40, 400);
@@ -2057,7 +2209,7 @@ describe("CardVfxLayer board sweep", () => {
     expect(cracked(450)).toBeGreaterThan(0);
   });
 
-  it("V15-5: a wave sends each card home as it reaches it", async () => {
+  it.each([false, true])("V15-5: a wave sends each card home as it reaches it (surfaces move while loading: %s)", async (move) => {
     const { present } = await readyLayer();
     const TO_HAND: CardFlightRoute = { from: "Battlefield", to: "Hand", ownerId: 0 };
     anchor({ "data-player-hud": "0" }, 400, 700);
@@ -2071,6 +2223,13 @@ describe("CardVfxLayer board sweep", () => {
     // Each loads its face, and its art-crop tile to rest as while it waits.
     const sizes = vi.mocked(useCardImage).mock.calls.map(([name, options]) => [name, options?.size]);
     expect(sizes).toEqual(expect.arrayContaining([["Hill Giant", "normal"], ["Hill Giant", "art_crop"]]));
+    // A card resting as a tile leaves from where the tile is drawn.
+    if (move) {
+      for (const node of document.querySelectorAll<HTMLElement>("[data-permanent-card]")) {
+        const { left, top } = node.getBoundingClientRect();
+        node.getBoundingClientRect = () => new DOMRect(left + 1000, top, CARD_W, CARD_H);
+      }
+    }
     await loadFaces("Llanowar Elves", "Hill Giant");
     await frames(2);
     expect(fronts()).toHaveLength(1);
@@ -2085,6 +2244,7 @@ describe("CardVfxLayer board sweep", () => {
     await advance(300);
     expect(shown("card-flight-rest")).toEqual([upper]);
     expect(shown("card-flight")).toHaveLength(1);
+    expect(shown("card-flight")[0][0]).toBeLessThan(600);
   });
 
   it("V16-2: destructions one snapshot reports in two steps sweep a front over each", async () => {

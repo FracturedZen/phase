@@ -28,9 +28,11 @@ import { getPlayerId } from "../../../hooks/usePlayerId.ts";
 import { useMultiplayerStore } from "../../../stores/multiplayerStore.ts";
 import { usePreferencesStore } from "../../../stores/preferencesStore.ts";
 import { type AnimationImageSnapshot, ResolvedAnimationImage } from "../ResolvedAnimationImage.tsx";
+import { paintedSwing, swingSprite } from "../CardSlamAnimation.tsx";
 import {
   type Aim,
   type CardPose,
+  battlefieldSummary,
   exileGhostNode,
   measureCardPose,
   ownPermanentSurface,
@@ -116,6 +118,9 @@ interface PendingStart {
   presentedMs: number;
   spec: CardFlightSpec;
   from: CardPose | null;
+  /** The surface `from` was measured on. A joined resolution replaces `spec`,
+   *  so the departure surface is kept here. */
+  source: HTMLElement | null;
   face: AnimationImageSnapshot;
   classics: (() => void)[];
   /** The board surface the card rests as while it waits to leave the
@@ -284,7 +289,7 @@ class CardVfxController {
             this.presentDamage(this.scene, spec, classic, onImpact);
             return;
           case "blow":
-            this.presentBlow(this.scene, spec, classic);
+            this.presentBlow(this.scene, spec, classic, onImpact);
             return;
           case "knockback":
             this.presentKnockback(spec, classic);
@@ -442,6 +447,7 @@ class CardVfxController {
       presentedMs,
       spec,
       from,
+      source: sourceElement(spec.route, spec.sourceId),
       face,
       classics: [classic],
       rest: tile ? undefined : null,
@@ -575,6 +581,7 @@ class CardVfxController {
       amount: spec.amount,
       tier: this.tier,
       pace: spec.pace,
+      awaited: spec.awaited,
     };
     if (target.kind === "player") {
       scene.startDamageStrike({ ...strike, hit: null, onImpact });
@@ -612,23 +619,31 @@ class CardVfxController {
   }
 
   // Both surfaces are measured now, before the slam moves its creature.
-  private presentBlow(scene: CardVfxScene, spec: DamageBlowSpec, classic: () => void) {
+  private presentBlow(scene: CardVfxScene, spec: DamageBlowSpec, classic: () => void, onImpact: () => void) {
     const { target, sourceId } = spec;
-    const targetEl = "Player" in target ? playerHudSurface(target.Player) : permanentSurface(target.Object);
+    const targetEl = "Player" in target ? playerHudSurface(target.Player)
+      : permanentSurface(target.Object) ?? battlefieldSummary(target.Object);
     if (!targetEl || !this.canvas || spec.pace <= 0) {
       classic();
       return;
     }
     const canvasRect = this.canvas.getBoundingClientRect();
     const sourceEl = sourceId === null ? null : permanentSurface(sourceId);
+    const to = measureCardPose(targetEl, canvasRect);
+    if (spec.impactPosition) {
+      to.x = spec.impactPosition.x - canvasRect.left;
+      to.y = spec.impactPosition.y - canvasRect.top;
+    }
     scene.startDamageBlow({
       from: sourceEl && measureCardPose(sourceEl, canvasRect),
-      to: measureCardPose(targetEl, canvasRect),
+      to,
       amount: spec.amount,
       tier: this.tier,
       pace: spec.pace,
       startMs: spec.startMs,
       impactS: spec.impactDelayMs / 1000 / spec.pace,
+      onImpact,
+      awaited: spec.awaited,
     });
   }
 
@@ -638,7 +653,9 @@ class CardVfxController {
   private presentKnockback(spec: DamageKnockbackSpec, classic: () => void) {
     const { objectId, sourceId } = spec;
     const el = ownPermanentSurface(objectId);
-    if (!el || !this.canvas) {
+    // A second blocker can hit during the first swing's return. The DOM
+    // knockback already declines a busy card; never veil a moving target.
+    if (!el || !this.canvas || swingSprite(el)) {
       classic();
       return;
     }
@@ -648,7 +665,9 @@ class CardVfxController {
     const occluder =
       attacker &&
       ((origin: DOMRectReadOnly) => {
-        const pose = measureCardPose(attacker, origin);
+        const sprite = paintedSwing(attacker);
+        const pose = measureCardPose(sprite, origin);
+        // The radius is in the card's layout pixels; a lifted copy is sized in screen pixels.
         return { pose, radius: (attackerRadius * pose.w) / (attacker.offsetWidth || pose.w) };
       });
     this.withBoardSurface(
@@ -656,6 +675,11 @@ class CardVfxController {
       spec.face,
       spec.owningStepMs,
       (scene, surface) => {
+        if (swingSprite(el)) {
+          surface.surface.dispose();
+          classic();
+          return;
+        }
         const atRest = this.veilHolds.get(objectId)?.board != null;
         const holder = this.startBoardEffect(objectId);
         scene.startDamageKnockback({
@@ -798,7 +822,14 @@ class CardVfxController {
       runAll(pending.classics);
       return;
     }
-    const { spec, presentedMs, from, rest, classics } = pending;
+    const { spec, presentedMs, source, rest, classics } = pending;
+    // A released card is still settling while its face loads, so take over from
+    // where that same hand or wing card is now. Everything else (a gone card, a
+    // collapsing stack, a tile frozen where it rests) keeps the offered pose.
+    const carried = !rest && source?.matches("[data-hand-card], [data-zone-fan-card]");
+    const from = carried && source?.isConnected && source.offsetWidth > 0 && this.canvas
+      ? measureCardPose(source, this.canvas.getBoundingClientRect())
+      : pending.from;
     this.start(this.scene, spec, presentedMs, from, this.scene.uploadFace(image), rest ?? null, classics);
   }
 

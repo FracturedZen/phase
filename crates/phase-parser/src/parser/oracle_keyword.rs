@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use crate::parser::oracle_nom::error::{OracleError, OracleResult};
 use nom::branch::alt;
-use nom::bytes::complete::{tag, take_till, take_until};
+use nom::bytes::complete::{tag, tag_no_case, take_till, take_until};
 use nom::character::complete::{alpha1, alphanumeric1, space0, space1};
 use nom::combinator::{all_consuming, eof, not, opt, peek, recognize, value};
 use nom::sequence::{preceded, terminated};
@@ -24,12 +24,14 @@ use crate::types::ability::{
     TapCreaturesRequirement, TapStateChange, TargetFilter, TypeFilter, TypedFilter,
 };
 use crate::types::keywords::{
-    normalize_bands_with_other_quality, BloodthirstValue, BuybackCost, CyclingCost, DisguiseCost,
-    EmbalmCost, EmergeCost, EntwineCost, EscapeCost, EternalizeCost, FlashbackCost, Keyword,
-    ProtectionTarget, ReplicateCost, ReplicateEnergy, WardCost,
+    normalize_bands_with_other_quality, BloodthirstValue, BuybackCost, CompanionCondition,
+    CyclingCost, DisguiseCost, EmbalmCost, EmergeCost, EntwineCost, EscapeCost, EternalizeCost,
+    FlashbackCost, Keyword, ProtectionTarget, ReplicateCost, ReplicateEnergy, WardCost,
 };
 use crate::types::mana::{ManaCost, ManaCostShard};
-use crate::types::text_grammar::craft_materials_from_typed_filter;
+use crate::types::text_grammar::{
+    craft_materials_from_typed_filter, parse_companion_creature_restriction,
+};
 
 /// CR 702.16 + CR 702.11f: Expand compound "X from A and from B" keyword lines.
 /// Handles both "protection from X and from Y" and "hexproof from X and from Y"
@@ -61,7 +63,7 @@ fn protection_prefix(i: &str) -> nom::IResult<&str, &'static str, OracleError<'_
     .parse(i)
 }
 
-pub(crate) fn expand_protection_parts<'a>(parts: &[&'a str]) -> Vec<Cow<'a, str>> {
+pub fn expand_protection_parts<'a>(parts: &[&'a str]) -> Vec<Cow<'a, str>> {
     // Fast path: skip allocation when no expansion is needed
     if !parts.iter().any(|p| {
         let l = p.to_ascii_lowercase();
@@ -109,6 +111,21 @@ pub(crate) fn expand_protection_parts<'a>(parts: &[&'a str]) -> Vec<Cow<'a, str>
                 // CR 702.16g: ", and from Zombies" or ", from Werewolves" —
                 // an explicit "from"-prefixed continuation of the prior prefix.
                 push_quality_entry(&mut expanded, pfx, rest);
+            } else if let Ok((rest, _)) = tag::<_, _, OracleError<'_>>("and ").parse(lower.as_str())
+            {
+                if is_bare_protection_quality(rest) {
+                    // Final Oxford-comma list member: Nevinyrral, Urborg
+                    // Tyrant's printed "Hexproof from artifacts, creatures, and
+                    // enchantments" lists one quality per entry. The entry
+                    // continues the prior prefix as a separate ability and
+                    // closes the list. CR 702.11d: each resulting "hexproof
+                    // from [quality]" is a hexproof ability.
+                    push_quality_entry(&mut expanded, pfx, rest);
+                    active_prefix = None;
+                } else {
+                    active_prefix = None;
+                    expanded.push(Cow::Borrowed(part));
+                }
             } else if is_bare_protection_quality(&lower) {
                 // CR 702.16i: bare comma-list member — a simple subtype/color/
                 // quality noun phrase that continues the shorthand list
@@ -412,6 +429,27 @@ fn parse_keyword_list_with_policy(
         return parse_router_keyword_line(line).map(|routed| routed.keyword.into_iter().collect());
     }
 
+    // CR 702.139a: Commas inside a creature subtype condition belong to the
+    // Companion declaration. Other condition grammars use the existing route.
+    if let Ok((condition, _)) = (
+        tag_no_case::<_, _, OracleError<'_>>("companion"),
+        space0,
+        alt((tag("—"), tag("–"), tag("-"))),
+        space0,
+    )
+        .parse(line)
+    {
+        match parse_companion_creature_restriction(condition) {
+            Ok((_, subtypes)) => {
+                return Some(vec![Keyword::Companion(
+                    CompanionCondition::CreatureTypeRestriction(subtypes),
+                )]);
+            }
+            Err(nom::Err::Failure(_) | nom::Err::Incomplete(_)) => return None,
+            Err(nom::Err::Error(_)) => {}
+        }
+    }
+
     if mtgjson_keyword_names.is_empty() {
         return parse_mtgjson_missing_standalone_keyword_line(line, policy);
     }
@@ -590,6 +628,11 @@ fn parse_mtgjson_missing_standalone_keyword_line(
         // CR 702.22: "Bands with other [quality]" carries the quality in Oracle
         // text; MTGJSON's keyword list has no typed payload to preserve it.
         Keyword::BandsWithOther(_) => Some(vec![keyword]),
+        // CR 702.14a: the landwalk qualifier is carried inside the printed word
+        // ("islandwalk", "desertwalk"), and MTGJSON may report only the generic
+        // "Landwalk" parent. The typed qualifier therefore survives solely on
+        // the Oracle line, so a standalone landwalk line is recovered here.
+        Keyword::Landwalk(_) => Some(vec![keyword]),
         _ => None,
     }
 }
@@ -1662,11 +1705,35 @@ fn parse_replicate_keyword_line(text: &str) -> Option<(Keyword, &str)> {
     Some((Keyword::Replicate(cost), remainder))
 }
 
+pub(crate) fn affinity_payload(text: &str) -> Option<&str> {
+    terminated(
+        tag_no_case::<_, _, OracleError<'_>>("affinity for"),
+        alt((space1, eof)),
+    )
+    .parse(text)
+    .ok()
+    .map(|(payload, _)| payload)
+}
+
+/// Apply the strict Affinity grammar at Oracle sites that otherwise use FromStr.
+pub(crate) fn parse_oracle_keyword_from_str(text: &str) -> Option<Keyword> {
+    if affinity_payload(text).is_some() {
+        return parse_router_keyword_fragment(&text.to_lowercase());
+    }
+    text.parse().ok()
+}
+
 pub(crate) fn parse_keyword_line_core(text: &str) -> Option<(Keyword, &str)> {
     use crate::types::keywords::PartnerType;
 
     if matches_keyword_prefix_at_word_boundary(text, "replicate") {
         return parse_replicate_keyword_line(text);
+    }
+
+    if let Some(payload) = affinity_payload(text) {
+        let (remainder, filter) =
+            crate::types::text_grammar::parse_affinity_payload(payload).ok()?;
+        return Some((Keyword::Affinity(filter), remainder));
     }
 
     if let Some(kw) = parse_disguise_keyword_line(text) {
@@ -2123,8 +2190,12 @@ pub(crate) fn parse_keyword_line_core(text: &str) -> Option<(Keyword, &str)> {
     // unknown "gift an [something]" must keep falling THROUGH to the outer scan
     // exactly as it does today. CR 702.174i's Octopus is the live case
     // (Octomancer, #5975) and has no `GiftKind` yet; folding it into the block
-    // below would turn its silent-`Card` parse into no keyword at all, which is
-    // a different wrong answer, in a card this change has no business touching.
+    // below would change its parse in a card this change has no business
+    // touching. Left untyped here, the line is picked up by
+    // `parse_untyped_gift_declaration` (called from the oracle line loop before
+    // the spell/permanent catch-alls) as a `Keyword::Unknown` gap marker, and the
+    // keyword merge drops MTGJSON's bare Gift rather than default it to `Card`
+    // (`merge_extracted_keywords`).
     if let Ok((rest, _)) = tag::<_, _, OracleError<'_>>("gift an ").parse(text) {
         use crate::types::keywords::GiftKind;
         if let Ok((remainder, _)) = terminated(
@@ -2429,7 +2500,9 @@ fn parse_emerge_from_quality_keyword_line(text: &str) -> Option<(Keyword, &str)>
 /// swallow. Routers must use `parse_router_keyword_line`, which is mechanically
 /// enforced by `scripts/check-parser-combinators.sh`.
 pub fn parse_granted_keyword_fragment(text: &str) -> Option<Keyword> {
-    if matches_keyword_prefix_at_word_boundary(text, "replicate") {
+    if matches_keyword_prefix_at_word_boundary(text, "replicate")
+        || affinity_payload(text).is_some()
+    {
         return parse_router_keyword_fragment(text);
     }
     parse_keyword_line_core(text).map(|(keyword, _discarded_remainder)| keyword)
@@ -2715,6 +2788,25 @@ pub(crate) fn parse_router_keyword_fragment(lower: &str) -> Option<Keyword> {
     let (keyword, unconsumed) = parse_keyword_line_core(lower)?;
     let (modifiers, _had_terminal_punctuation) = parse_permitted_keyword_tail(unconsumed)?;
     apply_keyword_line_modifiers(keyword, &modifiers)
+}
+
+/// CR 702.174a: a printed "Gift a/an [something]" line whose [something] the router
+/// cannot type (`GiftKind` has no "Octopus", CR 702.174i, or "Rhystic Study").
+/// Returns `Keyword::Unknown` carrying the printed line, so the declaration stays a
+/// coverage gap without becoming a spell instruction.
+pub(crate) fn parse_untyped_gift_declaration(line: &str) -> Option<Keyword> {
+    let printed = strip_reminder_text(line.trim()).trim().to_string();
+    let lower = printed.to_lowercase();
+    preceded(
+        tag::<_, _, OracleError<'_>>("gift "),
+        alt((tag("an "), tag("a "))),
+    )
+    .parse(lower.as_str())
+    .ok()?;
+    if parse_router_keyword_line(line).is_some() {
+        return None;
+    }
+    Some(Keyword::Unknown(printed))
 }
 
 /// A candidate prefix matches only at a WORD BOUNDARY: the prefix must be followed
@@ -3401,6 +3493,63 @@ mod tests {
     use crate::types::player::PlayerCounterKind;
     use crate::types::zones::Zone;
 
+    #[test]
+    fn companion_creature_restriction_routes_printed_declaration() {
+        let parsed = crate::parser::oracle::parse_oracle_text(
+            "Companion — Each creature card in your starting deck is a Cat, Elemental, Nightmare, Dinosaur, or Beast card. (If this card is your chosen companion, you may put it into your hand from outside the game for {3} as a sorcery.)",
+            "Kaheera, the Orphanguard",
+            &["Companion".to_owned()],
+            &["Creature".to_owned()],
+            &["Cat".to_owned(), "Beast".to_owned()],
+        );
+        assert_eq!(
+            parsed.extracted_keywords,
+            vec![Keyword::Companion(
+                CompanionCondition::CreatureTypeRestriction(
+                    ["Cat", "Elemental", "Nightmare", "Dinosaur", "Beast"]
+                        .map(str::to_owned)
+                        .to_vec()
+                )
+            )]
+        );
+        assert!(parsed
+            .abilities
+            .iter()
+            .all(|ability| { !matches!(ability.effect.as_ref(), Effect::Unimplemented { .. }) }));
+    }
+
+    // Synthetic shape: no printed companion uses the "an <subtype> card" form.
+    // Kaheera, the Orphanguard ("... is a Cat, Elemental, Nightmare, Dinosaur,
+    // or Beast card.") is the nearest printed witness; this pins the article.
+    #[test]
+    fn companion_creature_restriction_router_accepts_an() {
+        let line = "Companion — Each creature card in your starting deck is an Elf card.";
+        assert_eq!(
+            parse_router_keyword_list(line, &["companion".to_owned()]),
+            Some(vec![Keyword::Companion(
+                CompanionCondition::CreatureTypeRestriction(vec!["Elf".to_owned()])
+            )])
+        );
+    }
+
+    #[test]
+    fn companion_creature_restriction_router_rejects_malformed_declarations() {
+        for tail in [
+            "an Aura card.",
+            "a Cat or Aura card.",
+            "a Cat card while you control a land.",
+            "a Cat card and all nonland cards share a card type.",
+            "a",
+        ] {
+            let line = format!("Companion — Each creature card in your starting deck is {tail}");
+            assert_eq!(
+                parse_router_keyword_list(&line, &["companion".to_owned()]),
+                None,
+                "{line}"
+            );
+        }
+    }
+
     // SHAPE: CR 702.5a: public full-card ingestion preserves each printed
     // Enchant restriction; unrelated sibling abilities are not claimed fixed.
     #[test]
@@ -3490,6 +3639,126 @@ mod tests {
                 "must decline: {phrase}"
             );
         }
+    }
+
+    // SHAPE: CR 702.41a. Exercise both the Oracle-only and MTGJSON routes.
+    #[test]
+    fn affinity_for_qualities_build_exact_filters() {
+        use crate::types::ability::TypedFilter;
+        use crate::types::card_type::Supertype;
+
+        let outlaws = ["Assassin", "Mercenary", "Pirate", "Rogue", "Warlock"]
+            .map(|name| TypeFilter::Subtype(name.into()))
+            .to_vec();
+        for (line, filter) in [
+            (
+                "Affinity for tokens",
+                TypedFilter::permanent().properties(vec![FilterProp::Token]),
+            ),
+            (
+                "Affinity for historic permanents",
+                TypedFilter::permanent().properties(vec![FilterProp::Historic]),
+            ),
+            (
+                "Affinity for snow lands",
+                TypedFilter::land().properties(vec![FilterProp::HasSupertype {
+                    value: Supertype::Snow,
+                }]),
+            ),
+            (
+                "Affinity for outlaws",
+                TypedFilter::new(TypeFilter::AnyOf(outlaws)),
+            ),
+            (
+                "Affinity for Equipment",
+                TypedFilter::new(TypeFilter::Artifact).subtype("Equipment".into()),
+            ),
+        ] {
+            let expected = Keyword::Affinity(filter);
+            for metadata in [&[][..], &["Affinity".to_string()][..]] {
+                let parsed = super::super::oracle::parse_oracle_text(
+                    line,
+                    "Fixture",
+                    metadata,
+                    &["Creature".into()],
+                    &[],
+                );
+                assert_eq!(parsed.extracted_keywords, vec![expected.clone()], "{line}");
+            }
+            assert_eq!(line.parse::<Keyword>().unwrap(), expected, "{line}");
+            let colon = line.replacen("Affinity for ", "affinity:", 1);
+            assert_eq!(colon.parse::<Keyword>().unwrap(), expected, "{colon}");
+        }
+    }
+
+    #[test]
+    fn affinity_with_an_unsupported_quality_preserves_sibling_abilities() {
+        let grant = "Spells you cast have affinity for artifact creatures that weren't originally artifact creatures.";
+        let activated =
+            "{1}{U}{U}: Target permanent becomes an artifact in addition to its other types.";
+        let memnarchitect = super::super::oracle::parse_oracle_text(
+            &format!("{grant}\n{activated}"),
+            "Memnarchitect",
+            &[],
+            &["Creature".into()],
+            &[],
+        );
+        assert!(memnarchitect.statics.is_empty());
+        assert!(
+            memnarchitect.abilities.iter().any(|ability| {
+                ability.description.as_deref() == Some(grant)
+                    && ability.effect.unimplemented_description().is_some()
+            }),
+            "{:#?}",
+            memnarchitect.abilities
+        );
+        let standalone = super::super::oracle::parse_oracle_text(
+            activated,
+            "Memnarchitect",
+            &[],
+            &["Creature".into()],
+            &[],
+        );
+        assert_eq!(standalone.abilities.len(), 1);
+        assert!(!matches!(
+            standalone.abilities[0].effect.as_ref(),
+            Effect::Unimplemented { .. }
+        ));
+        assert!(memnarchitect.abilities.iter().any(|ability| {
+            ability.kind == standalone.abilities[0].kind
+                && ability.cost == standalone.abilities[0].cost
+                && ability.effect == standalone.abilities[0].effect
+        }));
+
+        let quality = "Affinity for Affinity";
+        let cycling = "Affinitycycling {2}";
+        assert!(parse_router_keyword_line(quality).is_none());
+        let enforcermite = super::super::oracle::parse_oracle_text(
+            &format!("{quality}\n{cycling}"),
+            "Sojourner's Enforcermite",
+            &[
+                "Affinity".into(),
+                "Affinitycycling".into(),
+                "Cycling".into(),
+            ],
+            &["Artifact".into(), "Creature".into()],
+            &[],
+        );
+        assert!(
+            enforcermite.abilities.iter().any(|ability| {
+                ability.description.as_deref() == Some(quality)
+                    && ability.effect.unimplemented_description().is_some()
+            }),
+            "{:#?}",
+            enforcermite.abilities
+        );
+        assert_eq!(
+            enforcermite.extracted_keywords,
+            vec![Keyword::Typecycling {
+                cost: ManaCost::generic(2),
+                subtype: "Affinity".into(),
+            }]
+        );
     }
 
     #[test]
@@ -4680,6 +4949,42 @@ mod tests {
         assert_eq!(parse_granted_keyword_fragment("gift an octopus"), None);
     }
 
+    /// CR 702.174a: a printed "Gift a/an [something]" line the router cannot type
+    /// becomes a `Keyword::Unknown` carrying the printed line (reminder text
+    /// stripped): Archival Whorl's "Gift a Rhystic Study" and Octomancer's "Gift an
+    /// Octopus (...)". A line the router types keeps its typed route, and a
+    /// non-gift line is never captured.
+    #[test]
+    fn parse_untyped_gift_declaration_captures_only_untyped_gift_lines() {
+        assert_eq!(
+            parse_untyped_gift_declaration("Gift a Rhystic Study"),
+            Some(Keyword::Unknown("Gift a Rhystic Study".to_string()))
+        );
+        assert_eq!(
+            parse_untyped_gift_declaration(
+                "Gift an Octopus (You may promise an opponent a gift as you cast this \
+                 spell. If you do, when it enters, they create an 8/8 blue Octopus \
+                 creature token.)"
+            ),
+            Some(Keyword::Unknown("Gift an Octopus".to_string()))
+        );
+        for typed in [
+            "Gift a card (You may promise an opponent a gift as you cast this spell. If you do, they draw a card before its other effects.)",
+            "Gift a Treasure",
+            "Gift a tapped Fish",
+            "Gift an extra turn",
+        ] {
+            assert_eq!(
+                parse_untyped_gift_declaration(typed),
+                None,
+                "{typed}: the router types it, so it keeps its typed route"
+            );
+        }
+        for other in ["Gifted Aetherborn", "Draw a card."] {
+            assert_eq!(parse_untyped_gift_declaration(other), None, "{other}");
+        }
+    }
+
     #[test]
     fn gift_is_keyword_cost_line() {
         assert!(is_keyword_cost_line("gift a card"));
@@ -4892,6 +5197,36 @@ mod tests {
         assert!(
             !swallowed,
             "restriction must not be swallowed as a hexproof quality, got {entries:?}"
+        );
+    }
+
+    /// CR 702.11d: Nevinyrral, Urborg Tyrant — Oxford-comma `Hexproof from A, B, and C`
+    /// expands the final `"and <quality>"` member into its own `hexproof from` entry
+    /// while closing the list; a non-quality trailing `"and <keyword>"` (Riftmarked
+    /// Knight's `"flanking, protection from white, and haste"`) resets instead.
+    #[test]
+    fn expand_protection_oxford_comma_hexproof_list() {
+        let expanded =
+            expand_protection_parts(&["Hexproof from artifacts", "creatures", "and enchantments"]);
+        let entries: Vec<&str> = expanded.iter().map(|c| c.as_ref()).collect();
+        assert_eq!(
+            entries,
+            vec![
+                "hexproof from artifacts",
+                "hexproof from creatures",
+                "hexproof from enchantments",
+            ],
+            "Oxford-comma hexproof list must expand all three card types"
+        );
+
+        // Riftmarked Knight: "create a 2/2 black Knight creature token with
+        // flanking, protection from white, and haste."
+        let reset = expand_protection_parts(&["flanking", "protection from white", "and haste"]);
+        let reset_entries: Vec<&str> = reset.iter().map(|c| c.as_ref()).collect();
+        assert_eq!(
+            reset_entries,
+            vec!["flanking", "protection from white", "and haste"],
+            "trailing haste after `and ` must stay separate from protection from white"
         );
     }
 
@@ -5449,7 +5784,8 @@ mod tests {
             &result[0],
             Keyword::Firebending(QuantityExpr::Ref {
                 qty: QuantityRef::Power {
-                    scope: ObjectScope::Source
+                    scope: ObjectScope::Source,
+                    ..
                 }
             })
         ));
@@ -7502,14 +7838,8 @@ mod router_registry_tests {
         // Pinned as an EXACT set so the gate still bites: a NEW leaking family, or a
         // fixed one silently regressing, fails this test immediately. Removing an
         // entry here is the definition of done for the follow-up.
-        const KNOWN_NOUN_PARAM_LEAKS: [&str; 6] = [
-            "affinity",
-            "bloodthirst",
-            "champion",
-            "craft",
-            "partner",
-            "splice",
-        ];
+        const KNOWN_NOUN_PARAM_LEAKS: [&str; 5] =
+            ["bloodthirst", "champion", "craft", "partner", "splice"];
         let mut sorted = leaks.clone();
         sorted.sort_unstable();
         assert_eq!(

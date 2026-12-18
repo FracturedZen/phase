@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { GameState } from "../adapter/types";
+import type { GameState, ReportedLife } from "../adapter/types";
 import type { AnimationStep, PositionSnapshot } from "../animation/types";
 
 /**
@@ -20,7 +20,7 @@ interface DisplayedLifeTotals {
    * uses in `game/manaPaymentPreview.ts`.
    */
   epoch: number;
-  totals: Map<number, number>;
+  totals: Map<number, ReportedLife>;
   /**
    * Same lifetime as totals: commits invalidate the epoch; clears drop both maps.
    * A position is only comparable inside its own batch (the snapshot seq the
@@ -42,6 +42,7 @@ interface AnimationStoreState {
   queue: QueuedStep[];
   activeStep: QueuedStep | null;
   activeGeneration: number;
+  presentationCancellationGeneration: number;
   isPlaying: boolean;
   positionRegistry: Map<number, DOMRect>;
   animationNewState: GameState | null;
@@ -87,6 +88,7 @@ interface AnimationStoreState {
 interface AnimationStoreActions {
   enqueueSteps: (steps: readonly AnimationStep[], snapshotSeq: number, runId?: number) => void;
   advanceStep: () => void;
+  cancelPresentation: () => void;
   /** Set the one applied pace; null restores the speed preference. */
   setPace: (pace: number | null) => void;
   captureSnapshot: () => PositionSnapshot;
@@ -96,7 +98,7 @@ interface AnimationStoreActions {
   /** Record an engine-reported life total whose hit has just landed on screen. */
   recordDisplayedLife: (
     members: readonly number[],
-    life: number,
+    reading: ReportedLife,
     engineCommitEpoch: number,
     sourceEventOrder: number,
     batchSeq: number,
@@ -123,6 +125,7 @@ export const useAnimationStore = create<AnimationStore>()((set, get) => ({
   queue: [],
   activeStep: null,
   activeGeneration: 0,
+  presentationCancellationGeneration: 0,
   isPlaying: false,
   positionRegistry: new Map(),
   animationNewState: null,
@@ -181,6 +184,10 @@ export const useAnimationStore = create<AnimationStore>()((set, get) => ({
     }
   },
 
+  cancelPresentation: () => set((state) => ({
+    presentationCancellationGeneration: state.presentationCancellationGeneration + 1,
+  })),
+
   setPace: (pace) => set({ pace }),
 
   captureSnapshot: () => {
@@ -207,7 +214,7 @@ export const useAnimationStore = create<AnimationStore>()((set, get) => ({
 
   setAnimationNewState: (state) => set({ animationNewState: state }),
 
-  recordDisplayedLife: (members, life, engineCommitEpoch, sourceEventOrder, batchSeq) => {
+  recordDisplayedLife: (members, reading, engineCommitEpoch, sourceEventOrder, batchSeq) => {
     set((state) => {
       if (state.displayedLife && state.displayedLife.epoch > engineCommitEpoch) return state;
       // A commit landed since the last record, so those totals describe an older
@@ -229,7 +236,7 @@ export const useAnimationStore = create<AnimationStore>()((set, get) => ({
       const totals = new Map(previous?.totals);
       const eventOrders = new Map(previous?.eventOrders);
       for (const member of members) {
-        totals.set(member, life);
+        totals.set(member, reading);
         eventOrders.set(member, { batch: batchSeq, order: sourceEventOrder });
       }
       return { displayedLife: { epoch: engineCommitEpoch, totals, eventOrders } };
@@ -262,6 +269,7 @@ export const useAnimationStore = create<AnimationStore>()((set, get) => ({
     queue: [],
     activeStep: null,
     activeGeneration: state.activeGeneration + 1,
+    presentationCancellationGeneration: state.presentationCancellationGeneration + 1,
     isPlaying: false,
     animationNewState: null,
     displayedLife: null,

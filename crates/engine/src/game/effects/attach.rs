@@ -526,7 +526,7 @@ fn resolve_attachment_members(
                             inline_completion.as_deref(),
                         );
                     }
-                    state.waiting_for = waiting_for;
+                    state.set_waiting_for(waiting_for);
                     return Ok(AttachResolutionOutcome::Paused);
                 }
             }
@@ -1415,6 +1415,7 @@ fn park_resolution_attachment_choice(
     let mut operation = ability.clone();
     let tail = operation.sub_ability.take();
     let waiting_for = WaitingFor::EffectZoneChoice {
+        prior_choices: Default::default(),
         performed_by: None,
         player: ability.controller,
         cards,
@@ -1467,7 +1468,7 @@ fn park_resolution_attachment_choice(
                     },
                 )
                 .expect("attachment choice child frame must re-park atomically");
-            state.waiting_for = waiting_for;
+            state.set_waiting_for(waiting_for);
             return;
         }
     }
@@ -1503,7 +1504,7 @@ fn park_resolution_attachment_choice(
             },
         )
         .expect("attachment choice child frame must push atomically");
-    state.waiting_for = waiting_for;
+    state.set_waiting_for(waiting_for);
 }
 
 fn attachment_choice_bounds(
@@ -2572,6 +2573,58 @@ pub(crate) fn attach_target_with_authority_and_events(
     }
 }
 
+/// CR 303.4f + CR 614.12 + CR 701.3a: attach an entering Aura to `target`,
+/// judged on `judged_on`, the board its host was chosen on (the board before
+/// the entry, without the permanents entering at the same time), and applied
+/// to the live `state`. The gates are those of
+/// [`attach_target_with_authority_and_events`], read on `judged_on`, so a
+/// quality a co-entrant gives the host does not veto the host chosen before it
+/// existed; CR 704.5m then judges the attachment on the live board. The edit,
+/// its journal row and the `Unattached`/`Attached` events are written to
+/// `state`. Returns `true` only on a successful transition to a new host.
+pub(crate) fn attach_entering_aura_judged_on(
+    state: &mut GameState,
+    judged_on: &GameState,
+    aura_id: ObjectId,
+    target: &TargetRef,
+    authority: AttachmentAuthority<'_>,
+    events: &mut Vec<GameEvent>,
+) -> bool {
+    let old_target = match target {
+        TargetRef::Object(target_id) => {
+            if !can_move_attachment_to_object(judged_on, aura_id, *target_id, authority) {
+                return false;
+            }
+            apply_object_attachment(state, aura_id, *target_id)
+        }
+        TargetRef::Player(target_player) => {
+            // CR 701.3b: Attaching to the player it is already attached to does nothing.
+            let prior_host = state
+                .objects
+                .get(&aura_id)
+                .and_then(|obj| obj.attached_to)
+                .map(target_ref_from_attach_target);
+            if prior_host == Some(TargetRef::Player(*target_player))
+                || !can_enchant_player_with_authority(judged_on, aura_id, *target_player, authority)
+            {
+                return false;
+            }
+            apply_player_attachment(state, aura_id, *target_player)
+        }
+    };
+    if let Some(old_target) = old_target {
+        events.push(GameEvent::Unattached {
+            attachment_id: aura_id,
+            old_target,
+        });
+    }
+    events.push(GameEvent::Attached {
+        attachment_id: aura_id,
+        target: target.clone(),
+    });
+    true
+}
+
 /// CR 701.3a + CR 603.2e: Attach `attachment_id` to `target_id` and record
 /// `GameEvent::Attached` (and `GameEvent::Unattached` if moving from a prior host)
 /// into `events`. Returns `true` if the object became attached to the new target.
@@ -2626,7 +2679,16 @@ pub(crate) fn attach_to_with_authority(
     if !legal {
         return None;
     }
+    apply_object_attachment(state, attachment_id, target_id)
+}
 
+/// CR 701.3a: the edit half of [`attach_to_with_authority`], with no legality
+/// gate: the caller has already judged `target_id` a legal host.
+fn apply_object_attachment(
+    state: &mut GameState,
+    attachment_id: ObjectId,
+    target_id: ObjectId,
+) -> Option<TargetRef> {
     // CR 613.7e + CR 701.3b/c: read the UNFILTERED prior host once. The timestamp
     // bump (below) must distinguish first-attach (None) from a same-host re-attach
     // (Some(host)); `old_target` collapses both to `None` and cannot. `old_target`
@@ -3303,7 +3365,16 @@ pub(crate) fn attach_to_player_with_authority(
     if !can_attach_to_player_with_authority(state, attachment_id, target_player, authority) {
         return None;
     }
+    apply_player_attachment(state, attachment_id, target_player)
+}
 
+/// CR 701.3a: the edit half of [`attach_to_player_with_authority`], with no
+/// legality gate: the caller has already judged `target_player` a legal host.
+fn apply_player_attachment(
+    state: &mut GameState,
+    attachment_id: ObjectId,
+    target_player: PlayerId,
+) -> Option<TargetRef> {
     // CR 613.7e + CR 701.3b/c: read the UNFILTERED prior host once so a first-attach
     // (None) and a same-player re-attach (Some(player)) are distinguishable —
     // `old_target` collapses both to `None`. The filtered view and the CR 733
@@ -5718,8 +5789,8 @@ mod tests {
     fn spawn_creature_with_power(state: &mut GameState, name: &str, power: i32) -> ObjectId {
         let id = spawn_creature(state, name);
         let obj = state.objects.get_mut(&id).unwrap();
-        obj.power = Some(power);
-        obj.toughness = Some(power.max(1));
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(power.max(1)));
         crate::game::layers::mark_layers_full(state);
         id
     }
@@ -6582,6 +6653,7 @@ mod tests {
 #[cfg(test)]
 mod retirement_ownership_tests {
     use super::*;
+    use crate::game::object_reads::Reader;
     use crate::game::scenario::{GameScenario, P0, P1};
     use crate::types::ability::{ContinuousModification, Duration, ObjectScope, StaticCondition};
     use crate::types::game_state::{LayersDirty, TransientContinuousEffectBindings};
@@ -6634,11 +6706,12 @@ mod retirement_ownership_tests {
                             affected_recipient: Some(reference),
                             duration_subject: Some(reference),
                             granting_object: None,
+                            fixed_affected_set: None,
                         },
                     )
                     .expect("the fixture's duration begins");
                 crate::game::layers::flush_layers(state);
-                assert_eq!(state.objects[&subject].power, Some(3));
+                assert_eq!(state.objects[&subject].power(Reader::Outside), Some(3));
                 let installed = state
                     .transient_continuous_effects
                     .iter()
@@ -6653,7 +6726,7 @@ mod retirement_ownership_tests {
                 } else {
                     attach_to(state, aura, if real_transition { second } else { first });
                 }
-                assert_eq!(state.objects[&subject].power, Some(2));
+                assert_eq!(state.objects[&subject].power(Reader::Outside), Some(2));
                 assert_eq!(state.layers_dirty, LayersDirty::Clean);
                 assert!(!state
                     .transient_continuous_effects
@@ -6748,11 +6821,12 @@ mod retirement_ownership_tests {
                     affected_recipient: Some(reference),
                     duration_subject: Some(reference),
                     granting_object: None,
+                    fixed_affected_set: None,
                 },
             )
             .expect("the fixture's duration begins");
         crate::game::layers::flush_layers(state);
-        assert_eq!(state.objects[&subject].power, Some(3));
+        assert_eq!(state.objects[&subject].power(Reader::Outside), Some(3));
         state.objects.get_mut(&subject).unwrap().tapped = false;
         let before = state.clone();
         assert_eq!(attach_to_player(state, equipment, P0), None);

@@ -11,10 +11,12 @@ use super::definitions::ReplacementIdentity;
 
 use super::ability::{
     ContinuousModification, CopiableValues, DieRollIgnoreRule, Duration, FaceDownProfile,
-    LibraryPosition, TargetRef,
+    LibraryPosition, TargetFilter, TargetRef,
 };
-use super::events::EventObjectSnapshot;
-use super::identifiers::{ObjectId, ObjectIncarnationRef, ProtectionReplacementSourceExt};
+use super::events::{DamageResultSource, EventObjectSnapshot};
+use super::identifiers::{
+    ObjectId, ObjectIncarnationRef, ProtectionReplacementSourceExt, TrackedSetId,
+};
 use super::keywords::{Keyword, MatchedProtectionQuality};
 use super::mana::{ManaType, UnitDecision};
 use super::phase::Phase;
@@ -788,6 +790,11 @@ pub enum ProposedEvent {
         /// CR 616.1 pause. Boxed like `face_down_profile`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         with_entry_effect: Option<Box<WithEntryEffect>>,
+        /// CR 303.4f: the instruction's restriction on this Aura entrant's host
+        /// ([`EntryHostRestriction`]), carried through every replacement pass and
+        /// CR 616.1 pause to the host choice. Boxed like `with_entry_effect`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_restriction: Option<Box<EntryHostRestriction>>,
         /// CR 614.4 + CR 614.12: the other members of this battlefield entry's event
         /// ([`CoEntrants`]), carried through every replacement pass and CR 616.1 pause.
         /// `None` when there are none; built only by [`CoEntrants::for_entrant`], so `Some` is
@@ -962,6 +969,12 @@ pub enum ProposedEvent {
     /// (Tekuthal, Inquiry Dominus — "proliferate twice instead").
     Proliferate {
         player_id: PlayerId,
+        /// The instruction's source, unknown only in legacy saves.
+        #[serde(default = "crate::types::game_state::zero_object_id")]
+        source_id: ObjectId,
+        /// The instruction may pause for ordering before its first choice frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        referent_set: Option<TrackedSetId>,
         count: u32,
         #[serde(serialize_with = "crate::types::deterministic_serde::hash_set")]
         applied: HashSet<AppliedReplacementKey>,
@@ -971,12 +984,21 @@ pub enum ProposedEvent {
         amount: u32,
         #[serde(serialize_with = "crate::types::deterministic_serde::hash_set")]
         applied: HashSet<AppliedReplacementKey>,
+        /// CR 120.3f + CR 702.15b: set when this gain is the lifelink result of a
+        /// source's damage, so a gain parked on a CR 616.1 choice still names its
+        /// source when it settles. Unset for every gain that is not damage-caused.
+        #[serde(default, skip_serializing_if = "DamageResultSource::is_unreported")]
+        damage_source: DamageResultSource,
     },
     LifeLoss {
         player_id: PlayerId,
         amount: u32,
         #[serde(serialize_with = "crate::types::deterministic_serde::hash_set")]
         applied: HashSet<AppliedReplacementKey>,
+        /// CR 120.3a: set when this loss is a hit's result, so a loss parked on a
+        /// CR 616.1 choice still names its source when it settles.
+        #[serde(default, skip_serializing_if = "DamageResultSource::is_unreported")]
+        damage_source: DamageResultSource,
     },
     AddCounter {
         /// CR 122.1 + CR 107.14: Counter placement may affect an object or a
@@ -1105,6 +1127,9 @@ pub enum ProposedEvent {
         object_id: ObjectId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_id: Option<ObjectId>,
+        /// CR 603.3a: The resolving ability's controller can differ from its source's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_controller: Option<PlayerId>,
         /// CR 614.1a + CR 701.9a: `true` when the discard is caused by resolving
         /// a spell or ability effect; `false` for cost payment or turn-based
         /// actions (cleanup hand-size discard).
@@ -1283,6 +1308,20 @@ pub struct WithEntryEffect {
     pub source_id: ObjectId,
     pub controller: PlayerId,
     pub modifications: Vec<ContinuousModification>,
+}
+
+/// CR 303.4f + CR 109.2: an instruction's restriction on what an Aura it puts onto the
+/// battlefield may be attached to (Retether's "Only creatures can be enchanted this way."):
+/// only battlefield permanents matching `filter`, evaluated for the instruction's `source_id`
+/// and `controller` (a controller-relative term is the instruction's, not the entering Aura
+/// controller's). Carried with each member of that instruction until the CR 303.4f host
+/// choice reads it; it does not persist after the entry. A restriction on that choice, not
+/// the CR 611.2e continuous effect [`WithEntryEffect`] describes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryHostRestriction {
+    pub filter: TargetFilter,
+    pub source_id: ObjectId,
+    pub controller: PlayerId,
 }
 
 /// CR 611.2e + CR 613.1f + CR 614.12: whether a battlefield entrant has its own
@@ -1465,6 +1504,7 @@ impl ProposedEvent {
             discard_frame: None,
             performed_by: None,
             with_entry_effect: None,
+            host_restriction: None,
             co_entrants: None,
             ownership_actor: crate::types::proposed_event::EntryOwnershipActor::NoPlayer,
             library_shuffle: crate::types::ability::LibraryShuffleMode::PerObject,
@@ -1513,9 +1553,11 @@ impl ProposedEvent {
     }
 
     /// CR 701.34a + CR 614.1a: Construct a `Proliferate` proposed event.
-    pub fn proliferate(player_id: PlayerId, count: u32) -> Self {
+    pub fn proliferate(player_id: PlayerId, source_id: ObjectId, count: u32) -> Self {
         Self::Proliferate {
             player_id,
+            source_id,
+            referent_set: None,
             count,
             applied: HashSet::new(),
         }
@@ -2184,6 +2226,27 @@ mod tests {
     use crate::types::attack_target::AttackTarget;
     use crate::types::card_type::CoreType;
     use crate::types::mana::ManaColor;
+
+    #[test]
+    fn proliferate_source_round_trips_and_defaults_for_legacy_events() {
+        let mut event = ProposedEvent::proliferate(PlayerId(1), ObjectId(42), 2);
+        let ProposedEvent::Proliferate { referent_set, .. } = &mut event else {
+            unreachable!()
+        };
+        *referent_set = Some(TrackedSetId(7));
+        let mut wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ProposedEvent>(wire.clone()).unwrap(),
+            event
+        );
+        let fields = wire["Proliferate"].as_object_mut().unwrap();
+        fields.remove("source_id");
+        fields.remove("referent_set");
+        assert_eq!(
+            serde_json::from_value::<ProposedEvent>(wire).unwrap(),
+            ProposedEvent::proliferate(PlayerId(1), ObjectId(0), 2)
+        );
+    }
 
     #[test]
     fn loyalty_cost_root_marker_round_trips_and_defaults_for_legacy_removals() {

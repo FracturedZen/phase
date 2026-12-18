@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { act, createElement } from "react";
 
-import type { GameObject, GameState } from "../../../adapter/types.ts";
+import type { GameEvent, GameObject, GameState, ReportedLife } from "../../../adapter/types.ts";
 import { COMBAT_STRIKE_BANDS } from "../../combatStrike.ts";
 import { audioManager } from "../../../audio/AudioManager.ts";
 import type { CardVfxLayerHandle } from "../../../components/animation/cardVfx/CardVfxLayer.tsx";
@@ -11,12 +11,13 @@ import { useAnimationStore } from "../../../stores/animationStore.ts";
 import { useGameStore } from "../../../stores/gameStore.ts";
 import { buildGameObject, buildObjectMap } from "../../../test/factories/gameObjectFactory.ts";
 import { buildGameState, buildStackEntry, gameStateFactory } from "../../../test/factories/gameStateFactory.ts";
-import type { AnimationEvent, StepEffect } from "../../types.ts";
+import { type AnimationEvent, type StepEffect } from "../../types.ts";
 import type { BatchTiming } from "../../batchTiming.ts";
 import { FLIGHT_BATCH_MAX } from "../../../components/animation/cardVfx/cardFlightSpecs.ts";
 import { createCardVfxPresenter } from "../../presenters/cardVfx.ts";
 import type { ChoreographyContext, ClassicPresenter } from "../../presenters/types.ts";
 import { presentEffect } from "../index.ts";
+import { stepLandings } from "../../stepLandings.ts";
 import { normalizeEvents } from "../../eventNormalizer.ts";
 import { formatLifeReadout, useDisplayedLife } from "../../../hooks/useDisplayedLife.ts";
 
@@ -403,6 +404,302 @@ afterEach(() => {
 });
 
 describe("event choreographies under both presenters", () => {
+  it("explodes once per battlefield summary when several members are sacrificed", () => {
+    const tiles = [[X, Y], [TOKEN]].map((ids) => {
+      const summary = document.createElement("span");
+      summary.dataset.zoneSummary = "";
+      const tile = document.createElement("button");
+      tile.dataset.groupedIds = ids.join(" ");
+      Object.defineProperty(tile, "offsetWidth", { value: 63 });
+      tile.getBoundingClientRect = rect;
+      summary.append(tile);
+      document.body.append(summary);
+      return summary;
+    });
+    try {
+      const calls: string[] = [];
+      const stepEffects = [X, TOKEN, Y].map((id) => effectFor({
+        type: "PermanentSacrificed", data: { object_id: id, player_id: 0 },
+      }));
+      const context: ChoreographyContext = {
+        stepEffects, owningStepMs: 400, snapshotSeq: 1, pace: 1, vfxQuality: "full", reduceMotion: false,
+        classic: { ...recordingClassic(calls), snapshotRect: () => undefined, registryRect: () => undefined },
+        cardVfx: createCardVfxPresenter(() => null),
+      };
+      for (const effect of stepEffects) presentEffect(effect, context);
+      expect(calls).toEqual(["particles.explosion", "particles.explosion"]);
+    } finally {
+      for (const tile of tiles) tile.remove();
+    }
+  });
+
+  it.each([1, 399])("presents one death for a collapsed loss of %i without veiling the survivor", (count) => {
+    const members = Array.from({ length: count }, (_, i) => ({
+      ...boardObject(100 + i), name: "Bear", is_token: true, display_source: "Token" as const,
+    }));
+    const survivor = { ...members[0], id: Y };
+    seed(gameState(...members, survivor), gameState(survivor));
+    const pile = boardObjectElement();
+    pile.dataset.permanentCard = String(Y);
+    pile.dataset.groupedIds = [Y, ...members.map((m) => m.id)].join(" ");
+    Object.defineProperty(pile, "offsetWidth", { value: 63 });
+    document.body.append(pile);
+    const queuePendingDeath = vi.fn();
+    const calls: string[] = [];
+    try {
+      const stepEffects = members.map(({ id }) => effectFor({
+        type: "CreatureDestroyed", data: { object_id: id, source_id: null },
+      }));
+      const context: ChoreographyContext = {
+        stepEffects, owningStepMs: 400, snapshotSeq: 1, pace: 1,
+        vfxQuality: "full", reduceMotion: false,
+        classic: {
+          ...recordingClassic(calls),
+          snapshotRect: () => undefined,
+          registryRect: () => undefined,
+          queuePendingDeath,
+        },
+        cardVfx: createCardVfxPresenter(() => layerFor("decline").handle),
+      };
+      for (const effect of stepEffects) presentEffect(effect, context);
+      expect(calls).toEqual(["particles.explosion"]);
+      expect(queuePendingDeath).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        snapshot: expect.objectContaining({ cardName: "Bear", isToken: true, objectId: members[0].id }),
+        position: { x: 10, y: 20, width: 63, height: 88 },
+      }));
+      expect(useAnimationStore.getState().flightVeiledObjectIds.has(Y)).toBe(false);
+    } finally {
+      pile.remove();
+    }
+  });
+
+  it.each([["member", Y], ["representative", X]] as const)("plays a regrouped %s's death at the pile, not at its captured slot", (_role, shown) => {
+    const member = { ...boardObject(X), name: "Bear", is_token: true, display_source: "Token" as const };
+    const survivor = { ...member, id: Y };
+    seed(gameState(member, survivor), gameState(survivor));
+    // The card had its own slot when the update began; its pile has closed since.
+    const oldSlot = new DOMRect(400, 20, 63, 88);
+    const pile = boardObjectElement();
+    pile.dataset.permanentCard = String(shown);
+    pile.dataset.groupedIds = `${shown} ${shown === X ? Y : X}`;
+    Object.defineProperty(pile, "offsetWidth", { value: 63 });
+    document.body.append(pile);
+    const queuePendingDeath = vi.fn();
+    const explosion = vi.fn();
+    const recorded = recordingClassic([]);
+    try {
+      const effect = effectFor({ type: "CreatureDestroyed", data: { object_id: X, source_id: null } });
+      presentEffect(effect, {
+        stepEffects: [effect], owningStepMs: 400, snapshotSeq: 1, pace: 1, vfxQuality: "full", reduceMotion: false,
+        classic: {
+          ...recorded,
+          particles: { ...recorded.particles, explosion },
+          snapshotRect: () => oldSlot,
+          queuePendingDeath,
+        },
+        cardVfx: createCardVfxPresenter(() => layerFor("decline").handle),
+      });
+      expect(explosion).toHaveBeenCalledOnce();
+      expect(explosion.mock.calls[0].slice(0, 2)).toEqual([41.5, 64]);
+      expect(queuePendingDeath).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        snapshot: expect.objectContaining({ objectId: X }),
+        position: { x: 10, y: 20, width: 63, height: 88 },
+      }));
+      expect(useAnimationStore.getState().flightVeiledObjectIds.has(Y)).toBe(false);
+    } finally {
+      pile.remove();
+    }
+  });
+
+  it("draws no death over neighbouring UI for a pile scrolled out of its split board", () => {
+    const member = { ...boardObject(X), name: "Bear", is_token: true, display_source: "Token" as const };
+    const survivor = { ...member, id: Y };
+    seed(gameState(member, survivor), gameState(survivor));
+    // The card showed in its own slot at combat; the viewer has since scrolled its pile out.
+    const oldSlot = new DOMRect(10, 20, 63, 88);
+    const scrollport = document.createElement("div");
+    scrollport.setAttribute("data-split-seats", "");
+    scrollport.getBoundingClientRect = () => new DOMRect(0, 0, 300, 600);
+    const pile = boardObjectElement();
+    pile.dataset.permanentCard = String(Y);
+    pile.dataset.groupedIds = `${Y} ${X}`;
+    pile.getBoundingClientRect = () => new DOMRect(400, 20, 63, 88);
+    Object.defineProperty(pile, "offsetWidth", { value: 63 });
+    scrollport.append(pile);
+    document.body.append(scrollport);
+    const queuePendingDeath = vi.fn();
+    const explosion = vi.fn();
+    const calls: string[] = [];
+    const recorded = recordingClassic(calls);
+    try {
+      const effect = effectFor({ type: "CreatureDestroyed", data: { object_id: X, source_id: null } });
+      presentEffect(effect, {
+        stepEffects: [effect], owningStepMs: 400, snapshotSeq: 1, pace: 1, vfxQuality: "full", reduceMotion: false,
+        classic: {
+          ...recorded,
+          particles: { ...recorded.particles, explosion },
+          snapshotRect: () => oldSlot,
+          queuePendingDeath,
+        },
+        cardVfx: createCardVfxPresenter(() => layerFor("decline").handle),
+      });
+      expect(explosion).not.toHaveBeenCalled();
+      expect(queuePendingDeath).not.toHaveBeenCalled();
+      expect(calls).toEqual([]);
+    } finally {
+      scrollport.remove();
+    }
+  });
+
+  it("still plays exactly one cue for a visible regrouped pile inside a split board", () => {
+    const member = { ...boardObject(X), name: "Bear", is_token: true, display_source: "Token" as const };
+    const survivor = { ...member, id: Y };
+    seed(gameState(member, survivor), gameState(survivor));
+    const oldSlot = new DOMRect(400, 20, 63, 88);
+    const scrollport = document.createElement("div");
+    scrollport.setAttribute("data-split-seats", "");
+    scrollport.getBoundingClientRect = () => new DOMRect(0, 0, 300, 600);
+    const pile = boardObjectElement();
+    pile.dataset.permanentCard = String(Y);
+    pile.dataset.groupedIds = `${Y} ${X}`;
+    Object.defineProperty(pile, "offsetWidth", { value: 63 });
+    scrollport.append(pile);
+    document.body.append(scrollport);
+    const queuePendingDeath = vi.fn();
+    const explosion = vi.fn();
+    const recorded = recordingClassic([]);
+    try {
+      const effect = effectFor({ type: "CreatureDestroyed", data: { object_id: X, source_id: null } });
+      presentEffect(effect, {
+        stepEffects: [effect], owningStepMs: 400, snapshotSeq: 1, pace: 1, vfxQuality: "full", reduceMotion: false,
+        classic: {
+          ...recorded,
+          particles: { ...recorded.particles, explosion },
+          snapshotRect: () => oldSlot,
+          queuePendingDeath,
+        },
+        cardVfx: createCardVfxPresenter(() => layerFor("decline").handle),
+      });
+      expect(explosion).toHaveBeenCalledOnce();
+      expect(explosion.mock.calls[0].slice(0, 2)).toEqual([41.5, 64]);
+      expect(queuePendingDeath).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        snapshot: expect.objectContaining({ objectId: X }),
+        position: { x: 10, y: 20, width: 63, height: 88 },
+      }));
+    } finally {
+      scrollport.remove();
+    }
+  });
+
+  it("draws no death over neighbouring UI for a summary tile scrolled out of its board", () => {
+    seed(gameState(boardObject(X)), gameState());
+    const scrollport = document.createElement("div");
+    scrollport.setAttribute("data-board-scrollport", "");
+    scrollport.getBoundingClientRect = () => new DOMRect(0, 0, 80, 80);
+    const summary = document.createElement("span");
+    summary.dataset.zoneSummary = "";
+    const tile = document.createElement("button");
+    tile.dataset.groupedIds = String(X);
+    Object.defineProperty(tile, "offsetWidth", { value: 63 });
+    tile.getBoundingClientRect = () => new DOMRect(100, 200, 80, 40);
+    summary.append(tile);
+    scrollport.append(summary);
+    document.body.append(scrollport);
+    const queuePendingDeath = vi.fn();
+    const explosion = vi.fn();
+    const calls: string[] = [];
+    const recorded = recordingClassic(calls);
+    try {
+      const effect = effectFor({ type: "CreatureDestroyed", data: { object_id: X, source_id: null } });
+      presentEffect(effect, {
+        stepEffects: [effect], owningStepMs: 400, snapshotSeq: 1, pace: 1, vfxQuality: "full", reduceMotion: false,
+        classic: {
+          ...recorded,
+          particles: { ...recorded.particles, explosion },
+          snapshotRect: () => new DOMRect(400, 20, 60, 90),
+          queuePendingDeath,
+        },
+        cardVfx: createCardVfxPresenter(() => null),
+      });
+      expect(explosion).not.toHaveBeenCalled();
+      expect(queuePendingDeath).not.toHaveBeenCalled();
+      expect(calls).toEqual([]);
+    } finally {
+      scrollport.remove();
+    }
+  });
+
+  it("plays a death in a summarised zone at the summary, at the card's own size", () => {
+    seed(gameState(boardObject(X)), gameState());
+    const summary = document.createElement("span");
+    summary.dataset.zoneSummary = "";
+    const tile = document.createElement("button");
+    tile.dataset.groupedIds = String(X);
+    Object.defineProperty(tile, "offsetWidth", { value: 63 });
+    tile.getBoundingClientRect = () => new DOMRect(100, 200, 80, 40);
+    summary.append(tile);
+    document.body.append(summary);
+    const queuePendingDeath = vi.fn();
+    const explosion = vi.fn();
+    const recorded = recordingClassic([]);
+    try {
+      const effect = effectFor({ type: "CreatureDestroyed", data: { object_id: X, source_id: null } });
+      presentEffect(effect, {
+        stepEffects: [effect], owningStepMs: 400, snapshotSeq: 1, pace: 1, vfxQuality: "full", reduceMotion: false,
+        classic: {
+          ...recorded,
+          particles: { ...recorded.particles, explosion },
+          snapshotRect: () => new DOMRect(400, 20, 60, 90),
+          queuePendingDeath,
+        },
+        cardVfx: createCardVfxPresenter(() => null),
+      });
+      expect(explosion).toHaveBeenCalledOnce();
+      expect(explosion.mock.calls[0].slice(0, 2)).toEqual([140, 220]);
+      expect(queuePendingDeath).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        position: { x: 110, y: 175, width: 60, height: 90 },
+      }));
+    } finally {
+      summary.remove();
+    }
+  });
+
+  it.each([true, false])("shows a newly focused dying representative once and keeps the other pile independent (first: %s)", (first) => {
+    const dying = [X, Y, TOKEN].map((id) => boardObject(id));
+    const survivor = boardObject(10);
+    seed(gameState(...dying, survivor), gameState(survivor));
+    const piles = [[X, Y], [survivor.id, TOKEN]].map((ids) => {
+      const pile = boardObjectElement();
+      pile.dataset.permanentCard = String(ids[0]);
+      pile.dataset.groupedIds = ids.join(" ");
+      Object.defineProperty(pile, "offsetWidth", { value: 63 });
+      document.body.append(pile);
+      return pile;
+    });
+    const images: number[] = [];
+    const calls: string[] = [];
+    try {
+      const stepEffects = (first ? [X, Y, TOKEN] : [Y, TOKEN, X]).map((id) => effectFor({
+        type: "CreatureDestroyed", data: { object_id: id, source_id: null },
+      }));
+      const context: ChoreographyContext = {
+        stepEffects, owningStepMs: 400, snapshotSeq: 1, pace: 1, vfxQuality: "full", reduceMotion: false,
+        classic: {
+          ...recordingClassic(calls),
+          snapshotRect: () => undefined,
+          registryRect: () => undefined,
+          queuePendingDeath: ({ snapshot }) => images.push(snapshot.objectId),
+        },
+        cardVfx: createCardVfxPresenter(() => null),
+      };
+      for (const effect of stepEffects) presentEffect(effect, context);
+      expect(images.sort((a, b) => a - b)).toEqual([X, TOKEN]);
+      expect(calls).toEqual(["particles.explosion", "particles.explosion"]);
+    } finally {
+      for (const pile of piles) pile.remove();
+    }
+  });
+
   for (const testCase of cases) {
     it(`${testCase.name}: a declining layer records the Classic calls`, () => {
       testCase.seed?.();
@@ -445,14 +742,16 @@ describe("a combat pair's returning hit", () => {
     strikeBand: band,
   });
 
-  function present(cardElement: (objectId: number) => HTMLElement | null) {
-    const out = strike(X, Y);
-    const back = strike(Y, X);
+  function present(
+    cardElement: (objectId: number) => HTMLElement | null,
+    effects: StepEffect[] = [strike(X, Y), strike(Y, X)],
+  ) {
+    const [out, back] = effects as [StepEffect, StepEffect?];
     const calls: string[] = [];
     const scheduled: { callback: () => void; delay: number }[] = [];
     const sfx = vi.spyOn(audioManager, "playSfx").mockImplementation(() => {});
     const context: ChoreographyContext = {
-      stepEffects: [out, back],
+      stepEffects: effects,
       owningStepMs: 900,
       snapshotSeq: 1,
       pace: 0.5,
@@ -468,9 +767,9 @@ describe("a combat pair's returning hit", () => {
     };
     presentEffect(out, context);
     const afterSlamStart = calls.length;
-    presentEffect(back, context);
+    if (back) presentEffect(back, context);
     sfx.mockRestore();
-    const floats = () => calls.slice(afterSlamStart).filter((call) => call.startsWith("float"));
+    const floats = () => calls.slice(afterSlamStart).filter((call) => /^(landDamageHit|float):/.test(call));
     return { calls, scheduled, floats };
   }
 
@@ -478,17 +777,46 @@ describe("a combat pair's returning hit", () => {
     const { scheduled, floats } = present(() => boardObjectElement());
 
     expect(floats()).toEqual([]);
-    // The heavy band flies 540 ms; at pace 0.5 the return lands at 270 ms.
-    expect(scheduled.map((timer) => timer.delay)).toEqual([270]);
-    scheduled[0].callback();
-    expect(floats()).toEqual(["float:-3:#ef4444"]);
+    expect(scheduled).toEqual([]);
+    slams.impact!();
+    // The return shows its number; only the lead hit shakes the board.
+    expect(floats()).toEqual(["landDamageHit:3:false", "float:-3:#ef4444"]);
+  });
+
+  it("a noncombat pair beside a life change waits for the slam too", () => {
+    // A fight whose returning fighter has lifelink (CR 120.3f).
+    const fight = (source: number, target: number): StepEffect => effectFor({
+      type: "DamageDealt",
+      data: { source_id: source, target: { Object: target }, amount: 3, is_combat: false },
+    });
+    const gain = effectFor({ type: "LifeChanged", data: { player_id: 0, amount: 3 } });
+    const { scheduled, floats } = present(() => boardObjectElement(), [fight(X, Y), fight(Y, X), gain]);
+
+    expect(floats()).toEqual([]);
+    expect(scheduled).toEqual([]);
+    slams.impact!();
+    // The return shows its number; only the lead hit shakes the board.
+    expect(floats()).toEqual(["landDamageHit:3:false", "float:-3:#ef4444"]);
+  });
+
+  it("lands a combat impact on the visible blocker when the attacker is off screen", () => {
+    const { calls } = present((id) => id === Y ? boardObjectElement() : null);
+    expect(calls).toContain("particles.slamImpact");
+    expect(calls).toContain("landDamageHit:3:false");
+    expect(calls).toContain("float:-3:#ef4444");
+  });
+
+  it("shows the full hit on a player when the attacker is off screen", () => {
+    const { calls, scheduled } = present(() => null, [slamAtPlayer]);
+    expect(scheduled).toEqual([]);
+    expect(calls).toEqual(["particles.playerDamage", "landDamageHit:3:true"]);
   });
 
   it("shows both numbers at once when no card can slam", () => {
     const { calls, scheduled } = present(() => null);
 
     expect(scheduled).toEqual([]);
-    expect(calls.filter((call) => call.startsWith("float"))).toHaveLength(2);
+    expect(calls.filter((call) => call.startsWith("float") || call.startsWith("landDamageHit"))).toHaveLength(2);
   });
 });
 
@@ -534,7 +862,7 @@ describe("DamageDealt under reduced motion", () => {
   it("lands the hit and the life total on the same frame", () => {
     const lifeEffect = effectFor({
       type: "LifeChanged",
-      data: { player_id: 1, amount: -3, new_total: 17 },
+      data: { player_id: 1, amount: -3, new_total: { total: 17 }, damage_source: X },
     });
     const effects = [slamAtPlayer, lifeEffect];
     seed(gameState(damageSource), gameState(damageSource));
@@ -560,15 +888,12 @@ describe("DamageDealt under reduced motion", () => {
 
     for (const effect of effects) presentEffect(effect, context);
 
-    // The number, sound and vignette keep the hit's landing clock; the life
-    // total and its flash resolve the same delay, so the two cannot drift.
-    expect(delays).toHaveLength(2);
-    expect(new Set(delays).size).toBe(1);
-    expect(delays[0]).toBeGreaterThan(0);
+    // Only the still hit owns a timer. Its report lands the total and feedback.
+    expect(delays).toEqual([200]);
 
     vi.runAllTimers();
     expect(calls).toContain("landDamageHit:3:true");
-    expect(useAnimationStore.getState().displayedLife?.totals.get(1)).toBe(17);
+    expect(useAnimationStore.getState().displayedLife?.totals.get(1)?.total).toBe(17);
   });
 });
 
@@ -764,17 +1089,17 @@ describe("engine-published shared-life impacts", () => {
 
   it.each([[-3, 27], [3, 37]])("publishes amount %i's supplied total atomically to its whole side", (amount, total) => {
     render(createElement("div", null, ...[0, 1, 2, 3].map((id) => createElement(SharedLifeReadout, { key: id, playerId: id }))));
-    const notifications: Array<Array<[number, number]>> = [];
+    const notifications: Array<Array<[number, ReportedLife]>> = [];
     const unsubscribe = useAnimationStore.subscribe((state, previous) => {
       if (state.displayedLife !== previous.displayedLife) {
         notifications.push([...state.displayedLife!.totals]);
       }
     });
     act(() => {
-      run(effectFor({ type: "LifeChanged", data: { player_id: 0, amount, new_total: total } }), "none");
+      run(effectFor({ type: "LifeChanged", data: { player_id: 0, amount, new_total: { total } } }), "none");
     });
     unsubscribe();
-    expect(notifications).toEqual([[[0, total], [1, total]]]);
+    expect(notifications).toEqual([[[0, { total }], [1, { total }]]]);
     for (const id of [0, 1]) expect(screen.getByTestId(`shared-life-${id}`).textContent).toBe(String(total));
     for (const id of [2, 3]) expect(screen.getByTestId(`shared-life-${id}`).textContent).toBe("30");
     expect(useGameStore.getState().gameState?.derived?.shared_life?.[0].current).toBe(30);
@@ -789,17 +1114,25 @@ describe("engine-published shared-life impacts", () => {
       classic: { ...recordingClassic(calls), scheduleStepTimeout: (callback) => callbacks.push(callback) },
       cardVfx: createCardVfxPresenter(() => null),
     };
-    const effect = effectFor({ type: "LifeChanged", data: { player_id: 0, amount: -3, new_total: 27 } });
-    presentEffect(effect, { ...context, stepEffects: [effect] });
+    const effect = effectFor({ type: "LifeChanged", data: { player_id: 0, amount: -3, new_total: { total: 27 } } });
+    const hit = effectFor({ type: "DamageDealt", data: { source_id: X, target: { Player: 0 }, amount: 3, is_combat: true } });
+    const effects = [hit, effect];
+    const landings = stepLandings(effects);
+    callbacks.push(landings.registerHit(hit, () => {}));
+    presentEffect(effect, { ...context, stepEffects: effects });
     expect(callbacks).toHaveLength(1);
     // Same-epoch membership is latched, not reselected from a different snapshot.
     useGameStore.setState({ gameState: gameStateFactory.withPlayers(0, 1, 2, 3).build() });
     callbacks[0]();
-    expect([...useAnimationStore.getState().displayedLife!.totals]).toEqual([[0, 27], [1, 27]]);
+    expect([...useAnimationStore.getState().displayedLife!.totals]).toEqual([[0, { total: 27 }], [1, { total: 27 }]]);
+    // A different hit is still pending under epoch 4 when epoch 5 commits.
+    const pendingStep = [hit, effect];
+    callbacks.push(stepLandings(pendingStep).registerHit(hit, () => {}));
+    presentEffect(effect, { ...context, stepEffects: pendingStep });
     useGameStore.setState({ engineCommitEpoch: 5 });
-    useAnimationStore.getState().recordDisplayedLife([0, 1], 35, 5, 0, 1);
-    callbacks[0]();
-    expect([...useAnimationStore.getState().displayedLife!.totals]).toEqual([[0, 35], [1, 35]]);
+    useAnimationStore.getState().recordDisplayedLife([0, 1], { total: 35 }, 5, 0, 1);
+    callbacks[1]();
+    expect([...useAnimationStore.getState().displayedLife!.totals]).toEqual([[0, { total: 35 }], [1, { total: 35 }]]);
   });
 
   it.each([false, true])("ignores a late same-epoch callback for a shared side: %s", (shared) => {
@@ -816,10 +1149,15 @@ describe("engine-published shared-life impacts", () => {
       cardVfx: createCardVfxPresenter(() => null),
     };
     const effects = normalizeEvents([
-      { type: "LifeChanged", data: { player_id: 0, amount: -3, new_total: shared ? 27 : 17 } },
-      { type: "LifeChanged", data: { player_id: shared ? 1 : 0, amount: -1, new_total: shared ? 26 : 16 } },
+      { type: "LifeChanged", data: { player_id: 0, amount: -3, new_total: { total: shared ? 27 : 17 } } },
+      { type: "LifeChanged", data: { player_id: shared ? 1 : 0, amount: -1, new_total: { total: shared ? 26 : 16 } } },
     ]).flatMap((step) => step.effects);
-    for (const effect of effects) presentEffect(effect, { ...context, stepEffects: effects });
+    for (const effect of effects) {
+      const hit = effectFor({ type: "DamageDealt", data: { source_id: X, target: { Player: 0 }, amount: 3, is_combat: true } });
+      const step = [hit, effect];
+      callbacks.push(stepLandings(step).registerHit(hit, () => {}));
+      presentEffect(effect, { ...context, stepEffects: step });
+    }
     expect(callbacks).toHaveLength(2);
     act(() => { callbacks[1](); });
     expect(screen.getByTestId("shared-life-0").textContent).toBe(shared ? "26" : "16");
@@ -833,5 +1171,203 @@ describe("engine-published shared-life impacts", () => {
     const { calls } = run(effectFor({ type: "LifeChanged", data: { player_id: 0, amount: 3 } }), "none");
     expect(calls).toContain("float:3:#22c55e");
     expect(useAnimationStore.getState().displayedLife).toBeNull();
+  });
+});
+
+describe("a lifelink gain presented with the hits of its source", () => {
+  afterEach(() => {
+    cleanup();
+    useAnimationStore.getState().clearQueue();
+    useGameStore.getState().reset();
+  });
+
+  // Child of Night ("Lifelink") is source X, Flying Men ("Flying") is source Y, both seat 0's;
+  // they hit seat 1. The gain is seat 0's.
+  const hitOf = (source: number, player: number, amount: number) =>
+    effectFor({ type: "DamageDealt", data: { source_id: source, target: { Player: player }, amount, is_combat: true } });
+  const namedGain = (source: number | undefined, player = 0) =>
+    effectFor({ type: "LifeChanged", data: { player_id: player, amount: 2, new_total: { total: 22 }, damage_source: source } });
+
+  function landingsOf(effects: StepEffect[], life: StepEffect) {
+    const landings = stepLandings(effects);
+    const landed: string[] = [];
+    landings.presentLife(life, () => landed.push("gain"));
+    const hit = (effect: StepEffect) => landings.registerHit(effect, () => {});
+    return { landed, hit };
+  }
+
+  it("C7: lands once all of its own source's hits have, and not on another source's", () => {
+    const own = hitOf(X, 1, 2);
+    const other = hitOf(Y, 1, 1);
+    const gain = namedGain(X);
+    const { landed, hit } = landingsOf([own, other, gain], gain);
+    const landOwn = hit(own);
+    const landOther = hit(other);
+
+    landOther();
+    expect(landed).toEqual([]);
+    landOwn();
+    expect(landed).toEqual(["gain"]);
+  });
+
+  it("C7: waits for every hit of its source, on whatever it hit", () => {
+    const onPlayer = hitOf(X, 1, 2);
+    const onCreature = effectFor({ type: "DamageDealt", data: { source_id: X, target: { Object: TOKEN }, amount: 1, is_combat: true } });
+    const gain = namedGain(X);
+    const { landed, hit } = landingsOf([onPlayer, onCreature, gain], gain);
+    const landPlayer = hit(onPlayer);
+    const landCreature = hit(onCreature);
+
+    landPlayer();
+    expect(landed).toEqual([]);
+    landCreature();
+    expect(landed).toEqual(["gain"]);
+  });
+
+  it("C7: with none of its source's hits in the step it waits for every hit, as before", () => {
+    const first = hitOf(Y, 1, 1);
+    const second = hitOf(Y, 1, 2);
+    const gain = namedGain(TOKEN);
+    const { landed, hit } = landingsOf([first, second, gain], gain);
+    const landFirst = hit(first);
+    const landSecond = hit(second);
+
+    landFirst();
+    expect(landed).toEqual([]);
+    landSecond();
+    expect(landed).toEqual(["gain"]);
+  });
+
+  it("C7: an unnamed gain on a hit's own seat still lands on that seat's first hit", () => {
+    const first = hitOf(X, 1, 2);
+    const second = hitOf(Y, 1, 1);
+    const gain = namedGain(undefined, 1);
+    const { landed, hit } = landingsOf([first, second, gain], gain);
+    hit(second);
+    const landFirst = hit(first);
+
+    landFirst();
+    expect(landed).toEqual(["gain"]);
+  });
+
+  it("C12: a self-aimed lifelink step shows the gain's number and heal, and the loss only through its hit", () => {
+    // Archangel of Wrath ("Flying, lifelink"), kicked, aimed at its own controller, seat 0.
+    useGameStore.setState({ gameState: gameStateFactory.withPlayers(0, 1).build(), engineCommitEpoch: 1 });
+    const hit = effectFor({ type: "DamageDealt", data: { source_id: X, target: { Player: 0 }, amount: 2, is_combat: false } });
+    const loss = effectFor({ type: "LifeChanged", data: { player_id: 0, amount: -2, new_total: { total: 18 }, damage_source: X } });
+    const gain = namedGain(X);
+    const effects = [hit, loss, gain];
+    const calls: string[] = [];
+    const context: ChoreographyContext = {
+      stepEffects: effects, owningStepMs: 500, snapshotSeq: 1, pace: 1,
+      vfxQuality: "full", reduceMotion: false,
+      classic: recordingClassic(calls),
+      cardVfx: createCardVfxPresenter(() => null),
+    };
+    const landHit = stepLandings(effects).registerHit(hit, () => {});
+
+    presentEffect(loss, context);
+    presentEffect(gain, context);
+    landHit();
+
+    // Reach-guard: both changes were presented (the step holds both).
+    expect(calls.filter((call) => call.startsWith("float"))).toEqual(["float:2:#22c55e"]);
+    expect(calls).toContain("particles.healEffect");
+  });
+});
+
+describe("a reciprocal pair's lifelink gains, replayed from the engine's report", () => {
+  // Two Harm's Way ("The next 2 damage that a source of your choice would deal to you and/or
+  // permanents you control this turn is dealt to any target instead.") send Child of Night's
+  // and Daybreak Chaplain's unblocked hits at each other. The combat resolver reports both
+  // redirected hits, then the two separate lifelink gains (CR 702.15e), in that order.
+  const CHILD_OF_NIGHT = 11;
+  const DAYBREAK_CHAPLAIN = 12;
+
+  afterEach(() => {
+    cleanup();
+    useAnimationStore.getState().clearQueue();
+    useGameStore.getState().reset();
+  });
+
+  function replay(seats: number[], sides: number[][], childSeat: number, chaplainSeat: number) {
+    const state = gameStateFactory.withPlayers(...seats).build({
+      derived: { shared_life: sides.map((members) => ({ members, current: 20, starting: 20 })) },
+    });
+    useGameStore.setState({ gameState: state, engineCommitEpoch: 1 });
+    const hit = (source: number, target: number, amount: number): GameEvent =>
+      ({ type: "DamageDealt", data: { source_id: source, target: { Object: target }, amount, is_combat: true } });
+    const gain = (source: number, seat: number, amount: number, total: number): GameEvent =>
+      ({ type: "LifeChanged", data: { player_id: seat, amount, new_total: { total }, damage_source: source } });
+    const steps = normalizeEvents([
+      hit(CHILD_OF_NIGHT, DAYBREAK_CHAPLAIN, 2),
+      hit(DAYBREAK_CHAPLAIN, CHILD_OF_NIGHT, 1),
+      gain(CHILD_OF_NIGHT, childSeat, 2, 22),
+      gain(DAYBREAK_CHAPLAIN, chaplainSeat, 1, childSeat === chaplainSeat || sides.some((side) => side.includes(chaplainSeat) && side.includes(childSeat)) ? 23 : 21),
+    ], { preEventState: state });
+    // Reach-guard: one exchange step holding both hits, then the gains in report order.
+    expect(steps).toHaveLength(1);
+    const { effects } = steps[0];
+    expect(effects.map(({ event }) => event.type)).toEqual(["DamageDealt", "DamageDealt", "LifeChanged", "LifeChanged"]);
+
+    const calls: string[] = [];
+    const published: Array<[number, number | undefined]> = [];
+    const unsubscribe = useAnimationStore.subscribe((now, previous) => {
+      if (now.displayedLife === previous.displayedLife) return;
+      for (const [seat, reading] of now.displayedLife!.totals) {
+        if (previous.displayedLife?.totals.get(seat) !== reading) published.push([seat, reading.total]);
+      }
+    });
+    const sfx = vi.spyOn(audioManager, "playSfx").mockImplementation(() => {});
+    const context: ChoreographyContext = {
+      stepEffects: effects, owningStepMs: 900, snapshotSeq: 1, pace: 1,
+      vfxQuality: "full", reduceMotion: false,
+      classic: recordingClassic(calls, () => boardObjectElement()),
+      cardVfx: createCardVfxPresenter(() => null),
+    };
+    slams.impact = null;
+    for (const effect of effects) presentEffect(effect, context);
+    // Nothing is published before the delayed lead's slam lands.
+    expect(published).toEqual([]);
+    const impact = slams.impact as (() => void) | null;
+    expect(impact).not.toBeNull();
+    act(() => { impact!(); });
+    unsubscribe();
+    sfx.mockRestore();
+    return { published, calls };
+  }
+
+  it("two seats: one seat's two gains of one exchange publish once each, in order, and show one +3", () => {
+    const { published, calls } = replay([0, 1], [], 0, 0);
+
+    expect(published).toEqual([[0, 22], [0, 23]]);
+    // Both halves land at one impact, so the seat's gains are one run: one summed number.
+    expect(calls.filter((call) => call.startsWith("float:") && call.endsWith("#22c55e"))).toEqual([
+      "float:3:#22c55e",
+    ]);
+  });
+
+  it("two seats: gains of different seats in one exchange keep separate numbers", () => {
+    const { published, calls } = replay([0, 1], [], 0, 1);
+
+    expect([...published].sort()).toEqual([[0, 22], [1, 21]]);
+    expect(calls.filter((call) => call.startsWith("float:") && call.endsWith("#22c55e")).sort()).toEqual([
+      "float:1:#22c55e",
+      "float:2:#22c55e",
+    ]);
+  });
+
+  it("four seats, one shared side: the side's two gains are published once each, in the engine's order", () => {
+    const { published } = replay([0, 1, 2, 3], [[0, 1], [2, 3]], 0, 1);
+
+    expect(published).toEqual([[0, 22], [1, 22], [0, 23], [1, 23]]);
+  });
+
+  it("four seats, independent pools: neither gain waits for the other's, and each is published once", () => {
+    // Seat 0 and seat 2 share no side, so the later gain (seat 2) lands with its own hit, ahead
+    // of seat 0's, and the HUD accepts both: their readings are different pools.
+    const { published } = replay([0, 1, 2, 3], [], 0, 2);
+
+    expect(published).toEqual([[2, 21], [0, 22]]);
   });
 });
