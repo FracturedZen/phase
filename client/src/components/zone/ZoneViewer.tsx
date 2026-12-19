@@ -1,4 +1,5 @@
 import type { ParseKeys } from "i18next";
+import { AbilityChoiceRing } from "../card/AbilityChoiceRing.tsx";
 import { useCallback, useMemo, useRef, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -9,6 +10,7 @@ import { ModalPanelShell } from "../ui/ModalPanelShell.tsx";
 import { ScrollableCardStrip } from "../modal/ChoiceOverlay.tsx";
 import { useInspectHoverProps } from "../../hooks/useInspectHoverProps.ts";
 import { timeCounterOf, useCounterDisplay } from "../../hooks/useCounterDisplay.ts";
+import { useObjectBack } from "../../hooks/useObjectBack.ts";
 import { useGameStore } from "../../stores/gameStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { useCanActForWaitingState, usePlayerId } from "../../hooks/usePlayerId.ts";
@@ -22,10 +24,9 @@ import {
 import { CASTABLE_AFFORDANCE_ACTIVE } from "../../viewmodel/castableAffordance.ts";
 import {
   collectObjectActions,
-  isManaObjectAction,
+  delveActionsForObject,
   isPlayOrCastAction,
   resolveSingleActionDispatch,
-  zoneSurfaceActionsForObject,
 } from "../../viewmodel/cardActionChoice.ts";
 import { DebugCardContextMenu } from "../chrome/DebugCardContextMenu.tsx";
 import { debugContextMenuPoint } from "../chrome/debugContextMenuPosition.ts";
@@ -64,7 +65,7 @@ export function ZoneViewer({
   const waitingFor = useGameStore((s) => s.waitingFor);
   const dispatch = useGameStore((s) => s.dispatch);
   const legalActionsByObject = useGameStore((s) => s.legalActionsByObject);
-  const inspectObject = useUiStore((s) => s.inspectObject);
+  const dismissPreview = useUiStore((s) => s.dismissPreview);
   const setPendingAbilityChoice = useUiStore((s) => s.setPendingAbilityChoice);
   const openDebugContextMenu = useUiStore((s) => s.openDebugContextMenu);
   const debugInteractionMode = useUiStore((s) => s.debugInteractionMode);
@@ -90,11 +91,7 @@ export function ZoneViewer({
 
   const hasPriority = waitingFor?.type === "Priority" && canActForWaitingState;
 
-  const canDelveFromGraveyard =
-    zone === "graveyard"
-    && canActForWaitingState
-    && waitingFor?.type === "ManaPayment"
-    && waitingFor.data.convoke_mode === "Delve";
+  const canDelveFromGraveyard = zone === "graveyard" && canActForWaitingState;
 
   const currentLegalTargets = useMemo(() => {
     const targets = new Set<number>();
@@ -118,7 +115,9 @@ export function ZoneViewer({
       // immediately and the focused pile may disappear only when the engine's
       // later snapshot removes its final card.
       onPrepareActionClose?.();
-      inspectObject(null);
+      // The viewer unmounts with the cast, so no leave will follow: close at once,
+      // even while a refusal holds hover previews back.
+      dismissPreview();
       const auto = resolveSingleActionDispatch(actions, target);
       if (auto) {
         dispatch(auto);
@@ -127,7 +126,7 @@ export function ZoneViewer({
       }
       onClose();
     },
-    [dispatch, inspectObject, onClose, onPrepareActionClose, setPendingAbilityChoice],
+    [dispatch, dismissPreview, onClose, onPrepareActionClose, setPendingAbilityChoice],
   );
 
   const zoneLabel = t(ZONE_TITLE_KEYS[zone]);
@@ -172,12 +171,10 @@ export function ZoneViewer({
               // viewer — `legalActionsByObject` (engine authority, keyed to the
               // player the permission was granted to) is the sole gate.
               const castActions = hasPriority
-                ? zoneSurfaceActionsForObject(legalActionsByObject, obj, obj.id)
+                ? collectObjectActions(legalActionsByObject, obj.id)
                 : [];
               const delveActions = canDelveFromGraveyard
-                ? collectObjectActions(legalActionsByObject, obj.id).filter((action) =>
-                    isManaObjectAction(action, obj),
-                  )
+                ? delveActionsForObject(waitingFor, legalActionsByObject, obj)
                 : [];
               const isValidTarget = currentLegalTargets.has(obj.id);
               // CR 406.3 + CR 702.75a + CR 702.143e: a face-down card sitting
@@ -276,6 +273,7 @@ function ZoneCard({
   // click that follows it in the capture phase, so this component needs neither
   // its own useLongPress nor a firedRef guard here.
   const hoverProps = useInspectHoverProps();
+  const sleeve = useObjectBack(obj.id);
   const timeCounter = timeCounterOf(useCounterDisplay(obj.id));
   const interactive = debugInteractionMode || isValidTarget || canDelve || canCast;
 
@@ -313,9 +311,17 @@ function ZoneCard({
           it must NOT be the raw `obj.face_down`, which is also true for the
           legitimate Hideaway/Foretell controller who the engine intends to
           let see the real card. */}
-      <CardImage {...objectImageProps(obj)} size="normal" faceDown={hiddenFromViewer} />
+      <CardImage {...objectImageProps(obj)} size="normal" sleeve={sleeve} faceDown={hiddenFromViewer} />
+      <AbilityChoiceRing objectId={hiddenFromViewer ? null : obj.id} />
       {showTimeCounter && timeCounter && (
-        <CounterTooltip type={timeCounter.counter} count={timeCounter.count}>
+        <CounterTooltip
+          type={timeCounter.counter}
+          count={timeCounter.count}
+          // An interactive card's tap targets, casts or delves it, or opens the
+          // debug menu; an inert card's tap does nothing, so a tap opens the
+          // counter's explanation instead.
+          touch={interactive ? "ignore" : "toggle"}
+        >
           <span
             aria-label={String(timeCounter.count)}
             className="absolute -right-1 -top-1 z-20 rounded-full border border-sky-100/70 bg-sky-700 px-1.5 py-0.5 text-xs font-bold leading-none text-white shadow"

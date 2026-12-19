@@ -1,14 +1,13 @@
 //! Live protection sets: Empty-Shrine Kannushi and Pledge of Loyalty.
-//! Regenerate integration_cards.json.gz after oracle-gen with gen-test-fixture.py;
+//! Regenerate integration_cards/ after oracle-gen with gen-test-fixture.py;
 //! the public-loader rows deliberately require fresh exported real cards.
-
-use std::io::Read;
 
 use engine::database::card_db::CardDatabase;
 use engine::game::combat::AttackTarget;
 use engine::game::coverage::{
     audit_resolver_features, build_parse_details_for_face, card_face_gaps,
 };
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::game::targeting::find_legal_targets;
@@ -209,7 +208,10 @@ fn kannushi_pledge_self_and_aura_protect_from_noncreature_color() {
         );
         cast(&mut runner, P1, sweep);
         assert_eq!(runner.state().objects[&protected].zone, Zone::Battlefield);
-        assert_eq!(runner.state().objects[&protected].damage_marked, 0);
+        assert_eq!(
+            runner.state().objects[&protected].damage_marked(Reader::Outside),
+            0
+        );
         assert_eq!(runner.state().objects[&victim].zone, Zone::Graveyard);
     }
     assert_grant(db(), "Empty-Shrine Kannushi", KANNUSHI, false);
@@ -408,7 +410,10 @@ fn kannushi_pledge_departure_removes_last_color() {
     cast_on(&mut runner, P1, destroy_last, last);
     assert_eq!(colors(&runner, host), vec![ManaColor::White]);
     cast_on(&mut runner, P1, bolt, host);
-    assert_eq!(runner.state().objects[&host].damage_marked, 3);
+    assert_eq!(
+        runner.state().objects[&host].damage_marked(Reader::Outside),
+        3
+    );
 }
 
 // CR 109.5 + CR 303.4e: the Aura's controller, not its owner or host, binds you.
@@ -581,10 +586,7 @@ fn kannushi_pledge_independent_protection_removes_matching_auras() {
 
 #[test]
 fn kannushi_pledge_export_and_game_state_roundtrip_keep_live_semantics() {
-    let mut json = String::new();
-    flate2::read::GzDecoder::new(&include_bytes!("../fixtures/integration_cards.json.gz")[..])
-        .read_to_string(&mut json)
-        .unwrap();
+    let json = engine::database::integration_fixture::json().unwrap();
     let string_db = CardDatabase::from_json_str(&json).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("cards.json");
@@ -632,10 +634,16 @@ fn kannushi_pledge_export_and_game_state_roundtrip_keep_live_semantics() {
         assert_eq!(runner.state().objects[&pacifism].zone, Zone::Graveyard);
         attached(&runner, pledge, host);
         cast(&mut runner, P1, sweep);
-        assert_eq!(runner.state().objects[&host].damage_marked, 0);
+        assert_eq!(
+            runner.state().objects[&host].damage_marked(Reader::Outside),
+            0
+        );
         assert_eq!(runner.state().objects[&host].zone, Zone::Battlefield);
         assert_eq!(runner.state().objects[&kannushi].zone, Zone::Battlefield);
-        assert_eq!(runner.state().objects[&kannushi].damage_marked, 0);
+        assert_eq!(
+            runner.state().objects[&kannushi].damage_marked(Reader::Outside),
+            0
+        );
         assert_grant(database, "Empty-Shrine Kannushi", KANNUSHI, false);
         assert_grant(database, "Pledge of Loyalty", PLEDGE, true);
     }
@@ -664,7 +672,10 @@ fn kannushi_pledge_protection_reaches_targeting() {
     assert!(legal.contains(&TargetRef::Object(sibling)));
     assert!(!legal.contains(&TargetRef::Object(host)));
     cast_on(&mut runner, P1, bolt, sibling);
-    assert_eq!(runner.state().objects[&sibling].damage_marked, 3);
+    assert_eq!(
+        runner.state().objects[&sibling].damage_marked(Reader::Outside),
+        3
+    );
 }
 
 // CR 702.16f: blocking reads the same concrete colors as targeting and damage.
@@ -707,10 +718,22 @@ fn kannushi_pledge_protection_reaches_blocking() {
         .declare_blockers(&[(red, sibling), (colorless, host)])
         .unwrap();
     runner.combat_damage();
-    assert_eq!(runner.state().objects[&host].damage_marked, 2);
-    assert_eq!(runner.state().objects[&sibling].damage_marked, 2);
-    assert_eq!(runner.state().objects[&red].damage_marked, 4);
-    assert_eq!(runner.state().objects[&colorless].damage_marked, 4);
+    assert_eq!(
+        runner.state().objects[&host].damage_marked(Reader::Outside),
+        2
+    );
+    assert_eq!(
+        runner.state().objects[&sibling].damage_marked(Reader::Outside),
+        2
+    );
+    assert_eq!(
+        runner.state().objects[&red].damage_marked(Reader::Outside),
+        4
+    );
+    assert_eq!(
+        runner.state().objects[&colorless].damage_marked(Reader::Outside),
+        4
+    );
     complete(&runner);
 }
 
@@ -802,7 +825,10 @@ fn kannushi_pledge_raw_oracle_and_nonbattlefield_colors() {
         outcome.final_waiting_for(),
         WaitingFor::Priority { .. }
     ));
-    assert_eq!(outcome.state().objects[&control].damage_marked, 3);
+    assert_eq!(
+        outcome.state().objects[&control].damage_marked(Reader::Outside),
+        3
+    );
     complete(&runner);
     assert_eq!(colors(&runner, kannushi), vec![ManaColor::White]);
 }
@@ -901,7 +927,13 @@ fn kannushi_pledge_prototype_entry_updates_existing_recipient() {
                 assert!(object.base_color.is_empty());
                 assert!(object.color.is_empty());
                 assert_eq!(object.mana_cost, normal_cost);
-                assert_eq!((object.power, object.toughness), (Some(7), Some(5)));
+                assert_eq!(
+                    (
+                        object.power(Reader::Outside),
+                        object.toughness(Reader::Outside)
+                    ),
+                    (Some(7), Some(5))
+                );
                 assert!(object.prototype_form.is_none());
                 assert!(object.card_types.core_types.contains(&CoreType::Artifact));
                 assert!(object.card_types.core_types.contains(&CoreType::Creature));
@@ -945,7 +977,10 @@ fn kannushi_pledge_prototype_entry_updates_existing_recipient() {
                     }
                 );
                 assert_eq!(
-                    (object.power, object.toughness),
+                    (
+                        object.power(Reader::Outside),
+                        object.toughness(Reader::Outside)
+                    ),
                     if prototype {
                         (Some(3), Some(3))
                     } else {
@@ -985,7 +1020,10 @@ fn kannushi_pledge_prototype_entry_updates_existing_recipient() {
                     }
                 );
                 assert_eq!(
-                    (object.power, object.toughness),
+                    (
+                        object.power(Reader::Outside),
+                        object.toughness(Reader::Outside)
+                    ),
                     if prototype {
                         (Some(3), Some(3))
                     } else {
@@ -1014,7 +1052,7 @@ fn kannushi_pledge_prototype_entry_updates_existing_recipient() {
                 // The existing entry blocker inspects statics, counters,
                 // attachments and controller overrides, not Ward keywords.
                 assert!(object.static_definitions.iter_all().next().is_none());
-                assert!(object.counters.is_empty());
+                assert!(object.counters(Reader::Outside).is_empty());
                 assert!(object.attached_to.is_none());
                 assert!(object.attachments.is_empty());
                 assert!(object

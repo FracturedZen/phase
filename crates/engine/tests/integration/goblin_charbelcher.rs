@@ -8,6 +8,7 @@
 //! The revealed land card is NOT put into a hand: every revealed card, the land
 //! included, goes to the library bottom.
 
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::game::visibility::{
@@ -226,7 +227,7 @@ fn pile_is_placed_after_damage_and_its_replacement() {
         "the Swans draw takes the revealed nonland cards"
     );
     assert_eq!(
-        runner.state().objects[&swans].damage_marked,
+        runner.state().objects[&swans].damage_marked(Reader::Outside),
         0,
         "the damage was prevented by Swans's replacement"
     );
@@ -743,7 +744,7 @@ fn reordered_reveal_is_not_republished_at_its_new_occurrence() {
                     card_ids,
                     card_names,
                     ..
-                } if card_names.contains(&"Forest".to_string()) => {
+                } if card_names.iter().any(|i: &String| i == "Forest") => {
                     Some((card_ids.clone(), card_names.clone()))
                 }
                 _ => None,

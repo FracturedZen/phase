@@ -1,3 +1,4 @@
+use engine::game::object_reads::Reader;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use engine::game::combat::{
@@ -20,7 +21,7 @@ use engine::types::counter::CounterType;
 use engine::types::definitions::Definitions;
 use engine::types::events::{BoundActivationCost, GameEvent, PlayerActionKind};
 use engine::types::game_state::{
-    AbilityActivationRecord, ActivationTargetFact, AutoPassMode, DepartedStackSpell,
+    AbilityActivationRecord, ActivationTargetFact, AutoPassMode, CyclingRecord, DepartedStackSpell,
     LandPlayRecord, LiminalEntrant, LiminalEntry, LinkedExileLki, LinkedExileSnapshot,
     PendingConniveReentry, PersistedGameState, PriorityPassingMode, SpellCastRecord, StackEntry,
     StackEntryKind, StackPaidSnapshot, StackResolutionAutoPassOverlay, StackResolutionBudget,
@@ -112,23 +113,25 @@ const NUMERIC_MAP_ROUND_TRIP_OWNERS: &[NumericRoundTripOwner] = &[
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::prepaid_mulligan_bottoms", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::loyalty_abilities_activated_this_turn", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::extra_loyalty_activations_this_turn", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
-    NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::object_tap_count_this_turn", map_key_types: &["ObjectId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::object_counter_placement_count_this_turn", map_key_types: &["ObjectId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::cards_exiled_with_source_this_turn", map_key_types: &["ObjectId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::first_card_drawn_this_turn", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::cards_drawn_this_turn", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::spells_cast_this_game", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::spells_cast_this_game_by_player", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
+    NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::cycles_completed_this_game_by_player", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::spells_cast_this_turn_by_player", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::abilities_activated_this_turn_by_player", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::lands_played_this_turn_by_player", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::attacking_creatures_this_turn", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::attacked_defenders_this_turn", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
+    NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::attacked_players_directly_this_turn", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::attacked_defenders_last_turn", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::creature_attacked_defenders_this_turn", map_key_types: &["ObjectId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::cards_discarded_this_turn_by_player", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::mana_spent_on_spells_this_turn", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::last_effect_counts_by_player", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
+    NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::scoped_reveal_sets", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::stack_trigger_event_batches", map_key_types: &["ObjectId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::stack_trigger_firings", map_key_types: &["ObjectId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::lki_cache", map_key_types: &["ObjectId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
@@ -137,8 +140,10 @@ const NUMERIC_MAP_ROUND_TRIP_OWNERS: &[NumericRoundTripOwner] = &[
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::lki_copiable_values_by_incarnation", map_key_types: &["ObjectId", "u64"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::departed_stack_spells", map_key_types: &["ObjectId", "u64"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::departed_activated_abilities", map_key_types: &["ObjectId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
+    NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::departed_triggered_abilities", map_key_types: &["ObjectId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::linked_exile_lki", map_key_types: &["ObjectId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::ring_level", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
+    NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::ring_tempt_count", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::ring_bearer", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::dungeon_progress", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
     NumericRoundTripOwner { id: "src/types/game_state.rs::GameState::planar_die_actions_this_turn", map_key_types: &["PlayerId"], group: RoundTripGroup::DirectGameState, numeric_deserializer: None },
@@ -156,6 +161,7 @@ const NUMERIC_MAP_ROUND_TRIP_OWNERS: &[NumericRoundTripOwner] = &[
     NumericRoundTripOwner { id: "src/types/game_state.rs::WaitingFor::DeclareBlockers::blocker_constraints", map_key_types: &["ObjectId"], group: RoundTripGroup::DeclareBlockers, numeric_deserializer: Some(NUMERIC_HASH_MAP_DESERIALIZER) },
     NumericRoundTripOwner { id: "src/types/game_state.rs::WaitingFor::DeclareBlockers::must_be_blocked_targets", map_key_types: &["ObjectId"], group: RoundTripGroup::DeclareBlockers, numeric_deserializer: Some(NUMERIC_HASH_MAP_DESERIALIZER) },
     NumericRoundTripOwner { id: "src/types/game_state.rs::WaitingFor::DeclareBlockers::block_capacities", map_key_types: &["ObjectId"], group: RoundTripGroup::DeclareBlockers, numeric_deserializer: Some(NUMERIC_HASH_MAP_DESERIALIZER) },
+    NumericRoundTripOwner { id: "src/types/game_state.rs::WaitingFor::DeclareBlockers::block_draft_rooms", map_key_types: &["ObjectId"], group: RoundTripGroup::DeclareBlockers, numeric_deserializer: Some(NUMERIC_HASH_MAP_DESERIALIZER) },
 ];
 
 fn owner_id(file: &str, owner: &str, variant: Option<&str>, field: &str) -> String {
@@ -277,15 +283,6 @@ fn expected_manifest() -> BTreeMap<String, OwnerSpec> {
         game_state,
         "GameState",
         None,
-        "post_replacement_token_choice_applied",
-        "Option<HashSet>",
-        Classification::Canonical(OPTION_HASH_SET),
-    );
-    add_spec(
-        &mut specs,
-        game_state,
-        "GameState",
-        None,
         "creature_types_dealt_combat_damage_this_turn",
         "im::HashSet",
         Classification::Canonical(IM_HASH_SET),
@@ -313,23 +310,25 @@ fn expected_manifest() -> BTreeMap<String, OwnerSpec> {
         "prepaid_mulligan_bottoms",
         "loyalty_abilities_activated_this_turn",
         "extra_loyalty_activations_this_turn",
-        "object_tap_count_this_turn",
         "object_counter_placement_count_this_turn",
         "cards_exiled_with_source_this_turn",
         "first_card_drawn_this_turn",
         "cards_drawn_this_turn",
         "spells_cast_this_game",
         "spells_cast_this_game_by_player",
+        "cycles_completed_this_game_by_player",
         "spells_cast_this_turn_by_player",
         "lands_played_this_turn_by_player",
         "attacking_creatures_this_turn",
         "cards_discarded_this_turn_by_player",
         "mana_spent_on_spells_this_turn",
         "last_effect_counts_by_player",
+        "scoped_reveal_sets",
         "stack_trigger_event_batches",
         "stack_trigger_firings",
         "linked_exile_lki",
         "ring_level",
+        "ring_tempt_count",
         "ring_bearer",
         "dungeon_progress",
         "planar_die_actions_this_turn",
@@ -382,6 +381,7 @@ fn expected_manifest() -> BTreeMap<String, OwnerSpec> {
     );
     for field in [
         "attacked_defenders_this_turn",
+        "attacked_players_directly_this_turn",
         "creature_attacked_defenders_this_turn",
     ] {
         add_spec(
@@ -418,6 +418,7 @@ fn expected_manifest() -> BTreeMap<String, OwnerSpec> {
         "lki_copiable_values",
         "tracked_object_sets",
         "departed_activated_abilities",
+        "departed_triggered_abilities",
     ] {
         add_spec(
             &mut specs,
@@ -496,6 +497,13 @@ fn expected_manifest() -> BTreeMap<String, OwnerSpec> {
             "im::HashMap",
             "with=\"tuple_key_map\"",
         ),
+        // CR 400.7: the tap tally is keyed by object incarnation and names its
+        // own `"<id>#<incarnation>"` string-key adapter.
+        (
+            "object_tap_count_this_turn",
+            "HashMap",
+            "with=\"object_incarnation_tally_map\"",
+        ),
     ] {
         add_spec(
             &mut specs,
@@ -534,6 +542,16 @@ fn expected_manifest() -> BTreeMap<String, OwnerSpec> {
         );
     }
 
+    add_spec(
+        &mut specs,
+        game_state,
+        "StagedBatchDelivery",
+        None,
+        "destruction_member_index",
+        "Option<HashMap>",
+        Classification::SerdeSkip,
+    );
+
     for (owner, field, shape) in [
         ("PublicStateDirty", "dirty_objects", "HashSet"),
         ("PublicStateDirty", "dirty_players", "HashSet"),
@@ -548,17 +566,6 @@ fn expected_manifest() -> BTreeMap<String, OwnerSpec> {
             field,
             shape,
             Classification::DeserializeOnlyOrRuntime,
-        );
-    }
-    for owner in ["LKISnapshot", "CounterAddedRecord"] {
-        add_spec(
-            &mut specs,
-            game_state,
-            owner,
-            None,
-            "counters",
-            "HashMap",
-            Classification::Canonical("with=\"counter_map_serde\""),
         );
     }
 
@@ -609,6 +616,13 @@ fn expected_manifest() -> BTreeMap<String, OwnerSpec> {
             "WaitingFor",
             Some("DeclareBlockers"),
             "block_capacities",
+            "HashMap",
+            HASH_MAP,
+        ),
+        (
+            "WaitingFor",
+            Some("DeclareBlockers"),
+            "block_draft_rooms",
             "HashMap",
             HASH_MAP,
         ),
@@ -709,12 +723,12 @@ fn expected_manifest() -> BTreeMap<String, OwnerSpec> {
             Classification::Canonical(HASH_MAP),
         ),
         (
-            "src/types/events.rs",
-            "EventObjectSnapshot",
+            "src/game/object_reads.rs",
+            "SnapshotCounters",
             None,
-            "counters",
+            "map",
             "HashMap",
-            Classification::Canonical("with=\"crate::types::counter::counter_map_serde\""),
+            Classification::Canonical("with=\"counter_map_serde\""),
         ),
         (
             "src/types/ability.rs",
@@ -909,6 +923,62 @@ fn expected_manifest() -> BTreeMap<String, OwnerSpec> {
             Classification::DeserializeOnlyOrRuntime,
         ),
         (
+            "src/game/combat.rs",
+            "SearchPruneBounds",
+            None,
+            "committed_per_attacker",
+            "HashMap",
+            Classification::DeserializeOnlyOrRuntime,
+        ),
+        (
+            "src/game/combat.rs",
+            "SearchPruneBounds",
+            None,
+            "committed_blockers",
+            "HashSet",
+            Classification::DeserializeOnlyOrRuntime,
+        ),
+        (
+            "src/game/combat.rs",
+            "SearchPruneBounds",
+            None,
+            "max_per_attacker",
+            "HashMap",
+            Classification::DeserializeOnlyOrRuntime,
+        ),
+        (
+            "src/game/combat.rs",
+            "ProbeSkipCache",
+            None,
+            "limits",
+            "HashMap",
+            Classification::DeserializeOnlyOrRuntime,
+        ),
+        (
+            "src/game/combat.rs",
+            "ProbeSkipCache",
+            None,
+            "maxed",
+            "HashSet",
+            Classification::DeserializeOnlyOrRuntime,
+        ),
+        (
+            "src/types/game_state.rs",
+            "BlockDeclarationBackup",
+            None,
+            "blocked_attackers_this_turn",
+            "HashSet",
+            Classification::Canonical(HASH_SET),
+        ),
+        (
+            "src/types/game_state.rs",
+            "BlockDeclarationBackup",
+            None,
+            "blocked_this_turn",
+            "HashSet",
+            Classification::Canonical(HASH_SET),
+        ),
+        (
             "src/game/zone_pipeline.rs",
             "ZoneChangeCause",
             Some("Draw"),
@@ -923,6 +993,22 @@ fn expected_manifest() -> BTreeMap<String, OwnerSpec> {
             "replacement_applied",
             "HashSet",
             Classification::DeserializeOnlyOrRuntime,
+        ),
+        (
+            "src/game/zone_pipeline.rs",
+            "MemberDeliveryOwner",
+            None,
+            "population_devour_snapshot",
+            "Option<HashSet>",
+            Classification::DeserializeOnlyOrRuntime,
+        ),
+        (
+            "src/types/game_state.rs",
+            "StagedBatchDelivery",
+            None,
+            "population_devour_snapshot",
+            "Option<HashSet>",
+            Classification::Canonical(OPTION_HASH_SET),
         ),
         (
             "src/game/effects/choose_one_of.rs",
@@ -971,6 +1057,7 @@ fn expected_manifest() -> BTreeMap<String, OwnerSpec> {
         "MoveCounter",
         "CreateToken",
         "TokenEntry",
+        "OutsideGameCardEntry",
         "Discard",
         "Tap",
         "Untap",
@@ -994,6 +1081,15 @@ fn expected_manifest() -> BTreeMap<String, OwnerSpec> {
             Classification::Canonical(HASH_SET),
         );
     }
+    add_spec(
+        &mut specs,
+        "src/types/proposed_event.rs",
+        "TokenBatch",
+        None,
+        "applied",
+        "HashSet",
+        Classification::Canonical(HASH_SET),
+    );
 
     for owner in NUMERIC_MAP_ROUND_TRIP_OWNERS {
         let spec = specs.get_mut(owner.id).unwrap_or_else(|| {
@@ -1236,6 +1332,10 @@ fn discovered_manifest() -> BTreeMap<String, DiscoveredOwner> {
             include_str!("../../src/game/game_object.rs"),
         ),
         (
+            "src/game/object_reads.rs",
+            include_str!("../../src/game/object_reads.rs"),
+        ),
+        (
             "src/game/combat.rs",
             include_str!("../../src/game/combat.rs"),
         ),
@@ -1378,7 +1478,7 @@ fn serde_hash_owner_census_is_exhaustive_and_every_canonical_owner_names_its_ada
 
     assert_eq!(
         NUMERIC_MAP_ROUND_TRIP_OWNERS.len(),
-        61,
+        66,
         "the reviewed numeric-map owner matrix must remain exact"
     );
     for group in [
@@ -1456,6 +1556,11 @@ fn build_populated_state(reverse: bool) -> GameState {
         .map(|player| (player, player.0 + 1))
         .collect();
 
+    state.ring_tempt_count = player_order
+        .into_iter()
+        .map(|player| (player, u32::from(player.0) + 5))
+        .collect();
+
     let inner_order = if reverse {
         [PlayerId(1), PlayerId(0)]
     } else {
@@ -1467,6 +1572,10 @@ fn build_populated_state(reverse: bool) -> GameState {
         [PlayerId(0), PlayerId(1)]
     };
     state.attacked_defenders_this_turn = outer_order
+        .into_iter()
+        .map(|player| (player, inner_order.into_iter().collect()))
+        .collect();
+    state.attacked_players_directly_this_turn = outer_order
         .into_iter()
         .map(|player| (player, inner_order.into_iter().collect()))
         .collect();
@@ -1526,10 +1635,10 @@ fn build_populated_state(reverse: bool) -> GameState {
         );
         attacker.card_types.core_types.push(CoreType::Creature);
         attacker.base_card_types = attacker.card_types.clone();
-        attacker.power = Some(2);
-        attacker.toughness = Some(3);
-        attacker.base_power = Some(2);
-        attacker.base_toughness = Some(3);
+        attacker.set_power(Some(2));
+        attacker.set_toughness(Some(3));
+        attacker.set_copiable_base_power(Some(2));
+        attacker.set_copiable_base_toughness(Some(3));
         attacker.base_characteristics_initialized = true;
         objects.push(attacker);
     }
@@ -1543,9 +1652,11 @@ fn build_populated_state(reverse: bool) -> GameState {
         );
         walker.card_types.core_types.push(CoreType::Planeswalker);
         walker.base_card_types = walker.card_types.clone();
-        walker.loyalty = Some(5);
+        walker.set_loyalty(Some(5));
         walker.base_loyalty = Some(5);
-        walker.counters.insert(CounterType::Loyalty, 5);
+        walker
+            .counters_mut(Reader::Outside)
+            .insert(CounterType::Loyalty, 5);
         walker.base_characteristics_initialized = true;
         walker.incarnation = incarnation;
         objects.push(walker);
@@ -1666,8 +1777,10 @@ fn assert_representative_membership(state: &GameState) {
         assert!(state.players_who_created_token_this_turn.contains(&player));
     }
     assert_eq!(state.ring_level.len(), 2);
+    assert_eq!(state.ring_tempt_count.len(), 2);
     assert_eq!(state.enduring_story.len(), 2);
     assert_eq!(state.attacked_defenders_this_turn.len(), 2);
+    assert_eq!(state.attacked_players_directly_this_turn.len(), 2);
     assert_eq!(state.steps_to_skip.len(), 2);
     assert_eq!(state.objects.len(), 6);
     assert_eq!(
@@ -1718,9 +1831,18 @@ fn assert_representative_membership(state: &GameState) {
         );
         assert_eq!(source.card_types.core_types, vec![CoreType::Creature]);
         assert_eq!(source.base_card_types, source.card_types);
-        assert_eq!((source.power, source.toughness), (Some(2), Some(3)));
         assert_eq!(
-            (source.base_power, source.base_toughness),
+            (
+                source.power(Reader::Outside),
+                source.toughness(Reader::Outside)
+            ),
+            (Some(2), Some(3))
+        );
+        assert_eq!(
+            (
+                source.copiable_base_power(Reader::Outside),
+                source.copiable_base_toughness(Reader::Outside)
+            ),
             (Some(2), Some(3))
         );
         let object = &state.objects[&destination];
@@ -1733,8 +1855,11 @@ fn assert_representative_membership(state: &GameState) {
         assert_eq!(object.card_types.core_types, vec![CoreType::Planeswalker]);
         assert_eq!(object.base_card_types, object.card_types);
         assert_eq!(object.incarnation, incarnation);
-        assert_eq!((object.base_loyalty, object.loyalty), (Some(5), Some(5)));
-        assert_eq!(object.counters[&CounterType::Loyalty], 5);
+        assert_eq!(
+            (object.base_loyalty, object.loyalty(Reader::Outside)),
+            (Some(5), Some(5))
+        );
+        assert_eq!(object.counters(Reader::Outside)[&CounterType::Loyalty], 5);
         let expected = ObjectIncarnationRef {
             object_id: destination,
             incarnation,
@@ -1805,6 +1930,8 @@ fn build_all_direct_numeric_maps_state() -> GameState {
         (
             ObjectId(1),
             LiminalEntry {
+                blocking_attacker: None,
+                copy_settlement: None,
                 object: LiminalEntrant::Token(TokenProjection::materialize(first.clone())),
                 name: "First liminal".to_string(),
                 source_id: ObjectId(11),
@@ -1826,6 +1953,8 @@ fn build_all_direct_numeric_maps_state() -> GameState {
         (
             ObjectId(2),
             LiminalEntry {
+                blocking_attacker: None,
+                copy_settlement: None,
                 object: LiminalEntrant::Token(TokenProjection::materialize(second.clone())),
                 name: "Second liminal".to_string(),
                 source_id: ObjectId(22),
@@ -1969,7 +2098,10 @@ fn build_all_direct_numeric_maps_state() -> GameState {
     state.loyalty_abilities_activated_this_turn =
         HashMap::from([(PlayerId(0), 1), (PlayerId(1), 2)]);
     state.extra_loyalty_activations_this_turn = HashMap::from([(PlayerId(0), 2), (PlayerId(1), 3)]);
-    state.object_tap_count_this_turn = HashMap::from([(ObjectId(1), 1), (ObjectId(2), 2)]);
+    state.object_tap_count_this_turn = HashMap::from([
+        (ObjectIncarnationRef::of(ObjectId(1), 1), 1),
+        (ObjectIncarnationRef::of(ObjectId(2), 3), 2),
+    ]);
     state.object_counter_placement_count_this_turn =
         HashMap::from([(ObjectId(1), 3), (ObjectId(2), 4)]);
     state.cards_exiled_with_source_this_turn = HashMap::from([
@@ -2004,6 +2136,21 @@ fn build_all_direct_numeric_maps_state() -> GameState {
         (PlayerId(0), im::Vector::from(vec![first_spell])),
         (PlayerId(1), im::Vector::from(vec![second_spell])),
     ]);
+    let first_cycle = CyclingRecord {
+        name: "First cycled card".to_owned(),
+        turn: 1,
+    };
+    let second_cycle = CyclingRecord {
+        name: "Second cycled card".to_owned(),
+        turn: 2,
+    };
+    state.cycles_completed_this_game_by_player = HashMap::from([
+        (PlayerId(0), im::Vector::unit(first_cycle.clone())),
+        (
+            PlayerId(1),
+            im::Vector::from(vec![first_cycle, second_cycle]),
+        ),
+    ]);
     state.lands_played_this_turn_by_player = HashMap::from([
         (
             PlayerId(0),
@@ -2020,6 +2167,16 @@ fn build_all_direct_numeric_maps_state() -> GameState {
     ]);
     state.attacking_creatures_this_turn = HashMap::from([(PlayerId(0), 1), (PlayerId(1), 2)]);
     state.attacked_defenders_this_turn = HashMap::from([
+        (
+            PlayerId(0),
+            [PlayerId(1), PlayerId(0)].into_iter().collect(),
+        ),
+        (
+            PlayerId(1),
+            [PlayerId(0), PlayerId(1)].into_iter().collect(),
+        ),
+    ]);
+    state.attacked_players_directly_this_turn = HashMap::from([
         (
             PlayerId(0),
             [PlayerId(1), PlayerId(0)].into_iter().collect(),
@@ -2192,6 +2349,32 @@ fn build_all_direct_numeric_maps_state() -> GameState {
         (ObjectId(1), departed_activation(ObjectId(1), PlayerId(0))),
         (ObjectId(2), departed_activation(ObjectId(2), PlayerId(1))),
     ]);
+    let departed_trigger = |entry_id: ObjectId, controller: PlayerId| StackEntry {
+        id: entry_id,
+        source_id: entry_id,
+        controller,
+        kind: StackEntryKind::TriggeredAbility {
+            source_id: entry_id,
+            ability: Box::new(ResolvedAbility::new(
+                Effect::NoOp,
+                Vec::new(),
+                entry_id,
+                controller,
+            )),
+            condition: None,
+            trigger_event: None,
+            description: None,
+            source_name: String::new(),
+            subject_match_count: None,
+            damage_total: None,
+            die_result: None,
+            provenance: None,
+        },
+    };
+    state.departed_triggered_abilities = im::HashMap::from_iter([
+        (ObjectId(1), departed_trigger(ObjectId(1), PlayerId(0))),
+        (ObjectId(2), departed_trigger(ObjectId(2), PlayerId(1))),
+    ]);
     state.linked_exile_lki = HashMap::from([
         (
             ObjectId(1),
@@ -2203,6 +2386,7 @@ fn build_all_direct_numeric_maps_state() -> GameState {
                     owner: PlayerId(0),
                     mana_value: 1,
                     incarnation: 2,
+                    supplier: None,
                 }],
             }],
         ),
@@ -2217,6 +2401,7 @@ fn build_all_direct_numeric_maps_state() -> GameState {
                         owner: PlayerId(1),
                         mana_value: 2,
                         incarnation: 5,
+                        supplier: None,
                     }],
                 },
                 LinkedExileLki {
@@ -2227,12 +2412,14 @@ fn build_all_direct_numeric_maps_state() -> GameState {
                         owner: PlayerId(0),
                         mana_value: 3,
                         incarnation: 9,
+                        supplier: None,
                     }],
                 },
             ],
         ),
     ]);
     state.ring_level = HashMap::from([(PlayerId(0), 1), (PlayerId(1), 2)]);
+    state.ring_tempt_count = HashMap::from([(PlayerId(0), 5), (PlayerId(1), 6)]);
     state.ring_bearer = HashMap::from([
         (PlayerId(0), Some(ObjectId(1))),
         (PlayerId(1), Some(ObjectId(2))),
@@ -2295,11 +2482,13 @@ fn every_direct_numeric_key_game_state_map_round_trips_populated() {
         "cards_drawn_this_turn",
         "spells_cast_this_game",
         "spells_cast_this_game_by_player",
+        "cycles_completed_this_game_by_player",
         "spells_cast_this_turn_by_player",
         "abilities_activated_this_turn_by_player",
         "lands_played_this_turn_by_player",
         "attacking_creatures_this_turn",
         "attacked_defenders_this_turn",
+        "attacked_players_directly_this_turn",
         "attacked_defenders_last_turn",
         "creature_attacked_defenders_this_turn",
         "cards_discarded_this_turn_by_player",
@@ -2312,16 +2501,18 @@ fn every_direct_numeric_key_game_state_map_round_trips_populated() {
         "lki_copiable_values_by_incarnation",
         "departed_stack_spells",
         "departed_activated_abilities",
+        "departed_triggered_abilities",
         "linked_exile_lki",
         "ring_level",
+        "ring_tempt_count",
         "ring_bearer",
         "dungeon_progress",
         "planar_die_actions_this_turn",
     ];
     assert_eq!(
         direct_fields.len(),
-        46,
-        "private stack_trigger_firings is covered by its unit test"
+        50,
+        "private stack_trigger_firings and scoped_reveal_sets have their own unit tests"
     );
     for field in direct_fields {
         let value = &before[field];
@@ -2665,6 +2856,7 @@ fn declare_blockers_numeric_maps_round_trip_through_value_bare_raw_and_trusted()
             (ObjectId(4), vec![ObjectId(1)]),
         ]),
         block_capacities: HashMap::from([(ObjectId(3), Some(1)), (ObjectId(4), None)]),
+        block_draft_rooms: HashMap::from([(ObjectId(3), vec![1]), (ObjectId(4), vec![2, 1])]),
     };
     let value = waiting_value(&waiting);
     for field in [
@@ -2673,6 +2865,7 @@ fn declare_blockers_numeric_maps_round_trip_through_value_bare_raw_and_trusted()
         "blocker_constraints",
         "must_be_blocked_targets",
         "block_capacities",
+        "block_draft_rooms",
     ] {
         assert_eq!(
             value["data"][field].as_object().map(serde_json::Map::len),
@@ -2695,6 +2888,7 @@ fn declare_blockers_numeric_maps_round_trip_through_value_bare_raw_and_trusted()
         blocker_constraints: HashMap::new(),
         must_be_blocked_targets: HashMap::new(),
         block_capacities: HashMap::new(),
+        block_draft_rooms: HashMap::new(),
     };
     let empty_value = waiting_value(&empty);
     assert_eq!(
@@ -2837,6 +3031,9 @@ fn real_game_state_hash_owners_are_canonical_and_round_trip_across_all_persisten
     );
     assert!(forward_json.contains("\"ring_level\":{\"0\":1,\"1\":2}"));
     assert!(forward_json.contains("\"attacked_defenders_this_turn\":{\"0\":[0,1],\"1\":[0,1]}"));
+    assert!(
+        forward_json.contains("\"attacked_players_directly_this_turn\":{\"0\":[0,1],\"1\":[0,1]}")
+    );
     assert!(forward_json.contains("\"attacked_defenders_last_turn\":{\"0\":[0,1],\"1\":[0,1]}"));
     assert!(forward_json
         .contains("\"steps_to_skip\":[{\"PreCombatMain\":1,\"PostCombatMain\":2},{\"End\":3}]"));
@@ -2937,8 +3134,8 @@ fn stack_resolution_session_fixture(budget: StackResolutionBudget) -> GameState 
         controller: PlayerId(2),
         kind: StackEntryKind::KeywordAction {
             action: KeywordAction::Equip {
-                equipment_id: ObjectId(9_004),
-                target_creature_id: ObjectId(9_005),
+                equipment: ObjectIncarnationRef::of(ObjectId(9_004), 0),
+                target_creature: ObjectIncarnationRef::of(ObjectId(9_005), 0),
             },
         },
     };
@@ -2949,7 +3146,7 @@ fn stack_resolution_session_fixture(budget: StackResolutionBudget) -> GameState 
         ],
         cursor: 1,
         representatives: BTreeSet::from([PlayerId(0), PlayerId(2)]),
-        verified_pass_representatives: BTreeSet::new(),
+        verified_pass_owners: BTreeSet::new(),
         budget,
         policy: StackResolutionPolicy::RecheckNoMeaningfulPriorityAction,
         auto_pass_overlay: StackResolutionAutoPassOverlay {

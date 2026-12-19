@@ -360,7 +360,7 @@ mod tests {
             display_name: "Host",
             password: None,
             timer_seconds: None,
-            player_count: 2,
+            player_count: 3,
             format_config: Some(&format_config),
             room_name: None,
             host_peer_id: None,
@@ -659,10 +659,7 @@ mod tests {
             section: DeckSection::MainDeck,
             name: name.to_string(),
             count: 1,
-            printing: CardPrinting {
-                set_code: set_code.to_string(),
-                collector_number: collector_number.to_string(),
-            },
+            printing: CardPrinting::owner(set_code, collector_number),
         }
     }
 

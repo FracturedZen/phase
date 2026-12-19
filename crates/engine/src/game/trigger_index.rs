@@ -99,9 +99,12 @@ fn narrow_core_type(filter: &Option<TargetFilter>) -> Option<CoreType> {
         // Non-narrow filter shapes — broad emission carries the trigger.
         // CR 308.1: Kindred is a non-permanent supplemental type, never a
         // narrowing battlefield-trigger card type.
+        // CR 314.1: Scheme is a command-zone card type, never a narrowing
+        // battlefield-trigger card type.
         TypeFilter::Instant
         | TypeFilter::Sorcery
         | TypeFilter::Kindred
+        | TypeFilter::Scheme
         | TypeFilter::Permanent
         | TypeFilter::Card
         | TypeFilter::Any
@@ -194,7 +197,13 @@ pub(crate) fn keys_from_trigger_def(def: &TriggerDefinition) -> (Keys, bool) {
         | TriggerMode::DamageReceived
         | TriggerMode::ExcessDamage
         | TriggerMode::ExcessDamageAll => push(TriggerEventKey::DealsDamage),
-        TriggerMode::DamagePreventedOnce => return (keys, true),
+        // CR 615.13: prevention triggers consult only the `DamagePrevented` bucket.
+        // The event side already pushes this key (see the `GameEvent::DamagePrevented`
+        // arm below), so the two halves now agree and the mode leaves the
+        // all-triggers fallback. Deliberately NOT folded into the `DealsDamage` arm
+        // above — prevention is a distinct event with its own key, and folding would
+        // re-widen the consult set.
+        TriggerMode::DamagePreventedOnce => push(TriggerEventKey::DamagePrevented),
 
         // --- Spells / abilities ---
         TriggerMode::SpellCast | TriggerMode::SpellCastOrCopy | TriggerMode::SpellCopy => {
@@ -437,7 +446,7 @@ pub(crate) fn keys_from_trigger_def(def: &TriggerDefinition) -> (Keys, bool) {
         | TriggerMode::Exploited => return (keys, true),
 
         // --- Triggered mechanics with dedicated event keys ---
-        TriggerMode::Explored => push(TriggerEventKey::Explored),
+        TriggerMode::Explored { .. } => push(TriggerEventKey::Explored),
         TriggerMode::Discover => push(TriggerEventKey::DiscoverResolved),
         TriggerMode::Adapt => push(TriggerEventKey::AdaptResolved),
         TriggerMode::Connives => push(TriggerEventKey::ConniveResolved),
@@ -516,6 +525,7 @@ pub(crate) fn keys_from_event(event: &GameEvent, state: &GameState) -> Keys {
         GameEvent::CreatureExerted { .. } => push(TriggerEventKey::Exerted),
         GameEvent::CreatureEnlisted { .. } => push(TriggerEventKey::Enlisted),
         GameEvent::ArmyAmassed { .. } => {}
+        GameEvent::Explored { .. } => push(TriggerEventKey::Explored),
         GameEvent::Foretold { .. } => push(TriggerEventKey::Foretold),
         // CR 702.143c: "becomes foretold" via an effect is NOT the foretell
         // special action, so it produces no trigger key (a "whenever you
@@ -776,6 +786,7 @@ pub(crate) fn keys_from_event(event: &GameEvent, state: &GameState) -> Keys {
         GameEvent::CascadeMissed { .. }
         | GameEvent::CardNamed { .. }
         | GameEvent::CardPredicateGuessMade { .. }
+        | GameEvent::FaceDilemmaPlaced { .. }
         | GameEvent::DebugActionUsed { .. }
         | GameEvent::DebugPermissionGranted { .. }
         | GameEvent::DebugPermissionRevoked { .. } => {}
@@ -798,7 +809,10 @@ fn keys_from_effect_kind(kind: EffectKind, push: &mut impl FnMut(TriggerEventKey
             push(TriggerEventKey::ChangesController)
         }
         EffectKind::Fight => push(TriggerEventKey::Fight),
-        EffectKind::Explore => push(TriggerEventKey::Explored),
+        // CR 701.44b: explore triggers match `GameEvent::Explored`, not the
+        // instruction's `EffectResolved` bookkeeping (which a replaced explore
+        // also emits, CR 603.2g).
+        EffectKind::Explore => {}
         EffectKind::Discover => push(TriggerEventKey::DiscoverResolved),
         EffectKind::Adapt => push(TriggerEventKey::AdaptResolved),
         EffectKind::Connive => push(TriggerEventKey::ConniveResolved),
@@ -947,9 +961,11 @@ fn keys_from_effect_kind(kind: EffectKind, push: &mut impl FnMut(TriggerEventKey
         | EffectKind::VentureIntoDungeon
         | EffectKind::VentureInto
         | EffectKind::TakeTheInitiative
+        | EffectKind::ArrangeLibraryTop
         | EffectKind::ArrangePlanarDeckTop
         | EffectKind::Planeswalk
         | EffectKind::AbandonScheme
+        | EffectKind::SetSchemeInMotion
         | EffectKind::ChaosEnsues
         // Redistribute emits LifeChanged handled by that event's own arm; no
         // EffectResolved-dispatching matcher. No-op here.
@@ -1025,6 +1041,9 @@ fn keys_from_effect_kind(kind: EffectKind, push: &mut impl FnMut(TriggerEventKey
         // off the `AttackerBecameBlocked` GameEvent (see the event→key
         // map above), not off `EffectResolved`, so this kind emits no key here.
         | EffectKind::BecomeBlocked
+        // CR 508.7a: a reselected creature is not considered to have attacked
+        // again, so a reselection keys no attack trigger.
+        | EffectKind::ReselectAttackTarget
         | EffectKind::Conjure
         | EffectKind::CreateCardCopyByName
         | EffectKind::Intensify
@@ -1413,11 +1432,17 @@ mod tests {
                 CausedAbilitySource::CausingObject,
             ),
             (
-                TriggerCause::EntersBattlefield { core_types: vec![] },
+                TriggerCause::EntersBattlefield {
+                    core_types: vec![],
+                    entrant: crate::types::statics::CausingObject::Any,
+                },
                 CausedAbilitySource::CausingObject,
             ),
             (
-                TriggerCause::EntersBattlefield { core_types: vec![] },
+                TriggerCause::EntersBattlefield {
+                    core_types: vec![],
+                    entrant: crate::types::statics::CausingObject::Any,
+                },
                 CausedAbilitySource::Any,
             ),
         ] {
@@ -1450,6 +1475,53 @@ mod tests {
         assert!(keys.contains(&TriggerEventKey::Sacrificed));
         assert!(keys.contains(&TriggerEventKey::LeaveBattlefield(Some(CoreType::Creature))));
         assert!(keys.contains(&TriggerEventKey::Dies(Some(CoreType::Creature))));
+    }
+
+    /// CR 615.13: `DamagePreventedOnce` is routed by the dedicated
+    /// `DamagePrevented` key, NOT by the all-triggers fallback.
+    ///
+    /// Revert-failing: restoring `=> return (keys, true)` makes `keys` empty and
+    /// `route` true, flipping both assertions. The paired `keys_from_event`
+    /// assertion proves the two halves of the index agree, so the key is live
+    /// rather than merely present on the definition side.
+    #[test]
+    fn damage_prevented_once_uses_keyed_lookup_not_fallback() {
+        let def = TriggerDefinition::new(TriggerMode::DamagePreventedOnce);
+        let (keys, route) = keys_from_trigger_def(&def);
+        assert!(
+            keys.contains(&TriggerEventKey::DamagePrevented),
+            "prevention triggers must register under the DamagePrevented key"
+        );
+        assert!(
+            !route,
+            "prevention triggers must leave the all-triggers fallback bucket"
+        );
+
+        // Paired reach-guard: the event side pushes the same key, so a
+        // `DamagePrevented` event actually consults this bucket.
+        let state = GameState::new_two_player(42);
+        let event_keys = keys_from_event(
+            &GameEvent::DamagePrevented {
+                source_id: ObjectId(1),
+                target: crate::types::ability::TargetRef::Player(PlayerId(0)),
+                amount: 4,
+            },
+            &state,
+        );
+        assert!(
+            event_keys.contains(&TriggerEventKey::DamagePrevented),
+            "the event side must push the key the definition side registers under"
+        );
+
+        // Negative: an unrelated event does not consult the prevention bucket.
+        let unrelated = keys_from_event(
+            &GameEvent::CardsDrawn {
+                player_id: PlayerId(0),
+                count: 1,
+            },
+            &state,
+        );
+        assert!(!unrelated.contains(&TriggerEventKey::DamagePrevented));
     }
 
     #[test]
@@ -1506,6 +1578,42 @@ mod tests {
         assert!(keys.contains(&TriggerEventKey::BeginningOfPhase(
             crate::types::phase::Phase::Upkeep
         )));
+    }
+
+    #[test]
+    fn explored_keys_come_from_the_explored_event_not_effect_resolved() {
+        use crate::types::triggers::ExploredCard;
+        // CR 701.44a + CR 701.44b: every revealed-card qualifier registers
+        // under the one `Explored` key.
+        for revealed in [None, Some(ExploredCard::Land), Some(ExploredCard::Nonland)] {
+            let def = TriggerDefinition::new(TriggerMode::Explored { revealed });
+            let (keys, route) = keys_from_trigger_def(&def);
+            assert_eq!(keys.as_slice(), [TriggerEventKey::Explored]);
+            assert!(!route);
+        }
+
+        let state = GameState::new_two_player(42);
+        // Reach-guard: the dedicated explore event yields the key.
+        let explored_keys = keys_from_event(
+            &GameEvent::Explored {
+                explorer: None,
+                revealed: Some(ExploredCard::Nonland),
+            },
+            &state,
+        );
+        assert!(explored_keys.contains(&TriggerEventKey::Explored));
+
+        // CR 603.2g: the instruction's `EffectResolved` bookkeeping (also
+        // emitted by a replaced explore) yields no explore key.
+        let resolved_keys = keys_from_event(
+            &GameEvent::EffectResolved {
+                kind: EffectKind::Explore,
+                source_id: ObjectId(1),
+                subject: None,
+            },
+            &state,
+        );
+        assert!(!resolved_keys.contains(&TriggerEventKey::Explored));
     }
 
     #[test]

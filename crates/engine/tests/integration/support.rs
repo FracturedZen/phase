@@ -7,29 +7,31 @@
 //! build, but the suite only references a few hundred distinct cards.
 //!
 //! So [`shared_card_db`] loads a small committed fixture
-//! (`tests/fixtures/integration_cards.json.gz`, a strict subset of the export) that
+//! (`tests/fixtures/integration_cards/`, a strict subset of the export) that
 //! parses in milliseconds. Regenerate it with `python3 scripts/gen-test-fixture.py`
 //! after adding a test that references a new card; set `FORGE_TEST_FULL_DB=1` to
 //! force the full export. [`shared_card_export_json`] still loads the full export
 //! for the few drift-guard tests that must inspect every card.
 
-use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use engine::analysis::decision_template::IterationCount;
+use engine::analysis::loop_check::ShortcutResponse;
 use engine::database::card_db::CardDatabase;
-use engine::game::scenario::GameRunner;
+use engine::database::integration_fixture;
+use engine::game::scenario::{GameRunner, P0, P1};
 use engine::game::triggers::trigger_source_context_for_latch;
 use engine::types::actions::GameAction;
 use engine::types::card::CardFace;
 use engine::types::events::GameEvent;
 use engine::types::game_state::{
-    GameState, NamedChoiceSource, NamedChoiceSourceBinding, WaitingFor,
+    CastPaymentMode, GameState, NamedChoiceSource, NamedChoiceSourceBinding, PendingTriggerSummary,
+    WaitingFor,
 };
 use engine::types::identifiers::ObjectId;
+use engine::types::resolved_commands::ResolvedRulesCommand;
 use engine::types::TargetRef;
-use flate2::read::GzDecoder;
 use serde_json::{Map, Value};
 
 /// Builds the exact object-and-resolution authority used by persisted named
@@ -79,19 +81,8 @@ fn export_path() -> PathBuf {
     }
 }
 
-/// Path to the curated integration-test fixture (a subset of the export).
-// TWIN-SYNC: keep this fixture path in lockstep with src/test_support.rs.
-fn fixture_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/integration_cards.json.gz")
-}
-
-fn load_fixture(path: &Path) -> CardDatabase {
-    let file = File::open(path).expect("fixture should open");
-    let reader = BufReader::new(file);
-    CardDatabase::from_compressed_export_cached(reader, |gz| {
-        std::io::read_to_string(GzDecoder::new(gz))
-    })
-    .expect("fixture should load")
+fn load_fixture() -> CardDatabase {
+    CardDatabase::from_integration_fixture_cached().expect("fixture should load")
 }
 
 /// Returns the shared, process-wide card database, loading it on first use.
@@ -103,9 +94,8 @@ fn load_fixture(path: &Path) -> CardDatabase {
 pub fn shared_card_db() -> Option<&'static CardDatabase> {
     static DB: OnceLock<Option<CardDatabase>> = OnceLock::new();
     DB.get_or_init(|| {
-        let fixture = fixture_path();
-        if std::env::var_os("FORGE_TEST_FULL_DB").is_none() && fixture.exists() {
-            return Some(load_fixture(&fixture));
+        if std::env::var_os("FORGE_TEST_FULL_DB").is_none() && integration_fixture::exists() {
+            return Some(load_fixture());
         }
         let path = export_path();
         if !path.exists() {
@@ -205,4 +195,376 @@ pub fn advance_until_stack_empty_and_collect_events(runner: &mut GameRunner) -> 
         events.extend(result.events);
     }
     events
+}
+
+/// Applies one recorded command through its owning authority's applier, the
+/// replay a journal slice is checked by. The error is the applier's, rendered.
+pub fn try_apply_resolved_command(
+    state: &mut GameState,
+    command: &ResolvedRulesCommand,
+) -> Result<(), String> {
+    engine::game::period_batch::apply_command(state, command).map_err(|error| format!("{error:?}"))
+}
+
+/// The serialized state without the prompt-transition journal entries, the node markers left
+/// alone by their removal, and the ordinal gaps both leave: command and settlement-node ordinals
+/// are renumbered to the count of kept ones below them, wherever the state holds one.
+pub fn state_modulo_journal_ordinals(state: &GameState) -> Value {
+    let mut value = serde_json::to_value(state).expect("state serializes");
+    let journal = &mut value["resolved_rules_journal"];
+    let ordinal = |entry: &Value, key: &str| entry[key].as_u64().expect("ordinals are integers");
+    let entries = journal["entries"].as_array_mut().expect("journal entries");
+    let mut removed: std::collections::BTreeSet<u64> = entries
+        .iter()
+        .filter(|entry| entry["command"].get("PromptTransition").is_some())
+        .map(|entry| ordinal(entry, "ordinal"))
+        .collect();
+    let markers: Vec<(u64, Value)> = entries
+        .iter()
+        .filter(|entry| entry.get("command").is_none_or(Value::is_null))
+        .map(|entry| (ordinal(entry, "ordinal"), entry["node"].clone()))
+        .collect();
+    let mut removed_nodes = Vec::new();
+    for node in journal["nodes"].as_array_mut().expect("journal nodes") {
+        let identity = node["identity"].clone();
+        let Some(ordinals) = node
+            .get_mut("journal_ordinals")
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        let before = ordinals.len();
+        ordinals.retain(|o| !removed.contains(&o.as_u64().expect("ordinals are integers")));
+        let marker_only = ordinals.len() == 1
+            && markers.iter().any(|(marker, marked)| {
+                Some(*marker) == ordinals[0].as_u64() && *marked == identity
+            });
+        if ordinals.len() < before && marker_only {
+            removed.insert(ordinals[0].as_u64().expect("ordinals are integers"));
+            removed_nodes.push(ordinal(node, "ordinal"));
+        }
+    }
+    let entries = journal["entries"].as_array_mut().expect("journal entries");
+    entries.retain(|entry| !removed.contains(&ordinal(entry, "ordinal")));
+    let kept_commands: Vec<u64> = entries.iter().map(|e| ordinal(e, "ordinal")).collect();
+    let nodes = journal["nodes"].as_array_mut().expect("journal nodes");
+    nodes.retain(|node| !removed_nodes.contains(&ordinal(node, "ordinal")));
+    let kept_nodes: Vec<u64> = nodes.iter().map(|n| ordinal(n, "ordinal")).collect();
+    let rank = |kept: &[u64], o: u64| Value::from(kept.iter().filter(|k| **k < o).count());
+
+    fn renumber(value: &mut Value, command: &dyn Fn(u64) -> Value, node: &dyn Fn(u64) -> Value) {
+        match value {
+            Value::Object(map) => {
+                if map.len() == 1 {
+                    let (key, inner) = map.iter_mut().next().expect("one key");
+                    if let Some(o) = inner.as_u64() {
+                        match key.as_str() {
+                            "Proposal" | "PlayerLeave" => return *inner = command(o),
+                            "ActivatedMana" | "TriggeredMana" | "Payment" => {
+                                return *inner = node(o)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                map.values_mut()
+                    .for_each(|inner| renumber(inner, command, node));
+            }
+            Value::Array(items) => items
+                .iter_mut()
+                .for_each(|inner| renumber(inner, command, node)),
+            _ => {}
+        }
+    }
+    let command = |o: u64| rank(&kept_commands, o);
+    let node = |o: u64| rank(&kept_nodes, o);
+    renumber(&mut value, &command, &node);
+    let journal = &mut value["resolved_rules_journal"];
+    journal["next_command_ordinal"] =
+        command(journal["next_command_ordinal"].as_u64().expect("allocator"));
+    journal["next_settlement_node_ordinal"] = node(
+        journal["next_settlement_node_ordinal"]
+            .as_u64()
+            .expect("allocator"),
+    );
+    for entry in journal["entries"].as_array_mut().expect("journal entries") {
+        entry["ordinal"] = command(ordinal(entry, "ordinal"));
+    }
+    for node_value in journal["nodes"].as_array_mut().expect("journal nodes") {
+        node_value["ordinal"] = node(ordinal(node_value, "ordinal"));
+        if let Some(ordinals) = node_value
+            .get_mut("journal_ordinals")
+            .and_then(Value::as_array_mut)
+        {
+            for o in ordinals.iter_mut() {
+                *o = command(o.as_u64().expect("ordinals are integers"));
+            }
+        }
+    }
+    if let Some(settles) = journal.get_mut("settles").and_then(Value::as_array_mut) {
+        for o in settles.iter_mut() {
+            *o = command(o.as_u64().expect("ordinals are integers"));
+        }
+    }
+    value
+}
+
+/// CR 615.13: what one parked two-phase damage batch has prevented so far — its
+/// `ParkedDamageBatch::prevention_tally`, published once when the batch completes.
+pub struct ParkedBatchView {
+    pub tally: Vec<engine::types::game_state::PreventedDamageEntry>,
+}
+
+/// The parked damage batches on the resolution stack (each an
+/// `Effect::ResumeDamageBatch` carrier), bottom first.
+pub trait ParkedBatchViews {
+    fn parked_batch_views(&self) -> Vec<ParkedBatchView>;
+}
+
+impl ParkedBatchViews for engine::types::game_state::GameState {
+    fn parked_batch_views(&self) -> Vec<ParkedBatchView> {
+        self.resolution_stack
+            .iter()
+            .filter_map(|frame| match frame {
+                engine::types::resolution::ResolutionFrame::AbilityContinuation(frame)
+                    if matches!(
+                        frame.pending.chain.effect,
+                        engine::types::ability::Effect::ResumeDamageBatch { .. }
+                    ) =>
+                {
+                    Some(ParkedBatchView {
+                        tally: frame
+                            .pending
+                            .chain
+                            .context
+                            .parked_damage_batch
+                            .as_deref()
+                            .map(|parked| parked.prevention_tally.clone())
+                            .unwrap_or_default(),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// How a loop-shortcut test driver answers the prompts one repetition raises.
+pub struct LoopPromptAnswers<F> {
+    /// The creature targeted by an untap/tap trigger (e.g. Retreat to Coralhelm).
+    pub untap: Option<ObjectId>,
+    /// The land returned to hand by a bounce trigger (e.g. Azorius Chancery).
+    pub bounce: Option<ObjectId>,
+    /// Orders a simultaneous trigger-ordering prompt given its [`PendingTriggerSummary`] slice.
+    pub order: F,
+}
+
+/// Answers prompts until the stack settles at a priority window or a loop shortcut is offered;
+/// returns whether a shortcut was offered. Panics immediately on any unexpected prompt.
+pub fn settle_loop_repetition<F: FnMut(&[PendingTriggerSummary]) -> Vec<usize>>(
+    runner: &mut GameRunner,
+    answers: &mut LoopPromptAnswers<F>,
+) -> bool {
+    for _ in 0..2_000 {
+        match runner.state().waiting_for.clone() {
+            WaitingFor::LoopShortcut { .. } => return true,
+            WaitingFor::Priority { .. } if runner.state().stack.is_empty() => return false,
+            WaitingFor::Priority { .. } => {
+                runner.act(GameAction::PassPriority).expect("pass");
+            }
+            WaitingFor::OptionalEffectChoice { .. } => {
+                runner
+                    .act(GameAction::DecideOptionalEffect { accept: true })
+                    .expect("accept the optional effect");
+            }
+            WaitingFor::OrderTriggers { triggers, .. } => {
+                let order = (answers.order)(&triggers);
+                runner
+                    .act(GameAction::OrderTriggers { order })
+                    .expect("order the triggers");
+            }
+            // Retreat to Coralhelm: "You may tap or untap target creature."
+            WaitingFor::AbilityModeChoice { .. } => {
+                runner
+                    .act(GameAction::SelectModes { indices: vec![0] })
+                    .expect("choose the tap-or-untap mode");
+            }
+            WaitingFor::TriggerTargetSelection { .. } | WaitingFor::TargetSelection { .. } => {
+                runner
+                    .act(GameAction::ChooseTarget {
+                        target: answers.untap.map(TargetRef::Object),
+                    })
+                    .expect("target the creature to untap");
+            }
+            WaitingFor::EffectZoneChoice { cards, .. } => {
+                let land = answers
+                    .bounce
+                    .filter(|land| cards.contains(land))
+                    .unwrap_or(cards[0]);
+                runner
+                    .act(GameAction::SelectCards { cards: vec![land] })
+                    .expect("return the land");
+            }
+            WaitingFor::ChooseOneOfBranch { branches, .. } => {
+                let untap = branches
+                    .iter()
+                    .position(|branch| {
+                        branch
+                            .description
+                            .as_deref()
+                            .is_some_and(|text| text.to_lowercase().contains("untap"))
+                    })
+                    .expect("an untap branch");
+                runner
+                    .act(GameAction::ChooseBranch { index: untap })
+                    .expect("choose untap");
+            }
+            other => panic!("unhandled prompt: {other:?}"),
+        }
+    }
+    panic!("the repetition did not settle");
+}
+
+/// Activates `source`'s ability `ability_index` and settles; returns whether a shortcut was
+/// offered.
+pub fn run_loop_repetition<F: FnMut(&[PendingTriggerSummary]) -> Vec<usize>>(
+    runner: &mut GameRunner,
+    source: ObjectId,
+    ability_index: usize,
+    answers: &mut LoopPromptAnswers<F>,
+) -> bool {
+    runner
+        .act(GameAction::ActivateAbility {
+            source_id: source,
+            ability_index,
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .expect("activate the loop's ability");
+    settle_loop_repetition(runner, answers)
+}
+
+/// Repeats until a shortcut is offered, at most `limit` times; returns the repetitions performed
+/// by hand.
+pub fn repeat_until_shortcut_offered<F: FnMut(&[PendingTriggerSummary]) -> Vec<usize>>(
+    runner: &mut GameRunner,
+    source: ObjectId,
+    ability_index: usize,
+    answers: &mut LoopPromptAnswers<F>,
+    limit: usize,
+) -> usize {
+    for performed in 1..=limit {
+        if run_loop_repetition(runner, source, ability_index, answers) {
+            return performed;
+        }
+    }
+    panic!("no loop shortcut was offered in {limit} repetitions");
+}
+
+/// The fixed iteration count stated by an open `WaitingFor::LoopShortcut` offer.
+pub fn offered_shortcut_count(state: &GameState) -> u32 {
+    let WaitingFor::LoopShortcut { schema, .. } = &state.waiting_for else {
+        panic!(
+            "expected a loop shortcut offer, got {:?}",
+            state.waiting_for
+        );
+    };
+    match schema.iteration_count {
+        IterationCount::Fixed(n) => n,
+        IterationCount::WithoutEnd => panic!("the offer states no count"),
+    }
+}
+
+/// CR 732.2b + CR 732.2c: P0 proposes `n` repetitions and P1 accepts; returns the take's events.
+pub fn accept_shortcut(runner: &mut GameRunner, n: u32) -> Vec<GameEvent> {
+    runner
+        .act(GameAction::DeclareShortcut {
+            count: IterationCount::Fixed(n),
+            template: None,
+        })
+        .expect("P0 proposes the shortcut");
+    assert!(
+        matches!(runner.state().waiting_for, WaitingFor::RespondToShortcut { player, .. } if player == P1),
+        "P1 responds: {:?}",
+        runner.state().waiting_for
+    );
+    let events = runner
+        .act(GameAction::RespondToShortcut {
+            response: ShortcutResponse::Accept,
+        })
+        .expect("P1 accepts the shortcut")
+        .events;
+    assert!(
+        matches!(runner.state().waiting_for, WaitingFor::Priority { player } if player == P0),
+        "the take ends with P0's priority: {:?}",
+        runner.state().waiting_for
+    );
+    events
+}
+
+/// Counts battlefield permanents with exact name `name`.
+pub fn named_on_battlefield(state: &GameState, name: &str) -> usize {
+    state
+        .battlefield
+        .iter()
+        .filter(|id| state.objects[id].name == name)
+        .count()
+}
+
+/// A v0.137.0-shaped persisted save of `state`: the current capture with every
+/// `resolving_stack_metadata` key removed, as the released writer omitted it.
+pub fn strip_resolving_stack_metadata_as_v0137(
+    state: &engine::types::game_state::GameState,
+) -> engine::types::game_state::PersistedGameState {
+    let persisted = engine::types::game_state::PersistedGameState::capture(state.clone());
+    let mut value = serde_json::to_value(&persisted).expect("serialize persisted state");
+    fn strip_key(val: &mut serde_json::Value) {
+        match val {
+            serde_json::Value::Object(map) => {
+                map.remove("resolving_stack_metadata");
+                for child in map.values_mut() {
+                    strip_key(child);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    strip_key(child);
+                }
+            }
+            _ => {}
+        }
+    }
+    strip_key(&mut value);
+    serde_json::from_value(value)
+        .expect("v0.137.0 payload without resolving_stack_metadata decodes")
+}
+
+/// Assert fallback only after the real producer has offered its candidates.
+pub fn assert_legacy_replacement(
+    state: &GameState,
+    expected: engine::types::game_state::ReplacementChoiceKind,
+) {
+    let WaitingFor::ReplacementChoice {
+        player,
+        kind,
+        candidates,
+        candidate_count,
+        ..
+    } = &state.waiting_for
+    else {
+        panic!("missing replacement at {:?}", state.waiting_for);
+    };
+    assert_eq!(*kind, expected);
+    assert!(!candidates.is_empty());
+    assert_eq!(candidates.len(), *candidate_count);
+    let viewer = engine::game::turn_control::authorized_submitter_for_player(state, *player);
+    let envelope = serde_json::to_value(engine::game::derived_views::ClientGameStateRef::wrap(
+        state,
+        Some(viewer),
+    ))
+    .unwrap();
+    assert_eq!(
+        envelope["derived"]["unique_authorized_submitter"],
+        serde_json::json!(viewer)
+    );
+    assert!(envelope["derived"].get("choice_presentation").is_none());
 }

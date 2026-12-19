@@ -195,6 +195,8 @@ fn eval(
     let decision = AiDecisionContext {
         waiting_for: WaitingFor::EffectZoneChoice {
             performed_by: None,
+            privacy_zones: None,
+            prior_choices: Default::default(),
             player: AI,
             cards: pool,
             count: 1,

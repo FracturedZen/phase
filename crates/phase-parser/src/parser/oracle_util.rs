@@ -1,14 +1,16 @@
 use nom::Parser;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Range};
 
-use super::oracle_ir::context::ParseContext;
+use super::oracle_ir::context::{ParseContext, PlayerAntecedents};
 use super::oracle_nom::bridge::nom_on_lower;
 use super::oracle_nom::error::OracleResult;
 use super::oracle_nom::error::{oracle_err, OracleError};
 use super::oracle_nom::primitives as nom_primitives;
+use super::oracle_nom::quantity as nom_quantity;
 use super::oracle_quantity::{parse_cda_quantity, parse_cda_quantity_with_context};
 use crate::types::ability::{
-    Comparator, ObjectScope, QuantityExpr, QuantityRef, RoundingMode, TargetFilter,
+    Comparator, ControllerRef, FilterProp, ObjectScope, QuantityExpr, QuantityRef, RoundingMode,
+    TargetFilter,
 };
 use crate::types::card_type::{
     fixed_noncreature_subtypes, noncreature_subtype_set, CoreType, SubtypeSet,
@@ -16,14 +18,24 @@ use crate::types::card_type::{
 use crate::types::mana::{ManaColor, ManaCost};
 use nom::branch::alt;
 use nom::bytes::complete::{tag, tag_no_case, take_till, take_until};
-use nom::character::complete::{alpha1, anychar, space1};
-use nom::combinator::{all_consuming, eof, map_res, opt, peek, recognize, value, verify};
+use nom::character::complete::{alpha1, anychar, char, line_ending, none_of, satisfy, space1};
+use nom::combinator::{all_consuming, eof, map_res, not, opt, peek, recognize, value, verify};
 use nom::multi::many_till;
 use nom::sequence::{preceded, terminated};
 
 use super::oracle_effect::token::parse_complete_token_keyword_list;
-use crate::types::text_grammar::{oracle_subtypes, parse_subtype_entry};
+use crate::types::text_grammar::oracle_subtypes;
+pub use crate::types::text_grammar::parse_creature_subtype;
 pub use crate::types::text_grammar::{parse_subtype, OUTLAW_SUBTYPES};
+
+/// CR 108.3 + CR 102.3: "you don't own" — owned by anyone other than the
+/// named player, teammates included, which is not the same set as "an
+/// opponent owns" in a team game.
+pub(super) fn not_owned_by(controller: ControllerRef) -> FilterProp {
+    FilterProp::Not {
+        prop: Box::new(FilterProp::Owned { controller }),
+    }
+}
 
 /// A borrowed pair of `(original, lowercase)` slices kept in lockstep.
 ///
@@ -516,7 +528,34 @@ pub fn parse_number(text: &str) -> Option<(u32, &str)> {
 ///
 /// Use this instead of `parse_number` at call sites that represent effect
 /// quantities (draw count, life amount, damage, mill count, scry count, etc.).
-pub fn parse_count_expr(text: &str) -> Option<(QuantityExpr, &str)> {
+///
+/// An unresolved player in a recognized definition is a committed error.
+pub fn parse_count_expr(
+    text: &str,
+) -> Result<Option<(QuantityExpr, &str)>, nom_quantity::InvalidWhereXPlayerPopulation> {
+    let parsed = parse_count_expr_prefix(text)?;
+    if let Some((count, rest)) = &parsed {
+        if !rest.is_empty()
+            && count
+                .any_ref(&mut |qty| matches!(qty, QuantityRef::Variable { name } if name == "X"))
+        {
+            let lower = rest.to_lowercase();
+            if let Some(description) = strip_where_x_is_clause(&lower) {
+                if let Some(binding) = nom_quantity::bind_where_x_player_quantity(
+                    description,
+                    &super::oracle_ir::context::PlayerAntecedents::default(),
+                ) {
+                    binding?;
+                }
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn parse_count_expr_prefix(
+    text: &str,
+) -> Result<Option<(QuantityExpr, &str)>, nom_quantity::InvalidWhereXPlayerPopulation> {
     let text = text.trim_start();
     let lower = text.to_lowercase();
     // CR 107.1a: "half X, rounded up/down" — delegate to the nom combinator so
@@ -533,7 +572,7 @@ pub fn parse_count_expr(text: &str) -> Option<(QuantityExpr, &str)> {
         // Trim leading whitespace on the remainder to match the rest of
         // `parse_count_expr`'s output shape — all the other branches return
         // `rest.trim_start()`.
-        return Some((expr, rest.trim_start()));
+        return Ok(Some((expr, rest.trim_start())));
     }
 
     // Multiplicative count prefixes. Mirrors the `parse_cda_quantity` branch
@@ -542,14 +581,14 @@ pub fn parse_count_expr(text: &str) -> Option<(QuantityExpr, &str)> {
     // inner count recursively delegates back to `parse_count_expr`, so any
     // supported number word or digit composes through the same types.
     if let Some((factor, rest)) = nom_on_lower(text, &lower, parse_count_multiplier) {
-        if let Some((inner, after)) = parse_count_expr(rest) {
-            return Some((
+        if let Some((inner, after)) = parse_count_expr(rest)? {
+            return Ok(Some((
                 QuantityExpr::Multiply {
                     factor,
                     inner: Box::new(inner),
                 },
                 after,
-            ));
+            )));
         }
     }
     // CR 107.1b: "equal to <quantity expr>" — delegate to the shared
@@ -564,7 +603,7 @@ pub fn parse_count_expr(text: &str) -> Option<(QuantityExpr, &str)> {
     }) {
         let trimmed = rest_lower.trim_end_matches('.').trim_end();
         if let Some(expr) = parse_cda_quantity(trimmed) {
-            return Some((expr, ""));
+            return Ok(Some((expr, "")));
         }
     }
 
@@ -587,12 +626,12 @@ pub fn parse_count_expr(text: &str) -> Option<(QuantityExpr, &str)> {
         )
         .parse(i)
     }) {
-        return Some((
+        return Ok(Some((
             QuantityExpr::Ref {
                 qty: QuantityRef::EventContextAmount,
             },
             rest.trim_start(),
-        ));
+        )));
     }
 
     // CR 121.1: "another" — implicit count of 1 in chained-effect contexts
@@ -606,7 +645,7 @@ pub fn parse_count_expr(text: &str) -> Option<(QuantityExpr, &str)> {
         )
         .parse(i)
     }) {
-        return Some((QuantityExpr::Fixed { value: 1 }, rest.trim_start()));
+        return Ok(Some((QuantityExpr::Fixed { value: 1 }, rest.trim_start())));
     }
 
     // CR 107.3a: "X" in Oracle text represents a variable determined at cast time.
@@ -621,8 +660,13 @@ pub fn parse_count_expr(text: &str) -> Option<(QuantityExpr, &str)> {
             // falls through to a bare `Variable` ref that always resolves to 0
             // outside an actually-paid-X cost — a silent no-op (issue #720).
             if let Some(description) = strip_where_x_is_clause(rest_lower) {
-                if let Some(expr) = parse_cda_quantity(description) {
-                    return Some((expr, ""));
+                let binding = super::oracle_effect::lower::WhereXBinding::bare(Some(description));
+                let resolved = match binding.resolve_player_quantity(description) {
+                    Some(bound) => Some(bound?),
+                    None => parse_cda_quantity(description),
+                };
+                if let Some(expr) = resolved {
+                    return Ok(Some((expr, "")));
                 }
             }
             // CR 107.1b + CR 107.3a: variable-first "X plus/minus <literal int N>"
@@ -666,7 +710,7 @@ pub fn parse_count_expr(text: &str) -> Option<(QuantityExpr, &str)> {
                 .is_some();
                 if operand_is_literal {
                     if let Some((n, after_n)) = parse_number(after_op) {
-                        return Some((
+                        return Ok(Some((
                             QuantityExpr::Offset {
                                 inner: Box::new(QuantityExpr::Ref {
                                     qty: QuantityRef::Variable {
@@ -676,21 +720,23 @@ pub fn parse_count_expr(text: &str) -> Option<(QuantityExpr, &str)> {
                                 offset: sign * i32::try_from(n).unwrap_or(i32::MAX),
                             },
                             after_n,
-                        ));
+                        )));
                     }
                 }
             }
-            return Some((
+            return Ok(Some((
                 QuantityExpr::Ref {
                     qty: QuantityRef::Variable {
                         name: "X".to_string(),
                     },
                 },
                 after_x,
-            ));
+            )));
         }
     }
-    let (n, rest) = parse_number(text)?;
+    let Some((n, rest)) = parse_number(text) else {
+        return Ok(None);
+    };
     // CR 107.3: `Nˣ` (digit(s) followed by U+02E3 MODIFIER LETTER SMALL X)
     // — exponential notation for "base raised to the variable X paid on the
     // spell's cost." Mathemagics ("draws 2ˣ cards") is the canonical case.
@@ -702,7 +748,7 @@ pub fn parse_count_expr(text: &str) -> Option<(QuantityExpr, &str)> {
         nom::combinator::value((), nom::bytes::complete::tag::<_, _, OracleError<'_>>("ˣ"))
             .parse(rest)
     {
-        return Some((
+        return Ok(Some((
             QuantityExpr::Power {
                 base,
                 exponent: Box::new(QuantityExpr::Ref {
@@ -712,7 +758,7 @@ pub fn parse_count_expr(text: &str) -> Option<(QuantityExpr, &str)> {
                 }),
             },
             after_sup.trim_start(),
-        ));
+        )));
     }
     // CR 107.1b + CR 107.3a: "N plus/minus <inner>" — a leading integer offset
     // over a nested count expression ("three minus X" → Slumbering Trudge,
@@ -737,7 +783,7 @@ pub fn parse_count_expr(text: &str) -> Option<(QuantityExpr, &str)> {
     ))
     .parse(rest)
     {
-        if let Some((inner, after_inner)) = parse_count_expr(after_op) {
+        if let Some((inner, after_inner)) = parse_count_expr(after_op)? {
             let inner_expr = if sign < 0 {
                 QuantityExpr::Multiply {
                     factor: -1,
@@ -746,16 +792,16 @@ pub fn parse_count_expr(text: &str) -> Option<(QuantityExpr, &str)> {
             } else {
                 inner
             };
-            return Some((
+            return Ok(Some((
                 QuantityExpr::Offset {
                     inner: Box::new(inner_expr),
                     offset: base,
                 },
                 after_inner,
-            ));
+            )));
         }
     }
-    Some((QuantityExpr::Fixed { value: base }, rest))
+    Ok(Some((QuantityExpr::Fixed { value: base }, rest)))
 }
 
 /// Nom adapter over [`parse_count_expr`] — the single combinator-form entry to
@@ -764,6 +810,7 @@ pub fn parse_count_expr(text: &str) -> Option<(QuantityExpr, &str)> {
 /// caller wrapping it locally.
 pub(crate) fn parse_count_expr_combinator(input: &str) -> OracleResult<'_, QuantityExpr> {
     parse_count_expr(input)
+        .map_err(|_| nom::Err::Failure(OracleError::new(input, nom::error::ErrorKind::Verify)))?
         .map(|(quantity, rest)| (rest, quantity))
         .ok_or_else(|| oracle_err(input))
 }
@@ -902,7 +949,7 @@ pub(crate) fn parse_count_expr_with_exclusion(
             CountWord::SourceExclusion,
         ));
     }
-    let (expr, rest) = parse_count_expr(text)?;
+    let (expr, rest) = parse_count_expr(text).ok()??;
     Some((expr, rest, CountWord::Plain))
 }
 
@@ -967,24 +1014,23 @@ fn parse_count_binder(input: &str) -> OracleResult<'_, CountBinder> {
         // ("draw a card for every five creature types among …" — Sarek). The
         // quantity after either marker goes to the same for-each authority,
         // which owns the grouped "N <things>" floor division.
-        value(
-            CountBinder::ForEach,
-            preceded(tag("for "), alt((tag("each "), tag("every ")))),
-        ),
+        value(CountBinder::ForEach, nom_quantity::parse_for_each_marker),
     ))
     .parse(input)
 }
 
 /// The head of a count position ("a number of", a count word, or none) and the
 /// text after it.
-pub(crate) fn parse_count_head(text: &str) -> (CountHead, &str) {
+pub(crate) fn parse_count_head(
+    text: &str,
+) -> Result<(CountHead, &str), nom_quantity::InvalidWhereXPlayerPopulation> {
     let lower = text.to_lowercase();
     if let Some(((), rest)) =
         nom_on_lower(text, &lower, |i| value((), tag("a number of ")).parse(i))
     {
-        return (CountHead::Deferred, rest);
+        return Ok((CountHead::Deferred, rest));
     }
-    match parse_count_expr(text) {
+    Ok(match parse_count_expr(text)? {
         Some((count, rest))
             if count
                 .any_ref(&mut |r| matches!(r, QuantityRef::Variable { name } if name == "X")) =>
@@ -993,7 +1039,24 @@ pub(crate) fn parse_count_head(text: &str) -> (CountHead, &str) {
         }
         Some((count, rest)) => (CountHead::Counted(count), rest),
         None => (CountHead::Absent, text),
-    }
+    })
+}
+
+#[derive(Clone, Copy)]
+enum CountTargeting {
+    Reference,
+    Declaration,
+}
+
+pub(crate) fn parse_count_slot<'a>(text: &'a str, ctx: &mut ParseContext) -> Option<CountSlot<'a>> {
+    parse_count_slot_with_targeting(text, ctx, CountTargeting::Reference)
+}
+
+pub(super) fn parse_target_declaring_count_slot<'a>(
+    text: &'a str,
+    ctx: &mut ParseContext,
+) -> Option<CountSlot<'a>> {
+    parse_count_slot_with_targeting(text, ctx, CountTargeting::Declaration)
 }
 
 /// The one count position every verb shares (draw, mill, scry, surveil,
@@ -1006,10 +1069,15 @@ pub(crate) fn parse_count_head(text: &str) -> (CountHead, &str) {
 /// then fails closed as `Effect::Unimplemented` — when a binder's quantity does
 /// not parse in full, or when a "a number of" / absent head has no binder and
 /// no caller-bound count (`ParseContext::caller_bound_count`). It never falls
-/// back to a literal.
-pub(crate) fn parse_count_slot<'a>(text: &'a str, ctx: &mut ParseContext) -> Option<CountSlot<'a>> {
+/// back to a literal. The where-X binder reads a possessive pronoun ("where X is
+/// its power") against the trigger's "it" antecedent, as the lowering path does.
+fn parse_count_slot_with_targeting<'a>(
+    text: &'a str,
+    ctx: &mut ParseContext,
+    targeting: CountTargeting,
+) -> Option<CountSlot<'a>> {
     let text = normalize_count_slot_text(text);
-    let (head, after_head) = parse_count_head(text);
+    let (head, after_head) = parse_count_head(text).ok()?;
 
     let Some((binder_start, binder, quantity_start)) = find_count_binder(&head, after_head) else {
         let count = match head {
@@ -1054,30 +1122,28 @@ pub(crate) fn parse_count_slot<'a>(text: &'a str, ctx: &mut ParseContext) -> Opt
         .trim_end();
     let quantity = after_head[quantity_start..].trim();
     let (count, where_x) = match binder {
-        CountBinder::EqualTo => (parse_equal_to_count(quantity, ctx)?, None),
+        CountBinder::EqualTo => {
+            let declaration = match targeting {
+                CountTargeting::Reference => None,
+                CountTargeting::Declaration => parse_named_power_count(quantity),
+            };
+            if let Some(count) = declaration {
+                (count, None)
+            } else {
+                (parse_equal_to_count(quantity, ctx)?, None)
+            }
+        }
         // CR 107.3c: the where-X clause defines X. The where-X authority binds X
         // inside any composite ("X plus 1"); a bare X falls back to the cda
         // grammar, as the token where-X binder does ("the number of times …").
+        // CR 608.2c: player populations read the player antecedents. Other count
+        // slots keep the characteristic rung, so "its power" in a trigger whose
+        // "it" names the event object still reads that object (CR 608.2k).
         CountBinder::WhereX => {
             let CountHead::VariableX(count) = head else {
                 return None;
             };
-            let x = super::oracle_effect::lower::parse_where_x_quantity_expression(quantity)
-                .or_else(|| {
-                    parse_cda_quantity_with_context(quantity, &mut ctx.clone_player_antecedents())
-                })?;
-            let bare_x = matches!(
-                &count,
-                QuantityExpr::Ref { qty: QuantityRef::Variable { name } } if name == "X"
-            );
-            let count = if bare_x {
-                x.clone()
-            } else {
-                super::oracle_effect::lower::apply_where_x_quantity_expression(
-                    count,
-                    super::oracle_effect::lower::WhereXBinding::bare(Some(quantity)),
-                )?
-            };
+            let (count, x) = bind_where_x_count_slot(count, quantity, ctx)?;
             (count, Some(x))
         }
         // "<N> <noun> for each <filter>" multiplies the head count by the for-each quantity.
@@ -1101,6 +1167,51 @@ pub(crate) fn parse_count_slot<'a>(text: &'a str, ctx: &mut ParseContext) -> Opt
         noun,
         where_x,
     })
+}
+
+#[inline(never)]
+fn bind_where_x_count_slot(
+    count: QuantityExpr,
+    quantity: &str,
+    ctx: &ParseContext,
+) -> Option<(QuantityExpr, QuantityExpr)> {
+    use super::oracle_effect::lower::{
+        apply_where_x_quantity_expression, parse_where_x_quantity_expression_with_antecedents,
+        WhereXBinding,
+    };
+
+    let player_antecedents = ctx.player_antecedents();
+    let player_binding = WhereXBinding::new(Some(quantity), &player_antecedents);
+    let owner_rung;
+    let (x, binding) = match player_binding.resolve_player_quantity(quantity) {
+        Some(bound) => (bound.ok()?, player_binding),
+        None => {
+            owner_rung = PlayerAntecedents::characteristic_owner_only(ctx);
+            let x = parse_where_x_quantity_expression_with_antecedents(quantity, &owner_rung)
+                .or_else(|| {
+                    parse_cda_quantity_with_context(quantity, &mut ctx.clone_player_antecedents())
+                })?;
+            (x, WhereXBinding::new(Some(quantity), &owner_rung))
+        }
+    };
+    let count = if matches!(
+        &count,
+        QuantityExpr::Ref { qty: QuantityRef::Variable { name } } if name == "X"
+    ) {
+        x.clone()
+    } else {
+        apply_where_x_quantity_expression(count, binding)?
+    };
+    Some((count, x))
+}
+
+#[inline(never)]
+fn parse_named_power_count(text: &str) -> Option<QuantityExpr> {
+    let lower = text.trim_end_matches(['.', ',']).trim_end().to_lowercase();
+    let qty = super::oracle_nom::bridge::nom_parse_lower(&lower, |input| {
+        all_consuming(super::oracle_nom::quantity::parse_target_power_quantity).parse(input)
+    })?;
+    Some(QuantityExpr::Ref { qty })
 }
 
 /// CR 614.1a: the count position's text without its trailing period and one
@@ -1182,7 +1293,7 @@ fn apply_rounding_postmodifier(count: QuantityExpr, noun: &str) -> (QuantityExpr
 /// context ("that much", "the damage prevented this way"), the cda grammar, the
 /// chunk's bare-card aggregate ("those cards"), the where-X core (without the
 /// printed-name possessive arm), then the "the difference" placeholder that
-/// only the token carrier rebinds. A `Sum` whose operands read different object
+/// the enclosing comparison rebinds. A `Sum` whose operands read different object
 /// pronouns is a miss (the operand-anaphor guard).
 pub(crate) fn parse_equal_to_count(quantity: &str, ctx: &mut ParseContext) -> Option<QuantityExpr> {
     let lower = quantity
@@ -1190,7 +1301,7 @@ pub(crate) fn parse_equal_to_count(quantity: &str, ctx: &mut ParseContext) -> Op
         .trim_end_matches(['.', ','])
         .trim()
         .to_lowercase();
-    let count = super::oracle_quantity::parse_event_context_quantity(&lower)
+    let count = super::oracle_quantity::parse_event_context_quantity_with_context(&lower, ctx)
         .or_else(|| super::oracle_quantity::parse_cda_quantity_with_context(&lower, ctx))
         .or_else(|| {
             let source = ctx.bare_card_aggregate_source?;
@@ -1219,7 +1330,7 @@ fn mixed_operand_scopes(count: &QuantityExpr) -> bool {
         match expr {
             QuantityExpr::Ref {
                 qty:
-                    QuantityRef::Power { scope }
+                    QuantityRef::Power { scope, .. }
                     | QuantityRef::Toughness { scope }
                     | QuantityRef::ObjectManaValue { scope },
             } => scopes.push(*scope),
@@ -1289,6 +1400,22 @@ pub fn parse_ordinal(text: &str) -> Option<(u32, &str)> {
         }
     }
     None
+}
+
+/// Parse an ordinal list at the start of text: `<ordinal>` followed by any
+/// number of `or <ordinal>` items ("first or second", "first or second or third").
+/// Returns the ordinals in written order and the remaining text, or `None` when
+/// the text does not start with an ordinal or an `or` is not followed by one.
+/// A single ordinal yields a one-element list.
+pub fn parse_ordinal_list(text: &str) -> Option<(Vec<u32>, &str)> {
+    let (first, mut rest) = parse_ordinal(text)?;
+    let mut ordinals = vec![first];
+    while let Ok((after_or, _)) = tag::<_, _, OracleError<'_>>("or ").parse(rest) {
+        let (next, remainder) = parse_ordinal(after_or)?;
+        ordinals.push(next);
+        rest = remainder;
+    }
+    Some((ordinals, rest))
 }
 
 /// Parse mana symbols like `{2}{W}{U}` at the start of text.
@@ -1625,32 +1752,6 @@ pub(crate) fn is_supertype_word(candidate_lower: &str) -> bool {
         candidate_lower,
         "basic" | "legendary" | "snow" | "world" | "tribal" | "ongoing"
     )
-}
-
-/// CR 205.3m creature-only subtype vocabulary, loaded from the committed
-/// `oracle-subtypes.json` (creature subtypes only — before the noncreature
-/// merge that `ORACLE_SUBTYPES` applies). Sorted longest-first so multi-word
-/// types (e.g. "Time Lord") match before shorter prefixes.
-static CREATURE_ONLY_SUBTYPES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
-    let mut creature: Vec<String> =
-        serde_json::from_str(include_str!("../../../phase-ast/data/oracle-subtypes.json"))
-            .expect("oracle-subtypes.json well-formed");
-    creature.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    creature
-});
-
-/// Try to match a *creature* subtype (CR 205.3m) at the start of `text`.
-/// Returns `(canonical_name, bytes_consumed)` or `None`. Unlike `parse_subtype`,
-/// which also matches noncreature subtypes (Aura, Saga, Equipment, …), this is
-/// restricted to creature types — the correct vocabulary for "secretly choose
-/// <T1>, <T2>, or <T3>" candidate enumeration.
-pub fn parse_creature_subtype(text: &str) -> Option<(String, usize)> {
-    for subtype in CREATURE_ONLY_SUBTYPES.iter() {
-        if let Some(parsed) = parse_subtype_entry(text, subtype) {
-            return Some(parsed);
-        }
-    }
-    None
 }
 
 /// Infer the core type for a known subtype name.
@@ -1994,6 +2095,20 @@ fn replace_all_words_case_sensitive_preserving_subtype_status_refs(
     result
 }
 
+/// CR 201.5c + CR 205.3j / CR 205.3m: a single-word printed (short) name
+/// refers to the card only where it is used as a name. When that word is also
+/// a subtype, type-reference occurrences ("each Garruk you control",
+/// "non-Gideon creatures", "a Lukka planeswalker") stay literal via the
+/// preserving replacer's guards; a non-subtype word ("target Charix") is the
+/// card's name wherever it appears in its printed case.
+fn replace_single_word_self_name(haystack: &str, name: &str) -> String {
+    if is_subtype_word(&name.to_lowercase()) {
+        replace_all_words_case_sensitive_preserving_subtype_status_refs(haystack, name, "~")
+    } else {
+        replace_all_words_case_sensitive(haystack, name, "~")
+    }
+}
+
 /// Replace all occurrences of `needle` in `haystack` with `replacement`,
 /// case-insensitively, only at word boundaries (start/end of string, non-alphanumeric chars).
 fn replace_all_words(haystack: &str, needle: &str, replacement: &str) -> String {
@@ -2082,6 +2197,68 @@ fn unmask_ring_tempts_you_phrase(text: String) -> String {
 }
 
 const KEYWORD_ACTION_PLACEHOLDER: &str = "\u{E0001}";
+const SAY_PHRASE_PLACEHOLDER: &str = "\u{E0005}";
+
+/// Un-card (no CR entry): the grammatical form that introduces VERBATIM player
+/// speech — a speech verb (`say` / `says`), a space, and a double-quoted phrase
+/// (Toy Boat's "Say \"Toy Boat\" quickly", Rod of Spanking's "unless that
+/// player says \"…\""). Returns the byte offset of the quoted body (just past
+/// the opening quote) and the body's byte length.
+///
+/// Recognition is grammatical, so it is a nom combinator like the adjacent
+/// named-literal recognizers rather than a string-tail check. The caller scans
+/// word boundaries, which is what keeps `essay "…"` out without a manual
+/// boundary test here.
+fn parse_say_phrase_literal(input: &str) -> OracleResult<'_, (usize, usize)> {
+    let (after_verb, _) = alt((tag::<_, _, OracleError<'_>>("says "), tag("say "))).parse(input)?;
+    let (after_open, _) = tag("\"").parse(after_verb)?;
+    let body_start = input.len() - after_open.len();
+    let (after_body, body) = take_until("\"").parse(after_open)?;
+    let (rest, _) = tag("\"").parse(after_body)?;
+    Ok((rest, (body_start, body.len())))
+}
+
+/// Offset of the next spoken phrase's body and its length, tried at each word
+/// boundary of `lower` (the shared scan idiom).
+fn next_say_phrase_literal(lower: &str) -> Option<(usize, usize)> {
+    nom_primitives::scan_at_word_boundaries_with_offset(lower, parse_say_phrase_literal)
+        .map(|(offset, (body_start, body_len), _)| (offset + body_start, body_len))
+}
+
+/// Un-card: a phrase a player must SAY is verbatim speech, not a card-name
+/// reference — CR 201.5 governs a name written in rules text, not words spoken
+/// aloud. Toy Boat prints `Cumulative upkeep—Say "Toy Boat" quickly.`, and
+/// without this mask the card's own name inside the quote collapses to `~`, so
+/// the payer would be asked to say "~". Mask the quoted body of every `say …`
+/// here and restore it after normalization; [`parse_say_phrase_payment`]
+/// (in the effect parser) then sees the printed phrase.
+fn mask_say_phrase_literal_spans(text: &str) -> (String, Vec<String>) {
+    let lower = text.to_ascii_lowercase();
+    let mut masked = String::with_capacity(text.len());
+    let mut originals: Vec<String> = Vec::new();
+    let mut rest = text;
+    let mut lower_rest = lower.as_str();
+    while let Some((body_start, body_len)) = next_say_phrase_literal(lower_rest) {
+        let body_end = body_start + body_len;
+        masked.push_str(&rest[..body_start]);
+        masked.push_str(SAY_PHRASE_PLACEHOLDER);
+        originals.push(rest[body_start..body_end].to_string());
+        rest = &rest[body_end..];
+        lower_rest = &lower_rest[body_end..];
+    }
+    masked.push_str(rest);
+    (masked, originals)
+}
+
+/// Restore the verbatim spoken phrases masked by
+/// [`mask_say_phrase_literal_spans`], in the order they were captured.
+fn unmask_say_phrase_literal_spans(text: String, originals: &[String]) -> String {
+    let mut result = text;
+    for original in originals {
+        result = result.replacen(SAY_PHRASE_PLACEHOLDER, original, 1);
+    }
+    result
+}
 const CARD_NAMED_LITERAL_PLACEHOLDER: &str = "\u{E0002}";
 const KEYWORD_ACTION_WALKER_PLACEHOLDER: &str = "\u{E0003}";
 
@@ -2157,7 +2334,7 @@ fn unmask_card_name_keyword_action(text: String, originals: &[String]) -> String
     result
 }
 
-/// Which flavour of literal-name span a `"… named <X>"` prefix opens.
+/// Which flavour of literal-name span a prefix opens.
 ///
 /// A **token**'s name is followed by the inline clauses
 /// that define the token in place ("… with \"…\"", "… that's attacking",
@@ -2171,6 +2348,15 @@ fn unmask_card_name_keyword_action(text: String, originals: &[String]) -> String
 enum NamedLiteralKind {
     CardFilter,
     Token,
+    /// CR 111.3 + CR 111.4: the head of a `create` / `creates` clause, between
+    /// the verb and the noun `token`. In a token-creating instruction it holds
+    /// the token's count, its status and the characteristics the effect sets,
+    /// its name included, so a card name there is the token's name, not a
+    /// self-reference (CR 201.5 / CR 201.5c). The same span also opens on
+    /// trigger and replacement conditions ("Whenever you create one or more
+    /// tokens", "it creates twice that many of those tokens"), whose heads
+    /// hold no self-reference either. Its span ends at that noun.
+    CreatedTokenHead,
 }
 
 /// Parse a token's late `with <keywords> named <name>` prefix.
@@ -2190,6 +2376,45 @@ fn parse_late_token_named_literal_prefix(
     .parse(input)?;
     let (input, _) = tag(" named ").parse(input)?;
     Ok((input, (start.len() - input.len(), NamedLiteralKind::Token)))
+}
+
+/// The noun `token` / `tokens` as a whole word, on the lowercase shadow.
+fn created_token_noun_word(input: &str) -> OracleResult<'_, ()> {
+    value(
+        (),
+        (
+            tag("token"),
+            opt(tag("s")),
+            not(satisfy(|c: char| c.is_alphanumeric())),
+        ),
+    )
+    .parse(input)
+}
+
+/// Parse the `create ` / `creates ` verb that opens a token-creating
+/// instruction's head, on the lowercase shadow.
+///
+/// CR 111.4 + CR 201.5 / CR 201.5c: what a token-creating instruction prints between the
+/// verb and the noun `token` is the token's count, its status and the
+/// characteristics the effect sets, its name included, so a shortened or full
+/// card name there is the token's name, not a reference to the creating card: Stangg's "create Stangg Twin, a legendary 3/4 …
+/// token", Li'l Giri Saves the Day's "create Li'l Giri, a legendary 1/1 …
+/// token" and Black Lotus Lounge's "create a Black Lotus artifact token".
+///
+/// Matches only when the head is non-empty and the noun is reached before a
+/// sentence end, a quote, a cost/loyalty colon or a line break, so the span
+/// never crosses into another clause. The returned length covers the verb
+/// only; the span after it ends at
+/// [`NamedLiteralKind::CreatedTokenHead`]'s boundary, the same noun.
+fn parse_created_token_head_prefix(input: &str) -> OracleResult<'_, (usize, NamedLiteralKind)> {
+    let (rest, verb) = recognize(alt((tag("creates "), tag("create ")))).parse(input)?;
+    let (rest, _) = not(created_token_noun_word).parse(rest)?;
+    let (rest, _) = peek(many_till(
+        none_of(".\":;\n"),
+        preceded(char(' '), created_token_noun_word),
+    ))
+    .parse(rest)?;
+    Ok((rest, (verb.len(), NamedLiteralKind::CreatedTokenHead)))
 }
 
 fn parse_card_named_literal_prefix(input: &str) -> OracleResult<'_, (usize, NamedLiteralKind)> {
@@ -2437,13 +2662,22 @@ fn parse_token_named_literal_boundary(input: &str) -> OracleResult<'_, ()> {
 
 fn parse_card_named_literal_boundary(input: &str, kind: NamedLiteralKind) -> OracleResult<'_, ()> {
     match kind {
-        NamedLiteralKind::Token => {
-            if let Ok(found) = parse_token_named_literal_boundary(input) {
-                return Ok(found);
-            }
+        // CR 111.4: a created token's head ends at the noun `token` and only
+        // there; none of the card-filter boundaries applies inside it.
+        NamedLiteralKind::CreatedTokenHead => {
+            preceded(char(' '), created_token_noun_word).parse(input)
         }
-        NamedLiteralKind::CardFilter => {}
+        NamedLiteralKind::Token => alt((
+            parse_token_named_literal_boundary,
+            parse_card_named_shared_literal_boundary,
+        ))
+        .parse(input),
+        NamedLiteralKind::CardFilter => parse_card_named_shared_literal_boundary(input),
     }
+}
+
+/// The boundaries that end both a card-filter name and a `token named` name.
+fn parse_card_named_shared_literal_boundary(input: &str) -> OracleResult<'_, ()> {
     alt((
         parse_card_named_list_boundary,
         parse_card_named_zone_boundary,
@@ -2462,8 +2696,19 @@ fn next_card_named_literal_prefix(lower: &str) -> Option<(usize, usize, NamedLit
                 .chars()
                 .next_back()
                 .is_none_or(|c| !c.is_alphanumeric());
+        // The created-token head is tried here, not inside
+        // `parse_card_named_literal_prefix`: `parse_card_named_list_boundary`
+        // reuses that function, and "… and create …" must not end a card-filter
+        // name.
         is_word_boundary
-            .then(|| parse_card_named_literal_prefix(&lower[idx..]).ok())
+            .then(|| {
+                alt((
+                    parse_card_named_literal_prefix,
+                    parse_created_token_head_prefix,
+                ))
+                .parse(&lower[idx..])
+                .ok()
+            })
             .flatten()
             .map(|(_, (prefix_len, kind))| (idx, prefix_len, kind))
     })
@@ -2489,9 +2734,17 @@ fn card_named_literal_span_len(lower: &str, kind: NamedLiteralKind) -> usize {
 /// CR 111.4: a spell or ability that creates a token sets its name. Token names
 /// are therefore masked the same way — the name a card gives the token is a
 /// literal name, never a reference back to the creating card, even when it
-/// embeds the creator's own name (Selenia, the
-/// Cursed Heart → "Selenia's Curse"; Volo, Itinerant Scholar → "Volo's
-/// Journal"). Their spans end at [`parse_token_named_literal_boundary`].
+/// embeds the creator's own name (Selenia, the Cursed Heart → "Selenia's
+/// Curse"). Their spans end at [`parse_token_named_literal_boundary`].
+///
+/// CR 111.3 + CR 111.4: the head of every token-creating instruction — the text
+/// between the create verb and the noun `token` — is masked too
+/// ([`NamedLiteralKind::CreatedTokenHead`]). Its preamble form names the token
+/// before its description (Volo, Itinerant Scholar → "Volo's Journal"; Stangg →
+/// "Stangg Twin"), and its descriptor form names it by the word before its
+/// types (Windmill Slam → "Windmill"). The head span ends at the noun, so a
+/// self-reference after it ("a copy of Living Laser") still normalizes; a
+/// `token named` name behind the noun is then masked as its own span.
 fn mask_card_named_literal_spans(text: &str) -> (String, Vec<String>) {
     let lower = text.to_ascii_lowercase();
     let mut masked = String::with_capacity(text.len());
@@ -2849,6 +3102,60 @@ fn mask_name_occurrences_in_segment(
     (out, refused)
 }
 
+fn counter_recipient_end(input: &str) -> OracleResult<'_, ()> {
+    alt((
+        value((), char('.')),
+        value((), line_ending),
+        value((), eof),
+        value((), (char(','), space1, tag_no_case("then"), space1)),
+    ))
+    .parse(input)
+}
+
+// CR 201.5 + CR 201.5c: In a bare counter-recipient phrase, the shortened
+// printed name refers to this object.
+fn bare_counter_recipient_ranges(text: &str, short_name: &str) -> Vec<Range<usize>> {
+    let masked = nom_primitives::mask_double_quoted_spans_preserving_len(text);
+    let mut ranges = Vec::new();
+    let mut line_start = 0;
+    // The mask also blanks line endings inside quotes. Use the original text
+    // to locate each line before scanning the corresponding masked bytes.
+    for line in text.split_inclusive('\n') {
+        let line_end = line_start + line.len();
+        let mut from = line_start;
+        while let Some((before, name, tail)) =
+            nom_primitives::scan_preceded(&masked[from..line_end], |input| {
+                terminated(
+                    preceded(
+                        (
+                            alt((tag_no_case("counters"), tag_no_case("counter"))),
+                            space1,
+                            tag_no_case("on"),
+                            space1,
+                        ),
+                        tag(short_name),
+                    ),
+                    peek(counter_recipient_end),
+                )
+                .parse(input)
+            })
+        {
+            let phrase_start = from + before.len();
+            let name_end = line_end - tail.len();
+            // A masked quote must not create whitespace in the phrase or in
+            // the continuation that delimits the recipient.
+            if text.get(phrase_start..name_end) == masked.get(phrase_start..name_end)
+                && counter_recipient_end(&text[name_end..line_end]).is_ok()
+            {
+                ranges.push(name_end - name.len()..name_end);
+            }
+            from = name_end;
+        }
+        line_start = line_end;
+    }
+    ranges
+}
+
 pub fn normalize_card_name_refs(text: &str, card_name: &str) -> String {
     normalize_card_name_refs_reporting(text, card_name).0
 }
@@ -2867,6 +3174,10 @@ pub fn normalize_card_name_refs_reporting(
         Some((masked, originals)) => (masked, originals),
         None => (pre, Vec::new()),
     };
+    // Speech ("say X") must be masked BEFORE named literals ("named X") because
+    // a say phrase can contain a named pattern (e.g., "say 'named Foo'"). If
+    // named literals are masked first, they would consume part of the say phrase.
+    let (text, say_phrase_originals) = mask_say_phrase_literal_spans(&text);
     let (text, card_named_originals) = mask_card_named_literal_spans(&text);
     let (text, walker_originals) = mask_keyword_action_walker_names(&text);
     // Strip A- prefix (Alchemy rebalanced cards in MTGJSON)
@@ -2903,14 +3214,8 @@ pub fn normalize_card_name_refs_reporting(
     // matching generic English words in Oracle text (e.g., "this scheme in motion").
     result = if effective_name.contains(' ') {
         replace_all_words(&result, effective_name, "~")
-    } else if is_subtype_word(&effective_name.to_lowercase()) {
-        replace_all_words_case_sensitive_preserving_subtype_status_refs(
-            &result,
-            effective_name,
-            "~",
-        )
     } else {
-        replace_all_words_case_sensitive(&result, effective_name, "~")
+        replace_single_word_self_name(&result, effective_name)
     };
 
     // CR 201.5c: some multi-word names use a first-and-last-word printed short
@@ -2945,11 +3250,16 @@ pub fn normalize_card_name_refs_reporting(
     // additional untap step" on Untap, Upkeep, Draw) or a keyword ("has storm"
     // on Storm, Force of Nature; CR 702.40a). A multi-word short name stays
     // case-insensitive, like a multi-word full name.
-    if let Some(short_name) = comma_short_self_name(card_name) {
+    //
+    // CR 201.5c + CR 205.3j / CR 205.3m: a subtype-word short name keeps its
+    // type-reference occurrences literal ("each Garruk you control"), exactly
+    // like a single-word subtype full name.
+    let comma_short_name = comma_short_self_name(card_name);
+    if let Some(short_name) = comma_short_name {
         result = if short_name.contains(' ') {
             replace_all_words(&result, short_name, "~")
         } else {
-            replace_all_words_case_sensitive(&result, short_name, "~")
+            replace_single_word_self_name(&result, short_name)
         };
     }
 
@@ -3059,6 +3369,23 @@ pub fn normalize_card_name_refs_reporting(
         result = replace_all_words(&result, phrase, "~");
     }
 
+    // The general first-word fallback rejects subtype vocabulary. A bare
+    // counter recipient distinguishes an abbreviated printed name in that set.
+    if comma_short_name.is_none() {
+        let mut name_words = effective_name.split_whitespace();
+        if let Some(short_name) = name_words.next().filter(|first| {
+            name_words.next().is_some()
+                && noncreature_subtype_set(first) == Some(SubtypeSet::Planeswalker)
+        }) {
+            for range in bare_counter_recipient_ranges(&result, short_name)
+                .into_iter()
+                .rev()
+            {
+                result.replace_range(range, "~");
+            }
+        }
+    }
+
     // Short-name fallback via starts_with: if no prior strategy produced a ~,
     // try progressively shorter prefixes of the card name against the text.
     // E.g. card "Sharuum the Hegemon" → try "Sharuum the" then "Sharuum".
@@ -3084,7 +3411,14 @@ pub fn normalize_card_name_refs_reporting(
                     if matches!(
                         lower_candidate.as_str(),
                         "the" | "a" | "an" | "of" | "in" | "on" | "to" | "for" | "at" | "by"
-                    ) || is_core_type_name(&lower_candidate)
+                    )
+                    // CR 603.1: "when"/"whenever" open triggered abilities —
+                    // never a self-reference, even as the card name's first
+                    // word ("When Will You Learn?"). Without this guard the
+                    // fallback rewrites the leading trigger keyword to `~`
+                    // and the whole line misses trigger routing.
+                    || matches!(lower_candidate.as_str(), "when" | "whenever")
+                    || is_core_type_name(&lower_candidate)
                         || is_non_subtype_subject_name(&lower_candidate)
                         || is_supertype_word(&lower_candidate)
                         // CR 201.5: a sentence-initial imperative verb ("Search
@@ -3149,7 +3483,10 @@ pub fn normalize_card_name_refs_reporting(
     result = result.replace("named ~", &format!("named {effective_name_str}"));
 
     result = unmask_keyword_action_walker_names(result, &walker_originals);
+    // Restore in reverse masking order: speech is masked before named literals,
+    // so named literals must be unmasked first, then speech.
     result = unmask_card_named_literal_spans(result, &card_named_originals);
+    result = unmask_say_phrase_literal_spans(result, &say_phrase_originals);
     result = unmask_card_name_keyword_action(result, &kw_action_originals);
     (unmask_ring_tempts_you_phrase(result), refused_lines)
 }
@@ -3236,6 +3573,25 @@ mod tests {
     use super::*;
     use crate::types::mana::ManaCostShard;
     use nom::Parser;
+
+    #[test]
+    fn parse_ordinal_list_handles_single_and_or_lists() {
+        assert_eq!(
+            parse_ordinal_list("second card each turn"),
+            Some((vec![2], "card each turn"))
+        );
+        assert_eq!(
+            parse_ordinal_list("first or second card"),
+            Some((vec![1, 2], "card"))
+        );
+        assert_eq!(
+            parse_ordinal_list("first or second or third card"),
+            Some((vec![1, 2, 3], "card"))
+        );
+        assert_eq!(parse_ordinal_list("card each turn"), None);
+        // A dangling "or" that is not followed by an ordinal is not a list.
+        assert_eq!(parse_ordinal_list("first or card"), None);
+    }
 
     fn tp(text: &str) -> (String, String) {
         (text.to_string(), text.to_lowercase())
@@ -3472,6 +3828,67 @@ mod tests {
     }
 
     #[test]
+    fn shortened_counter_names_bind_only_bare_recipients() {
+        let ajani = "Whenever you gain life, put a loyalty counter on Ajani.\n[0]: You gain 1 life.\n[−4]: Create a 2/2 white Cat Soldier creature token named Ajani's Pridemate with \"Whenever you gain life, put a +1/+1 counter on this token.\"\n[−10]: You get an emblem with \"Creatures you control get +2/+2.\"";
+        assert_eq!(
+            normalize_card_name_refs(ajani, "Ajani Resolute"),
+            ajani
+                .replace("on Ajani.", "on ~.")
+                .replace("this token", "~")
+        );
+        let liliana = "Whenever another creature or planeswalker you control enters, mill two cards.\nExhaust — {5}{B}: Return target creature or planeswalker card from your graveyard to the battlefield. Put a +1/+1 counter on Liliana. Activate only as a sorcery. (Activate each exhaust ability only once.)";
+        assert_eq!(
+            normalize_card_name_refs(liliana, "Liliana the Repentant"),
+            liliana.replace("on Liliana.", "on ~.")
+        );
+
+        let decoy = "[+1]: You gain life equal to the number of creatures you control plus the number of planeswalkers you control.\n[−2]: Create a 2/2 white Cat Soldier creature token named Ajani's Pridemate with \"Whenever you gain life, put a +1/+1 counter on this token.\"\n[0]: If you have at least 15 life more than your starting life total, exile Ajani and each artifact and creature your opponents control.";
+        assert_eq!(
+            normalize_card_name_refs(decoy, "Ajani, Strength of the Pride"),
+            decoy
+                .replace("exile Ajani and", "exile ~ and")
+                .replace("this token", "~")
+        );
+
+        // The plural placement on Jhoira ends before the printed continuation.
+        let jhoira = "{T}: Put two ingenuity counters on Jhoira, then you may put an artifact card with mana value X or less from your hand onto the battlefield, where X is the number of ingenuity counters on Jhoira.";
+        assert_eq!(
+            bare_counter_recipient_ranges(jhoira, "Jhoira")
+                .first()
+                .map(|range| &jhoira[range.start..]),
+            Some("Jhoira, then you may put an artifact card with mana value X or less from your hand onto the battlefield, where X is the number of ingenuity counters on Jhoira.")
+        );
+
+        // Grammar controls for CR 201.5c + CR 205.3j: exact bare names bind,
+        // while full names, subtype phrases and quoted text retain their meaning.
+        for literal in [
+            "counter on Gideon, Ally of Zendikar.",
+            "counter on a Gideon planeswalker.",
+            "counter on Gideon planeswalker.",
+            "counter on Gideon's.",
+            "counter on gideon.",
+            "\"put a loyalty counter on Gideon.\"",
+            "\"granted ability\ncounters on Gideon.\"",
+            "counter on \"quoted text\" Gideon.",
+            "counter on Gideon, \"quoted text\" then put a counter on it.",
+        ] {
+            let text =
+                format!("{literal}\ncounter on Gideon.\ncounter on Gideon\r\ncounter on Gideon");
+            let mut normalized = text.clone();
+            for range in bare_counter_recipient_ranges(&text, "Gideon")
+                .into_iter()
+                .rev()
+            {
+                normalized.replace_range(range, "~");
+            }
+            assert_eq!(
+                normalized,
+                format!("{literal}\ncounter on ~.\ncounter on ~\r\ncounter on ~")
+            );
+        }
+    }
+
+    #[test]
     fn normalize_of_short_name_keeps_subtype_type_reference_literal() {
         // CR 205.3j + CR 201.3a: "Gideon of the Trials" — the of-derived short
         // name "Gideon" is also a planeswalker type. A subject occurrence
@@ -3528,6 +3945,79 @@ mod tests {
         assert_eq!(
             normalized,
             "Whenever ~ is put into a graveyard from the battlefield, you may attach it to the Curse attached to enchanted player."
+        );
+    }
+
+    #[test]
+    fn normalize_say_phrase_preserves_verbatim_speech() {
+        // Un-card (no CR entry): Toy Boat's own name inside the words the payer
+        // must say is literal speech, not a CR 201.5 self-reference.
+        assert_eq!(
+            normalize_card_name_refs("Cumulative upkeep—Say \"Toy Boat\" quickly.", "Toy Boat"),
+            "Cumulative upkeep—Say \"Toy Boat\" quickly."
+        );
+    }
+
+    #[test]
+    fn normalize_say_phrase_restores_a_named_literal_inside_the_speech() {
+        // The named literal (ending at the sentence's period, inside the
+        // quote) is masked first and the spoken phrase around it second; both
+        // must come back, in that nesting, verbatim.
+        let text = "Say \"Find a card named Grizzly Bears. Now!\": Draw a card.";
+        assert_eq!(normalize_card_name_refs(text, "Talking Sign"), text);
+    }
+
+    #[test]
+    fn normalize_say_phrase_preserves_exact_punctuation() {
+        assert_eq!(
+            normalize_card_name_refs(
+                "At the beginning of your upkeep, you may say \"Ach! Hans, run! It's the . . .\" and the name of a creature card.",
+                "Ach! Hans, Run!",
+            ),
+            "At the beginning of your upkeep, you may say \"Ach! Hans, run! It's the . . .\" and the name of a creature card."
+        );
+    }
+
+    #[test]
+    fn normalize_say_phrase_handles_case_and_says() {
+        assert_eq!(
+            normalize_card_name_refs("SAY \"Ow\" and SAYS \"Ow\".", "Ow"),
+            "SAY \"Ow\" and SAYS \"Ow\"."
+        );
+    }
+
+    #[test]
+    fn normalize_say_phrase_preserves_each_of_multiple_quotes() {
+        assert_eq!(
+            normalize_card_name_refs(
+                "Say \"I'm rubber, you're glue. Everything bounces off me and sticks to you.\": Change the target of target spell.",
+                "I'm Rubber, You're Glue",
+            ),
+            "Say \"I'm rubber, you're glue. Everything bounces off me and sticks to you.\": Change the target of target spell."
+        );
+    }
+
+    #[test]
+    fn normalize_say_phrase_keeps_granted_ability_adjacency() {
+        assert_eq!(
+            normalize_card_name_refs(
+                "Say \"Goblin S.W.A.T. Team\": Put a +1/+1 counter on this creature. Activate only once each turn.",
+                "Goblin S.W.A.T. Team",
+            ),
+            // The `this creature` self-reference is the ordinary `~`
+            // normalization; only the spoken name is protected.
+            "Say \"Goblin S.W.A.T. Team\": Put a +1/+1 counter on ~. Activate only once each turn."
+        );
+    }
+
+    #[test]
+    fn normalize_say_phrase_requires_the_whole_speech_verb() {
+        // `essay` merely ends in "say": the recognizer matches the verb at a
+        // word boundary, so this quote is not speech and the name still
+        // normalizes as a reference.
+        assert_eq!(
+            normalize_card_name_refs("Write an essay \"Ow\".", "Ow"),
+            "Write an essay \"~\"."
         );
     }
 
@@ -3604,13 +4094,23 @@ mod tests {
 
     #[test]
     fn token_named_literal_prefix_classifies_plural_as_token() {
+        let input = "create two tokens named kobolds of kher keep";
+        // The created-token head opens first, at the verb, and ends at the noun.
         assert_eq!(
-            next_card_named_literal_prefix("create two tokens named kobolds of kher keep"),
-            Some((
-                "create two ".len(),
-                "tokens named ".len(),
-                NamedLiteralKind::Token
-            ))
+            next_card_named_literal_prefix(input),
+            Some((0, "create ".len(), NamedLiteralKind::CreatedTokenHead))
+        );
+        assert_eq!(
+            card_named_literal_span_len(
+                &input["create ".len()..],
+                NamedLiteralKind::CreatedTokenHead
+            ),
+            "two".len()
+        );
+        // Behind the head, the plural noun opens a token-name span.
+        assert_eq!(
+            next_card_named_literal_prefix(&input["create two".len()..]),
+            Some((" ".len(), "tokens named ".len(), NamedLiteralKind::Token))
         );
     }
 
@@ -3706,6 +4206,118 @@ mod tests {
                 "Ajani, Strength of the Pride",
             ),
             "[+1]: You gain life equal to the number of creatures you control plus the number of planeswalkers you control.\n[−2]: Create a 2/2 white Cat Soldier creature token named Ajani's Pridemate with \"Whenever you gain life, put a +1/+1 counter on ~.\"\n[0]: If you have at least 15 life more than your starting life total, exile ~ and each artifact and creature your opponents control."
+        );
+    }
+
+    #[test]
+    fn created_token_head_is_a_literal_span() {
+        // CR 111.3 + CR 111.4: the head of a token-creating instruction is the
+        // token's own name and characteristics, restored in its printed case,
+        // while the card's self-references outside the head still fold to `~`
+        // (CR 201.5 / CR 201.5c). Each normalizer strategy is covered: the
+        // full name (Stangg), the comma short name (Icingdeath, Tamiyo) and the
+        // first-word fallback (Li'l Giri, Black Lotus, Windmill).
+
+        // Full name: the head keeps "Stangg Twin"; the two later "Stangg"s are
+        // the card.
+        assert_eq!(
+            normalize_card_name_refs(
+                "When Stangg enters, create Stangg Twin, a legendary 3/4 red and green Human Warrior creature token. Exile that token when Stangg leaves the battlefield. Sacrifice Stangg when that token leaves the battlefield.",
+                "Stangg",
+            ),
+            "When ~ enters, create Stangg Twin, a legendary 3/4 red and green Human Warrior creature token. Exile that token when ~ leaves the battlefield. Sacrifice ~ when that token leaves the battlefield."
+        );
+
+        // A comma inside the token's name, and the full card name in the
+        // trigger condition: two authorities in one line.
+        assert_eq!(
+            normalize_card_name_refs(
+                "Flying, vigilance\nWhen Icingdeath, Frost Tyrant dies, create Icingdeath, Frost Tongue, a legendary white Equipment artifact token with \"Equipped creature gets +2/+0,\" \"Whenever equipped creature attacks, tap target creature defending player controls,\" and equip {2}.",
+                "Icingdeath, Frost Tyrant",
+            ),
+            "Flying, vigilance\nWhen ~ dies, create Icingdeath, Frost Tongue, a legendary white Equipment artifact token with \"Equipped creature gets +2/+0,\" \"Whenever equipped creature attacks, tap target creature defending player controls,\" and equip {2}."
+        );
+
+        // Tamiyo's only printed name occurrence is the head. The one `~` left
+        // is the reminder text's "this planeswalker", a genuine self-reference;
+        // "Tamiyo's Notebook" and every other line stay printed.
+        assert_eq!(
+            normalize_card_name_refs(
+                "Compleated ({G/U/P} can be paid with {G}, {U}, or 2 life. If life was paid, this planeswalker enters with two fewer loyalty counters.)\n[+1]: Tap up to one target artifact or creature. It doesn't untap during its controller's next untap step.\n[−X]: Exile target nonland permanent card with mana value X from your graveyard. Create a token that's a copy of that card.\n[−7]: Create Tamiyo's Notebook, a legendary colorless Book artifact token with \"Spells you cast cost {2} less to cast\" and \"{T}: Draw a card.\"",
+                "Tamiyo, Compleated Sage",
+            ),
+            "Compleated ({G/U/P} can be paid with {G}, {U}, or 2 life. If life was paid, ~ enters with two fewer loyalty counters.)\n[+1]: Tap up to one target artifact or creature. It doesn't untap during its controller's next untap step.\n[−X]: Exile target nonland permanent card with mana value X from your graveyard. Create a token that's a copy of that card.\n[−7]: Create Tamiyo's Notebook, a legendary colorless Book artifact token with \"Spells you cast cost {2} less to cast\" and \"{T}: Draw a card.\""
+        );
+
+        // First-word fallback, preamble form: "Li'l Giri" is the token's name.
+        assert_eq!(
+            normalize_card_name_refs(
+                "When you planeswalk to this plane, create Li'l Giri, a legendary 1/1 colorless Food Warrior artifact creature token.",
+                "Li'l Giri Saves the Day",
+            ),
+            "When you planeswalk to this plane, create Li'l Giri, a legendary 1/1 colorless Food Warrior artifact creature token."
+        );
+
+        // First-word fallback, descriptor form: the word before the types is
+        // the token's name (CR 111.4).
+        assert_eq!(
+            normalize_card_name_refs(
+                "When you planeswalk here and at the beginning of your upkeep, create a Black Lotus artifact token.\nWhenever Chaos ensues, each player draws a card for each artifact token they control.",
+                "Black Lotus Lounge",
+            ),
+            "When you planeswalk here and at the beginning of your upkeep, create a Black Lotus artifact token.\nWhenever Chaos ensues, each player draws a card for each artifact token they control."
+        );
+        assert_eq!(
+            normalize_card_name_refs(
+                "Create a 4/4 Windmill artifact creature token with defender. When you do, it deals damage equal to its power to any target.\nMiracle {0} (You may cast this card for its miracle cost when you draw it if it's the first card you drew this turn.)",
+                "Windmill Slam",
+            ),
+            "Create a 4/4 Windmill artifact creature token with defender. When you do, it deals damage equal to its power to any target.\nMiracle {0} (You may cast this card for its miracle cost when you draw it if it's the first card you drew this turn.)"
+        );
+    }
+
+    #[test]
+    fn created_token_head_stops_at_the_token_noun() {
+        // The head span ends at the first noun `token`, so a self-reference
+        // after it keeps normalizing (CR 201.5). Masking to the clause end
+        // would leave each card's name below literal.
+        assert_eq!(
+            normalize_card_name_refs(
+                "Haste\nWhenever Living Laser attacks, for each card you've discarded this turn, create a token that's a copy of Living Laser, except the token isn't legendary. The tokens enter tapped and attacking. Exile the tokens at the beginning of the next end step.",
+                "Living Laser",
+            ),
+            "Haste\nWhenever ~ attacks, for each card you've discarded this turn, create a token that's a copy of ~, except the token isn't legendary. The tokens enter tapped and attacking. Exile the tokens at the beginning of the next end step."
+        );
+        assert_eq!(
+            normalize_card_name_refs(
+                "Increment (Whenever you cast a spell, if the amount of mana you spent is greater than this creature's power or toughness, put a +1/+1 counter on this creature.)\nWhen this creature dies, if it had one or more counters on it, create a 0/0 green and blue Fractal creature token, then put this creature's counters on that token.",
+                "Ambitious Augmenter",
+            ),
+            "Increment (Whenever you cast a spell, if the amount of mana you spent is greater than ~'s power or toughness, put a +1/+1 counter on ~.)\nWhen ~ dies, if it had one or more counters on it, create a 0/0 green and blue Fractal creature token, then put ~'s counters on that token."
+        );
+        // Nested quoted creations: each head ends at its own noun, so every
+        // "this token" behind one still folds.
+        assert_eq!(
+            normalize_card_name_refs(
+                "When this creature dies, create a 3/3 blue Fish creature token with \"When this token dies, create a 6/6 blue Whale creature token with 'When this token dies, create a 9/9 blue Kraken creature token.'\"",
+                "Reef Worm",
+            ),
+            "When ~ dies, create a 3/3 blue Fish creature token with \"When ~ dies, create a 6/6 blue Whale creature token with 'When ~ dies, create a 9/9 blue Kraken creature token.'\""
+        );
+    }
+
+    #[test]
+    fn created_token_head_composes_with_subtype_heads() {
+        // A subtype word that is also the card name's first word stays the
+        // token's subtype in the head, and the card's own "this creature"
+        // still folds on its other lines. Kher Keep, Selenia and Crow Storm
+        // (above) cover the head followed by a `token named` span.
+        assert_eq!(
+            normalize_card_name_refs(
+                "Other Goblin creatures you control attack each combat if able.\nAt the beginning of combat on your turn, create a 1/1 red Goblin creature token with haste.\nWhenever this creature attacks, it gets +1/+0 until end of turn for each other attacking Goblin.",
+                "Goblin Rabblemaster",
+            ),
+            "Other Goblin creatures you control attack each combat if able.\nAt the beginning of combat on your turn, create a 1/1 red Goblin creature token with haste.\nWhenever ~ attacks, it gets +1/+0 until end of turn for each other attacking Goblin."
         );
     }
 
@@ -3821,6 +4433,21 @@ mod tests {
     }
 
     #[test]
+    fn normalize_trigger_opener_first_word_name_preserves_keyword() {
+        // CR 603.1 + CR 201.5: "When Will You Learn?" opens its Oracle text
+        // with the trigger keyword "When", not a self-reference. The
+        // strategy-5 first-word fallback must not rewrite the opener to `~`
+        // (which would strand the line out of trigger routing entirely).
+        assert_eq!(
+            normalize_card_name_refs(
+                "When you set this scheme in motion, each opponent exiles the top card of their library.",
+                "When Will You Learn?"
+            ),
+            "When you set this scheme in motion, each opponent exiles the top card of their library."
+        );
+    }
+
+    #[test]
     fn normalize_verb_guard_preserves_split_half_self_ref() {
         // The verb guard must not over-reach: a split-card half-name that is a
         // noun ("Fire", "Cut", "Assault") is still a genuine self-reference and
@@ -3919,6 +4546,60 @@ mod tests {
                 "Haliya, Guided by Light"
             ),
             "Whenever ~ or another creature enters"
+        );
+    }
+
+    /// CR 201.5c + CR 205.3j / CR 205.3m: a comma short name that is also a
+    /// planeswalker subtype refers to the card only where it is used as a name.
+    /// Type-reference occurrences ("each Garruk you control", "non-Gideon
+    /// creatures", "a Lukka planeswalker", "non-Quintorius planeswalker card")
+    /// stay literal, while subject occurrences in the same text still fold to
+    /// `~`. Full Oracle text, asserted against the full normalized string.
+    #[test]
+    fn normalize_comma_short_subtype_name_keeps_type_references_literal() {
+        let garruk = "[0]: Create two 2/2 black and green Wolf creature tokens with \"When this token dies, put a loyalty counter on each Garruk you control.\"\n[\u{2212}3]: Destroy target creature. Draw a card.\n[\u{2212}6]: You get an emblem with \"Creatures you control get +3/+3 and have trample.\"";
+        assert_eq!(
+            normalize_card_name_refs(garruk, "Garruk, Cursed Huntsman"),
+            "[0]: Create two 2/2 black and green Wolf creature tokens with \"When ~ dies, put a loyalty counter on each Garruk you control.\"\n[\u{2212}3]: Destroy target creature. Draw a card.\n[\u{2212}6]: You get an emblem with \"Creatures you control get +3/+3 and have trample.\""
+        );
+
+        let gideon = "Whenever you attack with two or more non-Gideon creatures, put a +1/+1 counter on each of those creatures.\n[+2]: Until end of turn, Gideon becomes a 5/5 white Soldier creature that's still a planeswalker. Prevent all damage that would be dealt to him this turn. (He can't attack if he was cast this turn.)\n[\u{2212}9]: Exile Gideon and each creature your opponents control.";
+        assert_eq!(
+            normalize_card_name_refs(gideon, "Gideon, the Oathsworn"),
+            "Whenever you attack with two or more non-Gideon creatures, put a +1/+1 counter on each of those creatures.\n[+2]: Until end of turn, ~ becomes a 5/5 white Soldier creature that's still a planeswalker. Prevent all damage that would be dealt to him this turn. (He can't attack if he was cast this turn.)\n[\u{2212}9]: Exile ~ and each creature your opponents control."
+        );
+
+        let lukka = "[+1]: Exile the top three cards of your library. Creature cards exiled this way gain \"You may cast this card from exile as long as you control a Lukka planeswalker.\"";
+        assert_eq!(
+            normalize_card_name_refs(lukka, "Lukka, Coppercoat Outcast"),
+            lukka
+        );
+
+        let quintorius = "As long as Quintorius entered this turn, you may activate the loyalty abilities of planeswalkers you control twice this turn rather than only once.\n[0]: Proliferate. You gain 3 life.\n[\u{2212}1]: Seek a non-Quintorius planeswalker card.\n[\u{2212}3]: Create a 2/2 colorless Wizard Soldier creature token named Cadet. Then put a +1/+1 counter on each creature you control.";
+        assert_eq!(
+            normalize_card_name_refs(quintorius, "Quintorius, Fate Splitter"),
+            "As long as ~ entered this turn, you may activate the loyalty abilities of planeswalkers you control twice this turn rather than only once.\n[0]: Proliferate. You gain 3 life.\n[\u{2212}1]: Seek a non-Quintorius planeswalker card.\n[\u{2212}3]: Create a 2/2 colorless Wizard Soldier creature token named Cadet. Then put a +1/+1 counter on each creature you control."
+        );
+    }
+
+    /// CR 201.5c: a comma short name that is not a subtype word is the card's
+    /// name in every case-matching position, including after a determiner
+    /// ("that target Charix") — the subtype gate's else arm.
+    #[test]
+    fn normalize_comma_short_non_subtype_name_still_folds_after_determiner() {
+        assert_eq!(
+            normalize_card_name_refs(
+                "Spells your opponents cast that target Charix cost {2} more to cast.\n{3}: Charix gets +X/-X until end of turn, where X is the number of Islands you control.",
+                "Charix, the Raging Isle"
+            ),
+            "Spells your opponents cast that target ~ cost {2} more to cast.\n{3}: ~ gets +X/-X until end of turn, where X is the number of Islands you control."
+        );
+        assert_eq!(
+            normalize_card_name_refs(
+                "Equip abilities you activate that target Cloud cost {2} less to activate.",
+                "Cloud, Planet's Champion"
+            ),
+            "Equip abilities you activate that target ~ cost {2} less to activate."
         );
     }
 
@@ -4772,7 +5453,7 @@ mod tests {
 
     #[test]
     fn parse_count_expr_variable_x() {
-        let (qty, rest) = parse_count_expr("X cards").unwrap();
+        let (qty, rest) = parse_count_expr("X cards").unwrap().unwrap();
         assert!(matches!(
             qty,
             QuantityExpr::Ref {
@@ -4784,28 +5465,28 @@ mod tests {
 
     #[test]
     fn parse_count_expr_fixed_number() {
-        let (qty, rest) = parse_count_expr("3 cards").unwrap();
+        let (qty, rest) = parse_count_expr("3 cards").unwrap().unwrap();
         assert!(matches!(qty, QuantityExpr::Fixed { value: 3 }));
         assert_eq!(rest, "cards");
     }
 
     #[test]
     fn parse_count_expr_word_number() {
-        let (qty, rest) = parse_count_expr("two creatures").unwrap();
+        let (qty, rest) = parse_count_expr("two creatures").unwrap().unwrap();
         assert!(matches!(qty, QuantityExpr::Fixed { value: 2 }));
         assert_eq!(rest, "creatures");
     }
 
     #[test]
     fn parse_count_expr_article() {
-        let (qty, rest) = parse_count_expr("a card").unwrap();
+        let (qty, rest) = parse_count_expr("a card").unwrap().unwrap();
         assert!(matches!(qty, QuantityExpr::Fixed { value: 1 }));
         assert_eq!(rest, "card");
     }
 
     #[test]
     fn parse_count_expr_bare_x() {
-        let (qty, rest) = parse_count_expr("X").unwrap();
+        let (qty, rest) = parse_count_expr("X").unwrap().unwrap();
         assert!(matches!(
             qty,
             QuantityExpr::Ref {
@@ -4817,14 +5498,14 @@ mod tests {
 
     #[test]
     fn parse_count_expr_none_for_text() {
-        assert!(parse_count_expr("target creature").is_none());
+        assert!(parse_count_expr("target creature").unwrap().is_none());
     }
 
     #[test]
     fn parse_count_expr_three_minus_x() {
         // CR 107.1b: "three minus X" → Offset { Multiply { -1, X }, offset: 3 }
         // (Slumbering Trudge's stun-counter count). At X=0 this resolves to 3.
-        let (qty, rest) = parse_count_expr("three minus X").unwrap();
+        let (qty, rest) = parse_count_expr("three minus X").unwrap().unwrap();
         match qty {
             QuantityExpr::Offset { inner, offset } => {
                 assert_eq!(offset, 3);
@@ -4849,7 +5530,7 @@ mod tests {
     #[test]
     fn parse_count_expr_two_plus_x() {
         // CR 107.1b: "two plus X" → Offset { X, offset: 2 } (no negation wrapper).
-        let (qty, _rest) = parse_count_expr("two plus X").unwrap();
+        let (qty, _rest) = parse_count_expr("two plus X").unwrap().unwrap();
         match qty {
             QuantityExpr::Offset { inner, offset } => {
                 assert_eq!(offset, 2);
@@ -4870,7 +5551,7 @@ mod tests {
         // (Flame Discharge / Light Up the Night's "deals X plus N damage"). Mirror
         // of the integer-first "two plus X" arm; the literal operand's remainder is
         // preserved for the caller (here the trailing "damage").
-        let (qty, rest) = parse_count_expr("X plus 2 damage").unwrap();
+        let (qty, rest) = parse_count_expr("X plus 2 damage").unwrap().unwrap();
         match qty {
             QuantityExpr::Offset { inner, offset } => {
                 assert_eq!(offset, 2);
@@ -4891,7 +5572,7 @@ mod tests {
         // CR 107.1b + CR 107.3a: variable-first "X minus 1" -> Offset { X, offset: -1 }.
         // The negative offset (stored directly, not an inner Multiply) is clamped to
         // zero by the resolver when X < 1, matching the integer-first arm's math.
-        let (qty, rest) = parse_count_expr("X minus 1 cards").unwrap();
+        let (qty, rest) = parse_count_expr("X minus 1 cards").unwrap().unwrap();
         match qty {
             QuantityExpr::Offset { inner, offset } => {
                 assert_eq!(offset, -1);
@@ -4913,7 +5594,9 @@ mod tests {
         // integer only. A dynamic operand ("X plus the number of ...") must NOT be
         // swallowed into an Offset; it falls through to the bare-X ref with the
         // connective left on the remainder, exactly as before this arm existed.
-        let (qty, rest) = parse_count_expr("X plus the number of creatures you control").unwrap();
+        let (qty, rest) = parse_count_expr("X plus the number of creatures you control")
+            .unwrap()
+            .unwrap();
         assert!(matches!(
             qty,
             QuantityExpr::Ref {
@@ -4930,7 +5613,7 @@ mod tests {
         // swallowed into `Offset { X, +0 }`; the standalone-`X` operand guard rejects
         // it and the count falls through to a bare-X ref, leaving the "plus X ..."
         // connective on the remainder for the outer grammar.
-        let (qty, rest) = parse_count_expr("X plus X damage").unwrap();
+        let (qty, rest) = parse_count_expr("X plus X damage").unwrap().unwrap();
         assert!(
             matches!(
                 qty,
@@ -4948,7 +5631,7 @@ mod tests {
         // CR 107.3a: mirror of the "plus" case for subtraction. "X minus X" must not
         // become `Offset { X, -0 }`; the standalone-`X` operand is excluded from the
         // literal-int offset, leaving the bare-X ref with "minus X ..." on the remainder.
-        let (qty, rest) = parse_count_expr("X minus X counters").unwrap();
+        let (qty, rest) = parse_count_expr("X minus X counters").unwrap().unwrap();
         assert!(
             matches!(
                 qty,
@@ -4963,7 +5646,7 @@ mod tests {
 
     #[test]
     fn parse_count_expr_half_x() {
-        let (qty, rest) = parse_count_expr("half X cards").unwrap();
+        let (qty, rest) = parse_count_expr("half X cards").unwrap().unwrap();
         match qty {
             QuantityExpr::DivideRounded {
                 inner,
@@ -4990,7 +5673,7 @@ mod tests {
 
     #[test]
     fn parse_count_expr_half_x_bare() {
-        let (qty, _rest) = parse_count_expr("half X").unwrap();
+        let (qty, _rest) = parse_count_expr("half X").unwrap().unwrap();
         assert!(matches!(
             qty,
             QuantityExpr::DivideRounded {
@@ -5002,7 +5685,7 @@ mod tests {
 
     #[test]
     fn parse_count_expr_half_x_rounded_up() {
-        let (qty, _rest) = parse_count_expr("half X, rounded up").unwrap();
+        let (qty, _rest) = parse_count_expr("half X, rounded up").unwrap().unwrap();
         match qty {
             QuantityExpr::DivideRounded { rounding, .. } => {
                 assert_eq!(rounding, crate::types::ability::RoundingMode::Up);
@@ -5030,7 +5713,7 @@ mod tests {
     // and not a silent Fixed(0) default.
     #[test]
     fn parse_count_expr_twice_x() {
-        let (qty, rest) = parse_count_expr("twice X stun counters").unwrap();
+        let (qty, rest) = parse_count_expr("twice X stun counters").unwrap().unwrap();
         match qty {
             QuantityExpr::Multiply { factor, inner } => {
                 assert_eq!(factor, 2);
@@ -5060,6 +5743,7 @@ mod tests {
             ("that much life", "life"),
         ] {
             let (qty, rest) = parse_count_expr(text)
+                .unwrap()
                 .unwrap_or_else(|| panic!("{text:?} must parse as a count expression"));
             assert_eq!(
                 qty,
@@ -5079,13 +5763,15 @@ mod tests {
     fn parse_count_expr_equal_to_composed_quantity() {
         use crate::types::ability::{AggregateFunction, ObjectProperty};
 
-        let (qty, rest) =
-            parse_count_expr("equal to twice the number of creatures you control").unwrap();
+        let (qty, rest) = parse_count_expr("equal to twice the number of creatures you control")
+            .unwrap()
+            .unwrap();
         assert!(matches!(qty, QuantityExpr::Multiply { factor: 2, .. }));
         assert!(rest.is_empty());
 
-        let (qty, rest) =
-            parse_count_expr("equal to the greatest mana value among cards in exile").unwrap();
+        let (qty, rest) = parse_count_expr("equal to the greatest mana value among cards in exile")
+            .unwrap()
+            .unwrap();
         assert!(matches!(
             qty,
             QuantityExpr::Ref {
@@ -5098,7 +5784,7 @@ mod tests {
 
     #[test]
     fn parse_count_expr_two_times_x() {
-        let (qty, rest) = parse_count_expr("two times X life").unwrap();
+        let (qty, rest) = parse_count_expr("two times X life").unwrap().unwrap();
         match qty {
             QuantityExpr::Multiply { factor, inner } => {
                 assert_eq!(factor, 2);
@@ -5116,7 +5802,7 @@ mod tests {
 
     #[test]
     fn parse_count_expr_three_times_fixed() {
-        let (qty, rest) = parse_count_expr("three times two cards").unwrap();
+        let (qty, rest) = parse_count_expr("three times two cards").unwrap().unwrap();
         match qty {
             QuantityExpr::Multiply { factor, inner } => {
                 assert_eq!(factor, 3);
@@ -5134,7 +5820,7 @@ mod tests {
             ("five times X damage", 5),
             ("17 times X counters", 17),
         ] {
-            let (qty, rest) = parse_count_expr(text).unwrap();
+            let (qty, rest) = parse_count_expr(text).unwrap().unwrap();
             assert!(
                 matches!(
                     &qty,
@@ -5162,7 +5848,7 @@ mod tests {
             ("one time X damage", "time X damage"),
             ("five timesX damage", "timesX damage"),
         ] {
-            let (qty, rest) = parse_count_expr(text).unwrap();
+            let (qty, rest) = parse_count_expr(text).unwrap().unwrap();
             assert!(
                 !matches!(&qty, QuantityExpr::Multiply { .. }),
                 "{text:?} must not parse as a multiplier, got {qty:?}"
@@ -5176,7 +5862,7 @@ mod tests {
     // not silently drop the superscript and return `Fixed { value: 2 }`.
     #[test]
     fn parse_count_expr_superscript_x_exponent() {
-        let (qty, rest) = parse_count_expr("2ˣ cards").unwrap();
+        let (qty, rest) = parse_count_expr("2ˣ cards").unwrap().unwrap();
         match qty {
             QuantityExpr::Power { base, exponent } => {
                 assert_eq!(base, 2);
@@ -5194,7 +5880,7 @@ mod tests {
 
     #[test]
     fn parse_count_expr_superscript_x_multi_digit_base() {
-        let (qty, _) = parse_count_expr("10ˣ cards").unwrap();
+        let (qty, _) = parse_count_expr("10ˣ cards").unwrap().unwrap();
         assert!(matches!(qty, QuantityExpr::Power { base: 10, .. }));
     }
 
@@ -5895,7 +6581,8 @@ mod tests {
             Some((
                 QuantityExpr::Ref {
                     qty: QuantityRef::Power {
-                        scope: ObjectScope::CostPaidObject
+                        scope: ObjectScope::CostPaidObject,
+                        target_slot: crate::types::ability::PowerTargetSlot::Derived,
                     }
                 },
                 "cards".to_string()
@@ -6051,6 +6738,88 @@ mod tests {
                 .unwrap()
                 .where_x,
             None
+        );
+    }
+
+    /// CR 608.2k + CR 107.3: in a trigger body whose "it" names the trigger
+    /// event's object, the count slot's where-X binder reads "its power" off that
+    /// object — both a bare X head (Dying Wish's "you gain X life, where X is its
+    /// power") and the X inside a composite head. "X plus 1 life, where X is its
+    /// power" is a building-block fragment no printed card exercises; the nearest
+    /// printed card is Dying Wish, whose full-text proof is
+    /// `oracle_trigger_tests::where_x_its_characteristic_binds_trigger_event_object`.
+    #[test]
+    fn count_slot_where_x_its_power_reads_trigger_event_object() {
+        let power = |scope| QuantityExpr::Ref {
+            qty: QuantityRef::Power {
+                scope,
+                target_slot: crate::types::ability::PowerTargetSlot::Derived,
+            },
+        };
+        let event_subject = || ParseContext {
+            subject: Some(TargetFilter::Typed(
+                crate::types::ability::TypedFilter::creature(),
+            )),
+            ..Default::default()
+        };
+
+        let bare = parse_count_slot("X life, where X is its power", &mut event_subject()).unwrap();
+        assert_eq!(bare.noun, "life");
+        assert_eq!(bare.count, power(ObjectScope::EventSource));
+        assert_eq!(bare.where_x, Some(power(ObjectScope::EventSource)));
+
+        let composite =
+            parse_count_slot("X plus 1 life, where X is its power", &mut event_subject()).unwrap();
+        assert_eq!(
+            composite.count,
+            QuantityExpr::Offset {
+                inner: Box::new(power(ObjectScope::EventSource)),
+                offset: 1,
+            }
+        );
+        assert_eq!(composite.where_x, Some(power(ObjectScope::EventSource)));
+
+        // Paired controls: with the ability's own object as "it", or with no
+        // context at all, the pronoun keeps reading the source.
+        for (label, mut ctx) in [
+            (
+                "self subject",
+                ParseContext {
+                    subject: Some(TargetFilter::SelfRef),
+                    ..Default::default()
+                },
+            ),
+            ("no context", ParseContext::default()),
+        ] {
+            let bare = parse_count_slot("X life, where X is its power", &mut ctx).unwrap();
+            assert_eq!(bare.count, power(ObjectScope::Source), "{label}");
+            let composite =
+                parse_count_slot("X plus 1 life, where X is its power", &mut ctx).unwrap();
+            assert_eq!(
+                composite.count,
+                QuantityExpr::Offset {
+                    inner: Box::new(power(ObjectScope::Source)),
+                    offset: 1,
+                },
+                "{label}"
+            );
+        }
+
+        // The rung touches only pronoun characteristics: a count of objects
+        // under the same event subject is unchanged.
+        let creatures = parse_count_slot(
+            "X cards, where X is the number of creatures you control",
+            &mut event_subject(),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                creatures.count,
+                QuantityExpr::Ref {
+                    qty: QuantityRef::ObjectCount { .. }
+                }
+            ),
+            "{creatures:?}"
         );
     }
 

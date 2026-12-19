@@ -24,6 +24,9 @@
 //! return true and forces a real player choice (CR 616.1).
 
 use super::rules::{AttackTarget, GameRunner, GameScenario, Phase, WaitingFor, Zone, P0, P1};
+use crate::support::shared_card_db;
+use engine::game::object_reads::Reader;
+use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::ability::{
     AbilityDefinition, AbilityKind, DelayedTriggerCondition, DelayedTriggerLifetime, Effect,
     QuantityExpr, QuantityRef, ReplacementDefinition, ResolvedAbility, TargetFilter,
@@ -386,6 +389,53 @@ fn parked_board() -> (GameRunner, ObjectId) {
         "reach guard: the unfinished batch tail must be parked"
     );
     (runner, lifelinker)
+}
+
+/// B7-11 — CR 510.2 + CR 616.1 + CR 101.4: staging an earlier-APNAP
+/// player's gain ahead of a leg exists only ahead of a LATER player's result
+/// CHOICE (or a leg at the gainer itself). On T1's board P1 has no result
+/// replacements, so the leg cannot prompt and nothing is staged early: at
+/// P0's gain prompt the damage is
+/// already dealt (P1 at 17), no Phase C remnant is parked (every leg applied),
+/// and the parked batch keeps the established order — P1's loss, then the
+/// `DamageDealt`, and no gain yet. (Positive pair: the Ruric file's B7-1,
+/// whose infect leg CAN prompt, stages P0's gain first.)
+#[test]
+fn ordinary_lifelink_gain_is_not_settled_ahead_of_a_leg_that_cannot_prompt() {
+    let (runner, _) = parked_board();
+    assert!(
+        matches!(
+            runner.state().waiting_for,
+            WaitingFor::ReplacementChoice { player, .. } if player == P0
+        ),
+        "reach guard: P0's gain prompt"
+    );
+    assert_eq!(runner.life(P1), 17, "CR 510.2: the damage is already dealt");
+    assert_eq!(runner.life(P0), 20);
+    let record = runner
+        .state()
+        .pending_combat_lifelink
+        .as_ref()
+        .expect("reach guard: the batch tail is parked");
+    assert!(
+        record.phase_c_remnant.is_none(),
+        "every leg applied before the gain paused"
+    );
+    let order: Vec<&str> = record
+        .batch_events
+        .iter()
+        .filter_map(|event| match event {
+            GameEvent::LifeChanged {
+                player_id, amount, ..
+            } if *player_id == P1 && *amount < 0 => Some("Loss(P1)"),
+            GameEvent::LifeChanged { amount, .. } if *amount > 0 => Some("Gain"),
+            GameEvent::DamageDealt {
+                is_combat: true, ..
+            } => Some("DamageDealt"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, vec!["Loss(P1)", "DamageDealt"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -814,7 +864,7 @@ fn delayed_life_gain_trigger_joins_the_first_combat_ordering_transaction() {
             .objects
             .get(&delayed_receipt)
             .expect("delayed receipt source remains on the battlefield")
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or(0),
@@ -827,7 +877,7 @@ fn delayed_life_gain_trigger_joins_the_first_combat_ordering_transaction() {
             .objects
             .get(&pridemate)
             .expect("Pridemate remains on the battlefield")
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or(0),
@@ -903,7 +953,7 @@ fn resumed_lifelink_gain_triggers_single_pridemate_once() {
             .objects
             .get(&pridemate)
             .expect("Pridemate remains on the battlefield")
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or(0),
@@ -1821,7 +1871,7 @@ fn single_observer_gain_receipt_fires_once_without_a_pause() {
         .values()
         .filter(|obj| obj.name == "Ajani's Pridemate")
         .map(|obj| {
-            obj.counters
+            obj.counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0)
@@ -1832,4 +1882,74 @@ fn single_observer_gain_receipt_fires_once_without_a_pause() {
         "CR 119.9: one source, one life-gain event, one fire — on the path that \
          never parks"
     );
+}
+
+/// CR 616.1 + CR 702.15b: Boon Reflection ("If you would gain life, you gain twice that much life
+/// instead.") and Heron of Hope ("Flying\nIf you would gain life, you gain that much life plus 1
+/// instead.\n{1}{W}: This creature gains lifelink until end of turn.") do not commute, so Child of
+/// Night's combat lifelink gain parks on an ordering prompt. The gain that settles after the
+/// answer, in a later action than its source's hit, still names Child of Night
+/// (`LifeChanged.damage_source`), and is gained once: Boon Reflection first, 2 doubled to 4, plus
+/// 1 is 5. The action that answers the prompt reports the gain but not the hit that caused it:
+/// the hit was dealt, and reported, in the action that parked.
+#[test]
+fn a_parked_combat_lifelink_gain_names_its_source_after_the_answer() {
+    let db = shared_card_db().expect("required integration fixture");
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let child = scenario
+        .add_creature(P0, "Child of Night", 2, 1)
+        .from_oracle_text_with_keywords(&["Lifelink"], "Lifelink")
+        .id();
+    scenario.add_real_card(P0, "Boon Reflection", Zone::Battlefield, db);
+    scenario.add_real_card(P0, "Heron of Hope", Zone::Battlefield, db);
+    let mut runner = scenario.build();
+
+    attack_into_damage(&mut runner, &[child], P1, &[]);
+    advance_through_combat_damage(&mut runner);
+    assert!(
+        matches!(
+            runner.state().waiting_for,
+            WaitingFor::ReplacementChoice { .. }
+        ),
+        "reach guard: the lifelink gain parks on a CR 616.1 choice"
+    );
+    assert!(
+        runner.state().pending_combat_lifelink.is_some(),
+        "reach guard: the parked batch is owed this gain"
+    );
+
+    let (answered, events) = answer_ordering_prompts(&mut runner, "Boon Reflection");
+
+    assert!(answered >= 1, "the prompt was answered");
+    let gains: Vec<(PlayerId, i32, Option<ObjectId>)> = events
+        .iter()
+        .filter_map(|event| match event {
+            GameEvent::LifeChanged {
+                player_id,
+                amount,
+                damage_source,
+                ..
+            } if *amount > 0 => Some((*player_id, *amount, damage_source.0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gains, vec![(P0, 5, Some(child))]);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            GameEvent::CombatDamageDealtToPlayer { player_id, .. } if *player_id == P1
+        )),
+        "the resuming action reports P1's combat damage aggregate"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            GameEvent::DamageDealt { source_id, .. } if *source_id == child
+        )),
+        "the resuming action does not report Child of Night's hit again"
+    );
+    assert_eq!(runner.life(P0), 25, "gained once");
+    assert_eq!(runner.life(P1), 18);
+    assert!(runner.state().pending_combat_lifelink.is_none());
 }

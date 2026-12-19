@@ -6,6 +6,7 @@
 use engine::game::effects::resolve_ability_chain;
 use engine::game::effects::stack_reach::stack_entry_node_reach;
 use engine::game::game_object::AttachTarget;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::zones::create_object;
 use engine::types::ability::*;
@@ -184,7 +185,7 @@ fn run_k(def: AbilityDefinition, picks: &[Pick], elim: Option<usize>, kicked: bo
     out.phased = s.players.iter().map(|p| p.is_phased_out()).collect();
     out.victim_exiled = s.objects[&victim].zone == Zone::Exile;
     out.counters = s.objects[&c]
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Plus1Plus1)
         .copied()
         .unwrap_or(0);
@@ -373,6 +374,7 @@ fn rider() -> Effect {
         amount: QuantityExpr::Ref {
             qty: QuantityRef::Power {
                 scope: ObjectScope::Target,
+                target_slot: engine::types::ability::PowerTargetSlot::Derived,
             },
         },
         player: TargetFilter::ParentTargetController,
@@ -467,6 +469,7 @@ fn paid_instead_delegator_does_not_shift_the_declared_slot() {
 
 fn curse_token(attach_to: TargetFilter) -> Effect {
     Effect::Token {
+        enters_blocking: None,
         name: "Curse".to_string(),
         power: PtValue::Fixed(0),
         toughness: PtValue::Fixed(0),
@@ -493,6 +496,7 @@ fn curse_token(attach_to: TargetFilter) -> Effect {
                 keyword: Keyword::Enchant(TargetFilter::Player),
             }])],
         enter_with_counters: vec![],
+        additional_members: Vec::new(),
     }
 }
 
@@ -510,6 +514,7 @@ fn aura_token_attaches_to_the_declared_player() {
 
 fn soldier_token(owner: TargetFilter) -> Effect {
     Effect::Token {
+        enters_blocking: None,
         name: "Soldier".to_string(),
         power: PtValue::Fixed(1),
         toughness: PtValue::Fixed(1),
@@ -525,6 +530,7 @@ fn soldier_token(owner: TargetFilter) -> Effect {
         supertypes: vec![],
         static_abilities: vec![],
         enter_with_counters: vec![],
+        additional_members: Vec::new(),
     }
 }
 

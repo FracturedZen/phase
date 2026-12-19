@@ -85,6 +85,32 @@ describe("DialogShell", () => {
     ).toBeInTheDocument();
   });
 
+  // Issue #11006: under `viewport-fit=cover` a landscape phone's notch or
+  // camera cutout sits inside the left or right safe-area inset, and the
+  // optional-effect prompt's two-column dialog nears the screen's full width.
+  it("pads each side of the overlay by that side's safe-area inset or the gutter, whichever is larger", () => {
+    render(
+      <DialogShell title="Rhystic Study - Optional Effect" size="lg">
+        <div />
+      </DialogShell>,
+    );
+
+    const overlay = screen.getByRole("dialog", { name: "Rhystic Study - Optional Effect" })
+      .parentElement as HTMLElement;
+
+    // Reach guard: this is the fixed overlay the card sits in.
+    expect(overlay).toHaveClass("fixed", "inset-0");
+    expect(overlay).toHaveClass(
+      "pl-[max(env(safe-area-inset-left),0.5rem)]",
+      "pr-[max(env(safe-area-inset-right),0.5rem)]",
+      "lg:pl-[max(env(safe-area-inset-left),1rem)]",
+      "lg:pr-[max(env(safe-area-inset-right),1rem)]",
+    );
+    // A fixed side gutter would ignore the insets.
+    expect(overlay).not.toHaveClass("px-2");
+    expect(overlay).not.toHaveClass("lg:px-4");
+  });
+
   it("renders footer when provided", () => {
     render(
       <DialogShell title="t" footer={<button>Confirm</button>}>
@@ -187,6 +213,31 @@ describe("DialogShell", () => {
       expect(wrapper).toHaveClass("m-auto");
       // `items-center` centres an oversized card past both edges of the screen.
       expect(overlay).not.toHaveClass("items-center");
+    });
+  });
+
+  // Tablets with a coarse pointer get a 44px touch target. It is an invisible
+  // hit area (a pseudo-element) so the control and the content around it look the
+  // same as on a mouse. `touch-tablet` requires a coarse primary pointer and a
+  // viewport at least 700px wide and 700px tall.
+  describe("touch targets", () => {
+    it("extends the close button's hit area to 44px on a coarse tablet without resizing it", () => {
+      render(
+        <DialogShell title="t" onClose={vi.fn()}>
+          <div />
+        </DialogShell>,
+      );
+      const close = screen.getByRole("button", { name: "Close" });
+      // The visible button stays 32px (h-8 w-8); only the pseudo-element grows the target.
+      expect(close).toHaveClass("h-8", "w-8");
+      expect(close).not.toHaveClass("touch-tablet:h-11", "touch-tablet:w-11");
+      expect(close).toHaveClass(
+        "touch-tablet:before:absolute",
+        "touch-tablet:before:-top-2",
+        "touch-tablet:before:-right-2",
+        "touch-tablet:before:-bottom-1",
+        "touch-tablet:before:-left-1",
+      );
     });
   });
 });

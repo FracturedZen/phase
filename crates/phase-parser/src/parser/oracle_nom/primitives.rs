@@ -179,7 +179,11 @@ pub fn parse_mana_cost(input: &str) -> OracleResult<'_, ManaCost> {
     for elem in symbols {
         match elem {
             ManaElement::Shard(s) => shards.push(s),
-            ManaElement::Generic(n) => generic += n,
+            ManaElement::Generic(n) => {
+                generic = generic.checked_add(n).ok_or_else(|| {
+                    nom::Err::Error(OracleError::new(input, nom::error::ErrorKind::TooLarge))
+                })?;
+            }
         }
     }
     Ok((rest, ManaCost::Cost { shards, generic }))
@@ -994,9 +998,10 @@ pub fn peek_clause_terminator(input: &str) -> OracleResult<'_, ()> {
 /// first successful match.  This is the generic primitive behind all
 /// `scan_for_*` helpers.
 ///
-/// The combinator is tried at the start of `text`, then at each position
-/// after a space.  Returns `Some(value)` on the first match, `None` if
-/// no word boundary produces a match.
+/// The combinator is tried at the start of `text`, then after each word break
+/// (whitespace or punctuation, but not a hyphen or apostrophe, so a hyphenated
+/// or possessive word stays whole). Returns `Some(value)` on the first match,
+/// `None` if no word boundary produces a match.
 ///
 /// # Example
 /// ```ignore
@@ -1007,24 +1012,57 @@ pub fn peek_clause_terminator(input: &str) -> OracleResult<'_, ()> {
 /// });
 /// assert_eq!(found, Some("dies"));
 /// ```
+/// Whether `c` separates words for a word-boundary scan. A space, a line
+/// break, or punctuation does; a hyphen or apostrophe stays inside its word,
+/// so "non-combat" and "you're" are never split into scan candidates. A tab
+/// is not a boundary: the scanner's positions are the spaces and line breaks
+/// of Oracle text, so an indented fragment never reads as a new word start.
+fn is_word_break(c: char) -> bool {
+    if c.is_whitespace() {
+        return matches!(c, ' ' | '\n' | '\r');
+    }
+    !c.is_alphanumeric() && c != '-' && c != '\'' && c != '\u{2019}'
+}
+
+fn word_boundary_candidates(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.char_indices()
+        .filter(move |&(i, _)| i == 0 || text[..i].chars().next_back().is_some_and(is_word_break))
+        .map(move |(i, _)| (i, &text[i..]))
+}
+
 pub fn scan_at_word_boundaries<'a, O, F>(text: &'a str, mut combinator: F) -> Option<O>
 where
     F: FnMut(&'a str) -> nom::IResult<&'a str, O, OracleError<'a>>,
 {
-    let mut remaining = text;
-    while !remaining.is_empty() {
-        if let Ok((_, val)) = combinator(remaining) {
+    for (_, candidate) in word_boundary_candidates(text) {
+        if let Ok((_, val)) = combinator(candidate) {
             return Some(val);
         }
-        remaining = remaining
-            .find(' ')
-            .map_or("", |i| remaining[i + 1..].trim_start());
+    }
+    None
+}
+
+/// Like [`scan_at_word_boundaries`] but returns the **first** successful match,
+/// together with the byte offset where that match began. The offset indexes
+/// `text`, so `&text[..offset]` is the text before the match.
+pub fn scan_at_word_boundaries_with_offset<'a, O, F>(
+    text: &'a str,
+    mut combinator: F,
+) -> Option<(usize, O, &'a str)>
+where
+    F: FnMut(&'a str) -> nom::IResult<&'a str, O, OracleError<'a>>,
+{
+    for (offset, candidate) in word_boundary_candidates(text) {
+        if let Ok((rest, val)) = combinator(candidate) {
+            return Some((offset, val, rest));
+        }
     }
     None
 }
 
 /// Like [`scan_at_word_boundaries`] but returns the **last** successful match,
-/// together with the byte offset where that match began.
+/// together with the byte offset where that match began. As with
+/// [`scan_at_word_boundaries_with_offset`], the offset indexes `text`.
 pub fn scan_last_at_word_boundaries_with_offset<'a, O, F>(
     text: &'a str,
     mut combinator: F,
@@ -1032,25 +1070,18 @@ pub fn scan_last_at_word_boundaries_with_offset<'a, O, F>(
 where
     F: FnMut(&'a str) -> nom::IResult<&'a str, O, OracleError<'a>>,
 {
-    let mut remaining = text;
-    let mut offset = 0;
     let mut last = None;
-    while !remaining.is_empty() {
-        if let Ok((rest, val)) = combinator(remaining) {
+    for (offset, candidate) in word_boundary_candidates(text) {
+        if let Ok((rest, val)) = combinator(candidate) {
             last = Some((offset, val, rest));
-        }
-        if let Some(rel) = remaining.find(' ') {
-            offset += rel + 1;
-            remaining = remaining[rel + 1..].trim_start();
-        } else {
-            break;
         }
     }
     last
 }
 
 /// Like [`scan_last_at_word_boundaries_with_offset`] but only retains matches
-/// whose offset passes `accept_offset`.
+/// whose offset passes `accept_offset`. The offset indexes `text`, so an
+/// `accept_offset` predicate sees original-text positions.
 pub fn scan_last_valid_at_word_boundaries_with_offset<'a, O, F, P>(
     text: &'a str,
     mut combinator: F,
@@ -1060,20 +1091,12 @@ where
     F: FnMut(&'a str) -> nom::IResult<&'a str, O, OracleError<'a>>,
     P: FnMut(usize) -> bool,
 {
-    let mut remaining = text;
-    let mut offset = 0;
     let mut last = None;
-    while !remaining.is_empty() {
-        if let Ok((rest, val)) = combinator(remaining) {
+    for (offset, candidate) in word_boundary_candidates(text) {
+        if let Ok((rest, val)) = combinator(candidate) {
             if accept_offset(offset) {
                 last = Some((offset, val, rest));
             }
-        }
-        if let Some(rel) = remaining.find(' ') {
-            offset += rel + 1;
-            remaining = remaining[rel + 1..].trim_start();
-        } else {
-            break;
         }
     }
     last
@@ -1090,15 +1113,11 @@ pub fn scan_last_at_word_boundaries<'a, O, F>(
 where
     F: FnMut(&'a str) -> nom::IResult<&'a str, O, OracleError<'a>>,
 {
-    let mut remaining = text;
     let mut last = None;
-    while !remaining.is_empty() {
-        if let Ok((rest, val)) = combinator(remaining) {
+    for (_, candidate) in word_boundary_candidates(text) {
+        if let Ok((rest, val)) = combinator(candidate) {
             last = Some((val, rest));
         }
-        remaining = remaining
-            .find(' ')
-            .map_or("", |i| remaining[i + 1..].trim_start());
     }
     last
 }
@@ -1133,7 +1152,7 @@ where
 /// `enters_modified_if_is_only_if_marker`,
 /// `cast_this_way_alt_cost_is_only_if_marker`,
 /// `strip_represented_replacement_instead_sentences`,
-/// `strip_cr_implicit_if_phrases` and `strip_represented_tiered_pairs_from_line`
+/// `strip_represented_search_guard_sentences` and `strip_represented_tiered_pairs_from_line`
 /// (`rg "split\('\.'\)" crates/phase-parser/src/parser/swallow_check.rs` enumerates
 /// them). They are the known remaining drift surface, NOT a claim of delegation;
 /// converting one is a behavior-affecting change (a newline directly after a
@@ -1401,6 +1420,50 @@ pub fn split_once_on<'a>(
     let (rest, before) = take_until(separator).parse(input)?;
     let (after, _) = tag(separator).parse(rest)?;
     Ok(("", (before, after)))
+}
+
+/// The closing conjunction of a templated Oracle list: "or" or "and/or", with or
+/// without the Oxford comma. Not a CR construct.
+pub fn parse_or_list_closer(input: &str) -> OracleResult<'_, ()> {
+    value(
+        (),
+        alt((tag(", and/or "), tag(" and/or "), tag(", or "), tag(" or "))),
+    )
+    .parse(input)
+}
+
+/// Templated Oracle list grammar, not a CR construct: a single leg, a two-leg
+/// "X or Y", or an Oxford-comma list "X, Y, ..., or Z" (the comma before the
+/// closing "or" is optional). Each leg is parsed by `leg`.
+///
+/// A list is closed only by an "or" or "and/or" leg, so an unclosed comma run ("a Demon,
+/// Zombies you control ...") is not read as a list: the result rolls back to
+/// the legs up to the last closing leg, or to the first leg, and the remainder
+/// starts at that point (the following ", " is left for the caller).
+pub fn parse_or_closed_list<'a, T, F>(mut leg: F) -> impl FnMut(&'a str) -> OracleResult<'a, Vec<T>>
+where
+    F: FnMut(&'a str) -> OracleResult<'a, T>,
+{
+    move |input: &'a str| {
+        let (mut rest, first) = leg(input)?;
+        let mut legs = vec![first];
+        let mut closed = (1usize, rest);
+        while let Ok((after_separator, closes)) =
+            alt((value(true, parse_or_list_closer), value(false, tag(", ")))).parse(rest)
+        {
+            let Ok((after_leg, next)) = leg(after_separator) else {
+                break;
+            };
+            legs.push(next);
+            rest = after_leg;
+            if closes {
+                closed = (legs.len(), rest);
+            }
+        }
+        let (count, end) = closed;
+        legs.truncate(count);
+        Ok((end, legs))
+    }
 }
 
 /// Parse a superlative adjective into its corresponding `AggregateFunction`.
@@ -1832,6 +1895,59 @@ mod tests {
             },
         );
         assert!(result.is_none());
+    }
+
+    /// A scanner offset is a byte index into the ORIGINAL text, because callers
+    /// slice `&text[..offset]` around the match. The space run the cursor folds
+    /// away must therefore be accounted for, not just the one space it stepped
+    /// over — otherwise a two-space gap leaves the offset short.
+    #[test]
+    fn test_scan_at_word_boundaries_with_offset_indexes_the_original_text() {
+        // Single-space result, preserved: the offset is the first byte of the
+        // matched word.
+        let text = "the creature dies";
+        let (offset, _, rest) = scan_at_word_boundaries_with_offset(text, |i| {
+            tag::<_, _, OracleError<'_>>("dies").parse(i)
+        })
+        .expect("`dies` is a word-boundary match");
+        assert_eq!(offset, 13);
+        assert_eq!(rest, "");
+
+        // Multi-space gap: the offset lands on `b`, not inside the gap.
+        let text = "a  b";
+        let (offset, _, rest) = scan_at_word_boundaries_with_offset(text, |i| {
+            nom::combinator::value((), tag::<_, _, OracleError<'_>>("b")).parse(i)
+        })
+        .expect("`b` is a word-boundary match");
+        assert_eq!(
+            offset, 3,
+            "the offset must index `text`, not the trimmed view"
+        );
+        assert_eq!(&text[..offset], "a  ");
+        assert_eq!(&text[offset..], "b");
+        assert_eq!(rest, "");
+    }
+
+    /// The last-match scanners share one cursor traversal, so a multi-space gap
+    /// must not leave either of their offsets short either.
+    #[test]
+    fn test_scan_last_at_word_boundaries_with_offset_indexes_the_original_text() {
+        let text = "if a  if b";
+        let found = scan_last_at_word_boundaries_with_offset(text, |i| {
+            tag::<_, _, OracleError<'_>>("if ").parse(i)
+        })
+        .expect("two word-boundary matches");
+        assert_eq!(found.0, 6, "the second `if ` starts at byte 6 in `text`");
+        assert_eq!(&text[found.0..], "if b");
+
+        let valid = scan_last_valid_at_word_boundaries_with_offset(
+            text,
+            |i| tag::<_, _, OracleError<'_>>("if ").parse(i),
+            |_| true,
+        )
+        .expect("both matches are accepted");
+        assert_eq!(valid.0, 6);
+        assert_eq!(&text[valid.0..], "if b");
     }
 
     #[test]
@@ -2493,6 +2609,31 @@ mod tests {
             parse_loyalty_symbol_delta("[+1], and you may"),
             Ok((", and you may", 1)),
         );
+    }
+
+    /// The or-closed list grammar reads an Oxford-comma list closed by "or",
+    /// and rolls an unclosed comma run back to its first leg, leaving the
+    /// comma for the caller.
+    #[test]
+    fn or_closed_list_rolls_back_unclosed_comma_run() {
+        let mut list = parse_or_closed_list(parse_number);
+        assert_eq!(list("1, 2, or 3"), Ok(("", vec![1, 2, 3])));
+        assert_eq!(list("1 or 2 tokens"), Ok((" tokens", vec![1, 2])));
+        assert_eq!(list("1, 2, 3 tokens"), Ok((", 2, 3 tokens", vec![1])));
+        assert_eq!(
+            list("1, 2, or 3, 4 tokens"),
+            Ok((", 4 tokens", vec![1, 2, 3]))
+        );
+        assert!(list("tokens").is_err());
+    }
+
+    /// An "and/or" leg closes the list the same way an "or" leg does, with or
+    /// without the Oxford comma.
+    #[test]
+    fn or_closed_list_closes_on_and_or() {
+        let mut list = parse_or_closed_list(parse_number);
+        assert_eq!(list("1, 2, and/or 3"), Ok(("", vec![1, 2, 3])));
+        assert_eq!(list("1 and/or 2 tokens"), Ok((" tokens", vec![1, 2])));
     }
 
     /// Everything that is not a signed nonzero digit count stays declined: `[0]`

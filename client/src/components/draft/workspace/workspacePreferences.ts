@@ -1,12 +1,11 @@
 import { DRAFT_WORKSPACE_PREFERENCES_KEY } from "../../../constants/storage";
 import type { CardPreviewMode } from "../../../stores/preferencesStore";
-import { DRAFT_WORKSPACE_COLUMN_MAX } from "./types";
+import { DRAFT_WORKSPACE_COLUMN_MAX, DRAFT_WORKSPACE_COLUMN_MIN } from "./types";
 
-export { DRAFT_WORKSPACE_COLUMN_MAX };
+export { DRAFT_WORKSPACE_COLUMN_MAX, DRAFT_WORKSPACE_COLUMN_MIN };
 
 export const DRAFT_WORKSPACE_PREFERENCES_SCHEMA_VERSION = 3 as const;
 export const DRAFT_WORKSPACE_BOARD_BREAKPOINT_PX = 1024;
-export const DRAFT_WORKSPACE_COLUMN_MIN = 2;
 export const DRAFT_WORKSPACE_PACK_SCALE_DEFAULT = 1.65;
 export const DRAFT_WORKSPACE_PACK_SCALE_MIN = 0.4;
 export const DRAFT_WORKSPACE_PACK_SCALE_MAX = 2.9;
@@ -334,7 +333,7 @@ export function saveDraftWorkspacePreferences(
  * `draftStore.workspace.test.ts::places_an_install_before_any_publish_against_the_stored_preferences`,
  * which seeds `localStorage`, re-imports the store into a fresh module registry
  * and drives a `startDraft` install with no publish in front of it; making this
- * initializer `{ ...DECK_DEFAULTS }` reds it with `expected 6 to be 2`.
+ * initializer `{ ...SIDEBOARD_DEFAULTS }` reds it with `expected 5 to be 2`.
  *
  * One page is mounted at a time — `/draft/quick` and `/draft-pod` are separate
  * routes — so the solo and pod pages never contend. The publishers are
@@ -346,9 +345,9 @@ export function saveDraftWorkspacePreferences(
  * re-reads `localStorage` on the way back in.
  */
 let arrivingCardBoardPreferences: DraftBoardPreferences =
-  loadDraftWorkspacePreferences().deck;
+  loadDraftWorkspacePreferences().sideboard;
 
-/** Tell the placement paths which columns the deck board currently means. */
+/** Publish the Pool geometry for hint-less arrivals. */
 export function setArrivingCardBoardPreferences(preferences: DraftBoardPreferences): void {
   arrivingCardBoardPreferences = preferences;
 }
