@@ -518,7 +518,7 @@ fn kathril_counts_total_counters_put_on_same_creature_this_way() {
 
     let counters = |id: ObjectId, counter: CounterType| {
         runner.state().objects[&id]
-            .counters
+            .counters(Reader::Outside)
             .get(&counter)
             .copied()
             .unwrap_or(0)
