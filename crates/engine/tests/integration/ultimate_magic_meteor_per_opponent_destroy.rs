@@ -17,11 +17,12 @@
 //! destroyed — including the creatures its own damage step published as a
 //! tracked set (CR 608.2c + CR 609.3).
 
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario};
 use engine::parser::oracle::{parse_oracle_text, ParsedAbilities};
 use engine::types::ability::{
-    AbilityCondition, AbilityDefinition, ContinuousModification, Duration, Effect, PerPlayerScope,
-    SubAbilityLink, TargetFilter, ZoneOwner,
+    AbilityCondition, AbilityDefinition, ContinuousModification, CopyChooseScope, Duration, Effect,
+    PerPlayerScope, PlayerFilter, SubAbilityLink, TargetFilter, ZoneOwner,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -236,7 +237,8 @@ fn resolve_with_order(
                 between(runner, prompts.len());
             }
             WaitingFor::Priority { .. } if !runner.state().stack.is_empty() => {
-                runner.act(GameAction::PassPriority).expect("pass priority");
+                // CR 805.5b: the holding team passes together.
+                let _ = runner.pass_holding_team();
             }
             _ => break,
         }
@@ -251,7 +253,8 @@ fn advance_to_per_player_prompt(runner: &mut GameRunner) {
             WaitingFor::ChooseFromZoneOpponentChooser { .. }
             | WaitingFor::ChooseFromZoneChoice { .. } => return,
             WaitingFor::Priority { .. } if !runner.state().stack.is_empty() => {
-                runner.act(GameAction::PassPriority).expect("pass priority");
+                // CR 805.5b: the holding team passes together.
+                let _ = runner.pass_holding_team();
             }
             ref other => panic!("no per-player prompt was reached: {other:?}"),
         }
@@ -432,7 +435,10 @@ fn foretold_meteor_destroys_one_chosen_artifact_or_land_per_opponent() {
     for id in [p1_land, p2_art, p0_art, p0_land, p2_giant] {
         assert!(on_battlefield(&runner, id), "{id:?} was not chosen");
     }
-    assert_eq!(runner.state().objects[&p2_giant].damage_marked, 7);
+    assert_eq!(
+        runner.state().objects[&p2_giant].damage_marked(Reader::Outside),
+        7
+    );
     assert!(
         !on_battlefield(&runner, p1_bear),
         "the 2/2 died to 7 damage"
@@ -484,7 +490,10 @@ fn meteor_cast_from_hand_chooses_and_destroys_nothing() {
         "reach: the damage step published a set containing the 2/8: {:?}",
         runner.state().tracked_object_sets
     );
-    assert_eq!(runner.state().objects[&wall].damage_marked, 7);
+    assert_eq!(
+        runner.state().objects[&wall].damage_marked(Reader::Outside),
+        7
+    );
     assert!(
         on_battlefield(&runner, wall),
         "the 2/8 survives: nothing was chosen"
@@ -562,7 +571,12 @@ fn opponent_who_left_before_resolution_is_not_iterated() {
     let mut runner = scenario.build();
 
     cast_from_exile(&mut runner, meteor);
-    engine::game::elimination::eliminate_player(runner.state_mut(), P1, &mut Vec::new());
+    engine::game::elimination::eliminate_player(
+        runner.state_mut(),
+        P1,
+        engine::types::events::LossReason::Conceded,
+        &mut Vec::new(),
+    );
     let prompts = resolve_with(&mut runner, |_, cards| vec![cards[0]], |_, _| {});
 
     assert_eq!(prompts.len(), 1, "only the live opponent: {prompts:?}");
@@ -742,7 +756,8 @@ fn damaged_artifact_creature_is_offered_and_destroyed_once() {
         |r, cards| {
             if cards.contains(&golem) {
                 let obj = &r.state().objects[&golem];
-                offered_while_damaged = obj.damage_marked == 7 && obj.zone == Zone::Battlefield;
+                offered_while_damaged =
+                    obj.damage_marked(Reader::Outside) == 7 && obj.zone == Zone::Battlefield;
                 vec![golem]
             } else {
                 vec![cards[0]]
@@ -913,12 +928,28 @@ fn highcliff_felidar_relative_superlative_stays_unsupported() {
     assert!(has_unimplemented(&parsed));
 }
 
+/// Benthic Anomaly's copy of one of the chosen creatures is the rule's second
+/// supported continuation: the controller's pick from the chosen set, whoever
+/// controls it (its runtime is in `benthic_anomaly_summed_copy`).
 #[test]
-fn benthic_anomaly_copy_consumer_stays_unsupported() {
+fn benthic_anomaly_copy_consumer_is_the_controllers_pick() {
     let text = "Devoid (This card has no color.)\nWhen you cast this spell, for each opponent, choose a creature that player controls. Create a token that's a copy of one of those creatures, except its power is equal to the total power of those creatures, its toughness is equal to the total toughness of those creatures, and it's a colorless Eldrazi creature.";
     let parsed = parse(text, "Benthic Anomaly", &["Devoid"], &["Creature"]);
+    let defs = all_defs(&parsed);
     assert!(
-        all_defs(&parsed).iter().any(|d| is_trailing_gap(d)),
+        !defs.iter().any(|d| is_trailing_gap(d)),
+        "{:#?}",
+        parsed.triggers
+    );
+    assert!(
+        defs.iter().any(|d| matches!(
+            &*d.effect,
+            Effect::EachPlayerCopyChosen {
+                choose_filter: TargetFilter::TrackedSet { .. },
+                choose_scope: CopyChooseScope::Any,
+                ..
+            }
+        ) && d.player_scope == Some(PlayerFilter::Controller)),
         "{:#?}",
         parsed.triggers
     );
@@ -1714,7 +1745,12 @@ fn hostile_legacy_pool_prompt_is_rejected_not_rebound() {
         "reach: the queue after P1 is empty"
     );
     make_frame_legacy(&mut runner);
-    engine::game::elimination::eliminate_player(runner.state_mut(), P1, &mut Vec::new());
+    engine::game::elimination::eliminate_player(
+        runner.state_mut(),
+        P1,
+        engine::types::events::LossReason::Conceded,
+        &mut Vec::new(),
+    );
     assert_eq!(
         controller(&runner, stolen),
         P2,
@@ -2532,6 +2568,7 @@ fn simultaneous_departure_of_every_opponent_ends_the_game_with_no_prompt() {
     engine::game::elimination::eliminate_players_simultaneously(
         runner.state_mut(),
         &[P1, P2],
+        engine::types::events::LossReason::Conceded,
         &mut Vec::new(),
     );
     assert_eq!(
@@ -2649,7 +2686,8 @@ fn caster_leaving_under_a_repeated_choice_keeps_resolving() {
                 );
             }
             WaitingFor::Priority { .. } if !runner.state().stack.is_empty() => {
-                runner.act(GameAction::PassPriority).expect("pass");
+                // CR 805.5b: the holding team passes together.
+                let _ = runner.pass_holding_team();
             }
             _ => break,
         }
@@ -2749,7 +2787,7 @@ fn cast_from_exile_gate_holds_after_a_counter_order_pause() {
     assert_eq!(zone_of(&runner, relic), Some(Zone::Graveyard));
     for wall in [first, second] {
         assert_eq!(
-            runner.state().objects[&wall].damage_marked,
+            runner.state().objects[&wall].damage_marked(Reader::Outside),
             0,
             "replaced damage"
         );

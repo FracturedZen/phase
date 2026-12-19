@@ -14,7 +14,7 @@ use crate::types::game_state::{GameState, PendingCounterPostAction};
 use crate::types::identifiers::ObjectId;
 use crate::types::mana::ManaColor;
 use crate::types::proposed_event::{
-    EtbTapState, ProposedEvent, TokenAttackRequest, TokenCharacteristics, TokenSpec,
+    CounterCause, EtbTapState, ProposedEvent, TokenAttackRequest, TokenCharacteristics, TokenSpec,
 };
 use std::collections::HashSet;
 
@@ -67,6 +67,7 @@ pub fn resolve(
 
 /// Find the first Army creature controlled by `controller` on the battlefield.
 /// CR 701.47a: If multiple Armies exist, auto-select deterministically by ObjectId.
+#[expect(clippy::disallowed_methods, reason = "lowest object id")]
 fn find_army(state: &GameState, controller: crate::types::player::PlayerId) -> Option<ObjectId> {
     state
         .battlefield
@@ -115,6 +116,8 @@ pub(crate) fn continue_amass_on_army(
             object_id,
             CounterType::Plus1Plus1,
             count,
+            // CR 614.16: amass's counters are placed by a resolving ability.
+            CounterCause::ResolvingEffect,
             events,
         )
     {
@@ -222,9 +225,12 @@ fn create_army_token(
         sacrifice_at: None,
         source_id: ability.source_id,
         controller: ability.controller,
+        blocking_attacker: None,
+        blocking_attacker_incarnation: None,
     };
 
     let proposed = ProposedEvent::CreateToken {
+        redirected_to: None,
         owner: controller,
         spec: Box::new(spec),
         copy: None,
@@ -254,7 +260,7 @@ fn create_army_token(
                     ability: Box::new(ability.clone()),
                 }],
             );
-            state.waiting_for = replacement::replacement_choice_waiting_for(player, state);
+            state.set_waiting_for(replacement::replacement_choice_waiting_for(player, state));
             None
         }
     }
@@ -263,6 +269,7 @@ fn create_army_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::object_reads::Reader;
     use crate::game::scenario::{GameScenario, P0};
     use crate::types::ability::QuantityExpr;
     use crate::types::ability::{ControllerRef, ReplacementDefinition};
@@ -302,14 +309,24 @@ mod tests {
         assert_eq!(armies.len(), 1);
         let army = armies[0];
         assert!(army.is_token);
-        assert_eq!(army.power, Some(2));
-        assert_eq!(army.toughness, Some(2));
-        assert!(army.card_types.subtypes.contains(&"Zombie".to_string()));
-        assert!(army.card_types.subtypes.contains(&"Army".to_string()));
+        assert_eq!(army.power(Reader::Outside), Some(2));
+        assert_eq!(army.toughness(Reader::Outside), Some(2));
+        assert!(army
+            .card_types
+            .subtypes
+            .iter()
+            .any(|i: &String| i == "Zombie"));
+        assert!(army
+            .card_types
+            .subtypes
+            .iter()
+            .any(|i: &String| i == "Army"));
         assert_eq!(army.color, vec![ManaColor::Black]);
         // 2 +1/+1 counters
         assert_eq!(
-            army.counters.get(&CounterType::Plus1Plus1).copied(),
+            army.counters(Reader::Outside)
+                .get(&CounterType::Plus1Plus1)
+                .copied(),
             Some(2)
         );
     }
@@ -349,7 +366,10 @@ mod tests {
             .collect();
         assert_eq!(armies.len(), 1); // Still just one army
         assert_eq!(
-            armies[0].counters.get(&CounterType::Plus1Plus1).copied(),
+            armies[0]
+                .counters(Reader::Outside)
+                .get(&CounterType::Plus1Plus1)
+                .copied(),
             Some(5)
         ); // 2 + 3
     }
@@ -374,8 +394,12 @@ mod tests {
             .filter_map(|id| state.objects.get(id))
             .find(|obj| obj.card_types.subtypes.iter().any(|s| s == "Army"))
             .unwrap();
-        assert!(army.card_types.subtypes.contains(&"Zombie".to_string()));
-        assert!(army.card_types.subtypes.contains(&"Orc".to_string()));
+        assert!(army
+            .card_types
+            .subtypes
+            .iter()
+            .any(|i: &String| i == "Zombie"));
+        assert!(army.card_types.subtypes.iter().any(|i: &String| i == "Orc"));
     }
 
     #[test]
@@ -383,29 +407,34 @@ mod tests {
         let mut scenario = GameScenario::new();
         let chatterfang_replacement = ReplacementDefinition::new(ReplacementEvent::CreateToken)
             .token_owner_scope(ControllerRef::You)
-            .additional_token_spec(TokenSpec {
-                characteristics: TokenCharacteristics {
-                    display_name: "Squirrel".to_string(),
-                    power: Some(1),
-                    toughness: Some(1),
-                    loyalty: None,
-                    core_types: vec![CoreType::Creature],
-                    subtypes: vec!["Squirrel".to_string()],
-                    supertypes: Vec::new(),
-                    colors: vec![ManaColor::Green],
-                    keywords: Vec::new(),
+            .additional_token_spec(
+                TokenSpec {
+                    blocking_attacker: None,
+                    blocking_attacker_incarnation: None,
+                    characteristics: TokenCharacteristics {
+                        display_name: "Squirrel".to_string(),
+                        power: Some(1),
+                        toughness: Some(1),
+                        loyalty: None,
+                        core_types: vec![CoreType::Creature],
+                        subtypes: vec!["Squirrel".to_string()],
+                        supertypes: Vec::new(),
+                        colors: vec![ManaColor::Green],
+                        keywords: Vec::new(),
+                    },
+                    script_name: "Squirrel".to_string(),
+                    static_abilities: Vec::new(),
+                    enter_with_counters: Vec::new(),
+                    tapped: false,
+                    enters_attacking: false,
+                    attack_request: crate::types::proposed_event::TokenAttackRequest::Unspecified,
+                    attach_to: crate::types::proposed_event::TokenHostRequest::NotRequested,
+                    sacrifice_at: None,
+                    source_id: ObjectId(0),
+                    controller: P0,
                 },
-                script_name: "Squirrel".to_string(),
-                static_abilities: Vec::new(),
-                enter_with_counters: Vec::new(),
-                tapped: false,
-                enters_attacking: false,
-                attack_request: crate::types::proposed_event::TokenAttackRequest::Unspecified,
-                attach_to: crate::types::proposed_event::TokenHostRequest::NotRequested,
-                sacrifice_at: None,
-                source_id: ObjectId(0),
-                controller: P0,
-            });
+                crate::types::ability::AdditionalTokenSpec::proportional_count(),
+            );
         scenario
             .add_creature(P0, "Chatterfang, Squirrel General", 3, 3)
             .with_subtypes(vec!["Squirrel", "Warrior"])
@@ -428,7 +457,9 @@ mod tests {
             "new Army should be an Orc"
         );
         assert_eq!(
-            army.counters.get(&CounterType::Plus1Plus1).copied(),
+            army.counters(Reader::Outside)
+                .get(&CounterType::Plus1Plus1)
+                .copied(),
             Some(1),
             "amass should still place its +1/+1 counter on the new Army"
         );
@@ -495,14 +526,20 @@ mod tests {
             army.is_token,
             "no pre-existing Army — amass must create a token"
         );
-        assert_eq!(army.base_power, Some(0), "amass creates a 0/0 Army token");
         assert_eq!(
-            army.base_toughness,
+            army.copiable_base_power(Reader::Outside),
             Some(0),
             "amass creates a 0/0 Army token"
         );
         assert_eq!(
-            army.counters.get(&CounterType::Plus1Plus1).copied(),
+            army.copiable_base_toughness(Reader::Outside),
+            Some(0),
+            "amass creates a 0/0 Army token"
+        );
+        assert_eq!(
+            army.counters(Reader::Outside)
+                .get(&CounterType::Plus1Plus1)
+                .copied(),
             Some(1),
             "amass Goblins 1 puts one +1/+1 counter on the amassed Army"
         );
@@ -510,8 +547,8 @@ mod tests {
         // "equipped creature gets +1/+0" is live on this token too, so the
         // EFFECTIVE power/toughness is base 0/0 + the counter's +1/+1 + the
         // equipment's +1/+0 = 2/1, not the 1/1 the counter alone would give.
-        assert_eq!(army.power, Some(2));
-        assert_eq!(army.toughness, Some(1));
+        assert_eq!(army.power(Reader::Outside), Some(2));
+        assert_eq!(army.toughness(Reader::Outside), Some(1));
         assert!(army.card_types.subtypes.iter().any(|s| s == "Goblin"));
 
         let equipment_obj = state.objects.get(&equipment).expect("equipment object");
@@ -561,7 +598,9 @@ mod tests {
             "must reuse the pre-existing Army object, not a new one"
         );
         assert_eq!(
-            army.counters.get(&CounterType::Plus1Plus1).copied(),
+            army.counters(Reader::Outside)
+                .get(&CounterType::Plus1Plus1)
+                .copied(),
             Some(3),
             "amass Goblins 1 adds to the existing Army's counters (2 -> 3)"
         );

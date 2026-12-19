@@ -1,4 +1,5 @@
 use crate::game::mana_sources::mana_color_to_type;
+use crate::game::object_reads::Reader;
 use crate::types::ability::{
     DoubleTarget, Effect, EffectError, EffectKind, ResolvedAbility, TargetFilter,
 };
@@ -7,6 +8,7 @@ use crate::types::events::{GameEvent, ManaTapState};
 use crate::types::game_state::{GameState, PendingCounterAddition, PendingEffectResolved};
 use crate::types::mana::{ManaColor, ManaType, ManaUnit};
 use crate::types::player::PlayerId;
+use crate::types::proposed_event::CounterCause;
 
 /// CR 701.10d-f: Double counters on a permanent, a player's life total, or mana pool.
 /// Dispatches on `DoubleTarget` variant.
@@ -73,7 +75,7 @@ fn resolve_double_counters(
                 .ok_or(EffectError::ObjectNotFound(obj_id))?;
             if let Some(ct) = counter_type {
                 // CR 701.10e: Double only the specified counter type
-                let count = obj.counters.get(ct).copied().unwrap_or(0);
+                let count = obj.counters(Reader::Ability).get(ct).copied().unwrap_or(0);
                 if count > 0 {
                     vec![(ct.clone(), count)]
                 } else {
@@ -81,7 +83,7 @@ fn resolve_double_counters(
                 }
             } else {
                 // CR 701.10e: Double each kind of counter on the permanent
-                obj.counters
+                obj.counters(Reader::Ability)
                     .iter()
                     .filter(|(_, &count)| count > 0)
                     .map(|(ct, &count)| (ct.clone(), count))
@@ -101,6 +103,8 @@ fn resolve_double_counters(
                 object_id: obj_id,
                 counter_type: ct,
                 count: current_count,
+                // CR 614.16: the double instruction is a resolving effect.
+                cause: CounterCause::ResolvingEffect,
             });
         }
     }
@@ -112,6 +116,7 @@ fn resolve_double_counters(
             object_id,
             counter_type,
             count,
+            cause,
         } = addition
         else {
             continue;
@@ -122,6 +127,7 @@ fn resolve_double_counters(
             object_id,
             counter_type,
             count,
+            cause,
             events,
         ) {
             super::counters::stash_pending_counter_additions(
@@ -160,6 +166,8 @@ fn resolve_double_life(
         return Ok(());
     };
 
+    // Computes from the member's own stored field (CR 810.9a calls for the
+    // team's total).
     let current_life = state
         .players
         .iter()
@@ -184,7 +192,7 @@ fn resolve_double_life(
         if crate::game::effects::life::apply_life_loss(
             state,
             player_id,
-            (-current_life) as u32,
+            current_life.unsigned_abs(),
             events,
         )
         .is_err()
@@ -344,7 +352,9 @@ mod tests {
             coin_branches: None,
             declares_chosen_group: None,
             reads_chosen_group: None,
+            linked_exile_role: None,
             declares_return_result: None,
+            instruction_card_type: None,
             reads_return_result: None,
             detached_remainder: crate::types::ability::DetachedRemainder::NoProducer,
             effect: Effect::Double {
@@ -357,6 +367,7 @@ mod tests {
             target_chooser: None,
             source_id: ObjectId(100),
             cast_occurrence: None,
+            cycling_occurrence: None,
             source_incarnation: None,
             announced_source_incarnation: None,
             trigger_source: None,
@@ -370,6 +381,7 @@ mod tests {
             illegal_target_slots: Vec::new(),
             unjudged_target_slots: Vec::new(),
             illegal_local_target_slots: Vec::new(),
+            declared_player_target_slots: Vec::new(),
             targets,
             kind: AbilityKind::Spell,
             sub_ability: None,
@@ -389,6 +401,8 @@ mod tests {
             may_trigger_origin: None,
             optional_targeting: false,
             optional: false,
+            printed_clause: Default::default(),
+            accepted_counter_placement: None,
             optional_player: None,
             optional_for: None,
             multi_target: None,
@@ -398,6 +412,7 @@ mod tests {
             selected_mode_labels: Vec::new(),
             modal_instruction_ordinal: None,
             repeat_for: None,
+            repeat_timing: crate::types::ability::RepeatForTiming::Sequential,
             min_x_value: 0,
             announced_x: None,
             cant_be_copied: false,
@@ -415,6 +430,7 @@ mod tests {
             target_reads: Default::default(),
             entry_onset: crate::types::ability::ContinuousEffectOnset::WhenFollowed,
             sibling_condition: crate::types::ability::SiblingCondition::Dependent,
+            instruction_join: Some(crate::types::ability::InstructionJoin::Own),
             modal: None,
             mode_abilities: vec![],
             parent_target_missing_reason: None,
@@ -464,20 +480,21 @@ mod tests {
         for id in ids {
             let obj = state.objects.get_mut(&id).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.counters.insert(CounterType::Plus1Plus1, 2);
+            obj.counters_mut(Reader::Outside)
+                .insert(CounterType::Plus1Plus1, 2);
         }
         state
             .objects
             .get_mut(&ids[0])
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Lore, 3);
         (state, ids)
     }
 
     fn plus1(state: &GameState, id: ObjectId) -> u32 {
         state.objects[&id]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or(0)
@@ -580,7 +597,7 @@ mod tests {
         assert_eq!(plus1(state, mine_a), 2, "zero targets ⇒ Mine A untouched");
         assert_eq!(
             state.objects[&mine_a]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Lore)
                 .copied()
                 .unwrap_or(0),
@@ -604,7 +621,7 @@ mod tests {
         );
         assert_eq!(
             state.objects[&mine_a]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Lore)
                 .copied()
                 .unwrap_or(0),
@@ -644,7 +661,7 @@ mod tests {
 
         assert_eq!(plus1(&state, ids[0]), 4, "a controlled creature is doubled");
         assert_eq!(
-            state.objects[&ids[0]].counters[&CounterType::Lore],
+            state.objects[&ids[0]].counters(Reader::Outside)[&CounterType::Lore],
             6,
             "CR 701.10e: every kind of counter is doubled, not just +1/+1"
         );
@@ -775,7 +792,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                state.objects[&ids[0]].counters[&CounterType::Lore],
+                state.objects[&ids[0]].counters(Reader::Outside)[&CounterType::Lore],
                 3,
                 "and no other counter kind moves either"
             );
@@ -812,7 +829,8 @@ mod tests {
             "Test".into(),
             Zone::Battlefield,
         );
-        obj.counters.insert(CounterType::Plus1Plus1, 3);
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Plus1Plus1, 3);
         state.objects.insert(obj_id, obj);
         state.battlefield.push_back(obj_id);
 
@@ -831,7 +849,7 @@ mod tests {
         // CR 701.10e: 3 counters doubled → 6 counters
         assert_eq!(
             state.objects[&obj_id]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -873,8 +891,10 @@ mod tests {
         obj.card_types
             .core_types
             .push(crate::types::card_type::CoreType::Creature);
-        obj.counters.insert(CounterType::Plus1Plus1, 1);
-        obj.counters.insert(CounterType::Stun, 1);
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Plus1Plus1, 1);
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Stun, 1);
         state.objects.insert(obj_id, obj);
         state.battlefield.push_back(obj_id);
 
@@ -937,7 +957,8 @@ mod tests {
         obj.card_types
             .core_types
             .push(crate::types::card_type::CoreType::Creature);
-        obj.counters.insert(CounterType::Plus1Plus1, 3);
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Plus1Plus1, 3);
         state.objects.insert(obj_id, obj);
         state.battlefield.push_back(obj_id);
 
@@ -955,7 +976,7 @@ mod tests {
 
         assert_eq!(
             state.objects[&obj_id]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -980,8 +1001,9 @@ mod tests {
             "Test".into(),
             Zone::Battlefield,
         );
-        obj.counters.insert(CounterType::Plus1Plus1, 2);
-        obj.counters
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Plus1Plus1, 2);
+        obj.counters_mut(Reader::Outside)
             .insert(CounterType::Generic("charge".to_string()), 1);
         state.objects.insert(obj_id, obj);
         state.battlefield.push_back(obj_id);
@@ -999,14 +1021,14 @@ mod tests {
         // CR 701.10e: 2 +1/+1 → 4, 1 charge → 2
         let obj = &state.objects[&obj_id];
         assert_eq!(
-            obj.counters
+            obj.counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
             4
         );
         assert_eq!(
-            obj.counters
+            obj.counters(Reader::Outside)
                 .get(&CounterType::Generic("charge".to_string()))
                 .copied()
                 .unwrap_or(0),
@@ -1032,7 +1054,8 @@ mod tests {
             "Vorel".into(),
             Zone::Battlefield,
         );
-        obj.counters.insert(CounterType::Plus1Plus1, 4);
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Plus1Plus1, 4);
         state.objects.insert(obj_id, obj);
         state.battlefield.push_back(obj_id);
 
@@ -1066,7 +1089,7 @@ mod tests {
         // 4 base + (4 added, doubled to 8) = 12.
         assert_eq!(
             state.objects[&obj_id]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -1093,6 +1116,91 @@ mod tests {
 
         // CR 701.10d: 15 life → 30 life
         assert_eq!(state.players[0].life, 30);
+    }
+
+    /// Beacon of Immortality's verbatim Oracle text (not in the test fixture).
+    const BEACON_OF_IMMORTALITY: &str = "Double target player's life total. Shuffle Beacon of \
+                                         Immortality into its owner's library.";
+
+    /// Beacon of Immortality's spell ability, parsed from its Oracle text,
+    /// targeting P0. This module's `resolve` runs its head effect, the
+    /// doubling; the shuffle is its sub-ability and does not run here.
+    fn beacon_of_immortality_targeting_p0() -> ResolvedAbility {
+        let parsed = crate::parser::oracle::parse_oracle_text(
+            BEACON_OF_IMMORTALITY,
+            "Beacon of Immortality",
+            &[],
+            &["Instant".to_string()],
+            &[],
+        );
+        let spell = parsed
+            .abilities
+            .first()
+            .expect("Beacon of Immortality's spell ability parses");
+        assert!(
+            matches!(
+                &*spell.effect,
+                Effect::Double {
+                    target_kind: DoubleTarget::LifeTotal,
+                    ..
+                }
+            ),
+            "reach guard: Beacon of Immortality's head effect doubles a life total, got {:?}",
+            spell.effect
+        );
+        crate::game::ability_utils::build_resolved_from_def_with_targets(
+            spell,
+            ObjectId(100),
+            PlayerId(0),
+            vec![TargetRef::Player(PlayerId(0))],
+        )
+    }
+
+    /// CR 701.10d: doubling a negative life total loses its magnitude, so the
+    /// new total is twice the old one. The ability is Beacon of Immortality's
+    /// ("Double target player's life total. Shuffle Beacon of Immortality into
+    /// its owner's library."), targeting P0.
+    #[test]
+    fn double_negative_life_total_loses_its_magnitude() {
+        let mut state = GameState::default();
+        state.players[0].life = -7;
+
+        let mut events = Vec::new();
+        let ability = beacon_of_immortality_targeting_p0();
+
+        resolve(&mut state, &ability, &mut events).unwrap();
+
+        assert_eq!(state.players[0].life, -14);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            GameEvent::LifeChanged { player_id, amount: -7, .. } if *player_id == PlayerId(0)
+        )));
+    }
+
+    /// CR 701.10d: the magnitude of a life total of `i32::MIN` is 2^31, which
+    /// does not fit `i32`; doubling takes it as a `u32` instead of overflowing
+    /// on negation, and the effect resolves. The ability is Beacon of
+    /// Immortality's ("Double target player's life total. Shuffle Beacon of
+    /// Immortality into its owner's library."), targeting P0;
+    /// `life_total_saturation.rs` casts the card on a player at `i32::MIN` in
+    /// `doubling_a_life_total_at_i32_min_reports_the_clamped_loss`.
+    #[test]
+    fn double_life_total_at_i32_min_takes_the_magnitude_without_overflow() {
+        let mut state = GameState::default();
+        state.players[0].life = i32::MIN;
+
+        let mut events = Vec::new();
+        let ability = beacon_of_immortality_targeting_p0();
+
+        assert_eq!(resolve(&mut state, &ability, &mut events), Ok(()));
+        assert_eq!(state.players[0].life, i32::MIN);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            GameEvent::EffectResolved {
+                kind: EffectKind::Double,
+                ..
+            }
+        )));
     }
 
     /// CR 701.10d + CR 119.7: Doubling life routes through `apply_life_gain`, so

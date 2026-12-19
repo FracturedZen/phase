@@ -28,7 +28,10 @@ pub(crate) fn capture_control_change_instruction(
     population: impl IntoIterator<Item = ObjectId>,
 ) -> Arc<ControlChangeInstructionCapture> {
     Arc::new(ControlChangeInstructionCapture {
-        watchers: Arc::new(crate::game::triggers::latch_control_change_watchers(state)),
+        watchers: Arc::new(crate::game::triggers::latch_control_change_watchers(
+            state,
+            crate::types::triggers::ControlChangeSide::Loses,
+        )),
         doublers: Arc::new(crate::game::triggers::active_trigger_doublers(state)),
         subjects: population
             .into_iter()
@@ -181,6 +184,33 @@ pub(crate) fn publish_controller_changed(
     if member.old_controller == new_controller {
         return;
     }
+    // CR 613.1b: one control change publishes one event. When the layer pass
+    // that realizes this change already ran (the CR 514.2 cleanup reversion
+    // settles before it publishes), its derived copy is retracted and this
+    // instruction's boundary evidence wins; otherwise the change is announced,
+    // so the realizing pass consumes it instead of queueing it again.
+    if let Some(subject) = state
+        .objects
+        .get(&member.object_id)
+        .map(ObjectIncarnationRef::from_object)
+    {
+        let derived = state.layer_control_changes.iter().position(|queued| {
+            queued.subject == subject
+                && matches!(
+                    queued.event,
+                    GameEvent::ControllerChanged { new_controller: derived_to, .. }
+                        if derived_to == new_controller
+                )
+        });
+        match derived {
+            Some(position) => {
+                state.layer_control_changes.remove(position);
+            }
+            None => state
+                .announced_control_changes
+                .push((subject, new_controller)),
+        }
+    }
     if let Some(link) = member
         .link
         .and_then(|id| state.control_change_captures.get_mut(&id))
@@ -250,6 +280,7 @@ pub fn resolve(
                 duration_subject: matches!(duration, Duration::ForAsLongAs { .. })
                     .then_some(recipient),
                 granting_object: None,
+                fixed_affected_set: None,
             },
         );
         if installed.is_none() {
@@ -799,6 +830,7 @@ fn mark_echo_due_for_new_controller(state: &mut GameState, obj_id: ObjectId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::object_reads::Reader;
     use crate::game::zones::create_object;
     use crate::types::ability::{ControllerRef, Effect, TargetFilter, TargetRef, TypedFilter};
     use crate::types::format::FormatConfig;
@@ -921,10 +953,10 @@ mod tests {
             let o = state.objects.get_mut(&target).unwrap();
             o.card_types.core_types = vec![CoreType::Creature];
             o.base_card_types = o.card_types.clone();
-            o.power = Some(2);
-            o.toughness = Some(2);
-            o.base_power = Some(2);
-            o.base_toughness = Some(2);
+            o.set_power(Some(2));
+            o.set_toughness(Some(2));
+            o.set_copiable_base_power(Some(2));
+            o.set_copiable_base_toughness(Some(2));
         }
 
         let def = parse_trigger_line(
@@ -945,7 +977,10 @@ mod tests {
 
         let obj = &state.objects[&target];
         assert_eq!(
-            obj.counters.get(&CounterType::Shield).copied().unwrap_or(0),
+            obj.counters(Reader::Outside)
+                .get(&CounterType::Shield)
+                .copied()
+                .unwrap_or(0),
             1,
             "a shield counter must be placed on the target"
         );
@@ -959,7 +994,7 @@ mod tests {
             .objects
             .get_mut(&target)
             .expect("target remains on battlefield")
-            .counters
+            .counters_mut(Reader::Outside)
             .remove(&CounterType::Shield);
         state.layers_dirty.mark_full();
         evaluate_layers(&mut state);
@@ -1317,6 +1352,7 @@ mod tests {
         );
         state.current_trigger_event = Some(GameEvent::BlockersDeclared {
             assignments: vec![(source, event_context_target)],
+            blocker_incarnations: Vec::new(),
         });
         let ability = ResolvedAbility::new(
             Effect::GiveControl {
@@ -1652,6 +1688,7 @@ mod tests {
         );
         let create_treasures = ResolvedAbility::new(
             Effect::Token {
+                enters_blocking: None,
                 name: "Treasure".to_string(),
                 power: PtValue::Fixed(0),
                 toughness: PtValue::Fixed(0),
@@ -1673,6 +1710,7 @@ mod tests {
                 supertypes: vec![],
                 static_abilities: vec![],
                 enter_with_counters: vec![],
+                additional_members: Vec::new(),
             },
             vec![],
             purse,
@@ -1715,7 +1753,10 @@ mod tests {
             .iter()
             .filter_map(|id| state.objects.get(id))
             .filter(|o| {
-                o.card_types.subtypes.contains(&"Treasure".to_string())
+                o.card_types
+                    .subtypes
+                    .iter()
+                    .any(|i: &String| i == "Treasure")
                     && o.controller == PlayerId(0)
             })
             .count();
@@ -1730,7 +1771,11 @@ mod tests {
                 .battlefield
                 .iter()
                 .filter_map(|id| state.objects.get(id))
-                .filter(|o| o.card_types.subtypes.contains(&"Treasure".to_string()))
+                .filter(|o| o
+                    .card_types
+                    .subtypes
+                    .iter()
+                    .any(|i: &String| i == "Treasure"))
                 .all(
                     |o| o.card_types.core_types.contains(&CoreType::Artifact) && o.color.is_empty()
                 ),
@@ -1944,6 +1989,7 @@ mod tests {
             is_combat: true,
             excess: 0,
             source_incarnation: None,
+            target_incarnation: None,
         });
         let ability = ResolvedAbility::new(
             Effect::GiveControl {
@@ -2023,6 +2069,7 @@ then lose that much life.";
             is_combat: true,
             excess: 0,
             source_incarnation: None,
+            target_incarnation: None,
         });
 
         let resolved = build_resolved_from_def(execute, kain, PlayerId(0));
@@ -2609,7 +2656,7 @@ then lose that much life.";
         use crate::game::ability_rw::ability_rw_profile;
         use crate::game::ability_scan::{
             ability_reads_projected_resource, ability_reads_sibling_mutable,
-            ability_uses_event_context,
+            ability_uses_event_context, ScanMode,
         };
         use crate::types::identifiers::TrackedSetId;
 
@@ -2655,13 +2702,16 @@ then lose that much life.";
             PlayerId(0),
         );
         assert!(
-            ability_uses_event_context(&event_reader),
+            ability_uses_event_context(&event_reader, ScanMode::Conservative),
             "positive control: the event axis fires"
         );
 
         let HandoffBoard { a, b, source, .. } = handoff_board();
         let handoff = handoff_ability(source, vec![entry(a, P1), entry(b, P2)], vec![]);
-        assert!(!ability_uses_event_context(&handoff));
+        assert!(!ability_uses_event_context(
+            &handoff,
+            ScanMode::Conservative
+        ));
         assert!(!ability_reads_projected_resource(&handoff));
         assert!(!ability_reads_sibling_mutable(&handoff));
         let profile = ability_rw_profile(&handoff);

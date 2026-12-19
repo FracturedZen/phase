@@ -1,4 +1,5 @@
 import type { ObjectId, PlayerId, Zone } from "../../../adapter/types.ts";
+import { carryFace } from "../../../animation/cardCarry.ts";
 import { useGameStore } from "../../../stores/gameStore.ts";
 import { resolvePileSeat } from "../../../viewmodel/gameStateView.ts";
 import type { CardFlightRoute, FlightDestination } from "./cardFlightSpecs.ts";
@@ -57,7 +58,14 @@ export function measureSurface(
   el: HTMLElement,
   origin: DOMRectReadOnly,
 ): { pose: CardPose; opacity: number } {
-  const rect = el.getBoundingClientRect();
+  // Register and veil the slot, but measure the child that actually carries the
+  // face of a hand or wing card. Its transform already includes the fan angle.
+  const carried = el.matches("[data-hand-card], [data-zone-fan-card]") ? carryFace(el) : null;
+  // A hand card also slides aside inside its carry while another is reordered.
+  const face = carried?.querySelector<HTMLElement>("[data-hand-card-face]")?.parentElement ?? carried;
+  let rect = face?.getBoundingClientRect();
+  if (face && rect?.width && rect.height) el = face;
+  else rect = el.getBoundingClientRect();
   // Accumulated 2D linear map [[a c], [b d]]; an ancestor applies after its descendant.
   let a = 1;
   let b = 0;
@@ -128,8 +136,35 @@ export function faceImagesSettled(el: HTMLElement): boolean {
   return faces.length > 0 && faces.every((img) => img.complete);
 }
 
+/**
+ * Every attribute an anchor selector in this module identifies a card surface
+ * by, in one list. A copied surface — a lifted swing, a screenshot clone — must
+ * strip all of them from its whole subtree, or a flight, tag or pile lookup
+ * lands on the copy instead of the card. `id` is here for the element-id
+ * lookups outside these selectors; the hover/preview markers are the pickers'
+ * identity for the same reason.
+ */
+export const CARD_SURFACE_IDENTITY_ATTRIBUTES = [
+  "data-object-id",
+  "data-permanent-card",
+  "data-grouped-ids",
+  "data-exile-ghost",
+  "data-zone-fan-card",
+  "data-hand-card",
+  "data-opponent-hand-card",
+  "data-library-pile",
+  "data-graveyard-pile",
+  "data-exile-pile",
+  "data-stack-entry",
+  "data-player-hud",
+  "data-card-hover",
+  "data-card-preview",
+  "id",
+] as const;
+
 /** Card surfaces that can nest inside another: a permanent's attachments and
- *  the cards it holds in exile render inside its own node. */
+ *  the cards it holds in exile render inside its own node. Any attribute read
+ *  here belongs in `CARD_SURFACE_IDENTITY_ATTRIBUTES`. */
 const NESTED_SURFACES = "[data-permanent-card], [data-exile-ghost]";
 
 /** The face `<img>`s in `el`: those whose layout box covers at least
@@ -145,7 +180,11 @@ export function faceImages(el: HTMLElement): HTMLImageElement[] {
 }
 
 /** The first match in document order that is laid out (non-zero width). A
- *  veiled surface is still laid out; a held or `display: none` card is not. */
+ *  veiled surface is still laid out; a held or `display: none` card is not.
+ *  Laid out is not the same as on screen: a collapsed stack translates its
+ *  entries off its docked edge while their width stays positive, so a caller
+ *  aiming at something visible must intersect the rect with its presenting
+ *  frame (see `classic.stackPosition`). */
 export function firstRendered(selector: string): HTMLElement | null {
   for (const el of document.querySelectorAll<HTMLElement>(selector)) {
     if (el.offsetWidth > 0) return el;
@@ -216,6 +255,11 @@ export function permanentSurface(id: ObjectId): HTMLElement | null {
   return firstRenderedOf(permanentSelectors(id));
 }
 
+/** A collapsed battlefield zone, never another zone's pile or a card to veil. */
+export function battlefieldSummary(id: ObjectId): HTMLElement | null {
+  return firstRendered(`[data-zone-summary] > button[data-grouped-ids~="${id}"]`);
+}
+
 /** Player `id`'s HUD, where damage to them lands. */
 export function playerHudSurface(id: PlayerId): HTMLElement | null {
   return firstRendered(`[data-player-hud="${id}"]`);
@@ -248,13 +292,13 @@ export function zoneSurface(zone: Zone, id: ObjectId, ownerId: PlayerId): HTMLEl
  *  cast already on the stack, a command-zone cast, the held mobile card)
  *  presents Classic. */
 export function sourceElement(route: CardFlightRoute, sourceId: ObjectId): HTMLElement | null {
-  return zoneSurface(route.from, sourceId, route.ownerId);
+  return zoneSurface(route.from, sourceId, route.from === "Library" ? route.libraryPileSeat ?? route.ownerId : route.ownerId);
 }
 
 /** The object's own surface in the route's destination zone — the only node a
  *  flight lands on. It exists only once the engine commit has moved the object. */
 export function ownNode(route: CardFlightRoute, id: ObjectId): HTMLElement | null {
-  return zoneSurface(route.to, id, route.ownerId);
+  return zoneSurface(route.to, id, route.to === "Library" ? route.libraryPileSeat ?? route.ownerId : route.ownerId);
 }
 
 /** A node that stands in for the destination before the own node exists. */

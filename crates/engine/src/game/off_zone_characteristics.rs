@@ -1,4 +1,5 @@
 use crate::game::filter::FilterContext;
+use crate::game::game_object::ObjectIncarnationRefExt;
 use crate::game::layers::{
     active_continuous_effects_from_base_static_source, active_effect_condition_controller,
     collect_shared_active_continuous_effects_matching,
@@ -482,11 +483,12 @@ pub(crate) fn effective_off_zone_keyword_contributions(
     keywords
 }
 
-/// The single instance of `kind` that a single-cost reader (flashback, escape,
-/// foretell, miracle, …) uses: the LAST entry of that kind, which is the latest
-/// applied surviving grant, or the printed instance when no grant of that kind
-/// applies. Choosing among several instances of the same keyword (CR 113.2c) is
-/// tracked by phase-rs/phase#10957; until then this keeps the latest instance.
+/// The single instance of `kind` that a single-cost reader (foretell, miracle,
+/// …) uses: the LAST entry of that kind, which is the latest applied surviving
+/// grant, or the printed instance when no grant of that kind applies. A cast
+/// elects among several flashback or escape instances (CR 113.2c + CR 601.2b)
+/// through `keywords::elect_alternative_cost_keyword`; the other kinds keep
+/// the latest instance (phase-rs/phase#10957).
 pub fn effective_off_zone_keyword(
     state: &GameState,
     object_id: ObjectId,
@@ -649,6 +651,21 @@ fn off_zone_keyword_effect_applies(
     zone: Zone,
     effect: &ActiveContinuousEffect,
 ) -> bool {
+    // CR 611.2c: For transient continuous effects with a fixed affected set
+    // (broadcast effects from resolution), the affected set is determined at
+    // resolution time and does not change. Off-zone keyword evaluation must
+    // respect this fixed set.
+    if let Some(ref fixed_set) = effect.fixed_affected_set {
+        let in_fixed_set = fixed_set.iter().any(|incarnation_ref| {
+            state
+                .objects
+                .get(&incarnation_ref.object_id)
+                .is_some_and(|obj| incarnation_ref.is_current(state) && obj.id == object_id)
+        });
+        if !in_fixed_set {
+            return false;
+        }
+    }
     let condition_controller = active_effect_condition_controller(state, effect);
     let ctx = FilterContext::from_source_with_controller(effect.source_id, condition_controller);
     effect.layer == Layer::Ability
@@ -897,10 +914,12 @@ fn modification_can_add_keyword_kind(
         | ContinuousModification::AddStaticMode { .. }
         | ContinuousModification::GrantStaticAbility { .. }
         | ContinuousModification::SwitchPowerToughness
-        | ContinuousModification::AssignDamageFromToughness
+        | ContinuousModification::AssignDamageFrom { .. }
         | ContinuousModification::AssignDamageAsThoughUnblocked
         | ContinuousModification::AssignNoCombatDamage
         | ContinuousModification::ChangeController
+        // Designation-anchored control adds no keywords.
+        | ContinuousModification::ChangeControllerToDesignation { .. }
         | ContinuousModification::SetBasicLandType { .. }
         | ContinuousModification::SetChosenBasicLandType
         | ContinuousModification::SetChosenName
@@ -1077,8 +1096,8 @@ mod tests {
     use super::*;
     use crate::game::zones::create_object;
     use crate::types::ability::{
-        ContinuousModification, ControllerRef, CostDerivation, Duration, FilterProp, QuantityExpr,
-        StaticCondition, StaticDefinition, TargetFilter, TypedFilter,
+        ContinuousModification, ControllerRef, CostDerivation, DamageAssignmentBasis, Duration,
+        FilterProp, QuantityExpr, StaticCondition, StaticDefinition, TargetFilter, TypedFilter,
     };
     use crate::types::identifiers::CardId;
     use crate::types::keywords::{
@@ -2673,10 +2692,18 @@ mod tests {
             }
         }
 
-        // Combat-assignment rule modifications.
+        // Combat-assignment rule modifications. No printed card pairs one with a
+        // keyword grant to a graveyard card; the nearest printed cards are Doran,
+        // the Siege Tower and Loot, the Anomaly. Every variant is listed because
+        // `ContinuousModification::layer()` panics on all of them.
         let combat_assignment = || {
             vec![
-                ContinuousModification::AssignDamageFromToughness,
+                ContinuousModification::AssignDamageFrom {
+                    basis: DamageAssignmentBasis::Toughness,
+                },
+                ContinuousModification::AssignDamageFrom {
+                    basis: DamageAssignmentBasis::PositivePower,
+                },
                 ContinuousModification::AssignDamageAsThoughUnblocked,
                 ContinuousModification::AssignNoCombatDamage,
             ]

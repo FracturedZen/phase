@@ -5,6 +5,12 @@ const { clearDraftHostSession, saveDraftHostSession } = vi.hoisted(() => ({
   saveDraftHostSession: vi.fn<(id: string, session: unknown) => Promise<void>>(async () => {}),
 }));
 
+// draft-core's workspace operations cannot load under vitest; contract-faithful
+// fakes stand in for them (and for the preparation that loads them).
+vi.mock("../draft-adapter", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../draft-adapter")>(),
+  ...(await import("../../test/helpers/draftWorkspaceEngineFake")).draftWorkspaceEngineFakeExports,
+}));
 vi.mock("../../services/draftPersistence", () => ({
   clearDraftHostSession,
   saveDraftHostSession,
@@ -75,7 +81,7 @@ describe("P2PDraftHost Winston bot seats", () => {
     const createMultiplayerDraft = vi.fn(
       async (_pool: unknown, _seats: MultiplayerSeatDescriptor[]) => {},
     );
-    const loadCardDatabase = vi.fn(async (_json: string) => 0);
+    const loadCardDatabase = vi.fn(async (_cardData: Uint8Array) => 0);
     (host as unknown as { adapter: unknown }).adapter = {
       draftProcedure: vi.fn(async () => (kind === "Winston" ? WINSTON_PROCEDURE : PREMIER_PROCEDURE)),
       createMultiplayerDraft,
@@ -109,7 +115,7 @@ describe("P2PDraftHost Winston bot seats", () => {
     expect(seats.filter((seat) => seat.type === "Bot")).toHaveLength(1);
 
     expect(fetchMock).toHaveBeenCalledOnce();
-    expect(loadCardDatabase).toHaveBeenCalledWith("CARD-DATA");
+    expect(new TextDecoder().decode(loadCardDatabase.mock.lastCall![0])).toBe("CARD-DATA");
     // BEFORE the session exists: `create_multiplayer_draft` deals the piles,
     // and the first bot turn can follow immediately.
     expect(loadCardDatabase.mock.invocationCallOrder[0])
@@ -474,7 +480,7 @@ describe("P2PDraftHost Winston bot seats", () => {
 
     expect(privateAdapter.replaceSeatWithBot).toHaveBeenCalledOnce();
     expect(fetchMock).toHaveBeenCalledOnce();
-    expect(privateAdapter.loadCardDatabase).toHaveBeenCalledWith("CARD-DATA");
+    expect(new TextDecoder().decode(privateAdapter.loadCardDatabase.mock.lastCall![0])).toBe("CARD-DATA");
     expect(resolveSharedStackBotTurns).toHaveBeenCalledOnce();
   });
 
@@ -596,7 +602,7 @@ describe("P2PDraftHost Winston restore", () => {
     });
     const draftProcedure = vi.fn(async () =>
       (kind === "Winston" ? WINSTON_PROCEDURE : PREMIER_PROCEDURE));
-    const loadCardDatabase = vi.fn(async (_json: string) => 0);
+    const loadCardDatabase = vi.fn(async (_cardData: Uint8Array) => 0);
     const adapter = {
       draftProcedure,
       loadCardDatabase,
@@ -700,7 +706,7 @@ describe("P2PDraftHost Winston restore", () => {
     await host.restoreFromPersisted(persistedWinstonSession());
 
     expect(fetchMock).toHaveBeenCalledOnce();
-    expect(loadCardDatabase).toHaveBeenCalledWith("CARD-DATA");
+    expect(new TextDecoder().decode(loadCardDatabase.mock.lastCall![0])).toBe("CARD-DATA");
   });
 
   /**

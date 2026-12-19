@@ -5,14 +5,17 @@
 //! board with detection off, driven by hand for as many cycles as the live board performed.
 //! A row that pins a refusal asks the certifier about frames driven by hand with detection off.
 
+use engine::game::object_reads::Reader;
 use std::collections::BTreeSet;
 use std::path::Path;
 
 use engine::analysis::decision_template::{IterationCount, ShortcutDecisionSchema};
-use engine::analysis::loop_check::{LoopCertificate, OfferRoad, ShortcutResponse};
+use engine::analysis::loop_check::{LoopCertificate, ShortcutResponse};
+use engine::analysis::repetition_delta::{certify, first_breakpoint, foreign_breakpoint_for_tests};
 use engine::analysis::resource::{
     history_covers_for_tests, loop_states_equal_modulo_resources, CounterClass, FodderCoverRefusal,
-    ObjectClass, ObjectGrowthVerdict, RecurrenceCover, ResourceAxis,
+    ObjectClass, ObjectGrowthVerdict, RecurrenceCover, ResourceAxis, ResourceVector,
+    SignatureScope,
 };
 use engine::database::card_db::CardDatabase;
 use engine::game::engine::{apply, certify_object_growth_frames_for_tests};
@@ -24,11 +27,18 @@ use engine::game::{play_trace_view, NamingCause};
 use engine::types::ability::{AbilityKind, TargetFilter, TargetRef};
 use engine::types::actions::{DebugAction, DebugTokenRequest, GameAction};
 use engine::types::counter::CounterType;
-use engine::types::events::GameEvent;
+use engine::types::events::{GameEvent, LossReason};
 use engine::types::game_state::{
     ActionResult, CastPaymentMode, GameState, LoopDetectionMode, ManaChoice, WaitingFor,
 };
 use engine::types::identifiers::ObjectId;
+use engine::types::interaction::{
+    InteractionChoice, InteractionOpportunityResponse, InteractionPresentationSurface,
+    InteractionResponseSpec, InteractionRoleCode, InteractionShortcutCountSpec,
+    InteractionShortcutObjectChangeKind, InteractionShortcutOutcome,
+    InteractionShortcutOutcomeKind, InteractionShortcutPeriod, InteractionShortcutPreview,
+    InteractionShortcutPreviewEntry, InteractionShortcutPreviewFamily,
+};
 use engine::types::log::{LogCategory, LogImportance, LogSegment};
 use engine::types::mana::{ManaColor, ManaType};
 use engine::types::phase::Phase;
@@ -39,8 +49,6 @@ use crate::support::shared_card_db;
 
 /// Bounds a runaway drive; no assertion reads it.
 const BEAT_CAP: usize = 400;
-
-const MODES: [LoopDetectionMode; 2] = [LoopDetectionMode::On, LoopDetectionMode::Interactive];
 
 /// The cycles a fixed-count take is declared for.
 const TAKEN: u32 = 5;
@@ -225,14 +233,79 @@ fn offer(state: &GameState) -> (&LoopCertificate, &ShortcutDecisionSchema) {
     let WaitingFor::LoopShortcut {
         certificate,
         schema,
-        road,
         ..
     } = &state.waiting_for
     else {
         panic!("no offer at {:?}", state.waiting_for);
     };
-    assert_eq!(*road, OfferRoad::RecordedPeriod);
     (certificate, schema)
+}
+
+/// The shortcut spec P0's view of the standing offer publishes, with its candidates.
+pub(crate) fn p0_offer(state: &GameState) -> (InteractionResponseSpec, Vec<InteractionChoice>) {
+    let mut state = state.clone();
+    engine::game::interaction::bind_interaction_authority(
+        &mut state,
+        engine::types::interaction::InteractionSessionId("p0".into()),
+    )
+    .expect("binds authority");
+    let filtered = engine::game::visibility::filter_state_for_viewer(&state, P0);
+    engine::game::interaction::derive_viewer_interaction(&state, &filtered, P0)
+        .opportunities
+        .into_iter()
+        .find_map(|opportunity| match opportunity.response {
+            InteractionOpportunityResponse::Schema {
+                spec: spec @ InteractionResponseSpec::Shortcut { .. },
+                candidates,
+            } => Some((spec, candidates)),
+            InteractionOpportunityResponse::Schema { .. }
+            | InteractionOpportunityResponse::ExactChoices { .. } => None,
+        })
+        .expect("P0 is offered a shortcut")
+}
+
+/// The shortcut P0's view of the standing offer publishes: its count, preview and outcome.
+pub(crate) fn p0_shortcut(
+    state: &GameState,
+) -> (
+    InteractionShortcutCountSpec,
+    Vec<InteractionShortcutPreview>,
+    Option<InteractionShortcutOutcome>,
+) {
+    let InteractionResponseSpec::Shortcut {
+        count,
+        preview,
+        outcome,
+        ..
+    } = p0_offer(state).0
+    else {
+        unreachable!("a shortcut spec")
+    };
+    (count, preview, outcome)
+}
+
+/// The period statement P0's view of the standing offer publishes.
+pub(crate) fn p0_period(state: &GameState) -> Option<InteractionShortcutPeriod> {
+    let InteractionResponseSpec::Shortcut { period, .. } = p0_offer(state).0 else {
+        unreachable!("a shortcut spec")
+    };
+    period
+}
+
+/// Each surface's card name, in order.
+pub(crate) fn names(surfaces: &[InteractionPresentationSurface]) -> Vec<&str> {
+    surfaces
+        .iter()
+        .map(|surface| {
+            let InteractionPresentationSurface::Object {
+                name: Some(name), ..
+            } = surface
+            else {
+                panic!("not a named object: {surface:?}")
+            };
+            name.as_str()
+        })
+        .collect()
 }
 
 /// Declares the standing offer at `count`, and every seat asked accepts it.
@@ -401,10 +474,33 @@ fn pass_to_the_next_step(state: &mut GameState, answers: &Answers) {
 
 /// The top-level fields in which `taken`, read with detection off, and `reference` differ once
 /// each is serialized whole.
+///
+/// CR 732.1b: a take retires its repetitions' action-scoped journal entries, which the hand game
+/// keeps, so both journals are read with every action-scoped entry retired. Everything else in
+/// them (node slots and metadata, mana provenance, the turn-retained commands and both
+/// allocators) is still compared exactly.
+///
+/// The four `∞` display fields are left out of both: a take writes them, a hand game never does,
+/// and no rules code reads them.
 pub(crate) fn differing_fields(taken: &GameState, reference: &GameState) -> BTreeSet<String> {
-    let fields = |state: &GameState| match serde_json::to_value(state) {
-        Ok(serde_json::Value::Object(fields)) => fields,
-        other => panic!("a state serialized to {other:?}"),
+    const DISPLAY_FIELDS: [&str; 4] = [
+        "unbounded_resources",
+        "unbounded_rising",
+        "unbounded_loop_pile",
+        "unbounded_counter_targets",
+    ];
+    let fields = |state: &GameState| {
+        let mut state = state.clone();
+        state.resolved_rules_journal.retire_action_scoped_since(0);
+        match crate::support::state_modulo_journal_ordinals(&state) {
+            serde_json::Value::Object(mut fields) => {
+                for display in DISPLAY_FIELDS {
+                    fields.remove(display);
+                }
+                fields
+            }
+            other => panic!("a state serialized to {other:?}"),
+        }
     };
     let (taken, reference) = (
         fields(&in_mode(taken, LoopDetectionMode::Off)),
@@ -540,9 +636,9 @@ fn reading(state: &GameState, tracked: ObjectId) -> Reading {
             .iter()
             .filter(|id| state.objects[*id].is_token && state.objects[*id].controller == P0)
             .count(),
-        damage: object.damage_marked,
+        damage: object.damage_marked(Reader::Outside),
         counters: object
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or(0),
@@ -631,31 +727,273 @@ fn a_treasure_remade_by_damage_on_smaug_is_offered_and_taken() {
             counters: 0,
         }
     );
-    for mode in MODES {
-        let mut live = in_mode(&board, mode);
-        treasure_cycle(&mut live, &answers);
-        let (certificate, _) = offer(&live);
+    let mode = LoopDetectionMode::Interactive;
+    let mut live = in_mode(&board, mode);
+    treasure_cycle(&mut live, &answers);
+    let (certificate, schema) = offer(&live);
+    assert_eq!(
+        certificate.unbounded,
+        [ResourceAxis::Mana(ManaType::Red)],
+        "{mode:?}"
+    );
+    // CR 111.10a + CR 732.2a: one repetition adds one red mana and nothing else, every time.
+    let signature = certificate
+        .per_cycle
+        .as_ref()
+        .expect("the unbounded road publishes its signature");
+    assert_eq!(signature.scope, SignatureScope::Unbounded);
+    assert_eq!(
+        signature.period.delta,
+        ResourceVector {
+            mana: [0, 0, 0, 1, 0, 0],
+            ..Default::default()
+        }
+    );
+    assert!(signature.period.growth.is_zero(), "{signature:?}");
+    assert_eq!(
+        (schema.iteration_count.clone(), schema.deliverable_capacity),
+        (IterationCount::Fixed(1_000), 1_000)
+    );
+    let (count, preview, outcome) = p0_shortcut(&live);
+    assert_eq!(
+        count,
+        InteractionShortcutCountSpec::Fixed {
+            min: 1,
+            max: 1_000,
+            suggested: 1_000
+        }
+    );
+    assert_eq!(
+        outcome,
+        Some(InteractionShortcutOutcome {
+            count: None,
+            kind: InteractionShortcutOutcomeKind::Advantage,
+        })
+    );
+    assert_eq!(preview.first().map(|element| element.count), Some(1));
+    assert_eq!(preview.last().map(|element| element.count), Some(1_000));
+    for element in &preview {
         assert_eq!(
-            certificate.unbounded,
-            [ResourceAxis::Mana(ManaType::Red)],
-            "{mode:?}"
-        );
-        // CR 603.3: the Treasure the next repetition sacrifices is made by a resolving trigger.
-        let WaitingFor::LoopShortcut { period, .. } = &live.waiting_for else {
-            unreachable!("offer")
-        };
-        assert_eq!(
-            period.performance(),
-            Some(PeriodPerformance::UsesTheStack),
-            "{mode:?}"
-        );
-        take(&mut live, TAKEN);
-        assert_eq!(
-            reading(&live, smaug),
-            reading(&reference, smaug),
-            "{mode:?}"
+            element.entries,
+            [InteractionShortcutPreviewEntry {
+                family: InteractionShortcutPreviewFamily::Mana,
+                player: None,
+                amount: element.count as i32,
+            }],
+            "count {}",
+            element.count
         );
     }
+    // CR 603.3: the Treasure the next repetition sacrifices is made by a resolving trigger.
+    let WaitingFor::LoopShortcut { period, .. } = &live.waiting_for else {
+        unreachable!("offer")
+    };
+    assert_eq!(
+        period.performance(),
+        Some(PeriodPerformance::UsesTheStack),
+        "{mode:?}"
+    );
+    take(&mut live, TAKEN);
+    assert!(
+        live.unbounded_resources
+            .get(&P0)
+            .is_some_and(|axes| axes.contains(&ResourceAxis::Mana(ManaType::Red))),
+        "an unbounded take marks its axis: {:?}",
+        live.unbounded_resources
+    );
+    assert_eq!(
+        reading(&live, smaug),
+        reading(&reference, smaug),
+        "{mode:?}"
+    );
+}
+
+/// CR 732.2a: the Smaug offer states one repetition. The Treasure ("{T}, Sacrifice this token: Add
+/// one mana of any color.") adds the recorded red (CR 111.10a); its sacrifice triggers Mayhem Devil,
+/// which deals Smaug 1 damage that stays marked on the indestructible dragon (CR 702.12b +
+/// CR 120.3e); Smaug makes a Treasure, so the one spent is remade (CR 111.7 + CR 111.1).
+/// Bonesplitter ("Equipped creature gets +2/+0.\nEquip {1}") is never activated and is no part of it.
+#[test]
+fn the_smaug_offer_states_what_one_repetition_does() {
+    use engine::analysis::resource::{ObjectChange, PeriodObjectChange, PeriodObjects};
+    use engine::types::interaction::InteractionShortcutPointKind;
+
+    let db = shared_card_db().expect("the card fixture");
+    let (mut scenario, smaug) = smaug_scenario(db);
+    let bonesplitter = scenario.add_real_card(P0, "Bonesplitter", Zone::Battlefield, db);
+    let answers = Answers {
+        color: ManaType::Red,
+        aim: Some(TargetRef::Object(smaug)),
+        cost: None,
+        accept: true,
+    };
+    let mut live = in_mode(&built(scenario, 1), LoopDetectionMode::Interactive);
+    let devil = live
+        .battlefield
+        .iter()
+        .copied()
+        .find(|id| live.objects[id].name == "Mayhem Devil")
+        .expect("Mayhem Devil");
+    treasure_cycle(&mut live, &answers);
+    let [treasure] = tokens(&live, "Treasure")[..] else {
+        panic!("one Treasure at the offer")
+    };
+    let (certificate, schema) = offer(&live);
+    assert_eq!(
+        (schema.iteration_count.clone(), schema.deliverable_capacity),
+        (IterationCount::Fixed(1_000), 1_000)
+    );
+    assert_eq!(
+        certificate.period_objects,
+        PeriodObjects {
+            sources: vec![smaug, devil, treasure],
+            changes: vec![
+                PeriodObjectChange {
+                    object: smaug,
+                    change: ObjectChange::DamageMarked { amount: 1 },
+                },
+                PeriodObjectChange {
+                    object: treasure,
+                    change: ObjectChange::Remade,
+                },
+            ],
+            delta: None,
+        }
+    );
+    assert!(!certificate.period_objects.sources.contains(&bonesplitter));
+
+    let (spec, candidates) = p0_offer(&live);
+    let InteractionResponseSpec::Shortcut {
+        count,
+        outcome,
+        period,
+        points,
+        ..
+    } = spec
+    else {
+        unreachable!("a shortcut spec")
+    };
+    assert_eq!(
+        (count, outcome),
+        (
+            InteractionShortcutCountSpec::Fixed {
+                min: 1,
+                max: 1_000,
+                suggested: 1_000
+            },
+            Some(InteractionShortcutOutcome {
+                count: None,
+                kind: InteractionShortcutOutcomeKind::Advantage,
+            })
+        )
+    );
+    let period = period.expect("the offer states its period");
+    assert_eq!(
+        period.entries,
+        Some(vec![InteractionShortcutPreviewEntry {
+            family: InteractionShortcutPreviewFamily::Mana,
+            player: None,
+            amount: 1,
+        }])
+    );
+    assert_eq!(
+        names(&period.sources),
+        ["Smaug the Impenetrable", "Mayhem Devil", "Treasure"]
+    );
+    let surface = |surface: &InteractionPresentationSurface| {
+        let InteractionPresentationSurface::Object {
+            role, reference, ..
+        } = surface
+        else {
+            panic!("not an object: {surface:?}")
+        };
+        (*role, reference.clone())
+    };
+    assert_eq!(
+        period.sources.iter().map(surface).collect::<Vec<_>>(),
+        [smaug, devil, treasure].map(|id| (InteractionRoleCode::Source, id.0.to_string()))
+    );
+    assert_eq!(
+        period
+            .changes
+            .iter()
+            .map(|changed| (surface(&changed.object), changed.change.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                (InteractionRoleCode::Changed, smaug.0.to_string()),
+                InteractionShortcutObjectChangeKind::DamageMarked { amount: 1 }
+            ),
+            (
+                (InteractionRoleCode::Changed, treasure.0.to_string()),
+                InteractionShortcutObjectChangeKind::Remade
+            ),
+        ]
+    );
+    // CR 111.10a + CR 732.2a: the color the shortcut repeats is the recorded choice, read only.
+    let color = points
+        .iter()
+        .find(|point| point.kind == InteractionShortcutPointKind::ManaColor)
+        .expect("a mana-color point");
+    assert!(color.read_only);
+    let symbols: Vec<_> = (color.candidate_ids.iter())
+        .flat_map(|id| {
+            let choice = candidates.iter().find(|choice| &choice.id == id);
+            choice
+                .into_iter()
+                .flat_map(|choice| choice.surfaces.clone())
+        })
+        .filter_map(|surface| match surface {
+            InteractionPresentationSurface::Mana { symbols, .. } => Some(symbols),
+            InteractionPresentationSurface::Summary { .. }
+            | InteractionPresentationSurface::Action { .. }
+            | InteractionPresentationSurface::Player { .. }
+            | InteractionPresentationSurface::Object { .. }
+            | InteractionPresentationSurface::Zone { .. }
+            | InteractionPresentationSurface::Value { .. }
+            | InteractionPresentationSurface::Selection { .. }
+            | InteractionPresentationSurface::Amount { .. }
+            | InteractionPresentationSurface::Counter { .. }
+            | InteractionPresentationSurface::ShortcutResponse { .. } => None,
+        })
+        .collect();
+    assert_eq!(symbols, [vec!["R".to_string()]]);
+}
+
+/// CR 702.12b + CR 704.5g + CR 732.2a: the damage Mayhem Devil ("Whenever a player sacrifices a
+/// permanent, this creature deals 1 damage to any target.") marks on Smaug the Impenetrable
+/// ("Flying, indestructible, haste\nWhenever Smaug is dealt noncombat damage, create that many
+/// Treasure tokens.") is no breakpoint of the certified repetition.
+#[test]
+fn damage_marked_on_indestructible_smaug_is_no_breakpoint() {
+    let db = shared_card_db().expect("the card fixture");
+    let (scenario, smaug) = smaug_scenario(db);
+    let mut board = in_mode(&built(scenario, 1), LoopDetectionMode::Off);
+    let answers = Answers {
+        color: ManaType::Red,
+        aim: Some(TargetRef::Object(smaug)),
+        cost: None,
+        accept: true,
+    };
+    let frames: Vec<GameState> = (0..3)
+        .map(|_| {
+            treasure_cycle(&mut board, &answers);
+            board.clone()
+        })
+        .collect();
+    let [s0, s1, s2] = &frames[..] else {
+        unreachable!("three frames")
+    };
+    assert_eq!(
+        frames
+            .iter()
+            .map(|frame| frame.objects[&smaug].damage_marked(Reader::Outside))
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    let delta = certify([s0, s1, s2], GameState::clone, P0).expect("reach: certified");
+    assert_eq!(first_breakpoint(&delta, s2, 998), None);
+    assert_eq!(foreign_breakpoint_for_tests([s0, s1, s2], P0, 998), None);
 }
 
 /// CR 732.1b + CR 732.2c: a take of the Smaug loop keeps its first and last repetition, each opened
@@ -813,18 +1151,17 @@ fn a_land_tapped_earlier_in_the_step_does_not_delay_the_offer() {
         cost: None,
         accept: true,
     };
-    for mode in MODES {
-        let mut live = in_mode(&board, mode);
-        tap_for_mana(&mut live, land);
-        settle(&mut live, &answers);
-        assert!(live.objects[&land].tapped, "{mode:?}");
-        treasure_cycle(&mut live, &answers);
-        offer(&live);
-        let offered = play_trace_view(&live)
-            .and_then(|view| view.offered)
-            .expect("the offered span");
-        assert_eq!(offered.cause, NamingCause::Restored, "{mode:?}");
-    }
+    let mode = LoopDetectionMode::Interactive;
+    let mut live = in_mode(&board, mode);
+    tap_for_mana(&mut live, land);
+    settle(&mut live, &answers);
+    assert!(live.objects[&land].tapped, "{mode:?}");
+    treasure_cycle(&mut live, &answers);
+    offer(&live);
+    let offered = play_trace_view(&live)
+        .and_then(|view| view.offered)
+        .expect("the offered span");
+    assert_eq!(offered.cause, NamingCause::Restored, "{mode:?}");
 }
 
 /// CR 111.7: a Treasure spent and never made again ceases to exist, and Phyrexian Altar
@@ -847,22 +1184,21 @@ fn a_treasure_spent_earlier_in_the_step_does_not_delay_another_plays_offer() {
         cost: None,
         accept: true,
     };
-    for mode in MODES {
-        let mut live = in_mode(&board, mode);
-        let treasure = tokens(&live, "Treasure")[0];
-        treasure_cycle(&mut live, &answers);
-        assert!(!live.objects.contains_key(&treasure), "{mode:?}");
-        assert_eq!(live.players[0].mana_pool.total(), 1, "{mode:?}");
-        let life = live.players[0].life;
+    let mode = LoopDetectionMode::Interactive;
+    let mut live = in_mode(&board, mode);
+    let treasure = tokens(&live, "Treasure")[0];
+    treasure_cycle(&mut live, &answers);
+    assert!(!live.objects.contains_key(&treasure), "{mode:?}");
+    assert_eq!(live.players[0].mana_pool.total(), 1, "{mode:?}");
+    let life = live.players[0].life;
 
-        tap_for_mana(&mut live, altar);
-        settle(&mut live, &answers);
-        assert!(is_offer(&live), "{mode:?}: {:?}", live.waiting_for);
-        assert_eq!(live.players[0].life, life + 2, "{mode:?}");
-        let returned = &live.objects[&finks];
-        assert_eq!(returned.zone, Zone::Battlefield, "{mode:?}");
-        assert!(returned.counters.is_empty(), "{mode:?}");
-    }
+    tap_for_mana(&mut live, altar);
+    settle(&mut live, &answers);
+    assert!(is_offer(&live), "{mode:?}: {:?}", live.waiting_for);
+    assert_eq!(live.players[0].life, life + 2, "{mode:?}");
+    let returned = &live.objects[&finks];
+    assert_eq!(returned.zone, Zone::Battlefield, "{mode:?}");
+    assert!(returned.counters(Reader::Outside).is_empty(), "{mode:?}");
 }
 
 /// The captured four-player game, one seat already eliminated, with Mirkwood Bats ("Whenever
@@ -917,31 +1253,123 @@ fn bats_capture_offered_and_taken(pick: fn(&[ObjectId]) -> Option<&ObjectId>) {
             references.push((count, reference.clone()));
         }
     }
-    for mode in MODES {
-        let mut live = in_mode(&board, mode);
-        assert!(tokens(&live, "Treasure").len() > 1, "{mode:?}");
-        cycle(&mut live);
-        let (_, schema) = offer(&live);
-        assert_eq!(schema.measured_repetition_bound, Some(bound), "{mode:?}");
+    let mode = LoopDetectionMode::Interactive;
+    let mut live = in_mode(&board, mode);
+    assert!(tokens(&live, "Treasure").len() > 1, "{mode:?}");
+    cycle(&mut live);
+    let (certificate, schema) = offer(&live);
+    assert_eq!(
+        (schema.repetition_bound, schema.deliverable_capacity),
+        (
+            engine::analysis::decision_template::RepetitionBound::Measured,
+            bound
+        ),
+        "{mode:?}"
+    );
+    // CR 704.5a + CR 732.2a: the threshold authority's period, n repetitions of it n times over.
+    assert_eq!(
+        certificate
+            .per_cycle
+            .as_ref()
+            .map(|signature| signature.scope),
+        Some(SignatureScope::EveryRepetition)
+    );
+    let (_, preview, _) = p0_shortcut(&live);
+    assert!(!preview.is_empty());
+    for element in &preview {
+        let n = element.count as i32;
+        let life = |seat| InteractionShortcutPreviewEntry {
+            family: InteractionShortcutPreviewFamily::Life,
+            player: Some(seat),
+            amount: -2 * n,
+        };
+        assert_eq!(
+            element.entries,
+            [
+                InteractionShortcutPreviewEntry {
+                    family: InteractionShortcutPreviewFamily::Mana,
+                    player: None,
+                    amount: n,
+                },
+                life(2),
+                life(3),
+            ],
+            "count {n}"
+        );
+    }
+    // CR 732.2a: one repetition's statement is the count-1 element, and its Treasure is the one
+    // the live cycle made, which the next repetition spends.
+    let period = p0_period(&live).expect("the offer states its period");
+    assert_eq!(
+        period.entries.as_ref(),
+        preview
+            .iter()
+            .find(|element| element.count == 1)
+            .map(|element| &element.entries)
+    );
+    assert_eq!(period.entries.as_deref().map(<[_]>::len), Some(3), "reach");
+    assert_eq!(
+        names(&period.sources),
+        [
+            "Mayhem Devil",
+            "Mirkwood Bats",
+            "Smaug the Impenetrable",
+            "Treasure"
+        ]
+    );
+    let made: Vec<ObjectId> = tokens(&live, "Treasure")
+        .into_iter()
+        .filter(|id| !board.objects.contains_key(id))
+        .collect();
+    let [made] = made[..] else {
+        panic!("the live cycle made one Treasure: {made:?}")
+    };
+    let reference_of = |surface: &InteractionPresentationSurface| {
+        let InteractionPresentationSurface::Object { reference, .. } = surface else {
+            panic!("not an object: {surface:?}")
+        };
+        reference.clone()
+    };
+    assert_eq!(
+        reference_of(&period.sources[3]),
+        made.0.to_string(),
+        "the Treasure the next repetition spends"
+    );
+    assert_eq!(
+        period
+            .changes
+            .iter()
+            .map(|changed| (reference_of(&changed.object), changed.change.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                smaug.0.to_string(),
+                InteractionShortcutObjectChangeKind::DamageMarked { amount: 1 }
+            ),
+            (
+                made.0.to_string(),
+                InteractionShortcutObjectChangeKind::Remade
+            ),
+        ]
+    );
 
-        for (count, reference) in &references {
-            let mut taken = live.clone();
-            take(&mut taken, *count);
-            assert_eq!(
-                reading(&taken, smaug),
-                reading(reference, smaug),
-                "{mode:?}, {count} cycles"
-            );
-            assert_eq!(
-                taken.waiting_for, reference.waiting_for,
-                "{mode:?}, {count} cycles"
-            );
-            assert_eq!(
-                matches!(taken.waiting_for, WaitingFor::GameOver { .. }),
-                *count == bound,
-                "{mode:?}, {count} cycles"
-            );
-        }
+    for (count, reference) in &references {
+        let mut taken = live.clone();
+        take(&mut taken, *count);
+        assert_eq!(
+            reading(&taken, smaug),
+            reading(reference, smaug),
+            "{mode:?}, {count} cycles"
+        );
+        assert_eq!(
+            taken.waiting_for, reference.waiting_for,
+            "{mode:?}, {count} cycles"
+        );
+        assert_eq!(
+            matches!(taken.waiting_for, WaitingFor::GameOver { .. }),
+            *count == bound,
+            "{mode:?}, {count} cycles"
+        );
     }
 }
 
@@ -978,7 +1406,13 @@ fn a_take_of_the_bats_capture_keeps_each_seat_that_leaves_in_an_elided_repetitio
     let mut offered = in_mode(&board, LoopDetectionMode::Interactive);
     treasure_cycle(&mut offered, &answers);
     let (_, schema) = offer(&offered);
-    assert_eq!(schema.measured_repetition_bound, Some(BOUND));
+    assert_eq!(
+        (schema.repetition_bound, schema.deliverable_capacity),
+        (
+            engine::analysis::decision_template::RepetitionBound::Measured,
+            BOUND
+        )
+    );
     let life = |state: &GameState, seat: PlayerId| state.players[seat.0 as usize].life;
     assert_eq!((life(&offered, P2), life(&offered, P3)), (23, 32));
 
@@ -1036,9 +1470,13 @@ fn a_take_of_the_bats_capture_keeps_each_seat_that_leaves_in_an_elided_repetitio
         controller: P0,
         repetition: BOUND,
     });
-    let p2_lost = at(&GameEvent::PlayerLost { player_id: P2 });
+    let lost = |player_id| GameEvent::PlayerLost {
+        player_id,
+        reasons: BTreeSet::from([LossReason::LifeTotal]),
+    };
+    let p2_lost = at(&lost(P2));
     let p2_left = at(&GameEvent::PlayerEliminated { player_id: P2 });
-    let p3_lost = at(&GameEvent::PlayerLost { player_id: P3 });
+    let p3_lost = at(&lost(P3));
     let p3_left = at(&GameEvent::PlayerEliminated { player_id: P3 });
     let over = at(&GameEvent::GameOver { winner: Some(P0) });
     assert!(first < p2_lost && p2_lost < p2_left && p2_left < last);
@@ -1065,20 +1503,19 @@ fn a_treasure_stock_spent_without_remaking_is_not_offered() {
             .map(|seat| state.players[seat.0 as usize].life)
             .collect()
     };
-    for mode in MODES {
-        let mut live = in_mode(&board, mode);
-        for cycle in 0..6 {
-            let (stock, before) = (tokens(&live, "Treasure").len(), lives(&live));
-            treasure_cycle(&mut live, &answers);
-            assert!(!is_offer(&live), "{mode:?}, cycle {cycle}");
-            assert_eq!(tokens(&live, "Treasure").len(), stock - 1, "{mode:?}");
-            let after = lives(&live);
-            assert_eq!(after.len(), before.len(), "{mode:?}");
-            assert!(
-                after.iter().zip(&before).all(|(now, then)| now < then),
-                "{mode:?}: {before:?} -> {after:?}"
-            );
-        }
+    let mode = LoopDetectionMode::Interactive;
+    let mut live = in_mode(&board, mode);
+    for cycle in 0..6 {
+        let (stock, before) = (tokens(&live, "Treasure").len(), lives(&live));
+        treasure_cycle(&mut live, &answers);
+        assert!(!is_offer(&live), "{mode:?}, cycle {cycle}");
+        assert_eq!(tokens(&live, "Treasure").len(), stock - 1, "{mode:?}");
+        let after = lives(&live);
+        assert_eq!(after.len(), before.len(), "{mode:?}");
+        assert!(
+            after.iter().zip(&before).all(|(now, then)| now < then),
+            "{mode:?}: {before:?} -> {after:?}"
+        );
     }
 }
 
@@ -1210,82 +1647,81 @@ fn a_spawn_remade_by_broodscale_is_offered_and_taken() {
         start_spawn_engine(&mut state, &answers, forests, blade, broodscale);
         state
     };
-    for mode in MODES {
-        let mut live = set_up(mode);
-        spawn_cycle(&mut live, &answers);
-        let (certificate, schema) = offer(&live);
-        assert_eq!(
-            certificate.unbounded,
-            [
-                ResourceAxis::Mana(ManaType::Colorless),
-                ResourceAxis::Counter(CounterClass::Plus1Plus1, ObjectClass::Creature),
-            ],
-            "{mode:?}"
-        );
-        assert_eq!(schema.points.len(), 1, "{mode:?}");
-        assert_eq!(live.stack.len(), 1, "{mode:?}");
-        assert!(tokens(&live, "Eldrazi Spawn").is_empty(), "{mode:?}");
-        let offered = play_trace_view(&live)
-            .and_then(|view| view.offered)
-            .expect("the offered span");
-        assert_eq!(offered.cause, NamingCause::TriggerTop, "{mode:?}");
+    let mode = LoopDetectionMode::Interactive;
+    let mut live = set_up(mode);
+    spawn_cycle(&mut live, &answers);
+    let (certificate, schema) = offer(&live);
+    assert_eq!(
+        certificate.unbounded,
+        [
+            ResourceAxis::Mana(ManaType::Colorless),
+            ResourceAxis::Counter(CounterClass::Plus1Plus1, ObjectClass::Creature),
+        ],
+        "{mode:?}"
+    );
+    assert_eq!(schema.points.len(), 1, "{mode:?}");
+    assert_eq!(live.stack.len(), 1, "{mode:?}");
+    assert!(tokens(&live, "Eldrazi Spawn").is_empty(), "{mode:?}");
+    let offered = play_trace_view(&live)
+        .and_then(|view| view.offered)
+        .expect("the offered span");
+    assert_eq!(offered.cause, NamingCause::TriggerTop, "{mode:?}");
 
-        let hand_period = |state: &mut GameState| {
-            spawn_period_under_the_may(state, &answers, broodscale, None);
-        };
-        let takes = taken_and_hand_driven(&live, &[1, 2, TAKEN], hand_period, &format!("{mode:?}"));
-        for (count, taken, reference) in takes {
-            assert_eq!(taken.stack.len(), 1, "{mode:?}, {count} cycles");
-            assert_eq!(
-                reading(&taken, broodscale),
-                Reading {
-                    life: vec![20; 4],
-                    eliminated: vec![false; 4],
-                    mana: mana_of(ManaType::Colorless, 1 + count as usize),
-                    tokens: 0,
-                    damage: 0,
-                    counters: 2 + count,
-                },
-                "{mode:?}, {count} cycles"
-            );
-            for may in [&answers, &decline] {
-                let (mut taken, mut reference) = (taken.clone(), reference.clone());
-                taken.loop_detection = LoopDetectionMode::Off;
-                settle(&mut taken, may);
-                settle(&mut reference, may);
-                assert_eq!(
-                    tokens(&taken, "Eldrazi Spawn").len(),
-                    usize::from(may.accept),
-                    "{mode:?}, {count} cycles"
-                );
-                let differing = differing_fields(&taken, &reference);
-                assert!(
-                    differing.is_empty(),
-                    "{mode:?}, {count} cycles, the \"may\" answered {}: {differing:?}",
-                    may.accept
-                );
-            }
-        }
-
-        let mut declined = set_up(mode);
-        spawn_cycle(&mut declined, &decline);
-        assert!(is_offer(&declined), "{mode:?}");
-        act(&mut declined, GameAction::DeclineShortcut);
-        settle(&mut declined, &decline);
-        assert!(!is_offer(&declined), "{mode:?}");
+    let hand_period = |state: &mut GameState| {
+        spawn_period_under_the_may(state, &answers, broodscale, None);
+    };
+    let takes = taken_and_hand_driven(&live, &[1, 2, TAKEN], hand_period, &format!("{mode:?}"));
+    for (count, taken, reference) in takes {
+        assert_eq!(taken.stack.len(), 1, "{mode:?}, {count} cycles");
         assert_eq!(
-            reading(&declined, broodscale),
+            reading(&taken, broodscale),
             Reading {
                 life: vec![20; 4],
                 eliminated: vec![false; 4],
-                mana: mana_of(ManaType::Colorless, 1),
+                mana: mana_of(ManaType::Colorless, 1 + count as usize),
                 tokens: 0,
                 damage: 0,
-                counters: 2,
+                counters: 2 + count,
             },
-            "{mode:?}"
+            "{mode:?}, {count} cycles"
         );
+        for may in [&answers, &decline] {
+            let (mut taken, mut reference) = (taken.clone(), reference.clone());
+            taken.loop_detection = LoopDetectionMode::Off;
+            settle(&mut taken, may);
+            settle(&mut reference, may);
+            assert_eq!(
+                tokens(&taken, "Eldrazi Spawn").len(),
+                usize::from(may.accept),
+                "{mode:?}, {count} cycles"
+            );
+            let differing = differing_fields(&taken, &reference);
+            assert!(
+                differing.is_empty(),
+                "{mode:?}, {count} cycles, the \"may\" answered {}: {differing:?}",
+                may.accept
+            );
+        }
     }
+
+    let mut declined = set_up(mode);
+    spawn_cycle(&mut declined, &decline);
+    assert!(is_offer(&declined), "{mode:?}");
+    act(&mut declined, GameAction::DeclineShortcut);
+    settle(&mut declined, &decline);
+    assert!(!is_offer(&declined), "{mode:?}");
+    assert_eq!(
+        reading(&declined, broodscale),
+        Reading {
+            life: vec![20; 4],
+            eliminated: vec![false; 4],
+            mana: mana_of(ManaType::Colorless, 1),
+            tokens: 0,
+            damage: 0,
+            counters: 2,
+        },
+        "{mode:?}"
+    );
 }
 
 /// CR 111.7 + CR 111.1: two Treasures sacrificed while the first's triggers are on the stack
@@ -1316,39 +1752,41 @@ fn two_treasures_sacrificed_before_the_stack_empties_are_offered_and_taken() {
     };
     cycle(&mut board);
     assert_eq!(
-        board.objects[&broodscale].counters[&CounterType::Plus1Plus1],
+        board.objects[&broodscale].counters(Reader::Outside)[&CounterType::Plus1Plus1],
         1
     );
-    for mode in MODES {
-        let mut live = in_mode(&board, mode);
-        let mut reference = in_mode(&board, LoopDetectionMode::Off);
-        cycle(&mut live);
+    let mode = LoopDetectionMode::Interactive;
+    let mut live = in_mode(&board, mode);
+    let mut reference = in_mode(&board, LoopDetectionMode::Off);
+    cycle(&mut live);
+    cycle(&mut reference);
+    let (_, schema) = offer(&live);
+    assert_eq!(
+        (schema.repetition_bound, schema.deliverable_capacity),
+        (
+            engine::analysis::decision_template::RepetitionBound::Measured,
+            cycles_to_the_last_loss(&live, 4)
+        ),
+        "{mode:?}"
+    );
+    let before = reading(&reference, smaug);
+    take(&mut live, TAKEN);
+    for _ in 0..TAKEN {
         cycle(&mut reference);
-        let (_, schema) = offer(&live);
-        assert_eq!(
-            schema.measured_repetition_bound,
-            Some(cycles_to_the_last_loss(&live, 4)),
-            "{mode:?}"
-        );
-        let before = reading(&reference, smaug);
-        take(&mut live, TAKEN);
-        for _ in 0..TAKEN {
-            cycle(&mut reference);
-        }
-        let after = reading(&reference, smaug);
-        assert_eq!(reading(&live, smaug), after, "{mode:?}");
-        assert_eq!(
-            (after.mana, after.tokens, after.damage),
-            (before.mana, before.tokens, before.damage + 10)
-        );
-        assert_eq!(
-            after.life[1..],
-            before.life[1..]
-                .iter()
-                .map(|life| life - 20)
-                .collect::<Vec<_>>()
-        );
     }
+    let after = reading(&reference, smaug);
+    assert_eq!(reading(&live, smaug), after, "{mode:?}");
+    assert_eq!(
+        (after.mana, after.tokens, after.damage),
+        (before.mana, before.tokens, before.damage + 10)
+    );
+    assert_eq!(
+        after.life[1..],
+        before.life[1..]
+            .iter()
+            .map(|life| life - 20)
+            .collect::<Vec<_>>()
+    );
 }
 
 /// CR 601.2g + CR 605.3a: Warren Soultrader ("Pay 1 life, Sacrifice another creature: Create a
@@ -1428,25 +1866,55 @@ fn a_treasure_remade_after_paying_for_a_cast_is_offered_and_taken(payment: CastP
         }
     );
     assert_eq!(reference.objects[&crawler].zone, Zone::Graveyard);
-    for mode in MODES {
-        let mut live = in_mode(&board, mode);
-        cycle(&mut live);
-        let (certificate, schema) = offer(&live);
-        assert_eq!(
-            certificate.unbounded,
-            [ResourceAxis::Life(PlayerId(1))],
-            "{mode:?}"
-        );
-        assert_eq!(schema.measured_repetition_bound, Some(19), "{mode:?}");
-        take(&mut live, 3);
-        assert_eq!(
-            reading(&live, trader),
-            reading(&reference, trader),
-            "{mode:?}"
-        );
-        assert_eq!(live.objects[&crawler].zone, Zone::Graveyard, "{mode:?}");
-        assert_eq!(live.waiting_for, reference.waiting_for, "{mode:?}");
+    let mode = LoopDetectionMode::Interactive;
+    let mut live = in_mode(&board, mode);
+    cycle(&mut live);
+    let (certificate, schema) = offer(&live);
+    assert_eq!(
+        certificate.unbounded,
+        [ResourceAxis::Life(PlayerId(1)), ResourceAxis::Casts],
+        "{mode:?}"
+    );
+    assert_eq!(
+        (schema.repetition_bound, schema.deliverable_capacity),
+        (
+            engine::analysis::decision_template::RepetitionBound::Measured,
+            19
+        ),
+        "{mode:?}"
+    );
+    let mut captured = live.clone();
+    engine::game::perf_counters::take_repetition_captures();
+    engine::game::perf_counters::arm_repetition_capture();
+    {
+        let _every = engine::game::period_batch::PerformEveryRepetition::enter();
+        take(&mut captured, 3);
     }
+    let captures = engine::game::perf_counters::take_repetition_captures();
+    let residual: Vec<String> =
+        engine::analysis::repetition_delta::condition_two_residual_for_tests(
+            [&captures[0].start, &captures[1].start, &captures[2].start],
+            GameState::clone,
+            P0,
+        )
+        .expect("the repetitions measure and re-apply")
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        !residual
+            .iter()
+            .any(|field| field.starts_with("instruction_boundary_marks")),
+        "{mode:?}: {residual:?}"
+    );
+    take(&mut live, 3);
+    assert_eq!(
+        reading(&live, trader),
+        reading(&reference, trader),
+        "{mode:?}"
+    );
+    assert_eq!(live.objects[&crawler].zone, Zone::Graveyard, "{mode:?}");
+    assert_eq!(live.waiting_for, reference.waiting_for, "{mode:?}");
 }
 
 /// The engine spends the Treasure, and no play records it.
@@ -1525,7 +1993,7 @@ fn the_chained_smaug_play_is_offered_under_its_triggers_and_taken() {
     let moved = |state: &GameState| {
         (
             state.players[0].mana_pool.count_color(ManaType::Red) as i32,
-            state.objects[&smaug].damage_marked as i32,
+            state.objects[&smaug].damage_marked(Reader::Outside) as i32,
             state.players[1].life,
         )
     };
@@ -1535,78 +2003,79 @@ fn the_chained_smaug_play_is_offered_under_its_triggers_and_taken() {
             .expect("the offered span")
             .cause
     };
-    for mode in MODES {
-        let context = format!("{mode:?}");
-        let mut live = in_mode(&board, mode);
-        sacrifice_treasure(&mut live, &answers);
-        pass_until(&mut live, &answers, |state| {
-            has_priority(state) && treasured(state)
+    let mode = LoopDetectionMode::Interactive;
+    let context = format!("{mode:?}");
+    let mut live = in_mode(&board, mode);
+    sacrifice_treasure(&mut live, &answers);
+    pass_until(&mut live, &answers, |state| {
+        has_priority(state) && treasured(state)
+    });
+    assert!(!live.stack.is_empty(), "{context}");
+    sacrifice_treasure(&mut live, &answers);
+    pass_until(&mut live, &answers, |state| {
+        is_offer(state) || state.stack.is_empty()
+    });
+
+    let (certificate, schema) = offer(&live);
+    let mut triggers: Vec<&str> = live
+        .stack
+        .iter()
+        .map(|entry| live.objects[&entry.source_id].name.as_str())
+        .collect();
+    triggers.sort_unstable();
+    assert_eq!(
+        triggers,
+        ["Mirkwood Bats", "Smaug the Impenetrable"],
+        "{context}"
+    );
+    assert!(!treasured(&live), "{context}");
+    assert_eq!(
+        certificate.unbounded,
+        [
+            ResourceAxis::Mana(ManaType::Red),
+            ResourceAxis::Life(PlayerId(1)),
+        ],
+        "{context}"
+    );
+    assert_eq!(
+        (schema.repetition_bound, schema.deliverable_capacity),
+        (
+            engine::analysis::decision_template::RepetitionBound::Measured,
+            cycles_to_the_last_loss(&live, 2)
+        ),
+        "{context}"
+    );
+    assert_eq!(cause(&live), NamingCause::Repeat, "{context}");
+
+    let depth = live.stack.len();
+    let hand_period = |state: &mut GameState| {
+        let damage = state.objects[&smaug].damage_marked(Reader::Outside);
+        pass_until(state, &answers, |state| {
+            has_priority(state) && treasured(state) && state.stack.len() + 1 == depth
         });
-        assert!(!live.stack.is_empty(), "{context}");
-        sacrifice_treasure(&mut live, &answers);
-        pass_until(&mut live, &answers, |state| {
-            is_offer(state) || state.stack.is_empty()
+        sacrifice_treasure(state, &answers);
+        pass_until(state, &answers, |state| {
+            has_priority(state)
+                && !treasured(state)
+                && state.stack.len() == depth
+                && state.objects[&smaug].damage_marked(Reader::Outside) == damage + 1
         });
-
-        let (certificate, schema) = offer(&live);
-        let mut triggers: Vec<&str> = live
-            .stack
-            .iter()
-            .map(|entry| live.objects[&entry.source_id].name.as_str())
-            .collect();
-        triggers.sort_unstable();
+    };
+    let (mana, damage, life) = moved(&live);
+    for (count, taken, _) in taken_and_hand_driven(&live, &[1, 3, TAKEN], hand_period, &context) {
+        let cycles = count as i32;
         assert_eq!(
-            triggers,
-            ["Mirkwood Bats", "Smaug the Impenetrable"],
-            "{context}"
+            moved(&taken),
+            (mana + cycles, damage + cycles, life - 2 * cycles),
+            "{context}, {count} cycles"
         );
-        assert!(!treasured(&live), "{context}");
-        assert_eq!(
-            certificate.unbounded,
-            [
-                ResourceAxis::Mana(ManaType::Red),
-                ResourceAxis::Life(PlayerId(1)),
-            ],
-            "{context}"
-        );
-        assert_eq!(
-            schema.measured_repetition_bound,
-            Some(cycles_to_the_last_loss(&live, 2)),
-            "{context}"
-        );
-        assert_eq!(cause(&live), NamingCause::Repeat, "{context}");
-
-        let depth = live.stack.len();
-        let hand_period = |state: &mut GameState| {
-            let damage = state.objects[&smaug].damage_marked;
-            pass_until(state, &answers, |state| {
-                has_priority(state) && treasured(state) && state.stack.len() + 1 == depth
-            });
-            sacrifice_treasure(state, &answers);
-            pass_until(state, &answers, |state| {
-                has_priority(state)
-                    && !treasured(state)
-                    && state.stack.len() == depth
-                    && state.objects[&smaug].damage_marked == damage + 1
-            });
-        };
-        let (mana, damage, life) = moved(&live);
-        for (count, taken, _) in taken_and_hand_driven(&live, &[1, 3, TAKEN], hand_period, &context)
-        {
-            let cycles = count as i32;
-            assert_eq!(
-                moved(&taken),
-                (mana + cycles, damage + cycles, life - 2 * cycles),
-                "{context}, {count} cycles"
-            );
-        }
-
-        let mut unchained = in_mode(&board, mode);
-        treasure_cycle(&mut unchained, &answers);
-        offer(&unchained);
-        assert!(unchained.stack.is_empty(), "{context}");
-        assert_eq!(cause(&unchained), NamingCause::LegalNow, "{context}");
     }
+
+    let mut unchained = in_mode(&board, mode);
+    treasure_cycle(&mut unchained, &answers);
+    offer(&unchained);
+    assert!(unchained.stack.is_empty(), "{context}");
+    assert_eq!(cause(&unchained), NamingCause::LegalNow, "{context}");
 }
 
 /// Mystic Reflection cast on a Spawn that is then sacrificed waits to copy a creature only
@@ -1832,8 +2301,8 @@ fn netted_sliver_scenario(db: &CardDatabase) -> (GameScenario, ObjectId, ObjectI
 }
 
 /// CR 111.7 + CR 732.2a: each period nets one Sliver while the sacrificed one ceases to exist,
-/// the growing board is offered at its first sacrifice, and a take performs its periods and
-/// marks nothing unbounded.
+/// the growing board is offered at its first sacrifice, and a take performs its periods and shows
+/// the certificate's axes as ∞.
 #[test]
 fn slivers_netted_while_one_is_sacrificed_are_offered_and_taken() {
     let db = shared_card_db().expect("the card fixture");
@@ -1844,37 +2313,41 @@ fn slivers_netted_while_one_is_sacrificed_are_offered_and_taken() {
     let sacrifice = |state: &mut GameState| sacrifice_newest_sliver(state, altar, &answers);
     let steps: [Step; 2] = [&make, &sacrifice];
     let hand_period = |state: &mut GameState| steps.iter().for_each(|step| step(state));
-    for mode in MODES {
-        let context = format!("{mode:?}");
-        let mut live = in_mode(&board, mode);
-        for forest in forests {
-            tap_for_mana(&mut live, forest);
-            settle(&mut live, &answers);
-        }
-        offered_after_one_period(&mut live, &steps, &context);
-        let (certificate, _) = offer(&live);
+    let mode = LoopDetectionMode::Interactive;
+    let context = format!("{mode:?}");
+    let mut live = in_mode(&board, mode);
+    for forest in forests {
+        tap_for_mana(&mut live, forest);
+        settle(&mut live, &answers);
+    }
+    offered_after_one_period(&mut live, &steps, &context);
+    let (certificate, _) = offer(&live);
+    assert_eq!(
+        certificate.unbounded,
+        [ResourceAxis::TokensCreated],
+        "{context}"
+    );
+    assert_eq!(tokens(&live, "Sliver").len(), 1, "{context}");
+    for (count, taken, _) in taken_and_hand_driven(&live, &[1, 3, TAKEN], hand_period, &context) {
         assert_eq!(
-            certificate.unbounded,
-            [ResourceAxis::TokensCreated],
-            "{context}"
+            taken.unbounded_resources.get(&P0),
+            Some(
+                &certificate
+                    .unbounded
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+            ),
+            "{context}, {count} cycles"
         );
-        assert_eq!(tokens(&live, "Sliver").len(), 1, "{context}");
-        for (count, taken, _) in taken_and_hand_driven(&live, &[1, 3, TAKEN], hand_period, &context)
-        {
-            assert!(
-                taken.unbounded_resources.is_empty(),
-                "{context}, {count} cycles: {:?}",
-                taken.unbounded_resources
-            );
-            assert_eq!(
-                (
-                    tokens(&taken, "Sliver").len(),
-                    taken.players[0].mana_pool.total()
-                ),
-                (1 + count as usize, 2),
-                "{context}, {count} cycles"
-            );
-        }
+        assert_eq!(
+            (
+                tokens(&taken, "Sliver").len(),
+                taken.players[0].mana_pool.total()
+            ),
+            (1 + count as usize, 2),
+            "{context}, {count} cycles"
+        );
     }
 }
 
@@ -1882,7 +2355,7 @@ fn slivers_netted_while_one_is_sacrificed_are_offered_and_taken() {
 /// cost {2} less to activate. This effect can't reduce the mana in that cost to less than one
 /// mana.") Sliver Queen's ability costs {1}, and Ashnod's Altar adds {C}{C} for the Sliver, which
 /// ceases to exist, so each period nets one mana and leaves no Sliver; it is offered at its first
-/// sacrifice, and a take performs its periods and marks nothing unbounded.
+/// sacrifice, and a take performs its periods and shows the certificate's axes as ∞.
 #[test]
 fn a_sliver_made_and_sacrificed_for_more_mana_than_it_costs_is_offered_and_taken() {
     let db = shared_card_db().expect("the card fixture");
@@ -1898,34 +2371,39 @@ fn a_sliver_made_and_sacrificed_for_more_mana_than_it_costs_is_offered_and_taken
     let sacrifice = |state: &mut GameState| sacrifice_newest_sliver(state, altar, &answers);
     let steps: [Step; 2] = [&make, &sacrifice];
     let hand_period = |state: &mut GameState| steps.iter().for_each(|step| step(state));
-    for mode in MODES {
-        let context = format!("{mode:?}");
-        let mut live = in_mode(&board, mode);
-        tap_for_mana(&mut live, forest);
-        settle(&mut live, &answers);
-        offered_after_one_period(&mut live, &steps, &context);
-        let (certificate, _) = offer(&live);
+    let mode = LoopDetectionMode::Interactive;
+    let context = format!("{mode:?}");
+    let mut live = in_mode(&board, mode);
+    tap_for_mana(&mut live, forest);
+    settle(&mut live, &answers);
+    offered_after_one_period(&mut live, &steps, &context);
+    let (certificate, _) = offer(&live);
+    assert_eq!(
+        certificate.unbounded,
+        [ResourceAxis::Mana(ManaType::Colorless)],
+        "{context}"
+    );
+    assert!(tokens(&live, "Sliver").is_empty(), "{context}");
+    for (count, taken, _) in taken_and_hand_driven(&live, &[1, 3], hand_period, &context) {
         assert_eq!(
-            certificate.unbounded,
-            [ResourceAxis::Mana(ManaType::Colorless)],
-            "{context}"
+            taken.unbounded_resources.get(&P0),
+            Some(
+                &certificate
+                    .unbounded
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+            ),
+            "{context}, {count} cycles"
         );
-        assert!(tokens(&live, "Sliver").is_empty(), "{context}");
-        for (count, taken, _) in taken_and_hand_driven(&live, &[1, 3], hand_period, &context) {
-            assert!(
-                taken.unbounded_resources.is_empty(),
-                "{context}, {count} cycles: {:?}",
-                taken.unbounded_resources
-            );
-            assert_eq!(
-                (
-                    tokens(&taken, "Sliver").len(),
-                    taken.players[0].mana_pool.total()
-                ),
-                (0, 2 + count as usize),
-                "{context}, {count} cycles"
-            );
-        }
+        assert_eq!(
+            (
+                tokens(&taken, "Sliver").len(),
+                taken.players[0].mana_pool.total()
+            ),
+            (0, 2 + count as usize),
+            "{context}, {count} cycles"
+        );
     }
 }
 
@@ -2039,7 +2517,17 @@ fn a_sliver_that_fought_before_it_was_sacrificed_is_offered_and_taken() {
     );
     assert_eq!(tokens(&live, "Sliver").len(), 1);
     for (count, taken, _) in taken_and_hand_driven(&live, &[1, 3], hand_period, &context) {
-        assert!(taken.unbounded_resources.is_empty(), "{count}");
+        assert_eq!(
+            taken.unbounded_resources.get(&P0),
+            Some(
+                &certificate
+                    .unbounded
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+            ),
+            "{count}"
+        );
         assert_eq!(
             (
                 tokens(&taken, "Sliver").len(),
@@ -2236,41 +2724,105 @@ fn a_shield_left_unused_each_period_keeps_its_offer_and_take() {
             state.players[1].life,
         )
     };
-    for mode in MODES {
-        let context = format!("{mode:?}");
-        let mut live = in_mode(&board, mode);
-        offered_after_one_period(&mut live, &steps, &context);
-        let (certificate, schema) = offer(&live);
+    let mode = LoopDetectionMode::Interactive;
+    let context = format!("{mode:?}");
+    let mut live = in_mode(&board, mode);
+    offered_after_one_period(&mut live, &steps, &context);
+    let (certificate, schema) = offer(&live);
+    assert_eq!(
+        certificate.unbounded,
+        [
+            ResourceAxis::Mana(ManaType::Green),
+            ResourceAxis::Life(P0),
+            ResourceAxis::Life(PlayerId(1)),
+        ],
+        "{context}"
+    );
+    assert_eq!(
+        (schema.repetition_bound, schema.deliverable_capacity),
+        (
+            engine::analysis::decision_template::RepetitionBound::Measured,
+            cycles_to_the_last_loss(&live, 1)
+        ),
+        "{context}"
+    );
+    assert_eq!(floating(&live), [SHIELD], "{context}");
+    let (mana, life, opposing) = moved(&live);
+    for (count, taken, _) in taken_and_hand_driven(&live, &[1, 3], hand_period, &context) {
+        let cycles = count as i32;
         assert_eq!(
-            certificate.unbounded,
-            [
-                ResourceAxis::Mana(ManaType::Green),
-                ResourceAxis::Life(P0),
-                ResourceAxis::Life(PlayerId(1)),
-            ],
-            "{context}"
+            floating(&taken),
+            vec![SHIELD; 1 + count as usize],
+            "{context}, {count} cycles"
         );
         assert_eq!(
-            schema.measured_repetition_bound,
-            Some(cycles_to_the_last_loss(&live, 1)),
-            "{context}"
+            moved(&taken),
+            (mana + cycles, life + 2 * cycles, opposing - cycles),
+            "{context}, {count} cycles"
         );
-        assert_eq!(floating(&live), [SHIELD], "{context}");
-        let (mana, life, opposing) = moved(&live);
-        for (count, taken, _) in taken_and_hand_driven(&live, &[1, 3], hand_period, &context) {
-            let cycles = count as i32;
-            assert_eq!(
-                floating(&taken),
-                vec![SHIELD; 1 + count as usize],
-                "{context}, {count} cycles"
-            );
-            assert_eq!(
-                moved(&taken),
-                (mana + cycles, life + 2 * cycles, opposing - cycles),
-                "{context}, {count} cycles"
-            );
-        }
     }
+}
+
+/// CR 603.3b + CR 400.7: each period's two trigger orders (persist with Mayhem Devil's on the
+/// sacrifice, Kitchen Finks' with Intruder Alarm's on its return) mark a Finks that is a new
+/// object each period, and the template edits a repetition records advance with it, so a take of
+/// 8 applies four of its repetitions in closed form. Each period gives P0 one mana and 2 life and
+/// deals P1 1 damage.
+#[test]
+fn a_remade_marker_source_keeps_its_closed_form_take() {
+    let db = shared_card_db().expect("the card fixture");
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let altar = scenario.add_real_card(P0, "Phyrexian Altar", Zone::Battlefield, db);
+    let finks = scenario.add_real_card(P0, "Kitchen Finks", Zone::Battlefield, db);
+    scenario.add_real_card(P0, "Vizier of Remedies", Zone::Battlefield, db);
+    scenario.add_real_card(P0, "Mayhem Devil", Zone::Battlefield, db);
+    scenario.add_real_card(P0, "Intruder Alarm", Zone::Battlefield, db);
+    let vestige = scenario.add_real_card(P0, "Noble Vestige", Zone::Battlefield, db);
+    let board = scenario.build().state().clone();
+    let aimed_at = |seat: PlayerId| Answers {
+        color: ManaType::Green,
+        aim: Some(TargetRef::Player(seat)),
+        cost: Some(finks),
+        accept: true,
+    };
+    let shield = |state: &mut GameState| {
+        activate_ability(state, vestige);
+        settle(state, &aimed_at(P0));
+    };
+    let sacrifice = |state: &mut GameState| {
+        tap_for_mana(state, altar);
+        settle(state, &aimed_at(P1));
+    };
+    let steps: [Step; 2] = [&shield, &sacrifice];
+    let mut live = in_mode(&board, LoopDetectionMode::Interactive);
+    offered_after_one_period(&mut live, &steps, "remade marker source");
+    assert!(offer(&live).1.deliverable_capacity > 8);
+    let moved = |state: &GameState| {
+        (
+            state.players[0].mana_pool.total() as i32,
+            state.players[0].life,
+            state.players[1].life,
+        )
+    };
+    let (mana, life, opposing) = moved(&live);
+    let mut taken = live.clone();
+    engine::game::perf_counters::reset_take_cost();
+    take(&mut taken, 8);
+    let records = engine::game::perf_counters::take_cost_records();
+    let [record] = records.as_slice() else {
+        panic!("one take, got {}", records.len());
+    };
+    assert_eq!(
+        (
+            record.count,
+            record.delivered,
+            record.applied,
+            record.cycles.len()
+        ),
+        (8, 8, 4, 4)
+    );
+    assert_eq!(moved(&taken), (mana + 8, life + 16, opposing - 8));
 }
 
 /// The floating effects a [`SliverBoard`]'s period stands beside.
@@ -2410,36 +2962,38 @@ fn a_sliver_period_beside_floating_effects_is_offered_and_taken(
             state.players[1].life,
         )
     };
-    for mode in MODES {
-        let context = format!("{mode:?}");
-        let mut live = board.started(mode);
-        offered_after_one_period(&mut live, &steps, &context);
-        let (certificate, schema) = offer(&live);
-        assert!(tokens(&live, "Sliver").is_empty(), "{context}");
+    let mode = LoopDetectionMode::Interactive;
+    let context = format!("{mode:?}");
+    let mut live = board.started(mode);
+    offered_after_one_period(&mut live, &steps, &context);
+    let (certificate, schema) = offer(&live);
+    assert!(tokens(&live, "Sliver").is_empty(), "{context}");
+    assert_eq!(
+        certificate.unbounded,
+        [ResourceAxis::Life(PlayerId(1))],
+        "{context}"
+    );
+    assert_eq!(
+        (schema.repetition_bound, schema.deliverable_capacity),
+        (
+            engine::analysis::decision_template::RepetitionBound::Measured,
+            cycles_to_the_last_loss(&live, per_cycle)
+        ),
+        "{context}"
+    );
+    assert_eq!(floating(&live), stored(0), "{context}");
+    let (mana, life, opposing) = moved(&live);
+    for (count, taken, _) in taken_and_hand_driven(&live, &[1, 3], hand_period, &context) {
         assert_eq!(
-            certificate.unbounded,
-            [ResourceAxis::Life(PlayerId(1))],
-            "{context}"
+            floating(&taken),
+            stored(count as usize),
+            "{context}, {count} cycles"
         );
         assert_eq!(
-            schema.measured_repetition_bound,
-            Some(cycles_to_the_last_loss(&live, per_cycle)),
-            "{context}"
+            moved(&taken),
+            (mana, life, opposing - per_cycle * count as i32),
+            "{context}, {count} cycles"
         );
-        assert_eq!(floating(&live), stored(0), "{context}");
-        let (mana, life, opposing) = moved(&live);
-        for (count, taken, _) in taken_and_hand_driven(&live, &[1, 3], hand_period, &context) {
-            assert_eq!(
-                floating(&taken),
-                stored(count as usize),
-                "{context}, {count} cycles"
-            );
-            assert_eq!(
-                moved(&taken),
-                (mana, life, opposing - per_cycle * count as i32),
-                "{context}, {count} cycles"
-            );
-        }
     }
 }
 
@@ -2665,5 +3219,52 @@ fn a_shield_made_by_a_departed_token_keeps_the_period_refused() {
             certified(&plain[1..], &counterparts),
         ],
         [refused.clone(), refused, covered.clone(), covered]
+    );
+}
+
+/// CR 732.2a: at a count the offer published no element for, a draft naming nothing is completed
+/// with Smaug as its one subject, and with no seat to split over it states that partition alone.
+#[test]
+fn an_unsampled_smaug_draft_states_its_partition_only() {
+    use crate::period_confirm_rows::Draft;
+
+    let db = shared_card_db().expect("the card fixture");
+    let (scenario, smaug) = smaug_scenario(db);
+    let answers = Answers {
+        color: ManaType::Red,
+        aim: Some(TargetRef::Object(smaug)),
+        cost: None,
+        accept: true,
+    };
+    let mut live = in_mode(&built(scenario, 1), LoopDetectionMode::Interactive);
+    treasure_cycle(&mut live, &answers);
+    let mana = |amount| InteractionShortcutPreviewEntry {
+        family: InteractionShortcutPreviewFamily::Mana,
+        player: None,
+        amount,
+    };
+    let (_, published, _) = p0_shortcut(&live);
+    assert!(published.iter().all(|element| element.count != 2));
+    let one = published.iter().find(|element| element.count == 1);
+    assert_eq!(
+        one.map(|element| element.entries.clone()),
+        Some(vec![mana(1)])
+    );
+
+    let draft = Draft::at(&live, 2, &[]);
+    let element = draft.element();
+    assert_eq!(element.entries, vec![]);
+    assert_eq!(
+        element
+            .allocation
+            .iter()
+            .map(|assignment| (&assignment.choice_id, assignment.amount))
+            .collect::<Vec<_>>(),
+        vec![(&draft.ids[0], 2)]
+    );
+    assert_eq!(draft.ids.len(), 1);
+    assert_eq!(
+        p0_period(&live).and_then(|period| period.entries),
+        Some(vec![mana(1)])
     );
 }

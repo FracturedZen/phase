@@ -1,3 +1,5 @@
+use crate::game::engine::EngineError;
+use crate::game::game_object::ObjectIncarnationRefExt;
 use crate::game::replacement::CounterPlacementProhibitions;
 use crate::types::ability::{Effect, EffectError, EffectKind, ResolvedAbility};
 use crate::types::card_type::CoreType;
@@ -8,6 +10,44 @@ use crate::types::identifiers::ObjectId;
 use crate::types::player::PlayerId;
 use crate::types::zones::Zone;
 
+pub(crate) fn validate_blight_selection(
+    state: &GameState,
+    player: PlayerId,
+    count: u32,
+    offered: &[ObjectId],
+    chosen: &[ObjectId],
+) -> Result<ObjectId, EngineError> {
+    let [recipient] = chosen else {
+        return Err(EngineError::InvalidAction(format!(
+            "Must blight exactly one creature, got {}",
+            chosen.len()
+        )));
+    };
+    (offered.contains(recipient)
+        && eligible_blight_creatures(state, player, count).contains(recipient))
+    .then_some(*recipient)
+    .ok_or_else(|| EngineError::InvalidAction("Selected creature not eligible for blight".into()))
+}
+
+pub(crate) fn place_blight_cost(
+    state: &mut GameState,
+    player: PlayerId,
+    recipient: ObjectId,
+    count: u32,
+    events: &mut Vec<GameEvent>,
+) -> super::counters::CounterAdditionOutcome {
+    super::counters::place_counter_addition(
+        state,
+        player,
+        recipient,
+        CounterType::Minus1Minus1,
+        count,
+        // CR 614.16: paying a cost is neither a resolving effect nor a replacement.
+        crate::types::proposed_event::CounterCause::Other,
+        events,
+    )
+}
+
 /// CR 701.68a + CR 701.68b: the creatures `player` can blight for `count`: those
 /// they control that exist (CR 702.26b: a phased-out creature is treated as
 /// though it doesn't exist, CR 702.26d: though it stays on the battlefield)
@@ -17,7 +57,7 @@ use crate::types::zones::Zone;
 /// cloned and the replacement index is neither rebuilt nor consulted. The real
 /// placement still runs the pipeline, so CR 616.1 ordering among Doubling
 /// Season, Vorinclex and Vizier of Remedies is chosen when the counters are put.
-fn blightable_creatures(
+pub(crate) fn blightable_creatures(
     state: &GameState,
     player: PlayerId,
     count: u32,
@@ -35,9 +75,28 @@ fn blightable_creatures(
                     *id,
                     CounterType::Minus1Minus1,
                     count,
+                    crate::types::proposed_event::CounterCause::Other,
                 )
         })
     })
+}
+
+/// The live creatures that can receive a Blight payment.
+pub fn eligible_blight_creatures(state: &GameState, player: PlayerId, count: u32) -> Vec<ObjectId> {
+    blightable_creatures(state, player, count)
+        .filter(|id| {
+            let object = &state.objects[id];
+            crate::game::effects::counters::preview_counter_addition(
+                state,
+                player,
+                crate::types::identifiers::ObjectIncarnationRef::from_object(object),
+                CounterType::Minus1Minus1,
+                count,
+                crate::types::proposed_event::CounterCause::Other,
+            )
+            .is_some_and(|preview| !preview.is_prohibited())
+        })
+        .collect()
 }
 
 /// CR 101.4 + CR 608.2c + CR 701.68b: the generic gate's judge of an optional blight, asked
@@ -117,7 +176,8 @@ pub fn resolve(
     // CR 701.68a: The blighting player chooses exactly one creature they control.
     // `count` (in EffectZoneChoice) is the number of creatures chosen (1);
     // `count_param` carries N — the number of -1/-1 counters to place.
-    state.waiting_for = WaitingFor::EffectZoneChoice {
+    state.set_waiting_for(WaitingFor::EffectZoneChoice {
+        prior_choices: Default::default(),
         performed_by: None,
         player: blighting_player,
         cards: eligible,
@@ -147,7 +207,8 @@ pub fn resolve(
         is_cost_payment: false,
         enters_modified_if: None,
         duration: None,
-    };
+        privacy_zones: None,
+    });
 
     Ok(())
 }
@@ -170,6 +231,7 @@ mod tests {
     use super::*;
     use crate::game::engine::apply;
     use crate::game::game_object::{PhaseOutCause, PhaseStatus};
+    use crate::game::object_reads::Reader;
     use crate::game::zones;
     use crate::types::ability::TargetFilter;
     use crate::types::actions::GameAction;
@@ -185,10 +247,10 @@ mod tests {
         );
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.base_power = Some(3);
-        obj.base_toughness = Some(3);
-        obj.power = Some(3);
-        obj.toughness = Some(3);
+        obj.set_copiable_base_power(Some(3));
+        obj.set_copiable_base_toughness(Some(3));
+        obj.set_power(Some(3));
+        obj.set_toughness(Some(3));
         id
     }
 
@@ -243,7 +305,9 @@ mod tests {
 
         let obj = state.objects.get(&creature).unwrap();
         assert_eq!(
-            obj.counters.get(&CounterType::Minus1Minus1).copied(),
+            obj.counters(Reader::Outside)
+                .get(&CounterType::Minus1Minus1)
+                .copied(),
             Some(2),
             "blight 2 must place 2 -1/-1 counters"
         );
@@ -398,7 +462,9 @@ mod tests {
 
         let obj = state.objects.get(&creature).unwrap();
         assert_eq!(
-            obj.counters.get(&CounterType::Minus1Minus1).copied(),
+            obj.counters(Reader::Outside)
+                .get(&CounterType::Minus1Minus1)
+                .copied(),
             Some(1),
             "blight ignores hexproof — it is a choice, not a target"
         );
@@ -460,7 +526,9 @@ mod tests {
 
         let obj = state.objects.get(&creature).unwrap();
         assert_eq!(
-            obj.counters.get(&CounterType::Minus1Minus1).copied(),
+            obj.counters(Reader::Outside)
+                .get(&CounterType::Minus1Minus1)
+                .copied(),
             Some(2),
             "counter-doubling replacement (CR 614.1a) must double blight's counters"
         );
@@ -538,7 +606,7 @@ mod tests {
                 .objects
                 .get(&theirs)
                 .unwrap()
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Minus1Minus1)
                 .copied(),
             Some(2),
@@ -549,7 +617,7 @@ mod tests {
                 .objects
                 .get(&mine)
                 .unwrap()
-                .counters
+                .counters(Reader::Outside)
                 .contains_key(&CounterType::Minus1Minus1),
             "the controller's creature is untouched when the opponent blights"
         );
@@ -660,7 +728,7 @@ mod tests {
         .expect("the blighting seat chooses its creature");
         assert_eq!(
             state.objects[&creature]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Minus1Minus1)
                 .copied(),
             Some(1)

@@ -41,6 +41,7 @@
 //! (`self_cost_value.rs`) fetches the activated ability and turns these
 //! predicates into a `PolicyVerdict`.
 
+use super::stack_awareness::StackForecast;
 use engine::game::effects::counters::{preview_counter_addition, CounterAdditionPreview};
 use engine::game::effects::draw::{preview_draw_delivery, DrawDeliveryPreview};
 use engine::game::filter::{matches_target_filter, FilterContext};
@@ -50,6 +51,7 @@ use engine::game::players;
 use engine::game::quantity::resolve_quantity;
 use engine::types::ability::{
     AbilityCost, AbilityDefinition, CostCategory, Effect, QuantityExpr, TargetFilter,
+    EXILE_COST_ANY_NUMBER,
 };
 use engine::types::card_type::CoreType;
 use engine::types::counter::{CounterMatch, CounterType};
@@ -162,6 +164,8 @@ pub(crate) fn self_counter_cost_preview(
         ObjectIncarnationRef::from_object(source),
         counter_type.clone(),
         count,
+        // CR 614.16: this preview projects a cost payment — fail closed.
+        engine::types::proposed_event::CounterCause::Other,
     )? {
         CounterAdditionPreview::Applied { .. } => Some(SelfCounterCostPreview::Applied),
         CounterAdditionPreview::Prevented => Some(SelfCounterCostPreview::Prevented),
@@ -222,11 +226,23 @@ pub(crate) fn real_self_cost(
         // `Exile.count` is a plain `u32` here, so multiply directly —
         // `resolve_quantity` takes a `&QuantityExpr` and does not apply. Hand
         // exile is priced as a discard; graveyard exile is cheap.
-        AbilityCost::Exile { count, zone, .. } => match zone {
-            Some(Zone::Graveyard) => (*count as f64) * penalties.self_cost_exile_graveyard_per_card,
-            Some(Zone::Hand) => (*count as f64) * penalties.self_cost_discard_per_card,
-            _ => 0.0,
-        },
+        AbilityCost::Exile { count, zone, .. } => {
+            // CR 601.2b + CR 602.2b: the any-number sentinel (March cycle,
+            // Gorex) chooses its count at payment time, so the compact value
+            // is not a literal count — price the marginal unit (one card),
+            // mirroring `sacrifice_leaf_cost`'s cheapest-single pricing for
+            // count-open sacrifice costs.
+            let cards = if *count == EXILE_COST_ANY_NUMBER {
+                1.0
+            } else {
+                *count as f64
+            };
+            match zone {
+                Some(Zone::Graveyard) => cards * penalties.self_cost_exile_graveyard_per_card,
+                Some(Zone::Hand) => cards * penalties.self_cost_discard_per_card,
+                _ => 0.0,
+            }
+        }
         AbilityCost::Composite { costs } => costs
             .iter()
             .map(|c| real_self_cost(state, ai_player, source_id, c, penalties))
@@ -444,14 +460,15 @@ impl EffectTriviality {
 /// Complements the off-ability synergy check in [`synergy_justifies_self_cost`]
 /// — this one measures the ability's *intrinsic* payoff.
 pub(crate) fn appraise_benefit(
-    state: &GameState,
+    stack: &mut StackForecast<'_>,
     ai_player: PlayerId,
     source_id: ObjectId,
     ability: &AbilityDefinition,
     penalties: &PolicyPenalties,
 ) -> BenefitAppraisal {
+    let state = stack.state();
     let effects = collect_chain_effects(ability);
-    let classified = classify_effects(state, ai_player, source_id, ability, &effects);
+    let classified = classify_effects(stack, ai_player, source_id, ability, &effects);
     let mut total = 0.0;
     let mut any_nontrivial = false;
     let mut any_unmodeled = false;
@@ -592,12 +609,13 @@ fn effect_benefit_value(
 /// Classify a chain's effects in order, preserving the per-effect recipient
 /// prediction and opponent-draw churn budget.
 fn classify_effects<'a>(
-    state: &GameState,
+    stack: &mut StackForecast<'_>,
     ai_player: PlayerId,
     source_id: ObjectId,
     ability: &AbilityDefinition,
     effects: &[&'a Effect],
 ) -> Vec<(&'a Effect, RecipientClass, EffectTriviality)> {
+    let state = stack.state();
     let recipients = recipient_classes(state, ai_player, source_id, ability, effects);
     let mut context = BenefitClassificationContext::default();
     effects
@@ -606,7 +624,7 @@ fn classify_effects<'a>(
         .zip(recipients)
         .map(|(effect, recipient)| {
             let triviality = effect_triviality(
-                state,
+                stack,
                 ai_player,
                 source_id,
                 ability,
@@ -628,10 +646,16 @@ pub(crate) fn chain_effect_trivialities(
     ability: &AbilityDefinition,
 ) -> Vec<EffectTriviality> {
     let effects = collect_chain_effects(ability);
-    classify_effects(state, ai_player, source_id, ability, &effects)
-        .into_iter()
-        .map(|(_, _, triviality)| triviality)
-        .collect()
+    classify_effects(
+        &mut StackForecast::new(state),
+        ai_player,
+        source_id,
+        ability,
+        &effects,
+    )
+    .into_iter()
+    .map(|(_, _, triviality)| triviality)
+    .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -644,14 +668,14 @@ pub(crate) enum ResidualVerdict {
 /// Classifies residual effects at X=0. The caller removes X-scaled effects
 /// before calling, so an omitted X draw cannot contribute opponent-discard churn.
 pub(crate) fn residual_effects_at_x_zero(
-    state: &GameState,
+    stack: &mut StackForecast<'_>,
     ai_player: PlayerId,
     source_id: ObjectId,
     ability: &AbilityDefinition,
     effects: &[&Effect],
 ) -> ResidualVerdict {
     let mut verdict = ResidualVerdict::TrivialAtXZero;
-    for (_, _, triviality) in classify_effects(state, ai_player, source_id, ability, effects) {
+    for (_, _, triviality) in classify_effects(stack, ai_player, source_id, ability, effects) {
         match triviality {
             EffectTriviality::Trivial => {}
             EffectTriviality::Unmodeled => return ResidualVerdict::Unknown,
@@ -847,13 +871,14 @@ fn is_self_scoped_save_effect(effect: &Effect) -> bool {
 /// which then fall through to the threat check — and if the classifier is later
 /// taught to preview a dodge exactly, this arm picks that up with no change.
 fn save_shape_triviality(
-    state: &GameState,
+    stack: &mut StackForecast<'_>,
     ai_player: PlayerId,
     source_id: ObjectId,
     effect: &Effect,
 ) -> EffectTriviality {
+    let state = stack.state();
     EffectTriviality::from_is_trivial(
-        match self_protection_effect_payoff(state, ai_player, source_id, effect) {
+        match self_protection_effect_payoff(stack, ai_player, source_id, effect) {
             Some(has_payoff) => !has_payoff,
             None => !any_immediate_threat(state, ai_player),
         },
@@ -863,7 +888,7 @@ fn save_shape_triviality(
 /// Whether a single effect carries a meaningful immediate advantage, and
 /// whether this module models it at all.
 fn effect_triviality(
-    state: &GameState,
+    stack: &mut StackForecast<'_>,
     ai_player: PlayerId,
     source_id: ObjectId,
     ability: &AbilityDefinition,
@@ -871,6 +896,7 @@ fn effect_triviality(
     recipient: RecipientClass,
     context: &mut BenefitClassificationContext,
 ) -> EffectTriviality {
+    let state = stack.state();
     match effect {
         Effect::Draw { count, .. } => match recipient {
             RecipientClass::OpponentOnly => {
@@ -928,7 +954,7 @@ fn effect_triviality(
         // above the two removal arms below, which `Bounce` and
         // `ChangeZone { destination: Exile }` would otherwise match.
         effect if is_self_scoped_save_effect(effect) => {
-            save_shape_triviality(state, ai_player, source_id, effect)
+            save_shape_triviality(stack, ai_player, source_id, effect)
         }
         // Removal is non-trivial when a worthwhile opponent creature can be hit.
         Effect::Destroy { target, .. } | Effect::Bounce { target, .. } => {
@@ -983,7 +1009,7 @@ fn effect_triviality(
         ),
         // A self-protection grant is only worth a cost when a threat is live.
         effect if is_self_protection_effect(effect) => {
-            save_shape_triviality(state, ai_player, source_id, effect)
+            save_shape_triviality(stack, ai_player, source_id, effect)
         }
         // No modeled board impact at all — the honest third answer.
         // CR 707.2 + CR 202.3: a token that's a copy of a creature card chosen

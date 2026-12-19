@@ -64,8 +64,23 @@ pub fn resolve_log_entries(
                 && !is_player_leave_move(events, index, &batch)
                 && !is_concealed_move(events, index, &batch, after))
             .then(|| {
-                let mut segments = format_segments(event, after);
+                let preserve_public_departure_name = matches!(
+                    event,
+                    GameEvent::ZoneChanged {
+                        object_id,
+                        from: Some(from),
+                        record,
+                        ..
+                    } if departed_face_up(*from, record)
+                        && arrived_face_down(&batch, *object_id, index, after)
+                );
+                let mut segments =
+                    format_segments_inner(event, after, preserve_public_departure_name);
                 name_ability_entries_by_source(&mut segments, before, after);
+                // CR 406.3 + CR 701.24a: a later face-down departure of the same
+                // object in this batch (a shuffled face-down pile manifested or
+                // cloaked) clears the name, so the public row cannot tie the card
+                // to the face-down permanent it became.
                 name_at_event_time(&mut segments, &batch, index + 1);
                 (!segments.is_empty()).then(|| GameLogEntry {
                     seq: 0, // Assigned by frontend
@@ -110,13 +125,18 @@ fn is_redundant_log_event(events: &[GameEvent], index: usize) -> bool {
                     _ => break,
                 }
             }
+            // CR 120.3a: the loss repeats its damage only when both amounts are exact and
+            // equal. A `LifeChanged` amount at the `i32` clamp may stand for a larger loss,
+            // so it hides nothing.
             matches!(
                 events.get(next_index),
                 Some(GameEvent::DamageDealt {
                     target: TargetRef::Player(damaged_player),
                     amount: damage,
                     ..
-                }) if damaged_player == player_id && *damage == amount.unsigned_abs()
+                }) if damaged_player == player_id
+                    && *damage == amount.unsigned_abs()
+                    && amount.unsigned_abs() < i32::MAX.unsigned_abs()
             )
         }
         Some(GameEvent::CombatDamageDealtToPlayer {
@@ -227,9 +247,7 @@ impl<'a> BatchIndex<'a> {
 }
 
 fn departed_face_down(record: &ZoneChangeRecord) -> bool {
-    record
-        .trigger_source_context()
-        .is_some_and(|context| context.face_down)
+    record.departed_face_down()
 }
 
 /// CR 400.2 + CR 406.3 + CR 708.9: whether the card's face was public as it left `from`.
@@ -398,7 +416,7 @@ fn importance(event: &GameEvent) -> LogImportance {
         | GameEvent::CardCopyCreated { .. }
         | GameEvent::ObjectConjured { .. } => LogImportance::Essential,
         GameEvent::PhaseChanged { .. }
-        | GameEvent::PhaseChangedForPlayer { .. }
+        | GameEvent::PhaseChangedFor { .. }
         | GameEvent::AbilityActivated { .. }
         | GameEvent::NinjutsuActivated { .. }
         | GameEvent::KeywordAbilityActivated { .. }
@@ -462,6 +480,7 @@ fn importance(event: &GameEvent) -> LogImportance {
         | GameEvent::PlayerPhasedIn { .. }
         | GameEvent::BecomesPlotted { .. }
         | GameEvent::StackPushed { .. }
+        | GameEvent::AbilityTriggered { .. }
         | GameEvent::StackResolved { .. }
         // CR 714.2: bookkeeping the engine publishes so meta-triggers can
         // observe a chapter ability finishing; the chapter's own effects carry
@@ -531,6 +550,7 @@ fn importance(event: &GameEvent) -> LogImportance {
         | GameEvent::PlayerCounterChanged { .. }
         | GameEvent::ManaExpended { .. }
         | GameEvent::PlayerPerformedAction { .. }
+        | GameEvent::FaceDilemmaPlaced { .. }
         | GameEvent::Specialized { .. }
         | GameEvent::Clash { .. }
         | GameEvent::CardNamed { .. }
@@ -608,7 +628,7 @@ fn tone(event: &GameEvent) -> LogTone {
         | GameEvent::TurnStarted { .. }
         | GameEvent::ExtraTurnCreated { .. }
         | GameEvent::PhaseChanged { .. }
-        | GameEvent::PhaseChangedForPlayer { .. }
+        | GameEvent::PhaseChangedFor { .. }
         | GameEvent::PriorityPassed { .. }
         | GameEvent::Mutated { .. }
         | GameEvent::Augmented { .. }
@@ -633,6 +653,7 @@ fn tone(event: &GameEvent) -> LogTone {
         | GameEvent::BecomesPlotted { .. }
         | GameEvent::LandPlayed { .. }
         | GameEvent::StackPushed { .. }
+        | GameEvent::AbilityTriggered { .. }
         | GameEvent::StackResolved { .. }
         // CR 714.2: neither good nor bad news on its own — the drain or token
         // the observing trigger produces is what carries tone.
@@ -698,7 +719,8 @@ fn tone(event: &GameEvent) -> LogTone {
         | GameEvent::EnergyChanged { .. }
         | GameEvent::PlayerCounterChanged { .. }
         | GameEvent::ManaExpended { .. }
-        | GameEvent::PlayerPerformedAction { .. } => LogTone::Neutral,
+        | GameEvent::PlayerPerformedAction { .. }
+        | GameEvent::FaceDilemmaPlaced { .. } => LogTone::Neutral,
     }
 }
 
@@ -725,6 +747,10 @@ fn visibility(event: &GameEvent) -> LogVisibility {
 /// Covers hidden-information leaks and low-signal stack bookkeeping.
 fn should_exclude_event(event: &GameEvent) -> bool {
     match event {
+        GameEvent::PowerToughnessChanged {
+            kind: crate::types::events::PowerToughnessChangeKind::BoundaryPresentation,
+            ..
+        } => true,
         GameEvent::HiddenSearchViewed { .. } => true,
         // CR 701.17a + CR 701.17c: the paired `ZoneChanged` already names the milled
         // card; this event exists for mill triggers, so narrating it would duplicate
@@ -744,9 +770,20 @@ fn should_exclude_event(event: &GameEvent) -> bool {
             action: crate::types::events::PlayerActionKind::Draw,
             ..
         } => true,
+        // CR 601.2i / CR 602.2b + CR 733.1: the choice-time `FaceDilemma` ledger
+        // event drives triggers but is not narrated; `FaceDilemmaPlaced` narrates
+        // the dilemma once at stack placement, so a cancelled announcement logs
+        // nothing.
+        GameEvent::PlayerPerformedAction {
+            action: crate::types::events::PlayerActionKind::FaceDilemma,
+            ..
+        } => true,
         // StackPushed/StackResolved are low-signal bookkeeping —
-        // the meaningful info is in SpellCast/AbilityActivated and EffectResolved
-        GameEvent::StackPushed { .. } | GameEvent::StackResolved { .. } => true,
+        // the meaningful info is in SpellCast/AbilityActivated and EffectResolved.
+        // AbilityTriggered is the observer-matcher bookkeeping beside StackPushed.
+        GameEvent::StackPushed { .. }
+        | GameEvent::AbilityTriggered { .. }
+        | GameEvent::StackResolved { .. } => true,
         // ReplacementApplied is engine bookkeeping. The resulting life,
         // counter, zone, or damage event carries the player-facing outcome.
         GameEvent::ReplacementApplied { .. } => true,
@@ -854,6 +891,9 @@ fn num(n: i32) -> LogSegment {
 /// choose any number); the engine stores it as `u32`. A count that fits
 /// `i32` stays a `Number` chip; a larger count is carried exactly as text
 /// rather than saturated or wrapped, so the log never misreports the amount.
+/// The same chip carries the other `u32` amounts the log prints: damage dealt,
+/// damage prevented, a player's combat damage total, and the life lost to mana
+/// burn (a count of emptied mana units).
 fn exact_u32_segment(n: u32) -> LogSegment {
     match i32::try_from(n) {
         Ok(n) => num(n),
@@ -890,6 +930,8 @@ fn player_action_label(action: PlayerActionKind) -> &'static str {
         PlayerActionKind::Investigate => "investigates",
         PlayerActionKind::Forage => "forages",
         PlayerActionKind::Draw => "draws",
+        PlayerActionKind::Discard => "discards",
+        PlayerActionKind::FaceDilemma => "faces a dilemma",
     }
 }
 
@@ -955,7 +997,7 @@ fn categorize(event: &GameEvent) -> LogCategory {
         GameEvent::TurnStarted { .. }
         | GameEvent::ExtraTurnCreated { .. }
         | GameEvent::PhaseChanged { .. }
-        | GameEvent::PhaseChangedForPlayer { .. }
+        | GameEvent::PhaseChangedFor { .. }
         | GameEvent::PriorityPassed { .. } => LogCategory::Turn,
 
         GameEvent::SpellCast { .. }
@@ -964,6 +1006,7 @@ fn categorize(event: &GameEvent) -> LogCategory {
         | GameEvent::NinjutsuActivated { .. }
         | GameEvent::KeywordAbilityActivated { .. }
         | GameEvent::StackPushed { .. }
+        | GameEvent::AbilityTriggered { .. }
         | GameEvent::StackResolved { .. }
         // CR 714.2: a chapter ability finishing resolution is a stack event.
         | GameEvent::SagaChapterAbilityResolved { .. }
@@ -1093,6 +1136,7 @@ fn categorize(event: &GameEvent) -> LogCategory {
         | GameEvent::PlayerCounterChanged { .. }
         | GameEvent::ManaExpended { .. }
         | GameEvent::PlayerPerformedAction { .. }
+        | GameEvent::FaceDilemmaPlaced { .. }
         | GameEvent::RoomEntered { .. }
         | GameEvent::RoomDoorUnlocked { .. }
         | GameEvent::DungeonCompleted { .. }
@@ -1123,7 +1167,16 @@ fn categorize(event: &GameEvent) -> LogCategory {
 }
 
 /// Exhaustive segment formatting for all event variants.
+#[cfg(test)]
 fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
+    format_segments_inner(event, state, false)
+}
+
+fn format_segments_inner(
+    event: &GameEvent,
+    state: &GameState,
+    use_public_departure_name: bool,
+) -> Vec<LogSegment> {
     match event {
         GameEvent::GameStarted => vec![text("Game started")],
         GameEvent::HiddenSearchViewed { .. } => vec![],
@@ -1142,12 +1195,7 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
             player_seg(state, *player_id),
         ],
 
-        GameEvent::PhaseChanged { phase } => {
-            vec![text(phase_label(*phase))]
-        }
-        // CR 805.4d: a fanned occurrence logs its phase like the production
-        // event; the bound player is firing context, not log content.
-        GameEvent::PhaseChangedForPlayer { phase, .. } => {
+        GameEvent::PhaseChanged { phase } | GameEvent::PhaseChangedFor { phase, .. } => {
             vec![text(phase_label(*phase))]
         }
 
@@ -1179,6 +1227,11 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
             player_seg(state, *player_id),
             text(" "),
             text(player_action_label(*action)),
+        ],
+        GameEvent::FaceDilemmaPlaced { player_id } => vec![
+            player_seg(state, *player_id),
+            text(" "),
+            text(player_action_label(PlayerActionKind::FaceDilemma)),
         ],
         GameEvent::CardPredicateGuessMade {
             player_id,
@@ -1303,7 +1356,11 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
             vec![card_seg(state, *object_id), text(" added to stack")]
         }
 
-        GameEvent::StackResolved { object_id } => {
+        GameEvent::AbilityTriggered { source_id, .. } => {
+            vec![card_seg(state, *source_id), text("'s ability triggered")]
+        }
+
+        GameEvent::StackResolved { object_id, .. } => {
             vec![card_seg(state, *object_id), text(" resolves")]
         }
 
@@ -1373,14 +1430,40 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
             object_id,
             from: Some(from),
             to,
-            ..
-        } => vec![
-            card_seg(state, *object_id),
-            text(" moves from "),
-            LogSegment::Zone(*from),
-            text(" to "),
-            LogSegment::Zone(*to),
-        ],
+            record,
+        } => {
+            // CR 400.2 + CR 406.3: if the card left a public zone face up, its
+            // identity was public. However, if the card arrives face up (e.g. an
+            // adventure spell exiled as a creature), the log should show the name
+            // it has in the destination zone (the after-state name). If it arrives
+            // face down (e.g. Yedora's graveyard return), the after-state name is
+            // empty, so we must use the move's recorded name. As a defense against
+            // snapshots taken after the face-down profile cleared the name, fall
+            // back to the trigger-source LKI snapshot when the record name is empty.
+            let name_seg = if use_public_departure_name {
+                let name = if record.name.is_empty() {
+                    record
+                        .trigger_source_context()
+                        .and_then(|ctx| (!ctx.lki.name.is_empty()).then_some(ctx.lki.name.clone()))
+                        .unwrap_or_default()
+                } else {
+                    record.name.clone()
+                };
+                LogSegment::CardName {
+                    name,
+                    object_id: *object_id,
+                }
+            } else {
+                card_seg(state, *object_id)
+            };
+            vec![
+                name_seg,
+                text(" moves from "),
+                LogSegment::Zone(*from),
+                text(" to "),
+                LogSegment::Zone(*to),
+            ]
+        }
         GameEvent::ZoneChanged {
             object_id,
             from: None,
@@ -1481,10 +1564,14 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
         GameEvent::ManaBurn { player_id, amount } => vec![
             player_seg(state, *player_id),
             text(" loses "),
-            num(*amount as i32),
+            exact_u32_segment(*amount),
             text(" life to mana burn"),
         ],
 
+        // CR 702.179b: speed belongs to a player, who has none until a rule or
+        // effect sets it, so the line names it as that player's speed. The log
+        // shows an absent speed as 0, the value CR 702.179f gives it for effects
+        // that refer to speed.
         GameEvent::SpeedChanged {
             player,
             old_speed,
@@ -1494,7 +1581,7 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
             let new_speed = i32::from(new_speed.unwrap_or(0));
             vec![
                 player_seg(state, *player),
-                text(" speed changes from "),
+                text("'s speed changes from "),
                 num(old_speed),
                 text(" to "),
                 num(new_speed),
@@ -1520,7 +1607,7 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
             vec![
                 card_seg(state, *source_id),
                 text(" deals "),
-                num(*amount as i32),
+                exact_u32_segment(*amount),
                 text(combat_text),
                 target_seg,
             ]
@@ -1536,7 +1623,7 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
                 TargetRef::Object(oid) => card_seg(state, *oid),
             };
             vec![
-                num(*amount as i32),
+                exact_u32_segment(*amount),
                 text(" damage to "),
                 target_seg,
                 text(" from "),
@@ -1599,7 +1686,7 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
             segs
         }
 
-        GameEvent::BlockersDeclared { assignments } => {
+        GameEvent::BlockersDeclared { assignments, .. } => {
             if assignments.is_empty() {
                 return vec![text("No blockers declared")];
             }
@@ -1638,7 +1725,7 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
         } => vec![
             player_seg(state, *player_id),
             text(" is dealt "),
-            num(*total_damage as i32),
+            exact_u32_segment(*total_damage),
             text(" combat damage by "),
             num(source_amounts.len() as i32),
             text(if source_amounts.len() == 1 {
@@ -1750,6 +1837,7 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
             object_id,
             counter_type,
             count,
+            ..
         } => vec![
             exact_u32_segment(*count),
             text(" "),
@@ -1815,7 +1903,7 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
             card_seg(state, *merged_id),
         ],
 
-        GameEvent::TurnedFaceUp { object_id } => {
+        GameEvent::TurnedFaceUp { object_id, .. } => {
             vec![card_seg(state, *object_id), text(" is turned face up")]
         }
 
@@ -1946,7 +2034,7 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
             vec![player_seg(state, *player_id), text(" commits a crime")]
         }
 
-        GameEvent::PlayerLost { player_id } => {
+        GameEvent::PlayerLost { player_id, .. } => {
             vec![player_seg(state, *player_id), text(" loses the game")]
         }
 
@@ -2010,6 +2098,7 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
             player_id,
             sides,
             result,
+            ..
         } => match result {
             // CR 706: a numeric die roll renders its face value.
             Some(r) => vec![
@@ -2146,9 +2235,13 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
                     text(" energy"),
                 ]
             } else {
+                // CR 107.14: paying {E} removes energy counters, and an effect such
+                // as Final Act's "Each opponent loses all counters" removes them
+                // without a payment. `EnergyChanged` does not say which, so the
+                // removal reads as a loss, which is true of both.
                 vec![
                     player_seg(state, *player),
-                    text(" pays "),
+                    text(" loses "),
                     num(-*delta),
                     text(" energy"),
                 ]
@@ -2199,6 +2292,7 @@ fn format_segments(event: &GameEvent, state: &GameState) -> Vec<LogSegment> {
             toughness,
             power_delta,
             toughness_delta,
+            ..
         } => vec![
             card_seg(state, *object_id),
             text(&format!(
@@ -2478,6 +2572,42 @@ mod tests {
     use crate::types::match_config::{MatchConfig, MatchPhase, MatchType};
     use crate::types::resolved_commands::RulesExecutionNodeRef;
 
+    /// CR 107.14 + CR 122.1: an energy decrease is narrated as a loss, since the same event
+    /// records both a payment of {E} and Final Act's "Each opponent loses all counters"; an
+    /// increase is still narrated as getting energy.
+    #[test]
+    fn energy_decrease_reads_as_a_loss_and_increase_as_a_gain() {
+        let state = GameState::new_two_player(42);
+        let words = |delta: i32| -> Vec<LogSegment> {
+            format_segments(
+                &GameEvent::EnergyChanged {
+                    player: PlayerId(1),
+                    delta,
+                },
+                &state,
+            )
+            .into_iter()
+            .filter(|segment| !matches!(segment, LogSegment::PlayerName { .. }))
+            .collect()
+        };
+        assert_eq!(
+            words(-3),
+            vec![
+                LogSegment::Text(" loses ".to_string()),
+                LogSegment::Number(3),
+                LogSegment::Text(" energy".to_string()),
+            ]
+        );
+        assert_eq!(
+            words(2),
+            vec![
+                LogSegment::Text(" gets ".to_string()),
+                LogSegment::Number(2),
+                LogSegment::Text(" energy".to_string()),
+            ]
+        );
+    }
+
     /// CR 701.17a + CR 701.17c: the paired `ZoneChanged` names the milled card, so the
     /// trigger-facing mill event is dropped rather than narrated twice.
     #[test]
@@ -2496,6 +2626,9 @@ mod tests {
             controller: PlayerId(0),
             object_id: ObjectId(7),
             cast_mana_value: None,
+            cast_mana_spent: None,
+            cast_incarnation: None,
+            linked_exile: Vec::new(),
         };
         assert!(!should_exclude_event(&cast));
     }
@@ -2646,6 +2779,9 @@ mod tests {
             controller: PlayerId(0),
             object_id: id,
             cast_mana_value: None,
+            cast_mana_spent: None,
+            cast_incarnation: None,
+            linked_exile: Vec::new(),
         };
         let entries = resolve_log_entries(&[event], &state, &state);
         assert_eq!(entries.len(), 1);
@@ -2700,6 +2836,63 @@ mod tests {
         );
     }
 
+    /// A player's speed change logs possessively ("Bob's speed changes from 2
+    /// to 3"), with the player kept as a structured segment.
+    #[test]
+    fn speed_changed_log_line_is_possessive() {
+        let mut state = GameState::new_two_player(42);
+        state.log_player_names = vec!["Alice".to_string(), "Bob".to_string()];
+
+        let entries = resolve_log_entries(
+            &[GameEvent::SpeedChanged {
+                player: PlayerId(1),
+                old_speed: Some(2),
+                new_speed: Some(3),
+            }],
+            &state,
+            &state,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].segments,
+            vec![
+                LogSegment::PlayerName {
+                    name: "Bob".to_string(),
+                    player_id: PlayerId(1),
+                },
+                LogSegment::Text("'s speed changes from ".to_string()),
+                LogSegment::Number(2),
+                LogSegment::Text(" to ".to_string()),
+                LogSegment::Number(3),
+            ]
+        );
+
+        // CR 704.5aa + CR 702.179b: a first-time gain starts from no speed, shown as 0.
+        let entries = resolve_log_entries(
+            &[GameEvent::SpeedChanged {
+                player: PlayerId(0),
+                old_speed: None,
+                new_speed: Some(1),
+            }],
+            &state,
+            &state,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].segments,
+            vec![
+                LogSegment::PlayerName {
+                    name: "Alice".to_string(),
+                    player_id: PlayerId(0),
+                },
+                LogSegment::Text("'s speed changes from ".to_string()),
+                LogSegment::Number(0),
+                LogSegment::Text(" to ".to_string()),
+                LogSegment::Number(1),
+            ]
+        );
+    }
+
     #[test]
     fn completed_scry_has_a_public_count_only_log_entry() {
         let state = GameState::new_two_player(42);
@@ -2731,6 +2924,61 @@ mod tests {
                 LogSegment::Text(" on top and ".to_string()),
                 LogSegment::Number(2),
                 LogSegment::Text(" on bottom".to_string()),
+            ]
+        );
+    }
+
+    /// CR 601.2i / CR 602.2b + CR 733.1:
+    /// a faced dilemma is public information narrated once, at stack placement,
+    /// through `FaceDilemmaPlaced`. The choice-time `PlayerPerformedAction
+    /// { FaceDilemma }` ledger event is not narrated (a cancelled announcement
+    /// must leave no line); the scry entry beside it is the positive control that
+    /// the rest of the player-action family still renders.
+    #[test]
+    fn a_faced_dilemma_is_narrated_once_at_placement() {
+        use crate::types::events::PlayerActionKind;
+
+        let state = GameState::new_two_player(42);
+        let choice_time = GameEvent::PlayerPerformedAction {
+            player_id: PlayerId(0),
+            action: PlayerActionKind::FaceDilemma,
+            look_count: None,
+            scry_bottom_count: None,
+            scry_top_count: None,
+        };
+        let scry = GameEvent::PlayerPerformedAction {
+            player_id: PlayerId(0),
+            action: PlayerActionKind::Scry,
+            look_count: Some(1),
+            scry_bottom_count: Some(0),
+            scry_top_count: Some(1),
+        };
+        assert!(should_exclude_event(&choice_time));
+        assert!(!should_exclude_event(&scry));
+
+        let before_placement = resolve_log_entries(&[choice_time.clone(), scry], &state, &state);
+        assert_eq!(
+            before_placement.len(),
+            1,
+            "only the scry entry is narrated while the dilemma is unplaced"
+        );
+
+        let placed = GameEvent::FaceDilemmaPlaced {
+            player_id: PlayerId(0),
+        };
+        assert!(!should_exclude_event(&placed));
+        let entries = resolve_log_entries(&[choice_time, placed], &state, &state);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].presentation.visibility, LogVisibility::Public);
+        assert_eq!(
+            entries[0].segments,
+            vec![
+                LogSegment::PlayerName {
+                    name: "Player 1".to_string(),
+                    player_id: PlayerId(0),
+                },
+                LogSegment::Text(" ".to_string()),
+                LogSegment::Text("faces a dilemma".to_string()),
             ]
         );
     }
@@ -2878,6 +3126,7 @@ mod tests {
             is_combat: false,
             excess: 0,
             source_incarnation: None,
+            target_incarnation: None,
         };
         assert_eq!(categorize(&event), LogCategory::Life);
     }
@@ -2891,6 +3140,7 @@ mod tests {
             is_combat: true,
             excess: 0,
             source_incarnation: None,
+            target_incarnation: None,
         };
         assert_eq!(categorize(&event), LogCategory::Combat);
     }
@@ -3108,10 +3358,10 @@ mod tests {
             crate::types::game_state::LKISnapshot {
                 name: "Grizzly Bears".to_string(),
                 token_image_ref: None,
-                power: Some(2),
-                toughness: Some(2),
-                base_power: Some(2),
-                base_toughness: Some(2),
+                power: (Some(2)).into(),
+                toughness: (Some(2)).into(),
+                base_power: (Some(2)).into(),
+                base_toughness: (Some(2)).into(),
                 mana_value: 2,
                 controller: PlayerId(0),
                 owner: PlayerId(0),
@@ -3121,11 +3371,13 @@ mod tests {
                 keywords: vec![],
                 colors: vec![],
                 chosen_attributes: Vec::new(),
-                counters: HashMap::new(),
+                counters: (HashMap::new()).into(),
                 tapped: false,
                 is_suspected: false,
                 was_prepared: false,
+                ring_bearer_of: None,
                 attachments: Vec::new(),
+                produceable_mana_types: Vec::new(),
                 intensity: 0,
             },
         );
@@ -3140,6 +3392,7 @@ mod tests {
                 player_id: PlayerId(0),
                 amount: 3,
                 new_total: crate::types::events::LifeTotalReading::default(),
+                damage_source: Default::default(),
             },
             &state,
         );
@@ -3156,6 +3409,7 @@ mod tests {
                 player_id: PlayerId(0),
                 amount: -3,
                 new_total: crate::types::events::LifeTotalReading::default(),
+                damage_source: Default::default(),
             },
             &state,
         );
@@ -3174,6 +3428,7 @@ mod tests {
                     player_id: PlayerId(1),
                     amount: -5,
                     new_total: crate::types::events::LifeTotalReading::default(),
+                    damage_source: Default::default(),
                 },
                 GameEvent::ReplacementApplied {
                     source_id: ObjectId(9),
@@ -3191,6 +3446,7 @@ mod tests {
                     is_combat: true,
                     excess: 0,
                     source_incarnation: None,
+                    target_incarnation: None,
                 },
                 GameEvent::CombatDamageDealtToPlayer {
                     player_id: PlayerId(1),
@@ -3231,6 +3487,7 @@ mod tests {
                 is_combat: true,
                 excess: 0,
                 source_incarnation: None,
+                target_incarnation: None,
             },
             GameEvent::CombatDamageDealtToPlayer {
                 player_id: PlayerId(1),
@@ -3261,6 +3518,7 @@ mod tests {
                 player_id: PlayerId(1),
                 amount: -5,
                 new_total: crate::types::events::LifeTotalReading::default(),
+                damage_source: Default::default(),
             }],
             &state,
             &state,
@@ -3282,6 +3540,7 @@ mod tests {
                     player_id: PlayerId(1),
                     amount: -5,
                     new_total: crate::types::events::LifeTotalReading::default(),
+                    damage_source: Default::default(),
                 },
                 GameEvent::EffectResolved {
                     kind: crate::types::ability::EffectKind::LoseLife,
@@ -3292,6 +3551,7 @@ mod tests {
                     player_id: PlayerId(1),
                     amount: -5,
                     new_total: crate::types::events::LifeTotalReading::default(),
+                    damage_source: Default::default(),
                 },
                 GameEvent::DamageDealt {
                     source_id: ObjectId(7),
@@ -3300,6 +3560,7 @@ mod tests {
                     is_combat: false,
                     excess: 0,
                     source_incarnation: None,
+                    target_incarnation: None,
                 },
             ],
             &state,
@@ -3367,6 +3628,9 @@ mod tests {
             GameEvent::GameOver { winner: None },
             GameEvent::PlayerLost {
                 player_id: PlayerId(0),
+                reasons: std::collections::BTreeSet::from([
+                    crate::types::events::LossReason::LifeTotal,
+                ]),
             },
             GameEvent::PlayerEliminated {
                 player_id: PlayerId(0),
@@ -3378,6 +3642,7 @@ mod tests {
                 player_id: PlayerId(0),
                 sides: 20,
                 result: Some(17),
+                pre_entry_source: None,
             },
             GameEvent::StartingPlayerContest {
                 rounds: vec![crate::types::events::ContestRound {
@@ -3407,6 +3672,8 @@ mod tests {
             },
             GameEvent::PowerToughnessChanged {
                 object_id: ObjectId(1),
+                incarnation: Some(0),
+                kind: crate::types::events::PowerToughnessChangeKind::LayerReevaluation,
                 power: 4,
                 toughness: 5,
                 power_delta: 2,
@@ -3480,11 +3747,13 @@ mod tests {
                     player_id: PlayerId(0),
                     amount: 3,
                     new_total: crate::types::events::LifeTotalReading::default(),
+                    damage_source: Default::default(),
                 },
                 GameEvent::LifeChanged {
                     player_id: PlayerId(1),
                     amount: -3,
                     new_total: crate::types::events::LifeTotalReading::default(),
+                    damage_source: Default::default(),
                 },
                 GameEvent::TappedForMana {
                     source_id: ObjectId(1),
@@ -3523,6 +3792,7 @@ mod tests {
                     player_id: PlayerId(0),
                     amount: 1,
                     new_total: crate::types::events::LifeTotalReading::default(),
+                    damage_source: Default::default(),
                 },
                 LogImportance::Essential,
                 LogTone::Positive,
@@ -3535,6 +3805,7 @@ mod tests {
                     is_combat: false,
                     excess: 0,
                     source_incarnation: None,
+                    target_incarnation: None,
                 },
                 LogImportance::Essential,
                 LogTone::Negative,
@@ -3991,6 +4262,83 @@ mod tests {
             .count()
     }
 
+    /// The name the `from -> to` move line gives `id`, if the batch logged that move.
+    fn move_line_name(
+        entries: &[GameLogEntry],
+        id: ObjectId,
+        from: Zone,
+        to: Zone,
+    ) -> Option<String> {
+        entries.iter().find_map(|entry| match entry.segments.as_slice() {
+            [LogSegment::CardName { object_id, name }, LogSegment::Text(_), LogSegment::Zone(logged_from), LogSegment::Text(_), LogSegment::Zone(logged_to)]
+                if *object_id == id && *logged_from == from && *logged_to == to =>
+            {
+                Some(name.clone())
+            }
+            _ => None,
+        })
+    }
+
+    /// CR 400.2 + CR 406.3 + CR 701.24a: a card that leaves a public zone into a face-down pile
+    /// keeps its public row, but when the same batch takes it out of that pile face down (a
+    /// shuffled pile manifested), the row carries no name, so that batch's rows do not tie the
+    /// card to the face-down permanent it became. The control leaves a face-up exile, and its
+    /// rows stay named.
+    #[test]
+    fn pile_entry_row_is_unnamed_when_the_card_leaves_the_pile_face_down() {
+        let mut state = GameState::new_two_player(42);
+        let pile = create_object(
+            &mut state,
+            CardId(1),
+            PlayerId(0),
+            "Probe Pile".to_string(),
+            Zone::Graveyard,
+        );
+        let open = create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(0),
+            "Probe Open".to_string(),
+            Zone::Graveyard,
+        );
+        let into_pile = snapshot_move(&state, pile, Zone::Graveyard, Zone::Exile);
+        let into_exile = snapshot_move(&state, open, Zone::Graveyard, Zone::Exile);
+        // The pile card lies face down in exile; the control stays face up.
+        set_face_down(&mut state, pile, true);
+        let manifest = snapshot_move(&state, pile, Zone::Exile, Zone::Battlefield);
+        let mut returned = snapshot_move(&state, open, Zone::Exile, Zone::Battlefield);
+        if let GameEvent::ZoneChanged { record, .. } = &mut returned {
+            // Delivery's restored departure face for a face-up exile.
+            record.departed_face_down = Some(crate::types::game_state::FaceState::FaceUp);
+        }
+        for id in [pile, open] {
+            set_face_down(&mut state, id, true);
+            state.objects.get_mut(&id).unwrap().name.clear();
+        }
+
+        let entries =
+            resolve_log_entries(&[into_pile, into_exile, manifest, returned], &state, &state);
+        assert_eq!(
+            move_line_name(&entries, pile, Zone::Graveyard, Zone::Exile).as_deref(),
+            Some(""),
+            "{entries:?}"
+        );
+        assert!(
+            !has_move_line(&entries, pile, Zone::Exile, Zone::Battlefield),
+            "{entries:?}"
+        );
+        for (from, to) in [
+            (Zone::Graveyard, Zone::Exile),
+            (Zone::Exile, Zone::Battlefield),
+        ] {
+            assert_eq!(
+                move_line_name(&entries, open, from, to).as_deref(),
+                Some("Probe Open"),
+                "{entries:?}"
+            );
+        }
+    }
+
     /// CR 406.3: a card exiled face down and moved on to a hidden zone in one batch never showed
     /// its face.
     #[test]
@@ -4112,6 +4460,72 @@ mod tests {
         );
     }
 
+    /// CR 400.2 + CR 406.3 + CR 708.3 + CR 708.9: the departure stamp captured
+    /// before the face-down entry pre-flag decides naming in both directions —
+    /// a face-up public departure whose polluted context reads face down stays
+    /// named, and a genuine face-down departure whose context reads face up
+    /// stays hidden.
+    #[test]
+    fn departure_stamp_beats_polluted_context_in_both_directions() {
+        use crate::types::game_state::FaceState;
+
+        let mut state = GameState::new_two_player(42);
+        let returned = create_object(
+            &mut state,
+            CardId(1),
+            PlayerId(0),
+            "Probe Returned".to_string(),
+            Zone::Graveyard,
+        );
+        let manifested = create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(0),
+            "Probe Manifested".to_string(),
+            Zone::Exile,
+        );
+        // Yedora shape: snapshot taken after the arrival pre-flag polluted the
+        // context to face down; the stamp says the graveyard departure was face up.
+        // In the after-state the returned permanent stays face down with its live
+        // name cleared (matching `apply_face_down_entry_profile`), so only the
+        // departure stamp can admit the row and only `record.name` can name it.
+        set_face_down(&mut state, returned, true);
+        let mut return_move = snapshot_move(&state, returned, Zone::Graveyard, Zone::Battlefield);
+        if let GameEvent::ZoneChanged { record, .. } = &mut return_move {
+            record.departed_face_down = Some(FaceState::FaceUp);
+        }
+        state.objects.get_mut(&returned).unwrap().name.clear();
+        // Ghastly shape: context reads face up, but the stamp says the card
+        // really left a face-down pile; the after-state is face down on arrival.
+        let mut manifest_move = snapshot_move(&state, manifested, Zone::Exile, Zone::Battlefield);
+        if let GameEvent::ZoneChanged { record, .. } = &mut manifest_move {
+            record.departed_face_down = Some(FaceState::FaceDown);
+        }
+        set_face_down(&mut state, manifested, true);
+        state.objects.get_mut(&manifested).unwrap().name.clear();
+
+        let entries = resolve_log_entries(&[return_move, manifest_move], &state, &state);
+        assert!(
+            entries.iter().any(|entry| matches!(
+                entry.segments.as_slice(),
+                [
+                    LogSegment::CardName { object_id, name },
+                    LogSegment::Text(_),
+                    LogSegment::Zone(Zone::Graveyard),
+                    LogSegment::Text(_),
+                    LogSegment::Zone(Zone::Battlefield),
+                ] if *object_id == returned && name == "Probe Returned"
+            )),
+            "public-return stamp must admit the row and format the recorded name: {entries:?}"
+        );
+        assert_eq!(naming_count(&entries, returned), 1, "{entries:?}");
+        assert!(
+            !has_move_line(&entries, manifested, Zone::Exile, Zone::Battlefield),
+            "{entries:?}"
+        );
+        assert_eq!(naming_count(&entries, manifested), 0, "{entries:?}");
+    }
+
     #[test]
     fn context_free_exile_departure_stays_named() {
         let mut state = GameState::new_two_player(42);
@@ -4196,6 +4610,7 @@ mod tests {
             trigger_state: crate::types::events::ActivationTriggerState::Pending,
             stack_entry: None,
             activation_cost: crate::types::events::BoundActivationCost::Unknown,
+            loyalty_counters_removed: None,
         };
         let keyword = |source_id| GameEvent::KeywordAbilityActivated {
             ability_tag: AbilityTag::Equip,
@@ -4220,6 +4635,7 @@ mod tests {
             trigger_state: crate::types::events::ActivationTriggerState::Pending,
             stack_entry: None,
             activation_cost: crate::types::events::BoundActivationCost::Unknown,
+            loyalty_counters_removed: None,
         };
         assert_eq!(lines(&[mana]), 0);
     }
@@ -4257,6 +4673,7 @@ mod counter_count_log_tests {
             object_id: id,
             counter_type: charge(),
             count,
+            instruction_lead: None,
         };
         let segments = format_segments(&removed(1 << 31), &state);
         assert_eq!(segments[0], LogSegment::Text("2147483648".into()));
@@ -4277,6 +4694,7 @@ mod counter_count_log_tests {
             counter_type: charge(),
             count: u32::MAX,
             actor: PlayerId(0),
+            instruction_lead: None,
         };
         let segments = format_segments(&added, &state);
         assert_eq!(segments[0], LogSegment::Text("4294967295".into()));
@@ -4289,6 +4707,81 @@ mod counter_count_log_tests {
         };
         let segments = format_segments(&stationed, &state);
         assert_eq!(segments[4], LogSegment::Text("2147483648".into()));
+    }
+
+    /// CR 107.1 + CR 120.1: no rule caps a damage amount; the engine stores
+    /// damage, prevented damage, a player's combat damage total and mana burn's
+    /// life loss as `u32`. An amount above `i32::MAX` logs its exact value as
+    /// text, never wrapped negative; an amount that fits `i32` stays a `Number`.
+    #[test]
+    fn damage_and_life_amounts_past_i32_max_log_exactly() {
+        let mut state = GameState::new_two_player(7);
+        let source = relic(&mut state);
+        let dealt = |target: TargetRef, amount: u32| GameEvent::DamageDealt {
+            source_id: source,
+            target,
+            amount,
+            is_combat: false,
+            excess: 0,
+            source_incarnation: None,
+            target_incarnation: None,
+        };
+        let prevented = |amount: u32| GameEvent::DamagePrevented {
+            source_id: source,
+            target: TargetRef::Player(PlayerId(1)),
+            amount,
+        };
+        let combat_total = |total_damage: u32| GameEvent::CombatDamageDealtToPlayer {
+            player_id: PlayerId(1),
+            source_amounts: vec![(source, total_damage)],
+            total_damage,
+            source_incarnations: vec![],
+        };
+        let burn = |amount: u32| GameEvent::ManaBurn {
+            player_id: PlayerId(0),
+            amount,
+        };
+        // Each row with the index of its amount segment, read from its
+        // constructor in `format_segments`.
+        let rows = |wide: u32| {
+            [
+                (dealt(TargetRef::Object(source), wide), 2),
+                (dealt(TargetRef::Player(PlayerId(1)), wide), 2),
+                (prevented(wide), 0),
+                (combat_total(wide), 2),
+                (burn(wide), 2),
+            ]
+        };
+
+        for (event, at) in rows(3_000_000_000) {
+            let segments = format_segments(&event, &state);
+            assert_eq!(
+                segments[at],
+                LogSegment::Text("3000000000".into()),
+                "{event:?}"
+            );
+            assert!(
+                !segments
+                    .iter()
+                    .any(|segment| matches!(segment, LogSegment::Number(n) if *n < 0)),
+                "no negative amount: {segments:?}"
+            );
+        }
+        let segments = format_segments(&combat_total(4_000_000_000), &state);
+        assert_eq!(segments[2], LogSegment::Text("4000000000".into()));
+        assert_eq!(segments[3], text(" combat damage by "));
+        let segments = format_segments(&burn(2_147_483_648), &state);
+        assert_eq!(segments[2], LogSegment::Text("2147483648".into()));
+        assert_eq!(segments[3], text(" life to mana burn"));
+
+        // Boundary: `i32::MAX` is still a `Number` on every row.
+        for (event, at) in rows(i32::MAX as u32) {
+            assert_eq!(
+                format_segments(&event, &state)[at],
+                LogSegment::Number(i32::MAX),
+                "{event:?}"
+            );
+        }
     }
 
     /// CR 107.1c: a revealed "any number" choice above `i32::MAX` logs its
@@ -4312,6 +4805,7 @@ mod counter_count_log_tests {
             object_id: id,
             counter_type: charge(),
             count: 3,
+            instruction_lead: None,
         };
         let segments = format_segments(&three, &state);
         assert_eq!(segments[0], LogSegment::Number(3));
@@ -4320,10 +4814,76 @@ mod counter_count_log_tests {
             object_id: id,
             counter_type: charge(),
             count: 1,
+            instruction_lead: None,
         };
         assert_eq!(
             format_segments(&one, &state)[3],
             text(" counter removed from ")
         );
+    }
+
+    /// CR 120.3a: a life-loss row is redundant with its damage row only when both
+    /// amounts are exact and equal. A `LifeChanged` amount at the `i32` clamp may
+    /// stand for a larger loss, so its row survives beside equal damage; one below
+    /// the clamp still folds into the damage row.
+    #[test]
+    fn a_loss_at_the_i32_clamp_keeps_its_row_beside_equal_damage() {
+        let mut state = GameState::new_two_player(7);
+        let source = relic(&mut state);
+        let pair = |amount: i32| {
+            [
+                GameEvent::LifeChanged {
+                    player_id: PlayerId(1),
+                    amount: -amount,
+                    new_total: crate::types::events::LifeTotalReading::default(),
+                    damage_source: Default::default(),
+                },
+                GameEvent::DamageDealt {
+                    source_id: source,
+                    target: TargetRef::Player(PlayerId(1)),
+                    amount: amount.unsigned_abs(),
+                    is_combat: false,
+                    excess: 0,
+                    source_incarnation: None,
+                    target_incarnation: None,
+                },
+            ]
+        };
+        assert!(
+            !is_redundant_log_event(&pair(i32::MAX), 0),
+            "a loss at the clamp keeps its row"
+        );
+        assert!(
+            is_redundant_log_event(&pair(i32::MAX - 1), 0),
+            "an exact loss one below the clamp still folds into its damage row"
+        );
+    }
+}
+
+#[cfg(test)]
+mod pt_publication_log_tests {
+    #[test]
+    fn boundary_power_toughness_is_not_narrated_again_in_a_mixed_stream() {
+        // Giant Growth: "Target creature gets +3/+3 until end of turn."
+        // Grizzly Bears is textless; both reports describe its 2/2 -> 5/5 boundary.
+        let state = crate::types::game_state::GameState::new_two_player(42);
+        let events = ["LayerReevaluation", "BoundaryPresentation"].map(|kind| {
+            serde_json::from_value::<crate::types::events::GameEvent>(serde_json::json!({
+                "type":"PowerToughnessChanged","data":{
+                    "object_id":7,"incarnation":0,"kind":kind,
+                    "power":5,"toughness":5,"power_delta":3,"toughness_delta":3
+                }
+            }))
+            .unwrap()
+        });
+        let entries = super::resolve_log_entries(&events, &state, &state);
+        assert_eq!(
+            entries.len(),
+            1,
+            "keep the layer narration, never duplicate it for presentation"
+        );
+        assert!(entries[0].segments.iter().any(|segment| matches!(
+            segment, crate::types::log::LogSegment::Text(text) if text.contains("5/5")
+        )));
     }
 }

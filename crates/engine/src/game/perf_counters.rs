@@ -2,6 +2,155 @@ use std::cell::Cell;
 #[cfg(feature = "test-support")]
 use std::cell::RefCell;
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    static PT_PUBLICATION_SCANS: Cell<u64> = const { Cell::new(0) };
+    static PASS_TURN_RESPONSE_PROBES: Cell<u64> = const { Cell::new(0) };
+    static PASS_AUTHORIZATION_EVALUATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn record_pt_publication_scan() {
+    PT_PUBLICATION_SCANS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(feature = "test-support")]
+pub fn pt_publication_scans() -> u64 {
+    PT_PUBLICATION_SCANS.with(Cell::get)
+}
+
+#[cfg(feature = "test-support")]
+pub fn reset_pt_publication_scans() {
+    PT_PUBLICATION_SCANS.with(|count| count.set(0));
+}
+
+// CR 702.14c + CR 805.10e: attacker-vector resolutions of the landwalk defending
+// player (`combat::defending_player_for_landwalk`). Kept a standalone thread-local
+// rather than a `PerfCounterSnapshot` field: that struct is destructured
+// one-for-one into the AI performance baseline (`phase-ai::duel_suite::perf`), and
+// a combat-legality guard has no business perturbing it.
+#[cfg(feature = "test-support")]
+thread_local! {
+    static LANDWALK_DEFENDER_RESOLUTIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Recorded once per landwalk defending-player resolution. The landwalk gate must
+/// reach that resolution only for an attacker that still holds a Landwalk
+/// qualifier, so for an ordinary block pair the landwalk gate itself does no
+/// attacker-vector lookup. (Other checks, such as the submitted-block team
+/// eligibility scan, are outside this count.)
+#[cfg(feature = "test-support")]
+pub(crate) fn record_landwalk_defender_resolution() {
+    LANDWALK_DEFENDER_RESOLUTIONS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(feature = "test-support")]
+pub fn landwalk_defender_resolutions() -> u64 {
+    LANDWALK_DEFENDER_RESOLUTIONS.with(Cell::get)
+}
+
+#[cfg(feature = "test-support")]
+pub fn reset_landwalk_defender_resolutions() {
+    LANDWALK_DEFENDER_RESOLUTIONS.with(|count| count.set(0));
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static BLOCKER_REQUIREMENT_SEARCH_NODES: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn record_blocker_requirement_search_node() {
+    BLOCKER_REQUIREMENT_SEARCH_NODES.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(feature = "test-support")]
+pub fn blocker_requirement_search_nodes() -> u64 {
+    BLOCKER_REQUIREMENT_SEARCH_NODES.with(Cell::get)
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static BLOCK_COMPLETION_MEMO_HITS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn record_block_completion_memo_hit() {
+    BLOCK_COMPLETION_MEMO_HITS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(feature = "test-support")]
+pub fn block_completion_memo_hits() -> u64 {
+    BLOCK_COMPLETION_MEMO_HITS.with(Cell::get)
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static PREFERRED_BLOCKER_SEARCH_NODES: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn record_preferred_blocker_search_node() {
+    PREFERRED_BLOCKER_SEARCH_NODES.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(feature = "test-support")]
+pub fn preferred_blocker_search_nodes() -> u64 {
+    PREFERRED_BLOCKER_SEARCH_NODES.with(Cell::get)
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static DEFENDER_WALK_RUNS: Cell<u64> = const { Cell::new(0) };
+    static DECLARED_PERFORMANCE_REQUESTS: Cell<u64> = const { Cell::new(0) };
+    static DECLARED_PERFORMANCES: Cell<u64> = const { Cell::new(0) };
+    static BATCHED_JOURNAL_HIGH_WATER: Cell<usize> = const { Cell::new(0) };
+}
+
+/// One run of the defender walk an offer makes.
+#[cfg(feature = "test-support")]
+pub(crate) fn record_defender_run() {
+    DEFENDER_WALK_RUNS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(feature = "test-support")]
+pub fn defender_walk_runs() -> u64 {
+    DEFENDER_WALK_RUNS.with(Cell::get)
+}
+
+/// One declaration an offer asks to have performed from its frame, held or not.
+#[cfg(feature = "test-support")]
+pub(crate) fn record_declared_performance_request() {
+    DECLARED_PERFORMANCE_REQUESTS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(feature = "test-support")]
+pub fn declared_performance_requests() -> u64 {
+    DECLARED_PERFORMANCE_REQUESTS.with(Cell::get)
+}
+
+/// One declaration an offer performs from its frame.
+#[cfg(feature = "test-support")]
+pub(crate) fn record_declared_performance() {
+    DECLARED_PERFORMANCES.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(feature = "test-support")]
+pub fn declared_performances() -> u64 {
+    DECLARED_PERFORMANCES.with(Cell::get)
+}
+
+/// The journal's entry count after a batched repetition committed; the largest is kept.
+#[cfg(feature = "test-support")]
+pub(crate) fn record_batched_journal_length(entries: usize) {
+    BATCHED_JOURNAL_HIGH_WATER.with(|high| high.set(high.get().max(entries)));
+}
+
+#[cfg(feature = "test-support")]
+pub fn batched_journal_high_water() -> usize {
+    BATCHED_JOURNAL_HIGH_WATER.with(Cell::get)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PerfCounterSnapshot {
     pub state_clone_for_legality: u64,
@@ -65,6 +214,103 @@ pub struct PerfCounterSnapshot {
     pub legend_rule_mode_gate_scans: u64,
     pub sba_battlefield_snapshot_builds: u64,
     pub sba_empty_battlefield_short_circuits: u64,
+    /// CR 509.1a: sets of attackers generated for a blocker, one at a time, by
+    /// the searches that try whole declarations. A blocker that can block any
+    /// number of N attackers has 2^N, so a search must stop well before them all.
+    pub block_declaration_subset_choices_built: u64,
+    /// CR 805.10d (R3-F6): constraint builds by the teammate lookahead.
+    /// Unlike the cumulative counter above, this fires only at the
+    /// lookahead's own build site, so a probe-hit regression pins to
+    /// zero exactly instead of hiding inside ambient team-maximum
+    /// and prompt builds.
+    pub block_lookahead_constraint_builds: u64,
+    /// CR 805.10d (R3-F5): teammate-lookahead searches that exhausted
+    /// the shared budget without exhibiting a completion. Lets tests
+    /// observe exhaustion distinctly from a completed miss (both deny
+    /// the deferral; only the latter claims no completion exists).
+    /// Also fires when a requirement search (CR 509.1c) spends its step
+    /// budget and when a team-maximum fresh or after search runs out of
+    /// solver steps; both fail open, so every unexplored-space verdict is
+    /// counted.
+    pub block_completion_search_exhaustions: u64,
+    /// CR 509.1c + CR 805.10d: a team-maximum check accepted a declaration it
+    /// could not prove keeps the team's maximum: the fresh search ran out of
+    /// solver steps, or the after-search ran out short of the fresh lower
+    /// bound. A legal block is never refused on unproven value, so each such
+    /// acceptance is counted instead of silent.
+    pub block_team_maximum_unproven: u64,
+    /// CR 509.1c + CR 805.10d: a shared-team block declaration refused by the
+    /// production validator was accepted because it exactly matched the
+    /// engine's recomputed last-resort offer and passed the hard-rules
+    /// validator. This is the one acceptance not proven to preserve the team
+    /// requirement maximum.
+    pub block_last_resort_offer_accepted: u64,
+}
+
+/// Work at the copy-entry view seam, separate from AI baseline counters.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CopyEntryWorkCounters {
+    pub full_state_board_builds: u64,
+    pub membership_probes: u64,
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static COPY_ENTRY_WORK_COUNTERS: Cell<CopyEntryWorkCounters> = const {
+        Cell::new(CopyEntryWorkCounters { full_state_board_builds: 0, membership_probes: 0 })
+    };
+}
+
+#[cfg(feature = "test-support")]
+pub fn copy_entry_work_snapshot() -> CopyEntryWorkCounters {
+    COPY_ENTRY_WORK_COUNTERS.with(Cell::get)
+}
+
+#[cfg(feature = "test-support")]
+pub fn reset_copy_entry_work_counters() {
+    COPY_ENTRY_WORK_COUNTERS.with(|cell| cell.set(CopyEntryWorkCounters::default()));
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn record_pre_entry_board_build() {
+    COPY_ENTRY_WORK_COUNTERS.with(|cell| {
+        let mut value = cell.get();
+        value.full_state_board_builds += 1;
+        cell.set(value);
+    });
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn record_copy_entrant_membership_probe() {
+    COPY_ENTRY_WORK_COUNTERS.with(|cell| {
+        let mut value = cell.get();
+        value.membership_probes += 1;
+        cell.set(value);
+    });
+}
+
+// Test-only count of pre-cast Shorten admission computations (each one a boundary rebuild by prefix
+// replay plus a probe), as opposed to a verdict served from a breakpoint's memo. Kept out of
+// `PerfCounterSnapshot` for the same reason as `CopyEntryWorkCounters`.
+#[cfg(feature = "test-support")]
+thread_local! {
+    static PRECAST_ADMISSION_COMPUTATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(feature = "test-support")]
+pub fn precast_admission_computations() -> u64 {
+    PRECAST_ADMISSION_COMPUTATIONS.with(Cell::get)
+}
+
+#[cfg(feature = "test-support")]
+pub fn reset_precast_admission_computations() {
+    PRECAST_ADMISSION_COMPUTATIONS.with(|count| count.set(0));
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn record_precast_admission_computation() {
+    PRECAST_ADMISSION_COMPUTATIONS.with(|count| count.set(count.get() + 1));
 }
 
 /// Test-only cache-use counters for the homogeneous target-selection walk.
@@ -183,6 +429,14 @@ pub struct CompletionWalkWork {
     pub per_op: [u32; crate::game::ability_utils::WalkOp::COUNT],
 }
 
+/// Test-only signed bound pool entries inspected during construction and lookup.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SignedPoolVisits {
+    pub build: u64,
+    pub merge: u64,
+}
+
 /// Test-only work counter for the CR 610.3b latch pass in
 /// `engine::check_exile_returns`. Kept out of [`PerfCounterSnapshot`] for the
 /// same reason as the counter sets above: that struct's serialized field set
@@ -208,6 +462,27 @@ pub struct CoDepartureObserverCounters {
     pub observer_resolutions: u64,
 }
 
+/// Test-only work counters for the CR 603.10 departure-window arm of trigger
+/// collection (`triggers::ActionDepartures`). Kept out of
+/// [`PerfCounterSnapshot`] for the same reason as the counter sets above.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DepartureWindowCounters {
+    /// (earlier event, departed observer) pairs admitted past the departure
+    /// row and event-key gates, so the observer's latched context was matched.
+    pub context_resolutions: u64,
+    /// CR 608.2c + CR 603.10: (event, departed observer) pairs skipped because
+    /// the event belongs to the observer's own departing instruction and does
+    /// not look back in time, so the observer no longer existed after it.
+    pub in_instruction_cuts: u64,
+    /// Battlefield departures with no instruction lead: emitted outside any
+    /// instruction scope, or read by the departure-window arm without one.
+    /// The departure-window arm does not observe them (fail-closed). Counts
+    /// observations, not departures: one departure is counted once at emission
+    /// and again by every collection pass that reads it unstamped.
+    pub unstamped_departures: u64,
+}
+
 /// Test-only counters for the stack's bulk token executor
 /// (`stack::resolve_bulk_token_run`) and the post-action pipeline it elides.
 /// Kept out of [`PerfCounterSnapshot`] for the same reason as the counter sets
@@ -230,6 +505,30 @@ pub struct StackBulkCounters {
 pub struct TriggerIndexCounters {
     /// Calls to `TriggerIndex::rebuild_from_battlefield`.
     pub full_rebuilds: u64,
+}
+
+/// Test-only counters for the CR 613.8a-c Layer 2 control selector
+/// (`layers::apply_control_effects_in_dependency_order`). Kept out of
+/// [`PerfCounterSnapshot`] for the same reason as the counter sets above: that
+/// struct's serialized field set powers the AI performance baseline.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ControlDependencyCounters {
+    /// Effect pairs the cheap rejection could not rule out, each of which
+    /// cloned the state to preview the provider.
+    pub previews: u64,
+}
+
+/// Test-only count of `casting::effect_mana_funding_probe` runs: each simulates
+/// one funding of a resolution-time effect mana payment for the conjunction
+/// verdict of "you may pay {N} and <B>". Kept out of [`PerfCounterSnapshot`]
+/// for the same reason as the counter sets above: that struct's serialized
+/// field set powers the AI performance baseline.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EffectManaFundingProbeCounters {
+    /// Funding probes run, each a state clone and an auto-tap planner pass.
+    pub probes: u64,
 }
 
 /// Test-only count of `stack_reach::stack_entry_node_reach` calls for an entry with
@@ -290,18 +589,24 @@ pub struct AttackDeclarationSolverCounters {
 /// Test-only counters for the work a replay take does on the turn's growing history: history
 /// records deep-copied, map-backed history entries a state copy does not share, state copies,
 /// keyed journal reads and the records they examine, the replay drive's whole-state
-/// snapshots, and the mana-pool entries and units walked. Kept out of [`PerfCounterSnapshot`]
-/// for the same reason as the counter sets above.
+/// snapshots, the mana-pool entries and units walked, and the layout items a closed-form take's
+/// laid-before tables sum and the sums it reads. Kept out of [`PerfCounterSnapshot`] for the
+/// same reason as the counter sets above.
 #[cfg(feature = "test-support")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TakeCostCounters {
     pub history_entries_copied: u64,
+    /// Runs of history entries copied at consecutive addresses; an `im` vector copies a chunk as
+    /// one run.
+    pub history_copy_runs: u64,
     pub history_map_entries_unshared: u64,
     pub state_copies: u64,
     pub journal_keyed_reads: u64,
     pub journal_records_examined: u64,
     pub drive_snapshots: u64,
     pub pool_entries_walked: u64,
+    pub laid_items_summed: u64,
+    pub laid_sums_read: u64,
 }
 
 #[cfg(feature = "test-support")]
@@ -310,6 +615,7 @@ impl TakeCostCounters {
     pub fn since(self, earlier: Self) -> Self {
         Self {
             history_entries_copied: self.history_entries_copied - earlier.history_entries_copied,
+            history_copy_runs: self.history_copy_runs - earlier.history_copy_runs,
             history_map_entries_unshared: self.history_map_entries_unshared
                 - earlier.history_map_entries_unshared,
             state_copies: self.state_copies - earlier.state_copies,
@@ -318,6 +624,8 @@ impl TakeCostCounters {
                 - earlier.journal_records_examined,
             drive_snapshots: self.drive_snapshots - earlier.drive_snapshots,
             pool_entries_walked: self.pool_entries_walked - earlier.pool_entries_walked,
+            laid_items_summed: self.laid_items_summed - earlier.laid_items_summed,
+            laid_sums_read: self.laid_sums_read - earlier.laid_sums_read,
         }
     }
 }
@@ -399,10 +707,18 @@ pub struct CastUndoRecordCounters {
     pub objects: u64,
     /// Deck-pool entries serialized into those values.
     pub deck_pool_entries: u64,
+    /// Resolved-rules journal entries serialized into those values.
+    pub journal_entries: u64,
     /// Recorded steps also computed over the complete states and compared (`CastUndoReferenceCheck`).
     pub reference_checks: u64,
     /// Of those, steps that folded a cast-start boundary rather than the prior reversal.
     pub cast_start_reference_checks: u64,
+    /// CR 601.2a: cast-start boundaries `remember_cast_start` built.
+    pub cast_start_boundaries: u64,
+    /// JSON bytes of the values those boundaries were diffed from.
+    pub cast_start_bytes: u64,
+    /// Cast-start boundaries also built from the complete states and compared (`CastUndoReferenceCheck`).
+    pub cast_start_boundary_checks: u64,
 }
 
 #[cfg(feature = "test-support")]
@@ -413,22 +729,72 @@ impl CastUndoRecordCounters {
             values: self.values - earlier.values,
             objects: self.objects - earlier.objects,
             deck_pool_entries: self.deck_pool_entries - earlier.deck_pool_entries,
+            journal_entries: self.journal_entries - earlier.journal_entries,
             reference_checks: self.reference_checks - earlier.reference_checks,
             cast_start_reference_checks: self.cast_start_reference_checks
                 - earlier.cast_start_reference_checks,
+            cast_start_boundaries: self.cast_start_boundaries - earlier.cast_start_boundaries,
+            cast_start_bytes: self.cast_start_bytes - earlier.cast_start_bytes,
+            cast_start_boundary_checks: self.cast_start_boundary_checks
+                - earlier.cast_start_boundary_checks,
+        }
+    }
+}
+
+/// Test-only counters for the token catalog's rules-text parse
+/// (`effects::token::catalog_rules_text_abilities`) and its memo. Kept out of
+/// [`PerfCounterSnapshot`] for the same reason as the counter sets above.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenCatalogCounters {
+    /// Catalog rules texts run through the Oracle parser.
+    pub parses: u64,
+    /// Catalog parses served from the memo.
+    pub memo_hits: u64,
+}
+
+#[cfg(feature = "test-support")]
+impl TokenCatalogCounters {
+    /// The counts accrued since `earlier`, a snapshot taken on the same thread.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            parses: self.parses - earlier.parses,
+            memo_hits: self.memo_hits - earlier.memo_hits,
+        }
+    }
+}
+
+/// Test-only count of v1 sidecar reads (`resolution::read_legacy_sidecar`). Kept
+/// out of [`PerfCounterSnapshot`] for the same reason as the counter sets above.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LegacySidecarCounters {
+    /// Legacy sidecar structs read from a v1 resolution wire.
+    pub reads: u64,
+}
+
+#[cfg(feature = "test-support")]
+impl LegacySidecarCounters {
+    /// The counts accrued since `earlier`, a snapshot taken on the same thread.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            reads: self.reads - earlier.reads,
         }
     }
 }
 
 /// One replay take: the count it was driven at, the cycles it delivered, the whole take's counts,
-/// and each delivered cycle's counts in order.
+/// and its performed and applied repetitions.
 #[cfg(feature = "test-support")]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TakeCostRecord {
     pub count: u32,
     pub delivered: u32,
     pub whole_take: TakeCostCounters,
+    /// Each performed repetition's counts in order.
     pub cycles: Vec<TakeCostCounters>,
+    /// The repetitions applied in closed form, which no entry of `cycles` counts.
+    pub applied: u32,
 }
 
 /// Entries of a map-backed history field that a state copy does not share with its original.
@@ -542,6 +908,11 @@ thread_local! {
         legend_rule_mode_gate_scans: 0,
         sba_battlefield_snapshot_builds: 0,
         sba_empty_battlefield_short_circuits: 0,
+        block_declaration_subset_choices_built: 0,
+        block_lookahead_constraint_builds: 0,
+        block_completion_search_exhaustions: 0,
+        block_team_maximum_unproven: 0,
+        block_last_resort_offer_accepted: 0,
     }) };
     #[cfg(feature = "test-support")]
     static HOMOGENEOUS_TARGET_WALK_CACHE_COUNTERS: Cell<HomogeneousTargetWalkCacheCounters> = const {
@@ -571,6 +942,8 @@ thread_local! {
     static DECLARED_LIFE_CHARGE_COUNTERS: Cell<DeclaredLifeChargeCounters> = const {
         Cell::new(DeclaredLifeChargeCounters { reads: 0 })
     };
+    #[cfg(feature = "test-support")]
+    static ZONE_SELECTION_SIMULATIONS: Cell<u64> = const { Cell::new(0) };
     #[cfg(feature = "test-support")]
     static SELECTION_COMBINATION_COUNTERS: Cell<SelectionCombinationCounters> = const {
         Cell::new(SelectionCombinationCounters { materialized: 0 })
@@ -610,19 +983,43 @@ thread_local! {
         })
     };
     #[cfg(feature = "test-support")]
+    static SIGNED_POOL_VISITS: Cell<SignedPoolVisits> = const {
+        Cell::new(SignedPoolVisits { build: 0, merge: 0 })
+    };
+    #[cfg(feature = "test-support")]
     static TAKE_COST_COUNTERS: Cell<TakeCostCounters> = const {
         Cell::new(TakeCostCounters {
             history_entries_copied: 0,
+            history_copy_runs: 0,
             history_map_entries_unshared: 0,
             state_copies: 0,
             journal_keyed_reads: 0,
             journal_records_examined: 0,
             drive_snapshots: 0,
             pool_entries_walked: 0,
+            laid_items_summed: 0,
+            laid_sums_read: 0,
         })
     };
     #[cfg(feature = "test-support")]
     static TAKE_COST_RECORDS: RefCell<Vec<TakeCostRecord>> = const { RefCell::new(Vec::new()) };
+    #[cfg(feature = "test-support")]
+    static HISTORY_COPY_END: Cell<usize> = const { Cell::new(0) };
+    #[cfg(feature = "test-support")]
+    static ACTIVE_TAKES: RefCell<Vec<TakeCostRecorder>> = const { RefCell::new(Vec::new()) };
+    #[cfg(feature = "test-support")]
+    static PERIOD_BATCH_COUNTERS: Cell<PeriodBatchCounters> = const {
+        Cell::new(PeriodBatchCounters {
+            performed: 0,
+            applied: 0,
+            settled: 0,
+            recorded: 0,
+        })
+    };
+    #[cfg(feature = "test-support")]
+    static REPETITION_CAPTURE_ARMED: Cell<bool> = const { Cell::new(false) };
+    #[cfg(feature = "test-support")]
+    static REPETITION_CAPTURES: RefCell<Vec<RepetitionCapture>> = const { RefCell::new(Vec::new()) };
     #[cfg(feature = "test-support")]
     static PLAY_TRACE_COUNTERS: Cell<PlayTraceCounters> = const {
         Cell::new(PlayTraceCounters {
@@ -649,6 +1046,8 @@ thread_local! {
         })
     };
     #[cfg(feature = "test-support")]
+    static TRIGGER_STAGE_RESUMES: Cell<u64> = const { Cell::new(0) };
+    #[cfg(feature = "test-support")]
     static EXILE_RETURN_LATCH_COUNTERS: Cell<ExileReturnLatchCounters> = const {
         Cell::new(ExileReturnLatchCounters {
             trigger_origin_lookups: 0,
@@ -659,6 +1058,14 @@ thread_local! {
         Cell::new(CoDepartureObserverCounters {
             index_builds: 0,
             observer_resolutions: 0,
+        })
+    };
+    #[cfg(feature = "test-support")]
+    static DEPARTURE_WINDOW_COUNTERS: Cell<DepartureWindowCounters> = const {
+        Cell::new(DepartureWindowCounters {
+            context_resolutions: 0,
+            in_instruction_cuts: 0,
+            unstamped_departures: 0,
         })
     };
     #[cfg(feature = "test-support")]
@@ -677,14 +1084,37 @@ thread_local! {
         Cell::new(StackReachCounters { entry_reaches: 0 })
     };
     #[cfg(feature = "test-support")]
+    static EFFECT_MANA_FUNDING_PROBE_COUNTERS: Cell<EffectManaFundingProbeCounters> = const {
+        Cell::new(EffectManaFundingProbeCounters { probes: 0 })
+    };
+    #[cfg(feature = "test-support")]
+    static CONTROL_DEPENDENCY_COUNTERS: Cell<ControlDependencyCounters> = const {
+        Cell::new(ControlDependencyCounters { previews: 0 })
+    };
+    #[cfg(feature = "test-support")]
     static CAST_UNDO_RECORD_COUNTERS: Cell<CastUndoRecordCounters> = const {
         Cell::new(CastUndoRecordCounters {
             values: 0,
             objects: 0,
             deck_pool_entries: 0,
+            journal_entries: 0,
             reference_checks: 0,
             cast_start_reference_checks: 0,
+            cast_start_boundaries: 0,
+            cast_start_bytes: 0,
+            cast_start_boundary_checks: 0,
         })
+    };
+    #[cfg(feature = "test-support")]
+    static TOKEN_CATALOG_COUNTERS: Cell<TokenCatalogCounters> = const {
+        Cell::new(TokenCatalogCounters {
+            parses: 0,
+            memo_hits: 0,
+        })
+    };
+    #[cfg(feature = "test-support")]
+    static LEGACY_SIDECAR_COUNTERS: Cell<LegacySidecarCounters> = const {
+        Cell::new(LegacySidecarCounters { reads: 0 })
     };
     static LEGALITY_CLONE_PHASE: Cell<Option<LegalityClonePhase>> = const { Cell::new(None) };
 }
@@ -728,6 +1158,37 @@ fn with_mut(f: impl FnOnce(&mut PerfCounterSnapshot)) {
 
 pub fn record_state_clone_for_legality() {
     with_mut(|s| s.state_clone_for_legality += 1);
+}
+
+#[cfg(feature = "test-support")]
+pub fn record_block_declaration_subset_choices_built(count: u64) {
+    with_mut(|s| s.block_declaration_subset_choices_built += count);
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn record_block_lookahead_constraint_build() {
+    with_mut(|s| s.block_lookahead_constraint_builds += 1);
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn record_block_completion_search_exhaustion() {
+    with_mut(|s| s.block_completion_search_exhaustions += 1);
+}
+
+/// CR 509.1c + CR 805.10d: one declaration was accepted without proof that it
+/// keeps the team's requirement maximum. See the `block_team_maximum_unproven`
+/// snapshot field.
+#[cfg(feature = "test-support")]
+pub(crate) fn record_block_team_maximum_unproven() {
+    with_mut(|s| s.block_team_maximum_unproven += 1);
+}
+
+/// CR 509.1c + CR 805.10d: one declaration was accepted as the engine's own
+/// recomputed last-resort offer. See the `block_last_resort_offer_accepted`
+/// snapshot field.
+#[cfg(feature = "test-support")]
+pub(crate) fn record_block_last_resort_offer_accepted() {
+    with_mut(|s| s.block_last_resort_offer_accepted += 1);
 }
 
 #[cfg(feature = "test-support")]
@@ -780,6 +1241,17 @@ pub fn record_declared_life_charge_read() {
         counters.reads += 1;
         cell.set(counters);
     });
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn record_zone_selection_simulation() {
+    ZONE_SELECTION_SIMULATIONS.with(|count| count.set(count.get() + 1));
+}
+
+/// Simulated SelectCards reducer attempts at ChooseFromZoneChoice prompts on this thread.
+#[cfg(feature = "test-support")]
+pub fn zone_selection_simulations() -> u64 {
+    ZONE_SELECTION_SIMULATIONS.with(Cell::get)
 }
 
 /// Recorded with every batch of combinations the AI candidate enumerator builds.
@@ -883,6 +1355,51 @@ pub(crate) fn record_auto_payment_borrowed_wrapper() {
         }
     });
     record_phase_owned_state_clone();
+}
+
+/// Scratch-state response probes a reaction-aware Pass turn ran
+/// (`ai_support::priority_response_available`): one per undecided top examined,
+/// none unless a seat holds an armed reaction-aware request. Kept out of
+/// [`PerfCounterSnapshot`] so the benchmark reports that destructure it are
+/// untouched; counted only with `test-support`, like the publication scans.
+#[cfg(feature = "test-support")]
+pub(crate) fn record_pass_turn_response_probe() {
+    PASS_TURN_RESPONSE_PROBES.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(not(feature = "test-support"))]
+pub(crate) fn record_pass_turn_response_probe() {}
+
+/// Evaluations of `engine::pass_authorization`, the single decision behind a
+/// viewer's pass recommendation and its held-for-response reason. A viewer who
+/// answers for several seats evaluates one per seat it cannot skip; counted
+/// only with `test-support`, like the response probes.
+#[cfg(feature = "test-support")]
+pub(crate) fn record_pass_authorization_evaluation() {
+    PASS_AUTHORIZATION_EVALUATIONS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(not(feature = "test-support"))]
+pub(crate) fn record_pass_authorization_evaluation() {}
+
+#[cfg(feature = "test-support")]
+pub fn pass_authorization_evaluations() -> u64 {
+    PASS_AUTHORIZATION_EVALUATIONS.with(Cell::get)
+}
+
+#[cfg(feature = "test-support")]
+pub fn reset_pass_authorization_evaluations() {
+    PASS_AUTHORIZATION_EVALUATIONS.with(|count| count.set(0));
+}
+
+#[cfg(feature = "test-support")]
+pub fn pass_turn_response_probes() -> u64 {
+    PASS_TURN_RESPONSE_PROBES.with(Cell::get)
+}
+
+#[cfg(feature = "test-support")]
+pub fn reset_pass_turn_response_probes() {
+    PASS_TURN_RESPONSE_PROBES.with(|count| count.set(0));
 }
 
 pub(crate) fn record_priority_cast_probe_state_clone() {
@@ -1246,6 +1763,21 @@ pub fn completion_walk_work_snapshot() -> CompletionWalkWork {
     COMPLETION_WALK_WORK.with(Cell::get)
 }
 
+#[cfg(feature = "test-support")]
+pub(crate) fn record_signed_pool_visits(build: usize, merge: usize) {
+    SIGNED_POOL_VISITS.with(|cell| {
+        let mut visits = cell.get();
+        visits.build += build as u64;
+        visits.merge += merge as u64;
+        cell.set(visits);
+    });
+}
+
+#[cfg(feature = "test-support")]
+pub fn signed_pool_visits_snapshot() -> SignedPoolVisits {
+    SIGNED_POOL_VISITS.with(Cell::get)
+}
+
 /// CR 610.3b: one search of the latch pass's event buffer for a holder's trigger event.
 #[cfg(feature = "test-support")]
 pub fn record_exile_return_trigger_origin_lookup() {
@@ -1286,6 +1818,54 @@ pub fn co_departure_observer_snapshot() -> CoDepartureObserverCounters {
     CO_DEPARTURE_OBSERVER_COUNTERS.with(Cell::get)
 }
 
+/// CR 603.10: one departed observer matched against an earlier event of its
+/// resolution's departure window.
+#[cfg(feature = "test-support")]
+pub fn record_departure_window_context_resolution() {
+    DEPARTURE_WINDOW_COUNTERS.with(|cell| {
+        let mut counters = cell.get();
+        counters.context_resolutions += 1;
+        cell.set(counters);
+    });
+}
+
+/// CR 608.2c + CR 603.10: one event of a departed observer's own instruction
+/// cut from its departure window.
+#[cfg(feature = "test-support")]
+pub fn record_departure_window_in_instruction_cut() {
+    DEPARTURE_WINDOW_COUNTERS.with(|cell| {
+        let mut counters = cell.get();
+        counters.in_instruction_cuts += 1;
+        cell.set(counters);
+    });
+}
+
+/// One battlefield departure without an instruction lead.
+#[cfg(feature = "test-support")]
+pub fn record_unstamped_departure() {
+    DEPARTURE_WINDOW_COUNTERS.with(|cell| {
+        let mut counters = cell.get();
+        counters.unstamped_departures += 1;
+        cell.set(counters);
+    });
+}
+
+#[cfg(feature = "test-support")]
+pub fn departure_window_snapshot() -> DepartureWindowCounters {
+    DEPARTURE_WINDOW_COUNTERS.with(Cell::get)
+}
+
+/// CR 603.3b: one drain that resumed a paused stage in the order it was taken.
+#[cfg(feature = "test-support")]
+pub fn record_trigger_stage_resume() {
+    TRIGGER_STAGE_RESUMES.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(feature = "test-support")]
+pub fn trigger_stage_resumes() -> u64 {
+    TRIGGER_STAGE_RESUMES.with(Cell::get)
+}
+
 #[cfg(feature = "test-support")]
 pub fn reset_prior_target_binding_counters() {
     PRIOR_TARGET_BINDING_COUNTERS
@@ -1307,9 +1887,17 @@ fn with_take_cost(f: impl FnOnce(&mut TakeCostCounters)) {
     });
 }
 
+/// Counts `entry` deep-copied, starting a copy run unless it sits right after the last entry
+/// copied.
 #[cfg(feature = "test-support")]
-pub fn record_history_entry_copied() {
-    with_take_cost(|c| c.history_entries_copied += 1);
+pub fn record_history_entry_copied<T>(entry: &T) {
+    let start = std::ptr::from_ref(entry).addr();
+    let contiguous =
+        HISTORY_COPY_END.with(|end| end.replace(start + std::mem::size_of::<T>()) == start);
+    with_take_cost(|c| {
+        c.history_entries_copied += 1;
+        c.history_copy_runs += u64::from(!contiguous);
+    });
 }
 
 #[cfg(feature = "test-support")]
@@ -1353,6 +1941,16 @@ pub fn record_pool_entries_walked(entries: u64) {
 }
 
 #[cfg(feature = "test-support")]
+pub fn record_laid_items_summed(items: u64) {
+    with_take_cost(|c| c.laid_items_summed += items);
+}
+
+#[cfg(feature = "test-support")]
+pub fn record_laid_sum_read() {
+    with_take_cost(|c| c.laid_sums_read += 1);
+}
+
+#[cfg(feature = "test-support")]
 pub fn take_cost_snapshot() -> TakeCostCounters {
     TAKE_COST_COUNTERS.with(Cell::get)
 }
@@ -1381,51 +1979,199 @@ pub fn take_cost_records() -> Vec<TakeCostRecord> {
 pub fn reset_take_cost() {
     TAKE_COST_COUNTERS.with(|counters| counters.set(TakeCostCounters::default()));
     TAKE_COST_RECORDS.with(|records| records.borrow_mut().clear());
+    REPETITION_CAPTURES.with(|captures| captures.borrow_mut().clear());
+}
+
+/// One performed repetition of a take: the state its cycle started from and the state it
+/// came round to.
+#[cfg(feature = "test-support")]
+pub struct RepetitionCapture {
+    pub start: crate::types::game_state::GameState,
+    pub end: crate::types::game_state::GameState,
+}
+
+/// Makes every later real take on this thread capture each performed repetition.
+#[cfg(feature = "test-support")]
+pub fn arm_repetition_capture() {
+    REPETITION_CAPTURE_ARMED.with(|armed| armed.set(true));
+}
+
+/// The repetitions captured on this thread since the last call, in order.
+#[cfg(feature = "test-support")]
+pub fn take_repetition_captures() -> Vec<RepetitionCapture> {
+    REPETITION_CAPTURES.with(|captures| std::mem::take(&mut *captures.borrow_mut()))
 }
 
 /// Builds one take's [`TakeCostRecord`] as the replay drive performs it.
 #[cfg(feature = "test-support")]
-pub(crate) struct TakeCostRecorder {
+struct TakeCostRecorder {
     count: u32,
+    // A take begun inside a simulation probe is a scratch take, not a real one.
+    in_probe: bool,
     take_start: TakeCostCounters,
     cycle_start: TakeCostCounters,
     cycles: Vec<TakeCostCounters>,
+    applied: u32,
+    repetition_start: Option<crate::types::game_state::GameState>,
 }
 
 #[cfg(feature = "test-support")]
 impl TakeCostRecorder {
-    pub(crate) fn begin(count: u32) -> Self {
+    fn begin(count: u32) -> Self {
         let now = take_cost_snapshot();
         Self {
             count,
+            in_probe: crate::game::engine::in_simulation_probe(),
             take_start: now,
             cycle_start: now,
             cycles: Vec::new(),
+            applied: 0,
+            repetition_start: None,
         }
     }
 
-    pub(crate) fn begin_cycle(&mut self) {
+    fn begin_cycle(&mut self, state: &crate::types::game_state::GameState) {
         self.cycle_start = take_cost_snapshot();
+        self.repetition_start =
+            (!self.in_probe && REPETITION_CAPTURE_ARMED.with(Cell::get)).then(|| state.clone());
     }
 
-    pub(crate) fn end_cycle(&mut self) {
+    fn end_cycle(&mut self, state: &crate::types::game_state::GameState) {
         self.cycles
             .push(take_cost_snapshot().since(self.cycle_start));
+        if let Some(start) = self.repetition_start.take() {
+            let end = state.clone();
+            REPETITION_CAPTURES
+                .with(|captures| captures.borrow_mut().push(RepetitionCapture { start, end }));
+        }
     }
 
-    pub(crate) fn finish(self, delivered: u32) {
+    fn finish(self, delivered: u32) {
+        if self.in_probe {
+            return;
+        }
         let record = TakeCostRecord {
             count: self.count,
             delivered,
             whole_take: take_cost_snapshot().since(self.take_start),
             cycles: self.cycles,
+            applied: self.applied,
         };
         TAKE_COST_RECORDS.with(|records| records.borrow_mut().push(record));
     }
 }
 
+/// The replay take whose [`TakeCostRecord`] the take hooks build, from `begin` until it is
+/// finished or dropped; a dropped take records nothing.
+#[cfg(feature = "test-support")]
+pub(crate) struct ActiveTake {
+    delivered: Option<u32>,
+}
+
+#[cfg(feature = "test-support")]
+impl ActiveTake {
+    pub(crate) fn begin(count: u32) -> Self {
+        ACTIVE_TAKES.with(|takes| takes.borrow_mut().push(TakeCostRecorder::begin(count)));
+        Self { delivered: None }
+    }
+
+    pub(crate) fn finish(mut self, delivered: u32) {
+        self.delivered = Some(delivered);
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for ActiveTake {
+    fn drop(&mut self) {
+        let recorder = ACTIVE_TAKES.with(|takes| takes.borrow_mut().pop());
+        if let (Some(recorder), Some(delivered)) = (recorder, self.delivered) {
+            recorder.finish(delivered);
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn with_active_take(f: impl FnOnce(&mut TakeCostRecorder)) {
+    ACTIVE_TAKES.with(|takes| {
+        if let Some(take) = takes.borrow_mut().last_mut() {
+            f(take);
+        }
+    });
+}
+
+/// Opens the active take's record of the repetition performed from `state`.
+#[cfg(feature = "test-support")]
+pub(crate) fn take_cycle_begin(state: &crate::types::game_state::GameState) {
+    with_active_take(|take| take.begin_cycle(state));
+}
+
+/// Closes the active take's record of the repetition that came round at `state`.
+#[cfg(feature = "test-support")]
+pub(crate) fn take_cycle_end(state: &crate::types::game_state::GameState) {
+    with_active_take(|take| take.end_cycle(state));
+}
+
+/// Counts `k` repetitions the active take applied in closed form.
+#[cfg(feature = "test-support")]
+pub(crate) fn take_applied(k: u32) {
+    with_active_take(|take| take.applied += k);
+}
+
+/// Test-only counts of the repetitions every performance performed and applied in closed form.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeriodBatchCounters {
+    pub performed: u64,
+    pub applied: u64,
+    /// Settle points a slice application settled.
+    pub settled: u64,
+    /// Settle points a slice application recorded without settling.
+    pub recorded: u64,
+}
+
+#[cfg(feature = "test-support")]
+impl PeriodBatchCounters {
+    /// The counts accrued since `earlier`, a snapshot taken on the same thread.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            performed: self.performed - earlier.performed,
+            applied: self.applied - earlier.applied,
+            settled: self.settled - earlier.settled,
+            recorded: self.recorded - earlier.recorded,
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub fn period_batch_counters() -> PeriodBatchCounters {
+    PERIOD_BATCH_COUNTERS.with(Cell::get)
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn record_period_batch(f: impl FnOnce(&mut PeriodBatchCounters)) {
+    PERIOD_BATCH_COUNTERS.with(|cell| {
+        let mut counters = cell.get();
+        f(&mut counters);
+        cell.set(counters);
+    });
+}
+
 pub fn reset() {
     COUNTERS.with(|c| c.set(PerfCounterSnapshot::default()));
+    #[cfg(feature = "test-support")]
+    reset_pt_publication_scans();
+    #[cfg(feature = "test-support")]
+    BLOCKER_REQUIREMENT_SEARCH_NODES.with(|count| count.set(0));
+    #[cfg(feature = "test-support")]
+    PREFERRED_BLOCKER_SEARCH_NODES.with(|count| count.set(0));
+    #[cfg(feature = "test-support")]
+    DEFENDER_WALK_RUNS.with(|count| count.set(0));
+    #[cfg(feature = "test-support")]
+    DECLARED_PERFORMANCE_REQUESTS.with(|count| count.set(0));
+    #[cfg(feature = "test-support")]
+    DECLARED_PERFORMANCES.with(|count| count.set(0));
+    #[cfg(feature = "test-support")]
+    BATCHED_JOURNAL_HIGH_WATER.with(|high| high.set(0));
     #[cfg(feature = "test-support")]
     HOMOGENEOUS_TARGET_WALK_CACHE_COUNTERS
         .with(|counters| counters.set(HomogeneousTargetWalkCacheCounters::default()));
@@ -1447,6 +2193,8 @@ pub fn reset() {
     #[cfg(feature = "test-support")]
     COMPLETION_WALK_WORK.with(|counters| counters.set(CompletionWalkWork::default()));
     #[cfg(feature = "test-support")]
+    SIGNED_POOL_VISITS.with(|counters| counters.set(SignedPoolVisits::default()));
+    #[cfg(feature = "test-support")]
     reset_take_cost();
     #[cfg(feature = "test-support")]
     PLAY_TRACE_COUNTERS.with(|counters| counters.set(PlayTraceCounters::default()));
@@ -1456,13 +2204,26 @@ pub fn reset() {
     CO_DEPARTURE_OBSERVER_COUNTERS
         .with(|counters| counters.set(CoDepartureObserverCounters::default()));
     #[cfg(feature = "test-support")]
+    DEPARTURE_WINDOW_COUNTERS.with(|counters| counters.set(DepartureWindowCounters::default()));
+    #[cfg(feature = "test-support")]
+    TRIGGER_STAGE_RESUMES.with(|count| count.set(0));
+    #[cfg(feature = "test-support")]
     STACK_BULK_COUNTERS.with(|counters| counters.set(StackBulkCounters::default()));
     #[cfg(feature = "test-support")]
     TRIGGER_INDEX_COUNTERS.with(|counters| counters.set(TriggerIndexCounters::default()));
     #[cfg(feature = "test-support")]
     STACK_REACH_COUNTERS.with(|counters| counters.set(StackReachCounters::default()));
     #[cfg(feature = "test-support")]
+    EFFECT_MANA_FUNDING_PROBE_COUNTERS
+        .with(|counters| counters.set(EffectManaFundingProbeCounters::default()));
+    #[cfg(feature = "test-support")]
+    CONTROL_DEPENDENCY_COUNTERS.with(|counters| counters.set(ControlDependencyCounters::default()));
+    #[cfg(feature = "test-support")]
     CAST_UNDO_RECORD_COUNTERS.with(|counters| counters.set(CastUndoRecordCounters::default()));
+    #[cfg(feature = "test-support")]
+    TOKEN_CATALOG_COUNTERS.with(|counters| counters.set(TokenCatalogCounters::default()));
+    #[cfg(feature = "test-support")]
+    LEGACY_SIDECAR_COUNTERS.with(|counters| counters.set(LegacySidecarCounters::default()));
 }
 
 /// One committed bulk token run resolved `n` stack entries.
@@ -1520,6 +2281,36 @@ pub fn stack_reach_snapshot() -> StackReachCounters {
     STACK_REACH_COUNTERS.with(Cell::get)
 }
 
+/// One funding probe of a resolution-time effect mana payment.
+#[cfg(feature = "test-support")]
+pub fn record_effect_mana_funding_probe() {
+    EFFECT_MANA_FUNDING_PROBE_COUNTERS.with(|cell| {
+        let mut c = cell.get();
+        c.probes += 1;
+        cell.set(c);
+    });
+}
+
+#[cfg(feature = "test-support")]
+pub fn effect_mana_funding_probe_snapshot() -> EffectManaFundingProbeCounters {
+    EFFECT_MANA_FUNDING_PROBE_COUNTERS.with(Cell::get)
+}
+
+/// One Layer 2 control-dependency preview (a state clone).
+#[cfg(feature = "test-support")]
+pub fn record_control_dependency_preview() {
+    CONTROL_DEPENDENCY_COUNTERS.with(|cell| {
+        let mut c = cell.get();
+        c.previews += 1;
+        cell.set(c);
+    });
+}
+
+#[cfg(feature = "test-support")]
+pub fn control_dependency_snapshot() -> ControlDependencyCounters {
+    CONTROL_DEPENDENCY_COUNTERS.with(Cell::get)
+}
+
 #[cfg(feature = "test-support")]
 fn with_cast_undo_record(f: impl FnOnce(&mut CastUndoRecordCounters)) {
     CAST_UNDO_RECORD_COUNTERS.with(|cell| {
@@ -1529,14 +2320,15 @@ fn with_cast_undo_record(f: impl FnOnce(&mut CastUndoRecordCounters)) {
     });
 }
 
-/// CR 733.1: one changed-member cast-undo value holding `objects` game objects
-/// and `deck_pool_entries` deck pools.
+/// CR 733.1: one changed-member cast-undo value holding `objects` game objects,
+/// `deck_pool_entries` deck pools and `journal_entries` journal entries.
 #[cfg(feature = "test-support")]
-pub fn record_cast_undo_value(objects: usize, deck_pool_entries: usize) {
+pub fn record_cast_undo_value(objects: usize, deck_pool_entries: usize, journal_entries: usize) {
     with_cast_undo_record(|c| {
         c.values += 1;
         c.objects += objects as u64;
         c.deck_pool_entries += deck_pool_entries as u64;
+        c.journal_entries += journal_entries as u64;
     });
 }
 
@@ -1552,7 +2344,66 @@ pub fn record_cast_undo_cast_start_reference_check() {
     with_cast_undo_record(|c| c.cast_start_reference_checks += 1);
 }
 
+/// CR 601.2a: one cast-start boundary built.
+#[cfg(feature = "test-support")]
+pub fn record_cast_start_boundary() {
+    with_cast_undo_record(|c| c.cast_start_boundaries += 1);
+}
+
+/// One value a cast-start boundary was diffed from, `bytes` long as JSON.
+#[cfg(feature = "test-support")]
+pub fn record_cast_start_bytes(bytes: usize) {
+    with_cast_undo_record(|c| c.cast_start_bytes += bytes as u64);
+}
+
+/// CR 733.1: one cast-start boundary also built from the complete states.
+#[cfg(feature = "test-support")]
+pub fn record_cast_start_boundary_check() {
+    with_cast_undo_record(|c| c.cast_start_boundary_checks += 1);
+}
+
 #[cfg(feature = "test-support")]
 pub fn cast_undo_record_snapshot() -> CastUndoRecordCounters {
     CAST_UNDO_RECORD_COUNTERS.with(Cell::get)
+}
+
+#[cfg(feature = "test-support")]
+fn with_token_catalog(f: impl FnOnce(&mut TokenCatalogCounters)) {
+    TOKEN_CATALOG_COUNTERS.with(|cell| {
+        let mut counters = cell.get();
+        f(&mut counters);
+        cell.set(counters);
+    });
+}
+
+/// One catalog rules text run through the Oracle parser.
+#[cfg(feature = "test-support")]
+pub fn record_catalog_rules_text_parse() {
+    with_token_catalog(|c| c.parses += 1);
+}
+
+/// One catalog parse served from the memo.
+#[cfg(feature = "test-support")]
+pub fn record_catalog_rules_text_memo_hit() {
+    with_token_catalog(|c| c.memo_hits += 1);
+}
+
+#[cfg(feature = "test-support")]
+pub fn token_catalog_snapshot() -> TokenCatalogCounters {
+    TOKEN_CATALOG_COUNTERS.with(Cell::get)
+}
+
+/// One v1 sidecar struct read.
+#[cfg(feature = "test-support")]
+pub fn record_legacy_sidecar_read() {
+    LEGACY_SIDECAR_COUNTERS.with(|cell| {
+        let mut counters = cell.get();
+        counters.reads += 1;
+        cell.set(counters);
+    });
+}
+
+#[cfg(feature = "test-support")]
+pub fn legacy_sidecar_snapshot() -> LegacySidecarCounters {
+    LEGACY_SIDECAR_COUNTERS.with(Cell::get)
 }

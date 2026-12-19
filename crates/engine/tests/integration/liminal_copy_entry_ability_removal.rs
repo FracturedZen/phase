@@ -18,6 +18,7 @@
 //! settles at the completion boundary. The paused Clone Legion rows also run through the
 //! engine's save/restore pipeline at every prompt, and must settle exactly as they do live.
 
+use engine::game::object_reads::Reader;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::support::shared_card_db;
@@ -268,7 +269,7 @@ fn the_token(runner: &GameRunner, name: &str) -> ObjectId {
 
 fn counters_of(runner: &GameRunner, id: ObjectId, counter: &CounterType) -> u32 {
     runner.state().objects[&id]
-        .counters
+        .counters(Reader::Outside)
         .get(counter)
         .copied()
         .unwrap_or(0)
@@ -284,7 +285,7 @@ fn mining() -> CounterType {
 
 fn power_toughness(runner: &GameRunner, id: ObjectId) -> (Option<i32>, Option<i32>) {
     let obj = &runner.state().objects[&id];
-    (obj.power, obj.toughness)
+    (obj.power(Reader::Outside), obj.toughness(Reader::Outside))
 }
 
 /// The completion boundary: priority, an empty stack, nothing parked.
@@ -465,7 +466,8 @@ fn parked_created_ids(runner: &GameRunner) -> Option<Vec<ObjectId>> {
         .iter()
         .filter_map(|frame| match frame {
             ResolutionFrame::CopyToken(owner) => Some(owner.created_ids.clone()),
-            ResolutionFrame::AbilityContinuation(_)
+            ResolutionFrame::UnlessCompletion(_)
+            | ResolutionFrame::AbilityContinuation(_)
             | ResolutionFrame::RepeatFor(_)
             | ResolutionFrame::RepeatUntil(_)
             | ResolutionFrame::RepeatedOptionalPayment(_)
@@ -491,6 +493,7 @@ fn parked_created_ids(runner: &GameRunner) -> Option<Vec<ObjectId>> {
             | ResolutionFrame::SpellResolution(_)
             | ResolutionFrame::MutateMerge(_)
             | ResolutionFrame::CipherEncode(_)
+            | ResolutionFrame::EntryAttackSeat(_)
             | ResolutionFrame::PostReplacement(_) => None,
         })
         .last()
@@ -651,6 +654,7 @@ fn drive_carried(
             | WaitingFor::RippleBottomOrder { .. }
             | WaitingFor::RevealUntilBottomOrder { .. }
             | WaitingFor::DigBottomOrder { .. }
+            | WaitingFor::LibraryTopArrangement { .. }
             | WaitingFor::ArrangePlanarDeckTopChoice { .. }
             | WaitingFor::RedistributeLifeTotals { .. }
             | WaitingFor::CoinFlipKeepChoice { .. }
@@ -665,7 +669,7 @@ fn drive_carried(
             | WaitingFor::ChooseFromZoneChoice { .. }
             | WaitingFor::BeholdChoice { .. }
             | WaitingFor::EmpowerJaceChoice { .. }
-            | WaitingFor::SpellCopyOrderChoice { .. }
+            | WaitingFor::MemberOrderChoice { .. }
             | WaitingFor::ChooseOneOfBranch { .. }
             | WaitingFor::ConniveDiscard { .. }
             | WaitingFor::DiscardChoice { .. }
@@ -678,6 +682,7 @@ fn drive_carried(
             | WaitingFor::BetweenGamesSideboard { .. }
             | WaitingFor::BetweenGamesChoosePlayDraw { .. }
             | WaitingFor::ChooseStartingPlayer { .. }
+            | WaitingFor::ChooseDrawStepOrder { .. }
             | WaitingFor::OpponentGuess { .. }
             | WaitingFor::SpellbookDraft { .. }
             | WaitingFor::DamageSourceChoice { .. }
@@ -710,6 +715,7 @@ fn drive_carried(
             | WaitingFor::UnlessPayment { .. }
             | WaitingFor::UnlessPaymentChooseCost { .. }
             | WaitingFor::WardDiscardChoice { .. }
+            | WaitingFor::UnlessBlightChoice { .. }
             | WaitingFor::WardSacrificeChoice { .. }
             | WaitingFor::UnlessBounceChoice { .. }
             | WaitingFor::ChooseRingBearer { .. }
@@ -759,6 +765,7 @@ fn drive_carried(
             | WaitingFor::RemoveCountersChoice { .. }
             | WaitingFor::RetargetChoice { .. }
             | WaitingFor::CombatTaxPayment { .. }
+            | WaitingFor::ReplacementDecisionOrder { .. }
             | WaitingFor::PhyrexianPayment { .. } => {
                 panic!("unexpected prompt {}", runner.waiting_for_kind())
             }
@@ -802,9 +809,13 @@ fn row_outcome(runner: &GameRunner, answered: Answered) -> RowOutcome {
         .map(|obj| TokenOutcome {
             id: obj.id,
             name: obj.name.clone(),
-            counters: obj.counters.iter().map(|(k, v)| (k.clone(), *v)).collect(),
-            power: obj.power,
-            toughness: obj.toughness,
+            counters: obj
+                .counters(Reader::Outside)
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            power: obj.power(Reader::Outside),
+            toughness: obj.toughness(Reader::Outside),
             chosen: obj.chosen_attributes.clone(),
         })
         .collect();
@@ -1824,7 +1835,9 @@ fn legacy_counter_pause_restores_the_owed_color_choice_without_repeating_counter
         },
         |runner, prompt| {
             if matches!(prompt, Prompt::Replacement)
-                && replacement_sources(runner).contains(&"Hardened Scales".to_string())
+                && replacement_sources(runner)
+                    .iter()
+                    .any(|i| i == "Hardened Scales")
             {
                 assert!(!has_color_choice(runner, the_token(runner, VOICE_NAME)));
                 paused = Some(runner.state().clone());
@@ -3072,7 +3085,7 @@ fn gargantuan_copy_of_canker(carry: PauseCarry) -> RowOutcome {
     // CR 607.2d + CR 614.12a: the linked counter quantity uses the opponent
     // chosen by the acquired as-enters ability, before the copy enters.
     assert_eq!(
-        copy.counters
+        copy.counters(Reader::Outside)
             .get(&CounterType::Minus1Minus1)
             .copied()
             .unwrap_or(0),
@@ -3153,13 +3166,13 @@ fn banner_linked_entry_population(carry: PauseCarry, resident_bear: bool) -> Row
         .contains(&ChosenAttribute::CreatureType("Bear".to_string())));
     let automaton = &runner.state().objects[&the_token(&runner, "Universal Automaton")];
     assert!(
-        automaton.card_types.subtypes.contains(&"Bear".to_string()),
+        automaton.card_types.subtypes.iter().any(|i| i == "Bear"),
         "F2: the co-entering changeling is a Bear on the settled board: {:?}",
         automaton.card_types
     );
     assert_eq!(
         banner
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Generic("fellowship".to_string()))
             .copied()
             .unwrap_or(0),
@@ -3279,7 +3292,7 @@ fn gargantuan_canker_counter_order(
             .chosen_attributes
             .contains(&ChosenAttribute::Player(P1)));
         assert_eq!(
-            copy.counters
+            copy.counters(Reader::Outside)
                 .get(&CounterType::Minus1Minus1)
                 .copied()
                 .unwrap_or(0),

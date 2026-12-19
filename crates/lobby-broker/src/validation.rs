@@ -411,6 +411,17 @@ pub fn validate_drop_from_tournament_fields(
     Ok(())
 }
 
+pub struct ClaimHostedSeatFields<'a> {
+    pub code: &'a str,
+    pub player_token: &'a str,
+}
+
+pub fn validate_claim_hosted_seat_fields(fields: ClaimHostedSeatFields<'_>) -> Result<(), String> {
+    validate_token("code", fields.code, MAX_GAME_CODE_LEN)?;
+    validate_token("player_token", fields.player_token, MAX_TOKEN_LEN)?;
+    Ok(())
+}
+
 pub struct EndTournamentFields<'a> {
     pub code: &'a str,
     pub organizer_token: &'a str,
@@ -552,6 +563,11 @@ pub fn validate_lobby_message(msg: &crate::protocol::LobbyClientMessage) -> Resu
         }
         M::GetTournament { code } => {
             validate_get_tournament_fields(code)?;
+        }
+        M::ClaimHostedSeat {
+            code, player_token, ..
+        } => {
+            validate_claim_hosted_seat_fields(ClaimHostedSeatFields { code, player_token })?;
         }
         // `request_id: _` on all four: the correlator is an opaque integer the
         // broker echoes and never stores, so it has no bounds to check. Binding
@@ -1109,9 +1125,8 @@ mod tests {
     fn frame_with_invalid_annotations_is_admitted_and_only_malformed_elements_dropped() {
         use crate::protocol::parse_lobby_client_message;
         use engine::types::card_printing::{CardPrinting, DeckPrinting, DeckSection};
-        let printing = |set_code: &str, collector_number: &str| CardPrinting {
-            set_code: set_code.to_string(),
-            collector_number: collector_number.to_string(),
+        let printing = |set_code: &str, collector_number: &str| {
+            CardPrinting::owner(set_code, collector_number)
         };
         let e1 = serde_json::json!({"section":"main_deck","name":"Plains","count":1,
             "printing":{"set_code":"M21","collector_number":"1"}});
@@ -1246,6 +1261,11 @@ mod tests {
             join_tournament_with("TOUR01", "key-a", "Alice"),
             M::GetTournament {
                 code: "TOUR01".into(),
+            },
+            M::ClaimHostedSeat {
+                code: "TOUR01".into(),
+                player_token: "tok".into(),
+                request_id: crate::protocol::TournamentRequestId(1),
             },
             M::StartTournamentRound {
                 code: "TOUR01".into(),

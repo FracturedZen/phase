@@ -1011,14 +1011,26 @@ mod tests {
 
         let opposing_source = add_creature(&mut state, PlayerId(1));
         let friendly_recipient = add_creature(&mut state, PlayerId(0));
-        state.objects.get_mut(&opposing_source).unwrap().power = Some(1);
-        state.objects.get_mut(&opposing_source).unwrap().toughness = Some(1);
-        state.objects.get_mut(&friendly_recipient).unwrap().power = Some(3);
+        state
+            .objects
+            .get_mut(&opposing_source)
+            .unwrap()
+            .set_power(Some(1));
+        state
+            .objects
+            .get_mut(&opposing_source)
+            .unwrap()
+            .set_toughness(Some(1));
         state
             .objects
             .get_mut(&friendly_recipient)
             .unwrap()
-            .toughness = Some(3);
+            .set_power(Some(3));
+        state
+            .objects
+            .get_mut(&friendly_recipient)
+            .unwrap()
+            .set_toughness(Some(3));
         let card_id = CardId(state.next_object_id);
         let spell = create_object(
             &mut state,
@@ -1754,6 +1766,7 @@ mod tests {
             AbilityDefinition::new(
                 AbilityKind::Spell,
                 Effect::Token {
+                    enters_blocking: None,
                     name: "T".to_string(),
                     power: PtValue::Fixed(1),
                     toughness: PtValue::Fixed(1),
@@ -1770,6 +1783,7 @@ mod tests {
                     supertypes: vec![],
                     static_abilities: vec![grant_fight_static()],
                     enter_with_counters: vec![],
+                    additional_members: Vec::new(),
                 },
             ),
         ));

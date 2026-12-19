@@ -12,6 +12,7 @@
 //! test's instant is irrelevant to the replacement under test.
 
 use engine::game::combat::AttackTarget;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameScenario, P0, P1};
 use engine::types::ability::ReplacementMode;
 use engine::types::actions::GameAction;
@@ -22,6 +23,7 @@ use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::zones::Zone;
 
 const SOUL_SCAR_ORACLE: &str = "If a source you control would deal noncombat damage to a \
 creature an opponent controls, put that many -1/-1 counters on that creature instead.";
@@ -254,10 +256,14 @@ fn trigger_damage_uses_replaced_amount_not_trigger_event_amount() {
 
     let state = runner.state();
     let ogre_obj = state.objects.get(&ogre).expect("ogre exists");
-    assert_eq!(ogre_obj.damage_marked, 0, "replaced damage is never dealt");
+    assert_eq!(
+        ogre_obj.damage_marked(Reader::Outside),
+        0,
+        "replaced damage is never dealt"
+    );
     assert_eq!(
         ogre_obj
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Minus1Minus1)
             .copied()
             .unwrap_or(0),
@@ -357,10 +363,10 @@ fn affected_controller_orders_substitution_and_prevention() {
         runner.advance_until_stack_empty();
 
         let ogre_obj = runner.state().objects.get(&ogre).expect("ogre exists");
-        assert_eq!(ogre_obj.damage_marked, 0);
+        assert_eq!(ogre_obj.damage_marked(Reader::Outside), 0);
         assert_eq!(
             ogre_obj
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Minus1Minus1)
                 .copied()
                 .unwrap_or(0),
@@ -416,7 +422,11 @@ fn minus_counters(runner: &engine::game::scenario::GameRunner, id: ObjectId) -> 
         .state()
         .objects
         .get(&id)
-        .and_then(|obj| obj.counters.get(&CounterType::Minus1Minus1).copied())
+        .and_then(|obj| {
+            obj.counters(Reader::Outside)
+                .get(&CounterType::Minus1Minus1)
+                .copied()
+        })
         .unwrap_or(0)
 }
 
@@ -470,7 +480,7 @@ fn counter_order_inside_the_substitution_is_asked_per_creature() {
     assert_eq!(got, [2, 3], "one creature got (2-1)×2, the other 2×2-1");
     for creature in [first, second] {
         assert_eq!(
-            runner.state().objects[&creature].damage_marked,
+            runner.state().objects[&creature].damage_marked(Reader::Outside),
             0,
             "replaced damage is never dealt"
         );
@@ -525,7 +535,10 @@ fn counter_order_after_choosing_the_substitution_is_still_asked() {
             expected,
             "season_first={season_first}"
         );
-        assert_eq!(runner.state().objects[&ogre].damage_marked, 0);
+        assert_eq!(
+            runner.state().objects[&ogre].damage_marked(Reader::Outside),
+            0
+        );
     }
 }
 
@@ -579,7 +592,10 @@ fn targeted_sources_each_ask_their_counter_order() {
     let answered = answer_p1_orderings(&mut runner, &[season, season]);
     assert_eq!(answered, 2, "one ordering prompt per source, each once");
     assert_eq!(minus_counters(&runner, wall), 5 + 3);
-    assert_eq!(runner.state().objects[&wall].damage_marked, 0);
+    assert_eq!(
+        runner.state().objects[&wall].damage_marked(Reader::Outside),
+        0
+    );
 }
 
 /// CR 616.1g + CR 120.1: the filter-source form ("each Bird you control deals
@@ -612,7 +628,10 @@ fn filtered_sources_each_ask_their_counter_order() {
     let answered = answer_p1_orderings(&mut runner, &[season, season]);
     assert_eq!(answered, 2, "one ordering prompt per source, each once");
     assert_eq!(minus_counters(&runner, wall), 5 + 3);
-    assert_eq!(runner.state().objects[&wall].damage_marked, 0);
+    assert_eq!(
+        runner.state().objects[&wall].damage_marked(Reader::Outside),
+        0
+    );
 }
 
 /// Answer each CR 616.1 prompt P1 is asked with Doubling Season first,
@@ -916,7 +935,10 @@ fn multi_source_life_gain_order_runs_the_tail_once() {
     }
 
     assert!(answered >= 1, "a life-gain ordering choice paused Phase C");
-    assert_eq!(runner.state().objects[&wall].damage_marked, 5);
+    assert_eq!(
+        runner.state().objects[&wall].damage_marked(Reader::Outside),
+        5
+    );
     assert_eq!(
         runner.state().players[0].hand.len(),
         hand_unfinished + 1,
@@ -1042,11 +1064,11 @@ fn replacement_order_choice_runs_the_tail_once() {
             "vigor_first={vigor_first}: you gain 3 life exactly once"
         );
         let ogre_obj = &runner.state().objects[&ogre];
-        assert_eq!(ogre_obj.damage_marked, 0);
+        assert_eq!(ogre_obj.damage_marked(Reader::Outside), 0);
         let (plus, minus) = if vigor_first { (3, 0) } else { (0, 3) };
         assert_eq!(
             ogre_obj
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -1127,7 +1149,8 @@ fn optional_substitution_accept_puts_counters_and_decline_deals_damage() {
         if accept {
             assert_eq!(minus_counters(&runner, ogre), 3, "the substitute happened");
             assert_eq!(
-                ogre_state.damage_marked, 0,
+                ogre_state.damage_marked(Reader::Outside),
+                0,
                 "the replaced damage never happens"
             );
         } else {
@@ -1136,7 +1159,75 @@ fn optional_substitution_accept_puts_counters_and_decline_deals_damage() {
                 0,
                 "declined: nothing replaced"
             );
-            assert_eq!(ogre_state.damage_marked, 3, "declined: the damage is dealt");
+            assert_eq!(
+                ogre_state.damage_marked(Reader::Outside),
+                3,
+                "declined: the damage is dealt"
+            );
         }
     }
+}
+
+/// CR 614.1a + CR 614.16 second clause (V3): P1's Soul-Scar Mage replaces the
+/// bolt damage to P0's wall with -1/-1 counters, and P0's Doubling Season —
+/// recipient-scoped ("a permanent you control"), so it sees P0's wall —
+/// doubles the substitute to 6. The substitute executes as the replacement
+/// effect's own instruction through the `resolve_add` continuation (the
+/// `is_damage_substitution` path), which CR 614.16's "as modified by
+/// replacement effects" clause keeps eligible. Single candidate: no CR 616.1
+/// prompt opens.
+///
+/// Preservation pin: 6 both pre- and post-tag — a cause slip on the
+/// substitute (stamping `Other`) un-doubles it to 3 with no other row
+/// catching it. (No combat row: Soul-Scar's Oracle scopes to noncombat
+/// damage.)
+#[test]
+fn soul_scar_substitute_counters_are_doubled() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_creature_from_oracle(P1, "Soul-Scar Mage", 1, 2, SOUL_SCAR_ORACLE);
+    scenario.add_enchantment_from_oracle(P0, "Doubling Season", DOUBLING_SEASON);
+    let wall = scenario.add_creature(P0, "High Wall", 0, 10).id();
+    let bolt = scenario.add_bolt_to_hand(P1);
+    scenario.with_mana_pool(P1, red_mana());
+
+    let mut runner = scenario.build();
+    give_priority(&mut runner, P1);
+    let outcome = runner.cast(bolt).target_object(wall).resolve();
+
+    assert!(
+        matches!(outcome.final_waiting_for(), WaitingFor::Priority { .. }),
+        "the cast must settle to priority with no prompt, got {:?}",
+        outcome.final_waiting_for()
+    );
+    assert!(
+        runner.state().stack.is_empty(),
+        "the stack must be empty after the cast resolves"
+    );
+    assert_eq!(
+        outcome.zone_of(bolt),
+        Zone::Graveyard,
+        "reach-guard: the bolt resolved to the graveyard"
+    );
+    // Reach-guard: the substitution observably ran (CR 614.6 — the damage
+    // event never happens), so only the count discriminates eligibility.
+    assert_eq!(
+        outcome.damage_marked(wall),
+        0,
+        "reach-guard: replaced damage is never dealt"
+    );
+    assert!(
+        !outcome.events().iter().any(|e| matches!(
+            e,
+            GameEvent::DamageDealt { target, .. }
+                if *target == engine::types::ability::TargetRef::Object(wall)
+        )),
+        "reach-guard: no damage is dealt to the wall"
+    );
+    assert_eq!(
+        runner.state().objects[&wall].zone,
+        Zone::Battlefield,
+        "reach-guard: the wall survives its counters"
+    );
+    outcome.assert_counters(wall, CounterType::Minus1Minus1, 6);
 }

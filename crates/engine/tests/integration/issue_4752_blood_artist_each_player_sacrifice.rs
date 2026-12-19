@@ -34,10 +34,10 @@ fn make_creature(state: &mut GameState, card: u64, controller: PlayerId, name: &
     );
     let obj = state.objects.get_mut(&id).unwrap();
     obj.card_types.core_types.push(CoreType::Creature);
-    obj.base_power = Some(1);
-    obj.base_toughness = Some(1);
-    obj.power = Some(1);
-    obj.toughness = Some(1);
+    obj.set_copiable_base_power(Some(1));
+    obj.set_copiable_base_toughness(Some(1));
+    obj.set_power(Some(1));
+    obj.set_toughness(Some(1));
     id
 }
 
@@ -75,7 +75,7 @@ fn blood_artist_observes_each_creature_in_simultaneous_each_player_sacrifice() {
     let mut ability = ResolvedAbility::new(
         Effect::Sacrifice {
             target: TargetFilter::Typed(TypedFilter::creature()),
-            count: QuantityExpr::Fixed { value: 1 },
+            count: QuantityExpr::Fixed { value: 1 }.into(),
             min_count: 0,
         },
         vec![],

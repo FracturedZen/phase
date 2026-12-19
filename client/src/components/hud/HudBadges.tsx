@@ -6,10 +6,9 @@ import { HordeRulesPopover } from "./HordeRulesPopover.tsx";
 import { DungeonMapPopover } from "./DungeonMapPopover.tsx";
 import { RingBenefitsPopover } from "./RingBenefitsPopover.tsx";
 import { ManaFontIcon } from "../icons/ManaFontIcon.tsx";
-import { GameplayTooltip } from "../ui/GameplayTooltip.tsx";
+import { GameplayTooltip, type TooltipTouch } from "../ui/GameplayTooltip.tsx";
 import type {
   DungeonRoomView,
-  FamilyCollapseState,
   NextSpellModifier,
   PendingNextSpellModifier,
   PendingSpellCostReduction,
@@ -28,9 +27,18 @@ import {
   useDesignationTokenArt,
   type DesignationArtKind,
 } from "../../hooks/useDesignationTokenArt.ts";
-import { usePlayerId } from "../../hooks/usePlayerId.ts";
-import { useSpectatorMode } from "../../hooks/useSpectatorMode.ts";
 import { getKeywordDisplayText } from "../../viewmodel/keywordProps.ts";
+
+/**
+ * Every badge whose explanation shows in a `BadgeTip` takes this. The host
+ * decides: a badge that sits in a control whose tap acts at that moment (a HUD
+ * plate while its player is a target, an opponent tab unless it is focused and
+ * not a target) keeps the default, and every other host passes `"toggle"` so a
+ * tap shows the explanation (see `GameplayTooltip`).
+ */
+export interface BadgeTouchProps {
+  touch?: TooltipTouch;
+}
 
 interface StatusBadgeProps {
   label: string;
@@ -98,10 +106,10 @@ export function DesignationArt({
   );
 }
 
-export function MonarchBadge() {
+export function MonarchBadge({ touch }: BadgeTouchProps) {
   const { t } = useTranslation("game");
   return (
-    <BadgeTip text={t("badges.monarchTooltip")}>
+    <BadgeTip text={t("badges.monarchTooltip")} touch={touch}>
       <span
         role="img"
         aria-label={t("badges.monarch")}
@@ -126,10 +134,10 @@ export function MonarchBadge() {
   );
 }
 
-export function InitiativeBadge() {
+export function InitiativeBadge({ touch }: BadgeTouchProps) {
   const { t } = useTranslation("game");
   return (
-    <BadgeTip text={t("badges.initiativeTooltip")}>
+    <BadgeTip text={t("badges.initiativeTooltip")} touch={touch}>
       <span
         role="img"
         aria-label={t("badges.initiative")}
@@ -154,10 +162,10 @@ export function InitiativeBadge() {
   );
 }
 
-export function CityBlessingBadge() {
+export function CityBlessingBadge({ touch }: BadgeTouchProps) {
   const { t } = useTranslation("game");
   return (
-    <BadgeTip text={t("badges.cityBlessingTooltip")}>
+    <BadgeTip text={t("badges.cityBlessingTooltip")} touch={touch}>
       <span
         role="img"
         aria-label={t("badges.cityBlessing")}
@@ -191,7 +199,7 @@ export function DayNightBadge() {
   if (dayNight == null) return null;
   const isDay = dayNight === "Day";
   return (
-    <BadgeTip text={isDay ? t("badges.dayTooltip") : t("badges.nightTooltip")}>
+    <BadgeTip text={isDay ? t("badges.dayTooltip") : t("badges.nightTooltip")} touch="toggle">
       <span
         role="img"
         aria-label={isDay ? t("badges.day") : t("badges.night")}
@@ -224,10 +232,10 @@ export function DayNightBadge() {
   );
 }
 
-export function EnduringStoryBadge() {
+export function EnduringStoryBadge({ touch }: BadgeTouchProps) {
   const { t } = useTranslation("game");
   return (
-    <BadgeTip text={t("badges.enduringStoryTooltip")}>
+    <BadgeTip text={t("badges.enduringStoryTooltip")} touch={touch}>
       <span
         role="img"
         aria-label={t("badges.enduringStory")}
@@ -348,7 +356,7 @@ const POISON_LOSS_KEY = {
   Team: "badges.poisonLossTeam",
 } as const satisfies Record<PoisonLossScope, ParseKeys<"game">>;
 
-interface PoisonCounterBadgeProps {
+interface PoisonCounterBadgeProps extends BadgeTouchProps {
   playerId: PlayerId;
   value: number;
 }
@@ -360,14 +368,14 @@ interface PoisonCounterBadgeProps {
  * glow all come from the engine — never a client literal. The loss rule is part
  * of the accessible name as well as the hover tooltip, so it is not mouse-only.
  */
-export function PoisonCounterBadge({ playerId, value }: PoisonCounterBadgeProps) {
+export function PoisonCounterBadge({ playerId, value, touch }: PoisonCounterBadgeProps) {
   const { t } = useTranslation("game");
   const lossRule = useGameStore((s) => s.gameState?.derived?.poison_loss?.[String(playerId)]);
   const lossLine = lossRule && t(POISON_LOSS_KEY[lossRule.scope], { threshold: lossRule.threshold });
   const tooltip = [t("badges.poisonTooltip", { count: value }), lossLine].filter(Boolean).join("\n");
   const ariaLabel = [t("badges.poisonAriaLabel", { count: value }), lossLine].filter(Boolean).join(". ");
   return (
-    <BadgeTip text={tooltip}>
+    <BadgeTip text={tooltip} touch={touch}>
       <span
         role="img"
         aria-label={ariaLabel}
@@ -396,17 +404,17 @@ export function PoisonCounterBadge({ playerId, value }: PoisonCounterBadgeProps)
 
 type CounterBadgeKind = "speed" | "rad" | "energy" | "ring" | "experience";
 
-interface CounterBadgeProps {
+interface CounterBadgeProps extends BadgeTouchProps {
   kind: CounterBadgeKind;
   value: number;
   ringBearerName?: string | null;
 }
 
-export function CounterBadge({ kind, value, ringBearerName }: CounterBadgeProps) {
+export function CounterBadge({ kind, value, ringBearerName, touch }: CounterBadgeProps) {
   const { t } = useTranslation("game");
   if (kind === "energy") {
     return (
-      <BadgeTip text={t("badges.energyTooltip", { count: value })}>
+      <BadgeTip text={t("badges.energyTooltip", { count: value })} touch={touch}>
         <span
           role="img"
           aria-label={t("badges.energyAriaLabel", { count: value })}
@@ -447,13 +455,14 @@ export function CounterBadge({ kind, value, ringBearerName }: CounterBadgeProps)
           bearer: ringBearerName ?? t("badges.noRingBearer"),
         })}
         title={ringTitle}
+        touch={touch}
       />
     );
   }
 
   if (kind === "rad") {
     return (
-      <BadgeTip text={t("badges.radTooltip", { count: value })}>
+      <BadgeTip text={t("badges.radTooltip", { count: value })} touch={touch}>
         <span
           role="img"
           aria-label={t("badges.radAriaLabel", { count: value })}
@@ -488,7 +497,7 @@ export function CounterBadge({ kind, value, ringBearerName }: CounterBadgeProps)
     // CR 122.1: Experience counters are player counters; surfaced so the player can
     // see their total without activating an ability that consumes them.
     return (
-      <BadgeTip text={t("badges.experienceTooltip", { count: value })}>
+      <BadgeTip text={t("badges.experienceTooltip", { count: value })} touch={touch}>
         <span
           role="img"
           aria-label={t("badges.experienceAriaLabel", { count: value })}
@@ -505,7 +514,7 @@ export function CounterBadge({ kind, value, ringBearerName }: CounterBadgeProps)
   }
 
   return (
-    <BadgeTip text={t("badges.speedTooltip", { value })}>
+    <BadgeTip text={t("badges.speedTooltip", { value })} touch={touch}>
       <span
         role="img"
         aria-label={t("badges.speedAriaLabel", { value })}
@@ -552,12 +561,12 @@ const CONDITION_LABEL_KEY = {
  * escapes the badge's own rounded `overflow-hidden` clip. Newline-separated text
  * becomes stacked rows (native `title` line breaks have no inline-HTML analog).
  */
-function BadgeTip({ text, children }: { text: string; children: ReactNode }) {
+function BadgeTip({ text, touch, children }: { text: string; children: ReactNode } & BadgeTouchProps) {
   const lines = text.split("\n");
   return (
     <span className="group relative inline-flex">
       {children}
-      <GameplayTooltip>
+      <GameplayTooltip touch={touch}>
         {lines.length === 1
           ? lines[0]
           : lines.map((line, i) => (
@@ -576,7 +585,7 @@ function BadgeTip({ text, children }: { text: string; children: ReactNode }) {
  * name (when the engine surfaced one) for the tooltip; never re-derives the
  * condition itself — `condition` comes straight from `DerivedViews.player_status`.
  */
-export function ConditionBadge({ condition }: { condition: PlayerStatusView }) {
+export function ConditionBadge({ condition, touch }: { condition: PlayerStatusView } & BadgeTouchProps) {
   const { t } = useTranslation("game");
   const sourceName = useGameStore((s) =>
     condition.source != null
@@ -587,7 +596,7 @@ export function ConditionBadge({ condition }: { condition: PlayerStatusView }) {
   const label = t(CONDITION_LABEL_KEY[kind]);
   const title = sourceName ? t("badges.condFromSource", { condition: label, name: sourceName }) : label;
   return (
-    <BadgeTip text={title}>
+    <BadgeTip text={title} touch={touch}>
       <span
         role="img"
         aria-label={title}
@@ -629,6 +638,7 @@ export const UNBOUNDED_FAMILY_FOR_TEST: Record<ResourceAxisTag, UnboundedFamily>
   LtbTriggers: "triggers",
   SacTriggers: "triggers",
   Poison: "counters",
+  Energy: "counters",
 };
 
 /** Map an engine-provided `ResourceAxis` to its display family. No STATE surface uses this — the
@@ -675,67 +685,24 @@ export const UNBOUNDED_FAMILY_LABEL_KEY = {
 /** CR 732.2a: a badge for one unbounded-resource display family. */
 export function UnboundedBadge({
   family,
-  state,
-}: {
+  published,
+  touch,
+}: BadgeTouchProps & {
   family: UnboundedFamily;
-  /** The engine's published `unbounded_families` row behind this badge. ABSENT means this badge
-   *  is not backed by a published `∞` row. */
-  state?: FamilyCollapseState;
+  /** Whether an engine-published `unbounded_families` row backs this badge. */
+  published?: boolean;
 }) {
   const { t } = useTranslation("game");
   const resource = t(UNBOUNDED_FAMILY_LABEL_KEY[family]);
-  // The hooks are called UNCONDITIONALLY, before any branch — rules of hooks. No render site
-  // changed: the badge resolves the viewer itself rather than taking it as a prop.
-  const viewer = usePlayerId();
-  const spectating = useSpectatorMode();
   const boundedRepetitions = useBoundedLoopRepetitions();
   // CR 732.2a: a badge with no published `∞` row behind it, while the engine states a repetition
   // ceiling for the open window, names that ceiling instead of an unbounded glyph.
-  const bound = state === undefined ? boundedRepetitions : null;
-  const collapse: FamilyCollapseState = state ?? { type: "Unscheduled" };
-  // A scheduled collapse's N is named at the next step/phase end by the loop's CONTROLLER — who
-  // is NOT necessarily the seat this badge sits on: the row is keyed by the engine's attribution
-  // player, which for `Life`/`DamageDealt`/`LibraryDelta`/`Poison` axes is the victim, and the
-  // badge also renders on opponent HUDs. The engine publishes that controller as
-  // `collapse.data.prompted`, so the copy can address the seat that will actually be asked, and
-  // falls back to the passive voice for everyone else. The window itself is CR 732.2c's advance to the shortcut's ending point; this only reports
-  // what the engine says is pending.
-  //
-  // `usePlayerId()` is the RAW seat, mirroring `useTurnStatus`'s documented rule — `prompted` is a
-  // seat, so it compares against seat identity and NOT against `usePerspectivePlayerId()`, which
-  // returns the seat whose turn is being controlled. TWO BOUNDS ARE DISCLOSED, not fixed here:
-  //  (i) under a turn-control effect where viewer V controls seat A's turn and A is prompted, V
-  //      personally answers the prompt but reads the third-person copy. Conservative by
-  //      construction — the same fallback the `prompted === undefined` case takes, and never a
-  //      false "you". Closing it needs the engine to publish "seat X may submit for seat Y",
-  //      which is a turn-control question, not a CR 732 one.
-  // (ii) `game::turns` raises ONE `PayAmountChoice` for the controller's WHOLE stash, so a
-  //      tokens+counters+life collapse shows the second-person badge on THREE families for ONE
-  //      joint count. The copy says "you'll name the count", which is true of every family that
-  //      count collapses, rather than "you'll choose how many of these", which would not be.
-  //
-  // The spectator gate is REQUIRED, not defensive: `usePlayerId()` returns `PLAYER_ID` (0) in
-  // spectate mode — never `SPECTATOR_PLAYER_ID` — so a loop prompted to seat 0 would otherwise
-  // read "you'll name the count" to every spectator. `useSpectatorMode()`'s predicate is exactly
-  // the union of `useCanActForWaitingState`'s two spectator gates, so this badge is never more
-  // permissive than the submit authority it is describing.
-  const you = !spectating && collapse.type === "Scheduled" && collapse.data.prompted === viewer;
-  const title = ((): string => {
-    if (bound !== null) return t("badges.boundedLoopTooltip", { resource, bound });
-    switch (collapse.type) {
-      case "Unscheduled":
-        return t("badges.unboundedTooltip", { resource });
-      case "Mixed":
-        return t("badges.unboundedMixedTooltip", { resource });
-      case "Scheduled":
-        return t(
-          you ? "badges.unboundedConditionalYouTooltip" : "badges.unboundedConditionalTooltip",
-          { resource },
-        );
-    }
-  })();
+  const bound = published ? null : boundedRepetitions;
+  const title = bound !== null
+    ? t("badges.boundedLoopTooltip", { resource, bound })
+    : t("badges.unboundedTooltip", { resource });
   return (
-    <BadgeTip text={title}>
+    <BadgeTip text={title} touch={touch}>
       <span
         role="img"
         aria-label={title}
@@ -749,20 +716,7 @@ export function UnboundedBadge({
             "N" is a letter standing for "some number", which is language-dependent. Localized for
             the same reason its tooltip is. */}
         <span className="relative drop-shadow-[0_1px_1px_rgba(0,0,0,0.5)]">
-          {((): string => {
-            if (bound !== null) return t("badges.boundedLoopGlyph", { bound });
-            switch (collapse.type) {
-              // `Mixed` renders a BARE `∞`: part of this family has a pending collapse and part
-              // does not, and one glyph cannot say two things, so it says the weaker true one.
-              case "Unscheduled":
-              case "Mixed":
-                return "∞";
-              // The GLYPH is not person-dependent: `∞→?` says what may land, not who is asked.
-              // Only the tooltip changes voice.
-              case "Scheduled":
-                return t("badges.unboundedConditionalGlyph");
-            }
-          })()}
+          {bound !== null ? t("badges.boundedLoopGlyph", { bound }) : "∞"}
         </span>
         <span aria-hidden className="relative text-[10px] leading-none drop-shadow-[0_1px_1px_rgba(0,0,0,0.5)]">
           {UNBOUNDED_FAMILY_GLYPH[family]}
@@ -797,7 +751,8 @@ function describeNextSpellModifier(
 export function PendingSpellBadge({
   modifiers,
   reductions,
-}: {
+  touch,
+}: BadgeTouchProps & {
   modifiers: PendingNextSpellModifier[];
   reductions: PendingSpellCostReduction[];
 }) {
@@ -808,7 +763,7 @@ export function PendingSpellBadge({
   ];
   const title = [t("badges.pendingSpell"), ...lines].join("\n");
   return (
-    <BadgeTip text={title}>
+    <BadgeTip text={title} touch={touch}>
       <span
         role="img"
         aria-label={t("badges.pendingSpell")}
@@ -831,6 +786,7 @@ function RingChip({
   value,
   ariaLabel,
   title,
+  touch,
   chipRef,
   onMouseEnter,
   onMouseLeave,
@@ -838,6 +794,7 @@ function RingChip({
   value: number;
   ariaLabel: string;
   title?: string;
+  touch?: TooltipTouch;
   chipRef?: React.Ref<HTMLSpanElement>;
   onMouseEnter?: () => void;
   onMouseLeave?: () => void;
@@ -860,7 +817,7 @@ function RingChip({
   );
   // Opponent ring badge: static multi-line tooltip. The player's own ring omits
   // `title` and gets the richer hover popover via <RingBenefitsBadge> instead.
-  return title ? <BadgeTip text={title}>{chip}</BadgeTip> : chip;
+  return title ? <BadgeTip text={title} touch={touch}>{chip}</BadgeTip> : chip;
 }
 
 // Brief dismiss delay smoothing cursor jitter on the chip edge (mirrors

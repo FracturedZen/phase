@@ -9,15 +9,19 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use crate::ai_support::candidate_actions;
+use crate::ai_support::candidates::suspend_payment_candidates_are_exhaustive;
+use crate::game::casting::{pending_suspend, suspend_cost_destination};
 use crate::game::engine::{apply_as_current_for_simulation, apply_interaction_for_simulation};
 use crate::types::actions::GameAction;
+use crate::types::counter::CounterType;
 use crate::types::events::GameEvent;
 use crate::types::game_state::{
-    CollectEvidenceResume, CostResume, DeferredLifeCostResume, GameState, ManaAbilityCostCursor,
-    ManaAbilityResume, ManaChoiceContext, PendingCast, PendingCostMoveCompletion,
-    PendingCostMoveResume, PendingManaAbility, StackEntryKind, WaitingFor,
+    CastOfferKind, CollectEvidenceResume, CostResume, DeferredLifeCostResume, GameState,
+    ManaAbilityCostCursor, ManaAbilityResume, ManaChoiceContext, NamedChoiceSource, PendingCast,
+    PendingCastOwner, PendingCostMoveCompletion, PendingCostMoveResume, PendingManaAbility,
+    StackEntryKind, WaitingFor,
 };
-use crate::types::identifiers::{CardId, ObjectId};
+use crate::types::identifiers::{CardId, ObjectId, ObjectIncarnationRef};
 use crate::types::player::PlayerId;
 use crate::types::zones::Zone;
 
@@ -137,7 +141,7 @@ pub enum PaymentContinuationIndeterminate {
     StoppedAtFirstCompletion,
     /// An offer search met a branch it may not certify or expand: one that
     /// left the supported payment carriers, lost the root without finalizing
-    /// it, or wasn't information-safe.
+    /// it, wasn't information-safe, or had an incomplete candidate domain.
     UnexploredBranch,
 }
 
@@ -182,7 +186,17 @@ pub fn classify_payment_continuation(state: &GameState) -> PaymentContinuationSt
             ),
             Err(reason) => PaymentContinuationState::UnsupportedAffiliated(reason),
         },
-        WaitingFor::PayCost {
+        // CR 605.3b + CR 608.2d: the mana recipient decision still belongs
+        // to the inline activation and retains its enclosing payment root.
+        WaitingFor::NamedChoice {
+            source:
+                Some(NamedChoiceSource {
+                    pending_mana_ability: Some(mana_ability),
+                    ..
+                }),
+            ..
+        }
+        | WaitingFor::PayCost {
             resume: CostResume::ManaAbility { mana_ability },
             ..
         }
@@ -303,9 +317,34 @@ impl RngMark {
 /// A step is information-safe when it neither draws from the game's random
 /// generator (random costs, shuffles, coin flips, die rolls) nor moves or
 /// shows a card from a hidden zone.
-fn step_is_information_safe(origin: RngMark, state: &GameState, events: &[GameEvent]) -> bool {
+fn step_is_information_safe(
+    origin: RngMark,
+    state: &GameState,
+    events: &[GameEvent],
+    known_hand: Option<(&GameState, PlayerId)>,
+) -> bool {
     RngMark::of(state) == origin
         && !events.iter().any(|event| {
+            if let GameEvent::CardsRevealed {
+                player,
+                occurrences,
+                card_ids,
+                ..
+            } = event
+            {
+                // CR 400.2 + CR 701.20a: exact occurrences already known to the payer.
+                return !known_hand.is_some_and(|(before, payer)| {
+                    *player == payer
+                        && !occurrences.is_empty()
+                        && occurrences.len() == card_ids.len()
+                        && occurrences.iter().zip(card_ids).all(|(source, id)| {
+                            source.object_id == *id
+                                && crate::game::casting::suspend_source_is_live(
+                                    before, payer, *source,
+                                )
+                        })
+                });
+            }
             matches!(
                 event,
                 GameEvent::ZoneChanged {
@@ -314,7 +353,6 @@ fn step_is_information_safe(origin: RngMark, state: &GameState, events: &[GameEv
                 } | GameEvent::CardDrawn { .. }
                     | GameEvent::CardsDrawn { .. }
                     | GameEvent::Milled { .. }
-                    | GameEvent::CardsRevealed { .. }
                     | GameEvent::HiddenSearchViewed { .. }
                     | GameEvent::Clash { .. }
                     | GameEvent::DieRolled { .. }
@@ -349,12 +387,14 @@ pub struct TargetedCastWitness {
     pub reducer_attempts: usize,
 }
 
-/// CR 601.2a-i: certify that announcing the targeted Auto cast `action` can be
-/// carried to completion, by driving the real reducer on scratch copies of
-/// `state`: announce it as `actor` for `semantic_owner` (the decision slot the
-/// offer names), choose targets with the engine's own target candidates, then
-/// search the payment step with the bounded payment-continuation witness. Only
-/// a real finalization of the same announced spell is `Completed`.
+/// CR 601.2a-i: certify that the targeted Auto cast `action` announces (a
+/// `CastSpell`, or a face or casting-variant election re-entering its
+/// announcement) can be carried to completion, by driving the real reducer on
+/// scratch copies of `state`: announce it as `actor` for `semantic_owner` (the
+/// decision slot the offer names), choose targets with the engine's own target
+/// candidates, then search the payment step with the bounded
+/// payment-continuation witness. Only a real finalization of the same announced
+/// spell is `Completed`.
 pub fn witness_targeted_cast_offer(
     state: &GameState,
     actor: PlayerId,
@@ -377,6 +417,180 @@ pub fn witness_targeted_cast_offer(
     }
 }
 
+/// CR 601.2a + CR 709.3 + CR 712.11b + CR 715.3 + CR 720.3: the spell whose
+/// announcement a `CastSpell`, or a face or casting-variant election, starts or
+/// resumes. A `CastSpell` names it; an election names the object of the prompt
+/// it answers and re-enters that object's announcement. A keyword
+/// alternative-cost election (`ChooseAlternativeCast`) is not read: its prompt
+/// opens only when the printed cost passes the Auto payer's preview, and every
+/// keyword but Surge checks its alternative with that preview (each printed
+/// surge cost is within its card's printed cost), so the witness is never
+/// consulted for it.
+fn announced_spell_id(state: &GameState, action: &GameAction) -> Option<ObjectId> {
+    match action {
+        GameAction::CastSpell { object_id, .. } => Some(*object_id),
+        GameAction::ChooseModalFace { .. } => match &state.waiting_for {
+            WaitingFor::ModalFaceChoice { object_id, .. } => Some(*object_id),
+            _ => None,
+        },
+        GameAction::ChooseAdventureFace { .. } => match &state.waiting_for {
+            WaitingFor::CastOffer {
+                kind: CastOfferKind::Adventure { object_id, .. },
+                ..
+            } => Some(*object_id),
+            _ => None,
+        },
+        GameAction::ChooseCastingVariant { .. } => match &state.waiting_for {
+            WaitingFor::CastingVariantChoice { object_id, .. } => Some(*object_id),
+            _ => None,
+        },
+        // Every other action is not read, including some that announce a
+        // spell (`ChooseAlternativeCast`, `CastSpellForFree`, ...); the doc
+        // comment above sets this reader's scope.
+        GameAction::PassPriority
+        | GameAction::ChooseMeldPair { .. }
+        | GameAction::ChooseEntryAttackTarget { .. }
+        | GameAction::PlayLand { .. }
+        | GameAction::Foretell { .. }
+        | GameAction::ActivateAbility { .. }
+        | GameAction::DeclareAttackers { .. }
+        | GameAction::DeclareBlockers { .. }
+        | GameAction::ChooseUntap { .. }
+        | GameAction::ChooseExert { .. }
+        | GameAction::ChooseEnlist { .. }
+        | GameAction::ChooseClashOpponent { .. }
+        | GameAction::ChooseZoneOpponentChooser { .. }
+        | GameAction::ChoosePileOpponent { .. }
+        | GameAction::ChooseAnnouncingOpponent { .. }
+        | GameAction::ChooseGiftRecipient { .. }
+        | GameAction::ChooseAssistPlayer { .. }
+        | GameAction::CommitAssistPayment { .. }
+        | GameAction::MulliganDecision { .. }
+        | GameAction::ReorderHand { .. }
+        | GameAction::TapLandForMana { .. }
+        | GameAction::ActivateManaSource { .. }
+        | GameAction::BackToManaPayment
+        | GameAction::UntapLandForMana { .. }
+        | GameAction::SpendPoolMana { .. }
+        | GameAction::UnspendPoolMana { .. }
+        | GameAction::ArrangeLibraryTop { .. }
+        | GameAction::SelectCards { .. }
+        | GameAction::ChooseRemoveCounterCostDistribution { .. }
+        | GameAction::SelectCoinFlips { .. }
+        | GameAction::SelectDieRolls { .. }
+        | GameAction::ChooseOutsideGameCards { .. }
+        | GameAction::SelectTargets { .. }
+        | GameAction::ChooseTarget { .. }
+        | GameAction::ChooseReplacement { .. }
+        | GameAction::ChooseReplacementAndRemember { .. }
+        | GameAction::SetReplacementAutoChoice { .. }
+        | GameAction::ChooseEntryController { .. }
+        | GameAction::OrderTriggers { .. }
+        | GameAction::OrderCostReductions { .. }
+        | GameAction::CancelCast
+        | GameAction::Equip { .. }
+        | GameAction::CrewVehicle { .. }
+        | GameAction::ActivateStation { .. }
+        | GameAction::SaddleMount { .. }
+        | GameAction::Transform { .. }
+        | GameAction::PlayFaceDown { .. }
+        | GameAction::TurnFaceUp { .. }
+        | GameAction::SubmitSideboard { .. }
+        | GameAction::ChoosePlayDraw { .. }
+        | GameAction::ChooseStartingPlayer { .. }
+        | GameAction::ChooseDrawStepPlayer { .. }
+        | GameAction::ChooseOption { .. }
+        | GameAction::SubmitVoteCandidate { .. }
+        | GameAction::SubmitSpellbookDraft { .. }
+        | GameAction::SubmitPilePartition { .. }
+        | GameAction::ChoosePile { .. }
+        | GameAction::ChooseBranch { .. }
+        | GameAction::SubmitLifeRedistribution { .. }
+        | GameAction::ChooseDamageSource { .. }
+        | GameAction::SelectModes { .. }
+        | GameAction::DecideOptionalCost { .. }
+        | GameAction::ChooseAlternativeCast { .. }
+        | GameAction::KeepAllCopyTargets
+        | GameAction::ChoosePermanentTypeSlot { .. }
+        | GameAction::ActivateNinjutsu { .. }
+        | GameAction::CastSpellAsSneak { .. }
+        | GameAction::CastSpellAsWebSlinging { .. }
+        | GameAction::CastSpellForFree { .. }
+        | GameAction::CastSpellAsMiracle { .. }
+        | GameAction::CastSpellAsMadness { .. }
+        | GameAction::DecideOptionalEffect { .. }
+        | GameAction::ChooseResolutionOptionalPaymentBranch { .. }
+        | GameAction::RespondToSpliceOffer { .. }
+        | GameAction::DecideOptionalEffectAndRemember { .. }
+        | GameAction::PayUnlessCost { .. }
+        | GameAction::SayPhrase { .. }
+        | GameAction::ChooseUnlessCostBranch { .. }
+        | GameAction::ChooseActivationCostBranch { .. }
+        | GameAction::PayCombatTax { .. }
+        | GameAction::ChooseRingBearer { .. }
+        | GameAction::ChoosePair { .. }
+        | GameAction::ChooseDungeon { .. }
+        | GameAction::ChooseDungeonRoom { .. }
+        | GameAction::UnlockRoomDoor { .. }
+        | GameAction::RollPlanarDie
+        | GameAction::ChooseRoomDoor { .. }
+        | GameAction::TapForConvoke { .. }
+        | GameAction::HarmonizeTap { .. }
+        | GameAction::ChooseSecretAgendaNames { .. }
+        | GameAction::DeclareCompanion { .. }
+        | GameAction::CompanionToHand
+        | GameAction::DiscoverChoice { .. }
+        | GameAction::GraveyardPaidCastChoice { .. }
+        | GameAction::CascadeChoice { .. }
+        | GameAction::RippleChoice { .. }
+        | GameAction::FreeCastWindowChoice { .. }
+        | GameAction::ChooseTopOrBottom { .. }
+        | GameAction::ChooseMutateMergeSide { .. }
+        | GameAction::CipherEncode { .. }
+        | GameAction::ChooseLegend { .. }
+        | GameAction::ChooseBattleProtector { .. }
+        | GameAction::SetAutoPass { .. }
+        | GameAction::CancelAutoPass
+        | GameAction::SetPhaseStops { .. }
+        | GameAction::SetPriorityPassingMode { .. }
+        | GameAction::SetPriorityYield { .. }
+        | GameAction::SetMayTriggerAutoChoice { .. }
+        | GameAction::UnAction { .. }
+        | GameAction::SetTriggerOrderTemplate { .. }
+        | GameAction::AssignCombatDamage { .. }
+        | GameAction::AssignBlockerDamage { .. }
+        | GameAction::DistributeAmong { .. }
+        | GameAction::ChooseCounterMoveDistribution { .. }
+        | GameAction::ChooseCountersToRemove { .. }
+        | GameAction::SubmitPayAmount { .. }
+        | GameAction::RetargetSpell { .. }
+        | GameAction::LearnDecision { .. }
+        | GameAction::SelectCategoryPermanents { .. }
+        | GameAction::ChooseKeptCreatures { .. }
+        | GameAction::ChooseKeptPermanents { .. }
+        | GameAction::ChooseX { .. }
+        | GameAction::SubmitPhyrexianChoices { .. }
+        | GameAction::ChooseManaColor { .. }
+        | GameAction::PayManaAbilityMana { .. }
+        | GameAction::CastPreparedCopy { .. }
+        | GameAction::ChooseSpecializeColor { .. }
+        | GameAction::CastParadigmCopy { .. }
+        | GameAction::PassParadigmOffer
+        | GameAction::Debug(..)
+        | GameAction::GrantDebugPermission { .. }
+        | GameAction::RevokeDebugPermission { .. }
+        | GameAction::Concede { .. }
+        | GameAction::DeclareShortcut { .. }
+        | GameAction::RespondToShortcut { .. }
+        | GameAction::DeclineShortcut
+        | GameAction::PrecastCopyShortcut { .. }
+        | GameAction::EndContinuousEffect { .. }
+        | GameAction::BeginResolveAll { .. }
+        | GameAction::RespondResolveAllConsent { .. }
+        | GameAction::RevokeResolveAllConsent { .. } => None,
+    }
+}
+
 fn targeted_cast_verdict(
     state: &GameState,
     actor: PlayerId,
@@ -385,7 +599,7 @@ fn targeted_cast_verdict(
     max_attempts: usize,
     attempts: &mut usize,
 ) -> TargetedCastVerdict {
-    let GameAction::CastSpell { object_id, .. } = action else {
+    let Some(object_id) = announced_spell_id(state, action) else {
         return TargetedCastVerdict::Indeterminate;
     };
     if max_attempts == 0 {
@@ -402,11 +616,11 @@ fn targeted_cast_verdict(
     let WaitingFor::TargetSelection { pending_cast, .. } = &current.waiting_for else {
         return TargetedCastVerdict::Indeterminate;
     };
-    if pending_cast.activation_ability_index.is_some() || pending_cast.object_id != *object_id {
+    if pending_cast.activation_ability_index.is_some() || pending_cast.object_id != object_id {
         return TargetedCastVerdict::Indeterminate;
     }
     let root = root_from_pending_cast(pending_cast, pending_cast.ability.controller);
-    if !step_is_information_safe(origin, &current, &announced.events) {
+    if !step_is_information_safe(origin, &current, &announced.events, None) {
         return TargetedCastVerdict::Indeterminate;
     }
     let Some(baseline) = WitnessBaseline::capture(&current, &root) else {
@@ -435,7 +649,7 @@ fn targeted_cast_verdict(
             *attempts += 1;
             let mut next = current.clone();
             if let Ok(result) = apply_as_current_for_simulation(&mut next, action) {
-                if !step_is_information_safe(origin, &next, &result.events) {
+                if !step_is_information_safe(origin, &next, &result.events, None) {
                     return TargetedCastVerdict::Indeterminate;
                 }
                 events.extend(result.events);
@@ -462,12 +676,31 @@ fn targeted_cast_verdict(
     ) {
         return TargetedCastVerdict::Indeterminate;
     }
-    let actions: Vec<_> = candidate_actions(&current)
+    payment_offer_verdict(&current, origin, max_attempts, attempts)
+}
+
+impl TargetedCastVerdict {
+    pub(crate) fn for_suspend(state: &GameState) -> Self {
+        if finalizes_in_one_step(state, &GameAction::PassPriority).is_some() {
+            return Self::Completed;
+        }
+        const BUDGET: usize = TARGETED_CAST_OFFER_MAX_REDUCER_ATTEMPTS;
+        payment_offer_verdict(state, RngMark::of(state), BUDGET, &mut 1)
+    }
+}
+
+fn payment_offer_verdict(
+    current: &GameState,
+    origin: RngMark,
+    max_attempts: usize,
+    attempts: &mut usize,
+) -> TargetedCastVerdict {
+    let actions: Vec<_> = candidate_actions(current)
         .into_iter()
         .map(|candidate| candidate.action)
         .collect();
     let (batch, used) = witness_payment_continuations_inner(
-        &current,
+        current,
         &actions,
         SearchPolicy::AnyRoot {
             attempts: max_attempts - *attempts,
@@ -578,14 +811,30 @@ fn witness_payment_continuations_inner(
         ),
         SearchPolicy::AnyRoot { attempts, .. } => attempts,
     };
-    // `AnyRoot` only: a successor this search may not certify or expand.
-    let mut unexplored = false;
-    let information_unsafe = |successor: &GameState, step_events: &[GameEvent]| match policy {
-        SearchPolicy::EveryRoot => false,
-        SearchPolicy::AnyRoot { origin, .. } => {
-            !step_is_information_safe(origin, successor, step_events)
-        }
+    let suspend_offer = matches!(policy, SearchPolicy::AnyRoot { .. })
+        && matches!(baseline.completion, CompletionBaseline::Suspend { .. });
+    // `AnyRoot` only: a branch this search may not certify or fully expand.
+    let mut unexplored = suspend_offer && {
+        // The witness doesn't offer undo. The player can undo a tap made before
+        // the search began and choose a different source action from there.
+        let can_undo_initial_tap = state
+            .waiting_for
+            .acting_player()
+            .and_then(|payer| state.lands_tapped_for_mana.get(&payer))
+            .is_some_and(|taps| !taps.is_empty());
+        can_undo_initial_tap || !suspend_payment_candidates_are_exhaustive(state, actions)
     };
+    let information_unsafe =
+        |before: &GameState, successor: &GameState, step_events: &[GameEvent]| match policy {
+            SearchPolicy::EveryRoot => false,
+            SearchPolicy::AnyRoot { origin, .. } => {
+                let known_hand = match baseline.completion {
+                    CompletionBaseline::Suspend { payer, .. } => Some((before, payer)),
+                    CompletionBaseline::Spell { .. } | CompletionBaseline::Activation => None,
+                };
+                !step_is_information_safe(origin, successor, step_events, known_hand)
+            }
+        };
 
     let mut attempts = 0;
     let mut successors = empty();
@@ -611,7 +860,7 @@ fn witness_payment_continuations_inner(
         let Ok(result) = apply_as_current_for_simulation(&mut successor, action.clone()) else {
             continue;
         };
-        if information_unsafe(&successor, &result.events) {
+        if information_unsafe(state, &successor, &result.events) {
             unexplored = true;
             continue;
         }
@@ -661,7 +910,7 @@ fn witness_payment_continuations_inner(
     }
 
     while let Some(mut node) = queue.pop_front() {
-        let Some(next_action) = node.next_action() else {
+        let Some(next_action) = node.next_action(suspend_offer.then_some(&mut unexplored)) else {
             continue;
         };
         if attempts == attempt_budget {
@@ -693,7 +942,7 @@ fn witness_payment_continuations_inner(
         let Ok(result) = result else {
             continue;
         };
-        if information_unsafe(&next_state, &result.events) {
+        if information_unsafe(&node.state, &next_state, &result.events) {
             unexplored = true;
             continue;
         }
@@ -823,7 +1072,7 @@ fn payment_action_priority(action: &GameAction) -> u8 {
 }
 
 impl WitnessNode {
-    fn next_action(&mut self) -> Option<GameAction> {
+    fn next_action(&mut self, unexplored: Option<&mut bool>) -> Option<GameAction> {
         if self.remaining_actions.is_none() {
             // The reducer below remains the legality authority. Reusing the
             // raw engine candidate domain avoids first simulating every broad
@@ -833,6 +1082,9 @@ impl WitnessNode {
                 .into_iter()
                 .map(|candidate| candidate.action)
                 .collect();
+            if let Some(unexplored) = unexplored {
+                *unexplored |= !suspend_payment_candidates_are_exhaustive(&self.state, &actions);
+            }
             actions.sort_by(|left, right| {
                 payment_action_priority(left)
                     .cmp(&payment_action_priority(right))
@@ -877,6 +1129,10 @@ enum CompletionBaseline {
         controller: PlayerId,
     },
     Activation,
+    Suspend {
+        source: ObjectIncarnationRef,
+        payer: PlayerId,
+    },
 }
 
 impl WitnessBaseline {
@@ -911,7 +1167,18 @@ impl WitnessBaseline {
                     controller: *payer,
                 }
             }
-            PaymentContinuationRoot::Activation { .. } => CompletionBaseline::Activation,
+            PaymentContinuationRoot::Activation { payer, .. } => state
+                .pending_cast
+                .as_deref()
+                .or_else(|| state.pending_cast_at(PendingCastOwner::CostMove))
+                .filter(|pending| pending_matches_root(pending, root))
+                .and_then(|pending| pending_suspend(pending, *payer))
+                .map_or(CompletionBaseline::Activation, |source| {
+                    CompletionBaseline::Suspend {
+                        source,
+                        payer: *payer,
+                    }
+                }),
         };
         Some(Self {
             pre_stack_ids,
@@ -926,7 +1193,23 @@ fn finalized_root_matches(
     baseline: &WitnessBaseline,
     events: &[GameEvent],
 ) -> bool {
+    // CR 104.1: a step that ends the game finalizes nothing an offer can stand
+    // on, whether or not the departure moved the root's object (in a two-player
+    // game it stays on the stack, CR 800.1), so such a branch makes no claim.
+    if state.game_end.is_some() {
+        return false;
+    }
     match (&baseline.completion, root) {
+        (CompletionBaseline::Suspend { source, payer }, PaymentContinuationRoot::Activation { .. }) => {
+            match suspend_cost_destination(state, *source) {
+                Some(Zone::Exile) => events.iter().any(|event| matches!(event,
+                    GameEvent::CounterAdded { object_id, counter_type: CounterType::Time, actor, .. }
+                        if *object_id == source.object_id && actor == payer
+                )),
+                Some(_) => true,
+                None => false,
+            }
+        }
         (
             CompletionBaseline::Spell {
                 entry_id,
@@ -1045,6 +1328,11 @@ fn classify_parked_cost_move_root(state: &GameState) -> PaymentContinuationState
                 PaymentContinuationState::NotAffiliated
             }
         },
+        PendingCostMoveResume::Cast {
+            player, pending: Some(pending), completion: PendingCostMoveCompletion::FinishPending,
+            destination: Zone::Exile, chosen, ..
+        } if chosen.as_slice() == [pending.object_id] && pending_suspend(pending, *player).is_some() =>
+            PaymentContinuationState::Affiliated(root_from_pending_cast(pending, *player)),
         // CR 601.2h: a Delve commit parked mid-exile still owns the cast's payment root.
         PendingCostMoveResume::Cast {
             pending: Some(pending),
@@ -1083,7 +1371,9 @@ fn classify_parked_cost_move_root(state: &GameState) -> PaymentContinuationState
         // no mana-ability cursor — the game picks the cards with no player
         // input — so like its counter-addition sibling it affiliates with no
         // payment-continuation root.
+        | PendingCostMoveResume::ChosenDiscardUnlessPayment(..)
         | PendingCostMoveResume::RandomDiscardUnlessPayment(..)
+        | PendingCostMoveResume::PlayerScopeUnlessSettlement(..)
         | PendingCostMoveResume::LoyaltyActivation { .. }
         | PendingCostMoveResume::TurnFaceUpCostMove { .. } => {
             PaymentContinuationState::NotAffiliated
@@ -1150,6 +1440,7 @@ fn classify_deferred_life_root(
             | ManaAbilityResume::Foretell { .. }
             | ManaAbilityResume::TurnFaceUp { .. }
             | ManaAbilityResume::UnlessPayment { .. }
+            | ManaAbilityResume::OptionalEffectPayment { .. }
             | ManaAbilityResume::CombatTaxPayment { .. }
             | ManaAbilityResume::EffectPayCost { .. } => PaymentContinuationState::NotAffiliated,
         },
@@ -1257,6 +1548,7 @@ fn record_root_from_resume(
         | ManaAbilityResume::Foretell { .. }
         | ManaAbilityResume::TurnFaceUp { .. }
         | ManaAbilityResume::UnlessPayment { .. }
+        | ManaAbilityResume::OptionalEffectPayment { .. }
         | ManaAbilityResume::CombatTaxPayment { .. }
         | ManaAbilityResume::EffectPayCost { .. } => None,
     };
@@ -1296,7 +1588,15 @@ fn root_present(state: &GameState, root: &PaymentContinuationRoot) -> bool {
 
 fn waiting_for_contains_root(waiting_for: &WaitingFor, root: &PaymentContinuationRoot) -> bool {
     match waiting_for {
-        WaitingFor::PayCost {
+        WaitingFor::NamedChoice {
+            source:
+                Some(NamedChoiceSource {
+                    pending_mana_ability: Some(mana_ability),
+                    ..
+                }),
+            ..
+        }
+        | WaitingFor::PayCost {
             resume: CostResume::ManaAbility { mana_ability },
             ..
         }
@@ -1377,7 +1677,9 @@ fn pending_cost_move_contains_root(
         | Some(PendingCostMoveResume::UnlessBouncePayment { .. })
         | Some(PendingCostMoveResume::CounterAdditionUnlessPayment { .. })
         // CR 701.9b: holds no pending cast, so it can contain no root.
+        | Some(PendingCostMoveResume::ChosenDiscardUnlessPayment(..))
         | Some(PendingCostMoveResume::RandomDiscardUnlessPayment(..))
+        | Some(PendingCostMoveResume::PlayerScopeUnlessSettlement(..))
         | Some(PendingCostMoveResume::LoyaltyActivation { .. })
         | Some(PendingCostMoveResume::TurnFaceUpCostMove { .. })
         | None => false,
@@ -1493,13 +1795,14 @@ mod tests {
         use crate::types::game_state::RandomDraw;
         let mut state = GameState::new_two_player(1);
         let origin = RngMark::of(&state);
-        assert!(step_is_information_safe(origin, &state, &[]));
+        assert!(step_is_information_safe(origin, &state, &[], None));
         assert!(step_is_information_safe(
             origin,
             &state,
             &[GameEvent::DamageCleared {
                 object_id: ObjectId(1),
-            }]
+            }],
+            None,
         ));
         assert!(!step_is_information_safe(
             origin,
@@ -1508,7 +1811,8 @@ mod tests {
                 player_id: PlayerId(0),
                 object_id: ObjectId(1),
                 to: Zone::Graveyard,
-            }]
+            }],
+            None,
         ));
         assert!(!step_is_information_safe(
             origin,
@@ -1518,13 +1822,63 @@ mod tests {
                 card_ids: vec![ObjectId(1)],
                 card_names: vec!["Hidden".to_string()],
                 occurrences: Vec::new(),
-            }]
+            }],
+            None,
         ));
         let _ = rand::RngCore::next_u32(state.rng.draw(RandomDraw::Placement));
         assert!(
-            !step_is_information_safe(origin, &state, &[]),
+            !step_is_information_safe(origin, &state, &[], None),
             "a shuffle or random order moved the generator"
         );
+    }
+
+    #[test]
+    fn suspend_offer_information_safety_requires_the_exact_known_hand_occurrence() {
+        let mut state = GameState::new_two_player(1);
+        let payer = PlayerId(0);
+        let card = crate::game::zones::create_object(
+            &mut state,
+            CardId(1),
+            payer,
+            "Sol Talisman".to_string(),
+            Zone::Hand,
+        );
+        let exact = ObjectIncarnationRef {
+            object_id: card,
+            incarnation: state.objects[&card].incarnation,
+        };
+        let reveal = |occurrences| {
+            [GameEvent::CardsRevealed {
+                player: payer,
+                card_ids: vec![card],
+                card_names: vec!["Sol Talisman".to_string()],
+                occurrences,
+            }]
+        };
+        let origin = RngMark::of(&state);
+        let known_hand = Some((&state, payer));
+        assert!(step_is_information_safe(
+            origin,
+            &state,
+            &reveal(vec![exact]),
+            known_hand,
+        ));
+        let stale = ObjectIncarnationRef {
+            incarnation: exact.incarnation + 1,
+            ..exact
+        };
+        assert!(!step_is_information_safe(
+            origin,
+            &state,
+            &reveal(vec![stale]),
+            known_hand,
+        ));
+        assert!(!step_is_information_safe(
+            origin,
+            &state,
+            &reveal(Vec::new()),
+            known_hand,
+        ));
     }
 
     #[test]
@@ -1571,6 +1925,8 @@ mod tests {
             paused_at_index: 0,
             completion: PendingSacrificeCostCompletion::ResolutionOptionalPayment {
                 frame: Box::new(OptionalEffectFrame {
+                    completed_look: Default::default(),
+                    parked_poll: None,
                     ability: Box::new(ResolvedAbility::new(
                         Effect::NoOp,
                         vec![],
@@ -1580,7 +1936,10 @@ mod tests {
                     trigger_event: None,
                     trigger_events: Vec::new(),
                     trigger_match_count: None,
+                    damage_total: None,
                     return_result_occurrence: None,
+                    replacement_action: None,
+                    prompt_owner: crate::types::OptionalEffectPromptOwner::Frame,
                 }),
                 selected: Vec::new(),
             },

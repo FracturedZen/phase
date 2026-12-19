@@ -1,5 +1,6 @@
 //! Bare choose instructions resolve without targeting; explicit targets do not.
 
+use engine::game::object_reads::Reader;
 use std::collections::HashSet;
 
 use engine::game::game_object::AttachTarget;
@@ -180,8 +181,14 @@ fn explicit_target_spell_prompts_at_cast_and_excludes_shroud() {
         })
         .unwrap();
     runner.advance_until_stack_empty();
-    assert_eq!(runner.state().objects[&hexproof].power, Some(5));
-    assert_eq!(runner.state().objects[&shroud].power, Some(2));
+    assert_eq!(
+        runner.state().objects[&hexproof].power(Reader::Outside),
+        Some(5)
+    );
+    assert_eq!(
+        runner.state().objects[&shroud].power(Reader::Outside),
+        Some(2)
+    );
     assert!(runner.state().stack.is_empty());
     assert!(matches!(
         runner.state().waiting_for,
@@ -327,18 +334,30 @@ fn later_chunk_bare_choose_resolves_at_resolution_and_later_printed_target_is_an
     assert!(cards.contains(&other_own));
     assert!(!cards.contains(&opposing));
     assert!(!cards.contains(&other_opposing));
-    assert_eq!(runner.state().objects[&opposing].damage_marked, 0);
+    assert_eq!(
+        runner.state().objects[&opposing].damage_marked(Reader::Outside),
+        0
+    );
     runner
         .act(GameAction::SelectCards { cards: vec![own] })
         .unwrap();
     assert_eq!(
-        runner.state().objects[&opposing].damage_marked,
+        runner.state().objects[&opposing].damage_marked(Reader::Outside),
         2,
         "the damage must use the picked 2-power creature, not the 4-power one"
     );
-    assert_eq!(runner.state().objects[&other_opposing].damage_marked, 0);
-    assert_eq!(runner.state().objects[&own].damage_marked, 0);
-    assert_eq!(runner.state().objects[&other_own].damage_marked, 0);
+    assert_eq!(
+        runner.state().objects[&other_opposing].damage_marked(Reader::Outside),
+        0
+    );
+    assert_eq!(
+        runner.state().objects[&own].damage_marked(Reader::Outside),
+        0
+    );
+    assert_eq!(
+        runner.state().objects[&other_own].damage_marked(Reader::Outside),
+        0
+    );
     assert_eq!(runner.state().objects[&spell].zone, Zone::Graveyard);
     assert!(runner.state().stack.is_empty());
     assert!(matches!(
@@ -600,7 +619,7 @@ fn modal_bare_choose_mode_does_not_hide_later_mode_target() {
         assert!(!cards.contains(&opposing));
         assert!(!cards.contains(&other_opposing));
         assert_eq!(
-            runner.state().objects[&opposing].damage_marked,
+            runner.state().objects[&opposing].damage_marked(Reader::Outside),
             0,
             "{indices:?}: the later damage mode must wait for the choice"
         );
@@ -611,8 +630,14 @@ fn modal_bare_choose_mode_does_not_hide_later_mode_target() {
             .unwrap();
         assert!(runner.state().objects[&other_own].has_keyword(&Keyword::Indestructible));
         assert!(!runner.state().objects[&own].has_keyword(&Keyword::Indestructible));
-        assert_eq!(runner.state().objects[&opposing].damage_marked, 2);
-        assert_eq!(runner.state().objects[&other_opposing].damage_marked, 0);
+        assert_eq!(
+            runner.state().objects[&opposing].damage_marked(Reader::Outside),
+            2
+        );
+        assert_eq!(
+            runner.state().objects[&other_opposing].damage_marked(Reader::Outside),
+            0
+        );
         assert_eq!(runner.state().objects[&spell].zone, Zone::Graveyard);
         assert!(runner.state().stack.is_empty());
         assert!(matches!(
@@ -735,21 +760,33 @@ fn head_bare_choose_does_not_hide_later_printed_target() {
     assert!(cards.contains(&shroud));
     assert!(!cards.contains(&target));
     assert!(!cards.contains(&other_opposing));
-    assert_eq!(runner.state().objects[&target].damage_marked, 0);
+    assert_eq!(
+        runner.state().objects[&target].damage_marked(Reader::Outside),
+        0
+    );
     runner
         .act(GameAction::SelectCards {
             cards: vec![shroud],
         })
         .unwrap();
     assert_eq!(
-        runner.state().objects[&target].damage_marked,
+        runner.state().objects[&target].damage_marked(Reader::Outside),
         5,
         "the damage must use the picked shroud creature's power, not the plain creature's 2 power"
     );
     assert_eq!(runner.state().objects[&target].zone, Zone::Battlefield);
-    assert_eq!(runner.state().objects[&plain].damage_marked, 0);
-    assert_eq!(runner.state().objects[&shroud].damage_marked, 0);
-    assert_eq!(runner.state().objects[&other_opposing].damage_marked, 0);
+    assert_eq!(
+        runner.state().objects[&plain].damage_marked(Reader::Outside),
+        0
+    );
+    assert_eq!(
+        runner.state().objects[&shroud].damage_marked(Reader::Outside),
+        0
+    );
+    assert_eq!(
+        runner.state().objects[&other_opposing].damage_marked(Reader::Outside),
+        0
+    );
     assert_eq!(runner.state().objects[&spell].zone, Zone::Graveyard);
     assert!(runner.state().stack.is_empty());
     assert!(matches!(
@@ -911,7 +948,7 @@ fn id_set(ids: &[ObjectId]) -> HashSet<ObjectId> {
 
 fn loyalty(runner: &GameRunner, id: ObjectId) -> u32 {
     runner.state().objects[&id]
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Loyalty)
         .copied()
         .unwrap_or(0)
@@ -1140,7 +1177,13 @@ fn brudiclad_at_optional_choice() -> (BrudicladBoard, ObjectId) {
     let myr_object = &runner.state().objects[&myr];
     assert!(myr_object.is_token);
     assert_eq!(myr_object.controller, P0);
-    assert_eq!((myr_object.power, myr_object.toughness), (Some(2), Some(1)));
+    assert_eq!(
+        (
+            myr_object.power(Reader::Outside),
+            myr_object.toughness(Reader::Outside)
+        ),
+        (Some(2), Some(1))
+    );
 
     (
         BrudicladBoard {
@@ -1158,7 +1201,11 @@ fn name_and_pt(runner: &mut GameRunner, id: ObjectId) -> (String, Option<i32>, O
     runner.state_mut().layers_dirty.mark_full();
     evaluate_layers(runner.state_mut());
     let object = &runner.state().objects[&id];
-    (object.name.clone(), object.power, object.toughness)
+    (
+        object.name.clone(),
+        object.power(Reader::Outside),
+        object.toughness(Reader::Outside),
+    )
 }
 
 /// Brudiclad: the bare "you may choose a token you control" follows the token
@@ -1298,8 +1345,11 @@ fn wraith_board_at_payment_prompt(own_land_colors: &[ManaColor], good_day: bool)
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain);
     let day = good_day.then(|| {
-        let db = load_db().expect("the committed card-data fixture carries A Good Day to Die");
-        scenario.add_real_card(P0, "A Good Day to Die", Zone::Hand, db)
+        let db =
+            engine::database::card_db::CardDatabase::from_integration_fixture_typing_faces_on_read(
+            )
+            .expect("the committed card-data fixture carries A Good Day to Die");
+        scenario.add_real_card(P0, "A Good Day to Die", Zone::Hand, &db)
     });
     let wraith = scenario
         .add_creature_from_oracle(P0, "Canoptek Wraith", 2, 1, CANOPTEK_WRAITH_ORACLE)
@@ -1344,7 +1394,19 @@ fn wraith_board_at_payment_prompt(own_land_colors: &[ManaColor], good_day: bool)
         assert!(
             runner.state().delayed_triggers.iter().any(|trigger| {
                 trigger.source_id == day
-                    && matches!(&trigger.condition, DelayedTriggerCondition::WhenDies { .. })
+                    && matches!(&trigger.condition,
+                        DelayedTriggerCondition::WheneverEvent {
+                            trigger: head,
+                            expiry: engine::types::ability::WheneverEventExpiry::EndOfTurn,
+                        } if head.destination == Some(Zone::Graveyard))
+                    && trigger
+                        .ability
+                        .context
+                        .delayed_watch_incarnation
+                        .is_some_and(|pin| {
+                            pin.object_id == wraith
+                                && pin.incarnation == runner.state().objects[&wraith].incarnation
+                        })
             }),
             "reach guard: A Good Day to Die installed its delayed death trigger"
         );
@@ -2086,12 +2148,12 @@ fn bare_choice_feeding_a_fight_is_announced_and_the_fight_happens() {
     runner.advance_until_stack_empty();
     assert_resolution_settled(&runner, "the fight spell");
     assert_eq!(
-        runner.state().objects[&victim].damage_marked,
+        runner.state().objects[&victim].damage_marked(Reader::Outside),
         4,
         "the chosen creature dealt damage equal to its power in the fight"
     );
     assert_eq!(
-        runner.state().objects[&fighter].damage_marked,
+        runner.state().objects[&fighter].damage_marked(Reader::Outside),
         2,
         "the fought creature dealt damage back"
     );
@@ -2638,7 +2700,10 @@ fn delayed_trigger_fires_for_a_death_in_instructions_resumed_by_a_concession() {
         Zone::Battlefield,
         "reach guard: the damaged creature survives Devouring Tendrils"
     );
-    assert_eq!(runner.state().objects[&bitten].damage_marked, 1);
+    assert_eq!(
+        runner.state().objects[&bitten].damage_marked(Reader::Outside),
+        1
+    );
 
     let card_id = runner.state().objects[&showdown].card_id;
     runner
@@ -2793,10 +2858,13 @@ fn delayed_trigger_survives_a_second_pause_in_instructions_resumed_by_a_concessi
         assert_eq!(id_set(cards), id_set(&[own, borrowed]));
 
         runner.act(GameAction::Concede { player_id: P1 }).unwrap();
+        // CR 701.8a + CR 616.1: a mass destroy is one simultaneous event, so the
+        // staged batch of this PR holds the damaged creature until every
+        // replacement choice is made; it is not already dead at the second pause.
         assert_eq!(
             runner.state().objects[&bitten].zone,
-            Zone::Graveyard,
-            "reach guard: the damaged creature died before the second pause"
+            Zone::Battlefield,
+            "reach guard: the damaged creature is held in the staged batch at the second pause"
         );
         let WaitingFor::ReplacementChoice { player, .. } = &runner.state().waiting_for else {
             panic!(
@@ -2828,6 +2896,11 @@ fn delayed_trigger_survives_a_second_pause_in_instructions_resumed_by_a_concessi
                 break;
             }
         }
+        assert_eq!(
+            runner.state().objects[&bitten].zone,
+            Zone::Graveyard,
+            "the held creature is destroyed once the choice is answered"
+        );
         assert_eq!(
             runner.state().objects[&duelist].zone,
             Zone::Battlefield,
@@ -2913,10 +2986,13 @@ fn death_trigger_survives_a_second_pause_after_the_choice_is_answered() {
             cards: vec![cutthroat],
         })
         .unwrap();
+    // CR 701.8a + CR 616.1: a mass destroy is one simultaneous event, so the
+    // staged batch of this PR holds P0's other creature until every replacement
+    // choice is made; it is not already dead at the second pause.
     assert_eq!(
         runner.state().objects[&other].zone,
-        Zone::Graveyard,
-        "reach guard: P0's other creature died before the second pause"
+        Zone::Battlefield,
+        "reach guard: P0's other creature is held in the staged batch at the second pause"
     );
     let WaitingFor::ReplacementChoice { player, .. } = &runner.state().waiting_for else {
         panic!(
@@ -2936,6 +3012,11 @@ fn death_trigger_survives_a_second_pause_after_the_choice_is_answered() {
             break;
         }
     }
+    assert_eq!(
+        runner.state().objects[&other].zone,
+        Zone::Graveyard,
+        "the held creature is destroyed once the choice is answered"
+    );
     assert_eq!(runner.state().objects[&cutthroat].zone, Zone::Battlefield);
     assert_eq!(
         life(&runner, P0),
@@ -3054,7 +3135,7 @@ fn stack_resolutions(events: &[GameEvent], spell: ObjectId) -> usize {
     events
         .iter()
         .filter(
-            |event| matches!(event, GameEvent::StackResolved { object_id } if *object_id == spell),
+            |event| matches!(event, GameEvent::StackResolved { object_id, .. } if *object_id == spell),
         )
         .count()
 }
@@ -3166,7 +3247,7 @@ fn finish_through_scry(runner: &mut GameRunner) {
 
 fn plus_one_counters(runner: &GameRunner, id: ObjectId) -> u32 {
     runner.state().objects[&id]
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Plus1Plus1)
         .copied()
         .unwrap_or(0)
