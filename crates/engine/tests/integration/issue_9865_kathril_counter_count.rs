@@ -85,7 +85,7 @@ fn test_kathril_counts_counters_when_multiple_put_on_same_creature() {
 
     let count_of = |id: ObjectId, counter: CounterType| {
         runner.state().objects[&id]
-            .counters(engine::game::game_object::Reader::Outside)
+            .counters(engine::game::object_reads::Reader::Outside)
             .get(&counter)
             .copied()
             .unwrap_or(0)
@@ -169,7 +169,7 @@ fn test_kathril_counts_counters_distributed_across_multiple_creatures() {
 
     let count_of = |id: ObjectId, counter: CounterType| {
         runner.state().objects[&id]
-            .counters(engine::game::game_object::Reader::Outside)
+            .counters(engine::game::object_reads::Reader::Outside)
             .get(&counter)
             .copied()
             .unwrap_or(0)
