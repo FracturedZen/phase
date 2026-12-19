@@ -1533,6 +1533,11 @@ pub(crate) fn apply_counter_addition(
     if apply_resolved_counter_edit(state, &command).is_err() {
         return;
     }
+    // CR 608.2c: record per-resolution counter additions only on live delivery,
+    // not during `period_batch` journal replay of `apply_resolved_counter_edit`.
+    if let Some(record) = state.counter_added_this_turn.back().cloned() {
+        state.counter_added_this_resolution.push(record);
+    }
     state
         .resolved_rules_journal
         .record_object_counter(command)
@@ -1755,8 +1760,7 @@ pub fn apply_resolved_counter_edit(
     // Mark layers dirty unconditionally rather than whitelisting counter kinds.
     state.layers_dirty.mark_full();
     if let Some(record) = added_record {
-        state.counter_added_this_turn.push_back(record.clone());
-        state.counter_added_this_resolution.push(record);
+        state.counter_added_this_turn.push_back(record);
     }
     Ok(())
 }
