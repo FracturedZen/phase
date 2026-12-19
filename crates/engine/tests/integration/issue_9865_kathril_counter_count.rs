@@ -83,7 +83,13 @@ fn test_kathril_counts_counters_when_multiple_put_on_same_creature() {
         runner.act(action).expect("action accepted");
     }
 
-    let count_of = |id: ObjectId, counter: CounterType| runner.counters(id, counter);
+    let count_of = |id: ObjectId, counter: CounterType| {
+        runner.state().objects[&id]
+            .counters(engine::game::game_object::Reader::Outside)
+            .get(&counter)
+            .copied()
+            .unwrap_or(0)
+    };
 
     assert_eq!(recipient_prompts, 2);
     assert_eq!(
@@ -161,7 +167,13 @@ fn test_kathril_counts_counters_distributed_across_multiple_creatures() {
         runner.act(action).expect("action accepted");
     }
 
-    let count_of = |id: ObjectId, counter: CounterType| runner.counters(id, counter);
+    let count_of = |id: ObjectId, counter: CounterType| {
+        runner.state().objects[&id]
+            .counters(engine::game::game_object::Reader::Outside)
+            .get(&counter)
+            .copied()
+            .unwrap_or(0)
+    };
 
     assert_eq!(recipient_prompts, 3);
     assert_eq!(
