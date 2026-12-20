@@ -5,296 +5,208 @@
   "icon": "G",
   "format": "commander",
   "version": 1,
-  "updated": "2026-11-22T00:00:00Z",
+  "updated": "2026-12-20T00:00:00Z",
   "source": "https://www.mtggoldfish.com/metagame/commander",
   "decks": [
     {
-      "name": "Ghoulcaller Gisa",
+      "name": "Zaxara, the Exemplary",
       "author": "MTGGoldfish",
-      "colors": [],
+      "colors": [
+        "G",
+        "U",
+        "B"
+      ],
       "tags": [
         "metagame"
       ],
       "main": [
         {
           "count": 1,
-          "name": "Ghoulcaller Gisa <01a0b670-e17b-76df-b77f-c77ce2ebb3ea> [FDC]"
+          "name": "Benevolent Hydra"
         },
         {
           "count": 1,
-          "name": "Engine Rat"
+          "name": "Black Sun's Zenith"
         },
         {
           "count": 1,
-          "name": "Withered Wretch"
+          "name": "Bonders' Enclave"
         },
         {
           "count": 1,
-          "name": "Unbreathing Horde"
+          "name": "Colossal Majesty"
         },
         {
           "count": 1,
-          "name": "Bitter Triumph"
+          "name": "Command Tower"
         },
         {
           "count": 1,
-          "name": "Relentless Dead"
+          "name": "Condescend"
         },
         {
           "count": 1,
-          "name": "Shambling Ghast"
+          "name": "Corpsejack Menace"
         },
         {
           "count": 1,
-          "name": "Champion of the Perished"
+          "name": "Cultivate"
         },
         {
           "count": 1,
-          "name": "Dread Wanderer"
+          "name": "Deathcap Glade"
         },
         {
           "count": 1,
-          "name": "Graveyard Marshal"
+          "name": "Demolition Field"
         },
         {
           "count": 1,
-          "name": "Tainted Adversary"
+          "name": "Doubling Season"
         },
         {
           "count": 1,
-          "name": "Lost Monarch of Ifnir"
+          "name": "Dr. Joseph M'Benga"
         },
         {
           "count": 1,
-          "name": "Murderous Rider"
+          "name": "Dreamroot Cascade"
         },
         {
           "count": 1,
-          "name": "Plague Belcher"
+          "name": "Earth, Sector 001"
         },
         {
           "count": 1,
-          "name": "Tomb Tyrant"
+          "name": "Exotic Orchard"
         },
         {
           "count": 1,
-          "name": "Zombie Master"
+          "name": "Flooded Grove"
         },
         {
           "count": 1,
-          "name": "Jadar, Ghoulcaller of Nephalia"
+          "name": "Goldvein Hydra"
         },
         {
           "count": 1,
-          "name": "Chronicle of Victory"
+          "name": "Primordial Hydra"
         },
         {
           "count": 1,
-          "name": "Banner of Kinship"
+          "name": "Growing Rites of Itlimoc"
         },
         {
           "count": 1,
-          "name": "Vanquisher's Banner"
+          "name": "Hinterland Harbor"
         },
         {
           "count": 1,
-          "name": "Jet Medallion"
+          "name": "Hooded Hydra"
         },
         {
           "count": 1,
-          "name": "Kindred Dominance"
+          "name": "Hungering Hydra"
         },
         {
           "count": 1,
-          "name": "Metallic Mimic"
+          "name": "Hydroid Krasis"
         },
         {
           "count": 1,
-          "name": "Adaptive Automaton"
+          "name": "Ingenious Prodigy"
         },
         {
           "count": 1,
-          "name": "The Soul Stone"
+          "name": "Hardened Scales"
         },
         {
           "count": 1,
-          "name": "Vampiric Tutor"
+          "name": "Inspiring Call"
         },
         {
           "count": 1,
-          "name": "Imperial Seal"
+          "name": "Kodama's Reach"
         },
         {
           "count": 1,
-          "name": "Archenemy's Charm"
+          "name": "Managorger Hydra"
         },
         {
           "count": 1,
-          "name": "Dismember"
+          "name": "Nature's Lore"
         },
         {
           "count": 1,
-          "name": "Zombie Apocalypse"
+          "name": "Nev, the Practical Dean"
         },
         {
           "count": 1,
-          "name": "Damnation"
+          "name": "Nexos"
         },
         {
           "count": 1,
-          "name": "Feed the Swarm"
+          "name": "Nyxborn Hydra"
         },
         {
           "count": 1,
-          "name": "Mutavault"
+          "name": "Open the Way"
         },
         {
           "count": 1,
-          "name": "Soulstone Sanctuary"
+          "name": "Opulent Palace"
         },
         {
           "count": 1,
-          "name": "Unholy Grotto"
+          "name": "Path of Ancestry"
         },
         {
           "count": 1,
-          "name": "Nykthos, Shrine to Nyx"
+          "name": "Pest Infestation"
         },
         {
           "count": 1,
-          "name": "Cavern of Souls"
+          "name": "Petrified Hamlet"
         },
         {
           "count": 1,
-          "name": "Takenuma, Abandoned Mire"
+          "name": "Profane Tutor"
         },
         {
           "count": 1,
-          "name": "Gix's Command"
+          "name": "Protean Hydra"
         },
         {
           "count": 1,
-          "name": "Liliana, Dreadhorde General"
+          "name": "Pull from Tomorrow"
         },
         {
           "count": 1,
-          "name": "Snuff Out"
+          "name": "Rampant Growth"
         },
         {
           "count": 1,
-          "name": "Vraska's Contempt"
+          "name": "Reliquary Tower"
         },
         {
           "count": 1,
-          "name": "Fell the Profane"
+          "name": "Scavenger Grounds"
         },
         {
           "count": 1,
-          "name": "Urborg, Tomb of Yawgmoth"
+          "name": "Secluded Courtyard"
         },
         {
           "count": 1,
-          "name": "Realm of Koh"
+          "name": "Shipwreck Marsh"
         },
         {
           "count": 1,
-          "name": "Ayara, First of Locthwain"
+          "name": "Silkguard"
         },
         {
           "count": 1,
-          "name": "Cemetery Reaper"
-        },
-        {
-          "count": 1,
-          "name": "Cryptbreaker"
-        },
-        {
-          "count": 1,
-          "name": "Death Baron"
-        },
-        {
-          "count": 1,
-          "name": "Diregraf Colossus"
-        },
-        {
-          "count": 1,
-          "name": "Endless Ranks of the Dead"
-        },
-        {
-          "count": 1,
-          "name": "Gravecrawler"
-        },
-        {
-          "count": 1,
-          "name": "Headless Rider"
-        },
-        {
-          "count": 1,
-          "name": "Kalitas, Traitor of Ghet"
-        },
-        {
-          "count": 1,
-          "name": "Liliana's Mastery"
-        },
-        {
-          "count": 1,
-          "name": "Liliana's Reaver"
-        },
-        {
-          "count": 1,
-          "name": "Lord of the Undead"
-        },
-        {
-          "count": 1,
-          "name": "Midnight Reaper"
-        },
-        {
-          "count": 1,
-          "name": "Phyrexian Arena"
-        },
-        {
-          "count": 1,
-          "name": "Razorlash Transmogrant"
-        },
-        {
-          "count": 1,
-          "name": "Zul Ashur, Lich Lord"
-        },
-        {
-          "count": 1,
-          "name": "Castle Locthwain"
-        },
-        {
-          "count": 1,
-          "name": "Accursed Marauder"
-        },
-        {
-          "count": 1,
-          "name": "Gray Merchant of Asphodel"
-        },
-        {
-          "count": 1,
-          "name": "Lord of the Accursed"
-        },
-        {
-          "count": 1,
-          "name": "Graveborn Muse"
-        },
-        {
-          "count": 1,
-          "name": "Undead Augur"
-        },
-        {
-          "count": 1,
-          "name": "Undead Warchief"
-        },
-        {
-          "count": 1,
-          "name": "Bontu's Monument"
-        },
-        {
-          "count": 1,
-          "name": "Patchwork Banner"
+          "name": "Steelbane Hydra"
         },
         {
           "count": 1,
@@ -302,27 +214,598 @@
         },
         {
           "count": 1,
-          "name": "Accursed Duneyard"
+          "name": "Stonecoil Serpent"
         },
         {
           "count": 1,
-          "name": "Phyrexian Tower"
+          "name": "Tear Asunder"
         },
         {
           "count": 1,
-          "name": "Shizo, Death's Storehouse"
+          "name": "Tempt with Discovery"
         },
         {
           "count": 1,
-          "name": "Polluted Delta"
+          "name": "The Goose Mother"
         },
         {
           "count": 1,
-          "name": "Verdant Catacombs"
+          "name": "Three Tree City"
         },
         {
           "count": 1,
-          "name": "Marsh Flats"
+          "name": "Three Visits"
+        },
+        {
+          "count": 1,
+          "name": "Twilight Mire"
+        },
+        {
+          "count": 1,
+          "name": "Tyvar's Stand"
+        },
+        {
+          "count": 1,
+          "name": "Voracious Hydra"
+        },
+        {
+          "count": 1,
+          "name": "Wastewood Verge"
+        },
+        {
+          "count": 1,
+          "name": "Pemmin's Aura"
+        },
+        {
+          "count": 1,
+          "name": "Woodland Cemetery"
+        },
+        {
+          "count": 1,
+          "name": "Yavimaya Hollow"
+        },
+        {
+          "count": 1,
+          "name": "Yavimaya, Cradle of Growth"
+        },
+        {
+          "count": 1,
+          "name": "Zagoth Triome"
+        },
+        {
+          "count": 1,
+          "name": "Zaxara, the Exemplary"
+        },
+        {
+          "count": 1,
+          "name": "Unbound Flourishing"
+        },
+        {
+          "count": 1,
+          "name": "Wild Growth"
+        },
+        {
+          "count": 1,
+          "name": "Profane Command"
+        },
+        {
+          "count": 1,
+          "name": "Retribution of the Ancients"
+        },
+        {
+          "count": 1,
+          "name": "Repulsive Mutation"
+        },
+        {
+          "count": 1,
+          "name": "Terrasymbiosis"
+        },
+        {
+          "count": 1,
+          "name": "Arcane Signet"
+        },
+        {
+          "count": 1,
+          "name": "Kami of Whispered Hopes"
+        },
+        {
+          "count": 1,
+          "name": "Kodama of the West Tree"
+        },
+        {
+          "count": 1,
+          "name": "Selvala, Heart of the Wilds"
+        },
+        {
+          "count": 1,
+          "name": "Atomize"
+        },
+        {
+          "count": 1,
+          "name": "Mathemagics"
+        },
+        {
+          "count": 1,
+          "name": "Ferenginar"
+        },
+        {
+          "count": 1,
+          "name": "Villainous Wealth"
+        },
+        {
+          "count": 1,
+          "name": "Freed from the Real"
+        },
+        {
+          "count": 7,
+          "name": "Forest"
+        },
+        {
+          "count": 5,
+          "name": "Island"
+        },
+        {
+          "count": 4,
+          "name": "Swamp"
+        },
+        {
+          "count": 1,
+          "name": "Exsanguinate"
+        },
+        {
+          "count": 1,
+          "name": "Rampaging Yao Guai"
+        },
+        {
+          "count": 1,
+          "name": "Power Sink"
+        },
+        {
+          "count": 1,
+          "name": "Zimone, Infinite Analyst"
+        },
+        {
+          "count": 1,
+          "name": "Birds of Paradise"
+        }
+      ],
+      "sideboard": [
+        {
+          "count": 1,
+          "name": "Kinetic Ooze"
+        },
+        {
+          "count": 1,
+          "name": "Putrefy"
+        },
+        {
+          "count": 1,
+          "name": "Wonder"
+        },
+        {
+          "count": 1,
+          "name": "Brass Infiniscope"
+        },
+        {
+          "count": 1,
+          "name": "Macabre Waltz"
+        },
+        {
+          "count": 1,
+          "name": "Skyshroud Claim"
+        },
+        {
+          "count": 1,
+          "name": "Beast Within"
+        },
+        {
+          "count": 1,
+          "name": "Death Wind"
+        }
+      ]
+    },
+    {
+      "name": "Y'shtola, Night's Blessed",
+      "author": "MTGGoldfish",
+      "colors": [
+        "U",
+        "W",
+        "B"
+      ],
+      "tags": [
+        "metagame"
+      ],
+      "main": [
+        {
+          "count": 1,
+          "name": "Arcane Sanctum"
+        },
+        {
+          "count": 1,
+          "name": "Ash Barrens"
+        },
+        {
+          "count": 1,
+          "name": "Choked Estuary"
+        },
+        {
+          "count": 1,
+          "name": "Command Tower"
+        },
+        {
+          "count": 1,
+          "name": "Drowned Catacomb"
+        },
+        {
+          "count": 1,
+          "name": "Evolving Wilds"
+        },
+        {
+          "count": 1,
+          "name": "Exotic Orchard"
+        },
+        {
+          "count": 1,
+          "name": "Fetid Heath"
+        },
+        {
+          "count": 1,
+          "name": "Glacial Fortress"
+        },
+        {
+          "count": 4,
+          "name": "Island"
+        },
+        {
+          "count": 1,
+          "name": "Isolated Chapel"
+        },
+        {
+          "count": 1,
+          "name": "Path of Ancestry"
+        },
+        {
+          "count": 4,
+          "name": "Plains"
+        },
+        {
+          "count": 1,
+          "name": "Port Town"
+        },
+        {
+          "count": 1,
+          "name": "Prairie Stream"
+        },
+        {
+          "count": 1,
+          "name": "Shineshadow Snarl"
+        },
+        {
+          "count": 1,
+          "name": "Starting Town"
+        },
+        {
+          "count": 1,
+          "name": "Sunken Hollow"
+        },
+        {
+          "count": 1,
+          "name": "Sunken Ruins"
+        },
+        {
+          "count": 4,
+          "name": "Swamp"
+        },
+        {
+          "count": 1,
+          "name": "Underground River"
+        },
+        {
+          "count": 1,
+          "name": "Ishgard, the Holy See"
+        },
+        {
+          "count": 1,
+          "name": "Sol Ring"
+        },
+        {
+          "count": 1,
+          "name": "Arcane Signet"
+        },
+        {
+          "count": 1,
+          "name": "Swiftfoot Boots"
+        },
+        {
+          "count": 1,
+          "name": "Talisman of Dominance"
+        },
+        {
+          "count": 1,
+          "name": "Talisman of Hierarchy"
+        },
+        {
+          "count": 1,
+          "name": "Talisman of Progress"
+        },
+        {
+          "count": 1,
+          "name": "Thought Vessel"
+        },
+        {
+          "count": 1,
+          "name": "Archaeomancer's Map"
+        },
+        {
+          "count": 1,
+          "name": "Relic of Legends"
+        },
+        {
+          "count": 1,
+          "name": "Bolas's Citadel"
+        },
+        {
+          "count": 1,
+          "name": "Commander's Sphere"
+        },
+        {
+          "count": 1,
+          "name": "Authority of the Consuls"
+        },
+        {
+          "count": 1,
+          "name": "Lunar Convocation"
+        },
+        {
+          "count": 1,
+          "name": "Ophidian Eye"
+        },
+        {
+          "count": 1,
+          "name": "Phyrexian Arena"
+        },
+        {
+          "count": 1,
+          "name": "Propaganda"
+        },
+        {
+          "count": 1,
+          "name": "Ghostly Prison"
+        },
+        {
+          "count": 1,
+          "name": "Fandaniel, Telophoroi Ascian"
+        },
+        {
+          "count": 1,
+          "name": "Papalymo Totolymo"
+        },
+        {
+          "count": 1,
+          "name": "Mangara, the Diplomat"
+        },
+        {
+          "count": 1,
+          "name": "Ishai, Ojutai Dragonspeaker"
+        },
+        {
+          "count": 1,
+          "name": "Lyse Hext"
+        },
+        {
+          "count": 1,
+          "name": "Enduring Tenacity"
+        },
+        {
+          "count": 1,
+          "name": "Scrawling Crawler"
+        },
+        {
+          "count": 1,
+          "name": "Loran of the Third Path"
+        },
+        {
+          "count": 1,
+          "name": "Tataru Taru"
+        },
+        {
+          "count": 1,
+          "name": "Emet-Selch of the Third Seat"
+        },
+        {
+          "count": 1,
+          "name": "Voracious Tome-Skimmer"
+        },
+        {
+          "count": 1,
+          "name": "Vindicate"
+        },
+        {
+          "count": 1,
+          "name": "Transpose"
+        },
+        {
+          "count": 1,
+          "name": "Chain Assassination"
+        },
+        {
+          "count": 1,
+          "name": "Counterspell"
+        },
+        {
+          "count": 1,
+          "name": "Fated Clash"
+        },
+        {
+          "count": 1,
+          "name": "Aetherize"
+        },
+        {
+          "count": 1,
+          "name": "Brainstorm"
+        },
+        {
+          "count": 1,
+          "name": "Swords to Plowshares"
+        },
+        {
+          "count": 1,
+          "name": "Breathe Your Last"
+        },
+        {
+          "count": 1,
+          "name": "Promise of Loyalty"
+        },
+        {
+          "count": 1,
+          "name": "Mortify"
+        },
+        {
+          "count": 1,
+          "name": "Exsanguinate"
+        },
+        {
+          "count": 1,
+          "name": "Restoration Magic"
+        },
+        {
+          "count": 1,
+          "name": "Magic Damper"
+        },
+        {
+          "count": 1,
+          "name": "Syphon Mind"
+        },
+        {
+          "count": 1,
+          "name": "Gods Willing"
+        },
+        {
+          "count": 1,
+          "name": "Void Rend"
+        },
+        {
+          "count": 1,
+          "name": "Eagle Vision"
+        },
+        {
+          "count": 1,
+          "name": "Stargaze"
+        },
+        {
+          "count": 1,
+          "name": "Feign Death"
+        },
+        {
+          "count": 1,
+          "name": "Stroke of Midnight"
+        },
+        {
+          "count": 1,
+          "name": "Stock Up"
+        },
+        {
+          "count": 1,
+          "name": "An Offer You Can't Refuse"
+        },
+        {
+          "count": 1,
+          "name": "Protection Magic"
+        },
+        {
+          "count": 1,
+          "name": "Refute"
+        },
+        {
+          "count": 1,
+          "name": "Temporal Trespass"
+        },
+        {
+          "count": 1,
+          "name": "Snuff Out"
+        },
+        {
+          "count": 1,
+          "name": "Cut a Deal"
+        },
+        {
+          "count": 1,
+          "name": "Lethal Scheme"
+        },
+        {
+          "count": 1,
+          "name": "Y'shtola, Night's Blessed"
+        },
+        {
+          "count": 1,
+          "name": "Summon: Bahamut"
+        },
+        {
+          "count": 1,
+          "name": "Archmage Emeritus"
+        },
+        {
+          "count": 1,
+          "name": "Terramorphic Expanse"
+        },
+        {
+          "count": 1,
+          "name": "Contaminated Landscape"
+        },
+        {
+          "count": 1,
+          "name": "Fabled Passage"
+        },
+        {
+          "count": 1,
+          "name": "Mind Stone"
+        },
+        {
+          "count": 1,
+          "name": "Boggart Trawler"
+        },
+        {
+          "count": 1,
+          "name": "Sheltered by Ghosts"
+        },
+        {
+          "count": 1,
+          "name": "Command Beacon"
+        },
+        {
+          "count": 1,
+          "name": "Cryptic Command"
+        },
+        {
+          "count": 1,
+          "name": "Countersquall"
+        }
+      ],
+      "sideboard": []
+    },
+    {
+      "name": "Sauron, the Dark Lord",
+      "author": "MTGGoldfish",
+      "colors": [
+        "B",
+        "R",
+        "U"
+      ],
+      "tags": [
+        "metagame"
+      ],
+      "main": [
+        {
+          "count": 1,
+          "name": "Sauron, the Dark Lord"
+        },
+        {
+          "count": 1,
+          "name": "Blazemire Verge"
+        },
+        {
+          "count": 1,
+          "name": "Blood Crypt"
         },
         {
           "count": 1,
@@ -330,726 +813,363 @@
         },
         {
           "count": 1,
-          "name": "Prismatic Vista"
+          "name": "Command Tower"
         },
         {
           "count": 1,
-          "name": "The Unicomplex"
+          "name": "Dragonskull Summit"
         },
         {
           "count": 1,
-          "name": "Minas Morgul, Dark Fortress"
+          "name": "Drowned Catacomb"
         },
         {
           "count": 1,
-          "name": "Hive of the Eye Tyrant"
+          "name": "Gloomlake Verge"
         },
         {
-          "count": 18,
-          "name": "Swamp <276> [FDN]"
+          "count": 1,
+          "name": "Haunted Ridge"
+        },
+        {
+          "count": 4,
+          "name": "Island"
+        },
+        {
+          "count": 1,
+          "name": "Luxury Suite"
+        },
+        {
+          "count": 1,
+          "name": "Maze of Ith"
+        },
+        {
+          "count": 1,
+          "name": "Morphic Pool"
+        },
+        {
+          "count": 3,
+          "name": "Mountain"
+        },
+        {
+          "count": 1,
+          "name": "Polluted Delta"
+        },
+        {
+          "count": 1,
+          "name": "Reflecting Pool"
+        },
+        {
+          "count": 1,
+          "name": "Reliquary Tower"
+        },
+        {
+          "count": 1,
+          "name": "Rogue's Passage"
+        },
+        {
+          "count": 1,
+          "name": "Shipwreck Marsh"
+        },
+        {
+          "count": 1,
+          "name": "Shivan Reef"
+        },
+        {
+          "count": 1,
+          "name": "Steam Vents"
+        },
+        {
+          "count": 1,
+          "name": "Stormcarved Coast"
+        },
+        {
+          "count": 1,
+          "name": "Sulfur Falls"
+        },
+        {
+          "count": 1,
+          "name": "Sulfurous Springs"
+        },
+        {
+          "count": 4,
+          "name": "Swamp"
+        },
+        {
+          "count": 1,
+          "name": "Training Center"
+        },
+        {
+          "count": 1,
+          "name": "Underground River"
+        },
+        {
+          "count": 1,
+          "name": "Urborg, Tomb of Yawgmoth"
+        },
+        {
+          "count": 1,
+          "name": "Watery Grave"
+        },
+        {
+          "count": 1,
+          "name": "An Offer You Can't Refuse"
+        },
+        {
+          "count": 1,
+          "name": "Dark Ritual"
+        },
+        {
+          "count": 1,
+          "name": "Flashback"
+        },
+        {
+          "count": 1,
+          "name": "Kederekt Parasite"
+        },
+        {
+          "count": 1,
+          "name": "Malakir Rebirth"
+        },
+        {
+          "count": 1,
+          "name": "Ranger's Firebrand"
+        },
+        {
+          "count": 1,
+          "name": "Reanimate"
+        },
+        {
+          "count": 1,
+          "name": "Sol Ring"
+        },
+        {
+          "count": 1,
+          "name": "Stifle"
+        },
+        {
+          "count": 1,
+          "name": "Swan Song"
+        },
+        {
+          "count": 1,
+          "name": "Winds of Change"
+        },
+        {
+          "count": 1,
+          "name": "Animate Dead"
+        },
+        {
+          "count": 1,
+          "name": "Arcane Denial"
+        },
+        {
+          "count": 1,
+          "name": "Arcane Signet"
+        },
+        {
+          "count": 1,
+          "name": "Dimir Signet"
+        },
+        {
+          "count": 1,
+          "name": "Feed the Swarm"
+        },
+        {
+          "count": 1,
+          "name": "Glorious Gale"
+        },
+        {
+          "count": 1,
+          "name": "Infernal Grasp"
+        },
+        {
+          "count": 1,
+          "name": "Liliana's Caress"
+        },
+        {
+          "count": 1,
+          "name": "Mind Stone"
+        },
+        {
+          "count": 1,
+          "name": "Nightscape Familiar"
+        },
+        {
+          "count": 1,
+          "name": "Orcish Bowmasters"
+        },
+        {
+          "count": 1,
+          "name": "Rakdos Signet"
+        },
+        {
+          "count": 1,
+          "name": "Soothing of Smeagol"
+        },
+        {
+          "count": 1,
+          "name": "Talisman of Creativity"
+        },
+        {
+          "count": 1,
+          "name": "Talisman of Dominance"
+        },
+        {
+          "count": 1,
+          "name": "Talisman of Indulgence"
+        },
+        {
+          "count": 1,
+          "name": "Chromatic Lantern"
+        },
+        {
+          "count": 1,
+          "name": "Claim the Precious"
+        },
+        {
+          "count": 1,
+          "name": "Dark Deal"
+        },
+        {
+          "count": 1,
+          "name": "Glint-Horn Buccaneer"
+        },
+        {
+          "count": 1,
+          "name": "Jace's Archivist"
+        },
+        {
+          "count": 1,
+          "name": "Magmakin Artillerist"
+        },
+        {
+          "count": 1,
+          "name": "Magus of the Wheel"
+        },
+        {
+          "count": 1,
+          "name": "Megrim"
+        },
+        {
+          "count": 1,
+          "name": "Molten Psyche"
+        },
+        {
+          "count": 1,
+          "name": "Necromancy"
+        },
+        {
+          "count": 1,
+          "name": "Propaganda"
+        },
+        {
+          "count": 1,
+          "name": "Sauron's Ransom"
+        },
+        {
+          "count": 1,
+          "name": "Scrawling Crawler"
+        },
+        {
+          "count": 1,
+          "name": "Sink into Stupor"
+        },
+        {
+          "count": 1,
+          "name": "Toxic Deluge"
+        },
+        {
+          "count": 1,
+          "name": "Underworld Dreams"
+        },
+        {
+          "count": 1,
+          "name": "Victimize"
+        },
+        {
+          "count": 1,
+          "name": "Windfall"
+        },
+        {
+          "count": 1,
+          "name": "Astonishing Spider-Man"
+        },
+        {
+          "count": 1,
+          "name": "Brallin, Skyshark Rider"
+        },
+        {
+          "count": 1,
+          "name": "Damnation"
+        },
+        {
+          "count": 1,
+          "name": "Fate Unraveler"
+        },
+        {
+          "count": 1,
+          "name": "Sakashima of a Thousand Faces"
+        },
+        {
+          "count": 1,
+          "name": "Sheoldred, the Apocalypse"
+        },
+        {
+          "count": 1,
+          "name": "Solphim, Mayhem Dominus"
+        },
+        {
+          "count": 1,
+          "name": "Spark Double"
+        },
+        {
+          "count": 1,
+          "name": "The One Ring"
+        },
+        {
+          "count": 1,
+          "name": "Whispering Madness"
+        },
+        {
+          "count": 1,
+          "name": "Archfiend of Ifnir"
+        },
+        {
+          "count": 1,
+          "name": "In the Darkness Bind Them"
+        },
+        {
+          "count": 1,
+          "name": "Nekusar, the Mindrazer"
+        },
+        {
+          "count": 1,
+          "name": "Ob Nixilis, the Hate-Twisted"
+        },
+        {
+          "count": 1,
+          "name": "Psychosis Crawler"
+        },
+        {
+          "count": 1,
+          "name": "Reforge the Soul"
+        },
+        {
+          "count": 1,
+          "name": "Bladecoil Serpent"
+        },
+        {
+          "count": 1,
+          "name": "Bolas's Citadel"
         }
       ],
       "sideboard": []
     },
     {
-      "name": "The Borg Queen",
-      "author": "MTGGoldfish",
-      "colors": [],
-      "tags": [
-        "metagame"
-      ],
-      "main": [
-        {
-          "count": 1,
-          "name": "The Borg Queen <01a15aa7-963d-79c0-83a7-1b5fd5a8191c> [TRC]"
-        },
-        {
-          "count": 2,
-          "name": "Plains <01a08238-6964-7861-b077-7c3bab95d961> [FRA] (F)"
-        },
-        {
-          "count": 2,
-          "name": "Island <01a08238-6b29-7649-9ea9-98e9aaeb574d> [FRA] (F)"
-        },
-        {
-          "count": 2,
-          "name": "Swamp <01a08238-6cd2-7c4a-b5b4-effa3941dac5> [FRA] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Spire of Industry <01a1793f-cc78-77d3-a7e0-9e183ba4d7e0> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Command Tower <01a1793f-b28c-7aee-b0bc-d1b12963b200> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Glacial Fortress <01a1793f-bd93-75dc-9532-66f3b91dcec0> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Port Town <01a1793f-c505-707f-8ceb-bd8849230b20> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Prairie Stream <01a1793f-c65b-7798-badd-5c37377bcf3b> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Skycloud Expanse <01a1793f-cb19-7bb2-8ee5-408d61a9e6bd> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Hallowed Fountain <019f61bf-4f72-73c0-9302-241c281fcb7f> [TRK]"
-        },
-        {
-          "count": 1,
-          "name": "Eclipsed Steppe <01a1793f-b703-7b85-b9d0-f2cd88b7a345> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Isolated Chapel <01a1793f-c0bd-7c40-b302-81d9bd7a5270> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Shineshadow Snarl <01a1793f-c9c4-752b-8ac4-35a6e27f50f5> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Godless Shrine <019f61bf-5b88-7a8e-ba2a-e07d80189ee2> [TRK] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Choked Estuary <01a1793f-b10a-71b5-ae25-a5a9e9650964> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Drowned Catacomb <01a1793f-b544-738f-950d-9889805cb2ef> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Morphic Pool <01a1793f-c234-75ec-824e-e62791743a28> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Watery Grave <019f61bf-523b-733b-9ef9-6d5c4321232f> [TRK] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Academy Ruins <01a1793f-ae69-7aa5-9869-5f88e6936c4f> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Deserted Temple <borderless> [EOS] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Fomori Vault <019e2d6d-961c-7769-bc73-8e5a85735338> [BIG]"
-        },
-        {
-          "count": 1,
-          "name": "Phyrexian Tower [UZ]"
-        },
-        {
-          "count": 1,
-          "name": "Reliquary Tower <surge foil> [40K] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Strip Mine <borderless> [EOS]"
-        },
-        {
-          "count": 1,
-          "name": "Urza's Saga [MH2]"
-        },
-        {
-          "count": 1,
-          "name": "Ancient Tomb <borderless> [EOS]"
-        },
-        {
-          "count": 1,
-          "name": "Blinkmoth Nexus <borderless - galaxy foil> [EOS] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Shore Leave Planet <01a1793f-acd8-78be-a88c-24a6d09a10be> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "The Unicomplex <01a15a99-d875-7e0f-912d-b6b0e168e421> [TRK] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Uthros, Titanic Godcore <borderless> [EOE]"
-        },
-        {
-          "count": 1,
-          "name": "Susur Secundi, Void Altar [EOE]"
-        },
-        {
-          "count": 1,
-          "name": "Tomb Fortress <surge foil> [40K] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Borg Cube <01a15a96-116d-75b2-a4c7-4c037c2107e8> [TRK] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Central Plexus Core <01a17948-4cc9-7cda-a21b-5502f83d6ed1> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Queen's Diamond <01a1793f-8c95-7236-b421-f84182ac236f> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Mystic Forge <surge foil> [40K] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Lightning Greaves [CMD]"
-        },
-        {
-          "count": 1,
-          "name": "Skullclamp <01a1793f-9eba-7de8-8aa1-f09c4274cff8> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Thran Dynamo <borderless> [CMM]"
-        },
-        {
-          "count": 1,
-          "name": "Krark-Clan Ironworks [5DN]"
-        },
-        {
-          "count": 1,
-          "name": "Semblance Anvil <retro> [BRR]"
-        },
-        {
-          "count": 1,
-          "name": "The Soul Stone [SPM]"
-        },
-        {
-          "count": 1,
-          "name": "Talisman of Dominance <01a1793f-a5f4-7b25-95ae-6dcc02db815e> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Talisman of Hierarchy <01a1793f-a71b-7165-9c9a-ffe91ba62a07> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Talisman of Progress <01a1793f-a844-70ba-b66c-0f224afda740> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Mind Stone <surge foil - 244> [40K] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Arcane Signet <surge foil - 227> [40K] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Sol Ring <surge foil - 249> [40K] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Thought Vessel <surge foil> [40K] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Mox Opal [2XM]"
-        },
-        {
-          "count": 1,
-          "name": "Death Is Irrelevant <01a160a6-08db-7f40-a59b-dc3c6c1fc040> [TRK]"
-        },
-        {
-          "count": 1,
-          "name": "Biotransference <surge foil> [40K] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Collective Override <01a1793f-7ecd-7aa5-a4c9-eeb3e24ec915> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Return to Dust <01a1793f-5600-7bf5-88f3-6349fc50d56c> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Disallow <01a1793f-67a1-73f5-9443-8c269ab96cec> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Anguished Unmaking <01a1793f-8834-7b51-b878-c4134a42f92b> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Borg Incursion <01a1793f-4639-711a-8be4-8f83c3a0c712> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Emergency Regeneration <01a1793f-4783-7505-944b-dfdacde23236> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Dispatch <01a1793f-54bc-78b2-9b33-b07ec1437350> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Their Name Is Death <surge foil> [40K] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Battle of Wolf 359 <01a1793f-6f19-7169-bbbd-aae09902b1a7> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Agadeem's Awakening [ZNR]"
-        },
-        {
-          "count": 1,
-          "name": "Toxic Deluge <01a1793f-7678-7ce5-95d1-1a7a2ee40b9d> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Resistance Is Futile <01a15a93-42c3-71b2-a5d8-c3f9f206f1fd> [TRK] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Insatiable Avarice [OTJ] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Mycosynth Golem [5DN]"
-        },
-        {
-          "count": 1,
-          "name": "Krang, Utrom Warlord <Japan Showcase> [TMT] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Cityscape Leveler [BRO] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Crystalline Entity <019f61bf-39b9-7425-bff8-534fbf5c4a15> [TRK] (F)"
-        },
-        {
-          "count": 1,
-          "name": "One, Borg Evolved <01a1793f-85ec-74e5-a6d8-e26b0409781b> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Cybermen Squadron <extended> [WHO] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Auton Soldier [WHO]"
-        },
-        {
-          "count": 1,
-          "name": "Urza, Chief Artificer <extended> [BRC]"
-        },
-        {
-          "count": 1,
-          "name": "Necron Deathmark <surge foil> [40K] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Canoptek Spyder <surge foil> [40K] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Cryptothrall <surge foil> [40K] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Hugh, First of Many <01a1793f-8218-772e-b98a-ab2230e3279e> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Primary Unimatrix Adjunct <01a1694a-a7ec-7355-a2d7-5f36329efd7e> [TRK] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Urza, Lord High Artificer [MH1]"
-        },
-        {
-          "count": 1,
-          "name": "Locutus of Borg <01a1793f-8427-7203-a1b9-89eb0718fd79> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Ambulatory Reactor <01a1793f-5921-7d61-87b1-3d597e01a08b> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Co-Option Adjutant <01a1793f-5cf7-71c3-aea1-31cee05ad3e9> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Reclamation Specialist <01a1793f-72e9-7a42-ad80-afa999711623> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Ultron, Artificial Malevolence <019e932c-859c-76e2-a615-9fdd0c4378e0> [MSH] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Skorpekh Lord <surge foil> [40K] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Scrap Trawler <schematics> [BRR] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Liberator, Urza's Battlethopter [BRO]"
-        },
-        {
-          "count": 1,
-          "name": "Overflow Submatrix <01a17de4-2cbb-7102-a735-ec4b2f51b6ac> [TRK] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Psychomancer <surge foil> [40K] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Extraction Integrant <01a1793f-70e9-7be6-86ad-ba16b94fad1a> [TRC]"
-        },
-        {
-          "count": 1,
-          "name": "Cyberman Patrol [WHO] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Chronomancer <surge foil> [40K] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Etherium Sculptor [EOC]"
-        },
-        {
-          "count": 1,
-          "name": "Seven of Nine, Unassimilated <01a15a92-0559-7b55-af27-c94654eb193c> [TRK] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Esper Sentinel [MH2]"
-        },
-        {
-          "count": 1,
-          "name": "Collation Trimatrix <01a18d5a-792c-739e-b8eb-2416ddec49ee> [TRK] (F)"
-        }
-      ],
-      "sideboard": []
-    },
-    {
-      "name": "Giada, Font of Hope",
-      "author": "MTGGoldfish",
-      "colors": [],
-      "tags": [
-        "metagame"
-      ],
-      "main": [
-        {
-          "count": 1,
-          "name": "Liliana the Faultless <019f70fa-6bc6-7922-8be5-b3129f79a790> [FRA]"
-        },
-        {
-          "count": 1,
-          "name": "Segovian Angel [MH1]"
-        },
-        {
-          "count": 1,
-          "name": "Bishop of Wings [M20]"
-        },
-        {
-          "count": 1,
-          "name": "Metallic Mimic [AER]"
-        },
-        {
-          "count": 1,
-          "name": "Serra Avenger [TSP]"
-        },
-        {
-          "count": 1,
-          "name": "Youthful Valkyrie [FDN]"
-        },
-        {
-          "count": 1,
-          "name": "Angel of Vitality [FDN]"
-        },
-        {
-          "count": 1,
-          "name": "Angelic Sleuth [NCC]"
-        },
-        {
-          "count": 1,
-          "name": "Dazzling Angel [FDN]"
-        },
-        {
-          "count": 1,
-          "name": "Inspiring Overseer [FDN]"
-        },
-        {
-          "count": 1,
-          "name": "Metropolis Reformer [MAT]"
-        },
-        {
-          "count": 1,
-          "name": "Righteous Valkyrie [KHM]"
-        },
-        {
-          "count": 1,
-          "name": "Starnheim Aspirant [KHM]"
-        },
-        {
-          "count": 1,
-          "name": "Wojek Investigator [MKM]"
-        },
-        {
-          "count": 1,
-          "name": "Lyra, Archangel of Dawn <01a08c89-42e7-7765-b249-e9e7a75e5ab1> [FRA]"
-        },
-        {
-          "count": 1,
-          "name": "Angelic Field Marshal [CMM]"
-        },
-        {
-          "count": 1,
-          "name": "Archangel of Tithes [ORI]"
-        },
-        {
-          "count": 1,
-          "name": "Exemplar of Light [FDN]"
-        },
-        {
-          "count": 1,
-          "name": "Firemane Commando [MOC]"
-        },
-        {
-          "count": 1,
-          "name": "Gisela, the Broken Blade [EMN]"
-        },
-        {
-          "count": 1,
-          "name": "Merchant of Truth [MKC]"
-        },
-        {
-          "count": 1,
-          "name": "Thraben Watcher [MH2]"
-        },
-        {
-          "count": 1,
-          "name": "Herald of War [J25]"
-        },
-        {
-          "count": 1,
-          "name": "Lyra Dawnbringer [FDN]"
-        },
-        {
-          "count": 1,
-          "name": "Norn's Choirmaster [ONC]"
-        },
-        {
-          "count": 1,
-          "name": "Sigarda's Vanguard [MIC]"
-        },
-        {
-          "count": 1,
-          "name": "Steel Seraph [BRO]"
-        },
-        {
-          "count": 1,
-          "name": "Valkyrie Harbinger [J22]"
-        },
-        {
-          "count": 1,
-          "name": "Angel of the Ruins [MH3]"
-        },
-        {
-          "count": 1,
-          "name": "Bruna, the Fading Light [EMN]"
-        },
-        {
-          "count": 1,
-          "name": "Emeria Shepherd [ZNC]"
-        },
-        {
-          "count": 1,
-          "name": "Ob Nixilis, the Ascended <01a0ab04-0ad1-7862-9f12-e79d3591cee3> [FRC]"
-        },
-        {
-          "count": 1,
-          "name": "Herald of Eternal Dawn [FDN]"
-        },
-        {
-          "count": 1,
-          "name": "Sephara, Sky's Blade [CMM]"
-        },
-        {
-          "count": 1,
-          "name": "Avacyn, Angel of Hope [AVR]"
-        },
-        {
-          "count": 1,
-          "name": "Austere Command [CLB]"
-        },
-        {
-          "count": 1,
-          "name": "Kindred Judgment <01a0a17b-a5fe-7834-829f-bd5b552bbbc7> [FRA]"
-        },
-        {
-          "count": 1,
-          "name": "Path to Exile [PRM-WPN] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Restoration Magic [FIN]"
-        },
-        {
-          "count": 1,
-          "name": "Swords to Plowshares [MKC]"
-        },
-        {
-          "count": 1,
-          "name": "Fateful Absence [MID]"
-        },
-        {
-          "count": 1,
-          "name": "Generous Gift [WOC]"
-        },
-        {
-          "count": 1,
-          "name": "Stroke of Midnight [WOE]"
-        },
-        {
-          "count": 1,
-          "name": "Unbreakable Formation [RNA] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Clever Concealment [FIC]"
-        },
-        {
-          "count": 1,
-          "name": "Mox Amber <retro> [BRR]"
-        },
-        {
-          "count": 1,
-          "name": "Sol Ring [CLB]"
-        },
-        {
-          "count": 1,
-          "name": "Arcane Signet [C21]"
-        },
-        {
-          "count": 1,
-          "name": "Lightning Greaves [MRD]"
-        },
-        {
-          "count": 1,
-          "name": "Pearl Medallion <borderless> [MH3]"
-        },
-        {
-          "count": 1,
-          "name": "Swiftfoot Boots [FDN]"
-        },
-        {
-          "count": 1,
-          "name": "Tome of Legends [MKC]"
-        },
-        {
-          "count": 1,
-          "name": "Archaeomancer's Map [FIC]"
-        },
-        {
-          "count": 1,
-          "name": "Heraldic Banner [FDN]"
-        },
-        {
-          "count": 1,
-          "name": "Patchwork Banner [BLB]"
-        },
-        {
-          "count": 1,
-          "name": "The Wind Crystal [FIN]"
-        },
-        {
-          "count": 1,
-          "name": "Vanquisher's Banner [CMM]"
-        },
-        {
-          "count": 1,
-          "name": "Authority of the Consuls [FIC]"
-        },
-        {
-          "count": 1,
-          "name": "Folk Hero [CLB] (F)"
-        },
-        {
-          "count": 1,
-          "name": "Court of Grace [CMR]"
-        },
-        {
-          "count": 1,
-          "name": "Search the Premises [MH2]"
-        },
-        {
-          "count": 1,
-          "name": "Serra the Benevolent [MH1]"
-        },
-        {
-          "count": 16,
-          "name": "Plains <272> [FDN]"
-        },
-        {
-          "count": 15,
-          "name": "Plains <273> [FDN]"
-        },
-        {
-          "count": 1,
-          "name": "Bonders' Enclave [CMM]"
-        },
-        {
-          "count": 1,
-          "name": "Radiant Fountain [M21]"
-        },
-        {
-          "count": 1,
-          "name": "Secluded Steppe [C15]"
-        },
-        {
-          "count": 1,
-          "name": "Seraph Sanctuary [AVR]"
-        },
-        {
-          "count": 1,
-          "name": "Temple of the False God <019d4a1a-d595-792a-a873-983014968f22> [SOC]"
-        },
-        {
-          "count": 1,
-          "name": "War Room [CMM]"
-        },
-        {
-          "count": 1,
-          "name": "Giada, Font of Hope <01a0b670-e04f-7c42-941c-16e6e0cc9387> [FDC]"
-        }
-      ],
-      "sideboard": []
-    },
-    {
-      "name": "Jace, Multiverse Architect",
+      "name": "Nekusar, the Mindrazer",
       "author": "MTGGoldfish",
       "colors": [
-        "W",
         "U",
         "B",
         "R"
@@ -1060,650 +1180,99 @@
       "main": [
         {
           "count": 1,
-          "name": "Volcanic Island"
+          "name": "Underworld Dreams"
         },
         {
           "count": 1,
-          "name": "Fellwar Stone"
+          "name": "Teferi's Puzzle Box"
         },
         {
           "count": 1,
-          "name": "Sauron, the Dark Lord"
+          "name": "Fate Unraveler"
         },
         {
           "count": 1,
-          "name": "Lingering Souls"
+          "name": "Razorkin Needlehead"
         },
         {
           "count": 1,
-          "name": "Glacial Fortress"
+          "name": "Waste Not"
         },
         {
           "count": 1,
-          "name": "Plains"
+          "name": "Sheoldred, the Apocalypse"
         },
         {
           "count": 1,
-          "name": "Plateau"
+          "name": "Orcish Bowmasters"
         },
         {
           "count": 1,
-          "name": "Fabled Passage"
+          "name": "Tergrid, God of Fright"
         },
         {
           "count": 1,
-          "name": "White Sun's Twilight"
+          "name": "Phyrexian Tyranny"
         },
         {
           "count": 1,
-          "name": "The Elderspell"
+          "name": "Megrim"
         },
         {
           "count": 1,
-          "name": "Skrelv's Hive"
+          "name": "Wheel and Deal"
         },
         {
           "count": 1,
-          "name": "Split Up"
+          "name": "Tainted Strike"
         },
         {
           "count": 1,
-          "name": "Exotic Orchard"
+          "name": "Grafted Exoskeleton"
         },
         {
           "count": 1,
-          "name": "Arid Mesa"
+          "name": "Mindcrank"
         },
         {
           "count": 1,
-          "name": "Haunted Ridge"
+          "name": "Iron Maiden"
         },
         {
           "count": 1,
-          "name": "Reality Shift"
+          "name": "Lightning Greaves"
         },
         {
           "count": 1,
-          "name": "Reflecting Pool"
+          "name": "Swiftfoot Boots"
         },
         {
           "count": 1,
-          "name": "Experimental Augury"
+          "name": "Commit // Memory"
         },
         {
           "count": 1,
-          "name": "The Eternal Wanderer"
+          "name": "Arcane Denial"
         },
         {
           "count": 1,
-          "name": "Underground River"
+          "name": "Fierce Guardianship"
         },
         {
           "count": 1,
-          "name": "Chandra, Flamecaller"
+          "name": "Force of Will"
         },
         {
           "count": 1,
-          "name": "Path to Exile"
+          "name": "Force of Negation"
         },
         {
           "count": 1,
-          "name": "Karn's Bastion"
+          "name": "Deflecting Swat"
         },
         {
           "count": 1,
-          "name": "Command Tower"
-        },
-        {
-          "count": 1,
-          "name": "Void Rend"
-        },
-        {
-          "count": 1,
-          "name": "Memnarch, the Warden"
-        },
-        {
-          "count": 1,
-          "name": "Sulfurous Springs"
-        },
-        {
-          "count": 1,
-          "name": "Raffine's Tower"
-        },
-        {
-          "count": 1,
-          "name": "Overlord of the Mistmoors"
-        },
-        {
-          "count": 1,
-          "name": "Teferi's Protection"
-        },
-        {
-          "count": 1,
-          "name": "Secure the Wastes"
-        },
-        {
-          "count": 1,
-          "name": "Come Back Wrong"
-        },
-        {
-          "count": 1,
-          "name": "Ashen Rider"
-        },
-        {
-          "count": 1,
-          "name": "Dreadhorde Invasion"
-        },
-        {
-          "count": 1,
-          "name": "Island"
-        },
-        {
-          "count": 1,
-          "name": "Godless Shrine"
-        },
-        {
-          "count": 1,
-          "name": "Scalding Tarn"
-        },
-        {
-          "count": 1,
-          "name": "Talisman of Creativity"
-        },
-        {
-          "count": 1,
-          "name": "Talisman of Progress"
-        },
-        {
-          "count": 1,
-          "name": "Venser, Fervent Forger"
-        },
-        {
-          "count": 1,
-          "name": "Mountain"
-        },
-        {
-          "count": 1,
-          "name": "Monologue Tax"
-        },
-        {
-          "count": 1,
-          "name": "Restoration Seminar"
-        },
-        {
-          "count": 1,
-          "name": "Benevolent Offering"
-        },
-        {
-          "count": 1,
-          "name": "Xander's Lounge"
-        },
-        {
-          "count": 1,
-          "name": "Goatnap"
-        },
-        {
-          "count": 1,
-          "name": "Swamp"
-        },
-        {
-          "count": 1,
-          "name": "Martial Coup"
-        },
-        {
-          "count": 1,
-          "name": "Isperia, Supreme Judge"
-        },
-        {
-          "count": 1,
-          "name": "Blasphemous Act"
-        },
-        {
-          "count": 1,
-          "name": "Badlands"
-        },
-        {
-          "count": 1,
-          "name": "Dreamtide Whale"
-        },
-        {
-          "count": 1,
-          "name": "Jace, Architect of Thought"
-        },
-        {
-          "count": 1,
-          "name": "Saheeli, Sublime Artificer"
-        },
-        {
-          "count": 1,
-          "name": "Sorin, Solemn Visitor"
-        },
-        {
-          "count": 1,
-          "name": "Mass Polymorph"
-        },
-        {
-          "count": 1,
-          "name": "Scrubland"
-        },
-        {
-          "count": 1,
-          "name": "Path of Ancestry"
-        },
-        {
-          "count": 1,
-          "name": "Shivan Reef"
-        },
-        {
-          "count": 1,
-          "name": "Elspeth, Sun's Champion"
-        },
-        {
-          "count": 1,
-          "name": "Will Kenrith"
-        },
-        {
-          "count": 1,
-          "name": "Caves of Koilos"
-        },
-        {
-          "count": 1,
-          "name": "Whirlwind of Thought"
-        },
-        {
-          "count": 1,
-          "name": "Ripples of Potential"
-        },
-        {
-          "count": 1,
-          "name": "Elspeth, Storm Slayer"
-        },
-        {
-          "count": 1,
-          "name": "Mordenkainen"
-        },
-        {
-          "count": 1,
-          "name": "Raugrin Triome"
-        },
-        {
-          "count": 1,
-          "name": "Promise of Loyalty"
-        },
-        {
-          "count": 1,
-          "name": "Kilo, Apogee Mind"
-        },
-        {
-          "count": 1,
-          "name": "Chromatic Lantern"
-        },
-        {
-          "count": 1,
-          "name": "Deserted Beach"
-        },
-        {
-          "count": 1,
-          "name": "Tezzeret, Artifice Master"
-        },
-        {
-          "count": 1,
-          "name": "Ob Nixilis, the Ascended"
-        },
-        {
-          "count": 1,
-          "name": "The Ur-Sphinx"
-        },
-        {
-          "count": 1,
-          "name": "Gilded Lotus"
-        },
-        {
-          "count": 1,
-          "name": "Vraska, Betrayal's Sting"
-        },
-        {
-          "count": 1,
-          "name": "Bloodstained Mire"
-        },
-        {
-          "count": 1,
-          "name": "Tezzeret's Gambit"
-        },
-        {
-          "count": 1,
-          "name": "Cursed Mirror"
-        },
-        {
-          "count": 1,
-          "name": "Underground Sea"
-        },
-        {
-          "count": 1,
-          "name": "Sol Ring"
-        },
-        {
-          "count": 1,
-          "name": "Talisman of Indulgence"
-        },
-        {
-          "count": 1,
-          "name": "Shattered Sanctum"
-        },
-        {
-          "count": 1,
-          "name": "Savai Triome"
-        },
-        {
-          "count": 1,
-          "name": "Sacred Foundry"
-        },
-        {
-          "count": 1,
-          "name": "Tundra"
-        },
-        {
-          "count": 1,
-          "name": "Kykar, Wind's Fury"
-        },
-        {
-          "count": 1,
-          "name": "Arcane Signet"
-        },
-        {
-          "count": 1,
-          "name": "Narset, Enlightened Master"
-        },
-        {
-          "count": 1,
-          "name": "Swords to Plowshares"
-        },
-        {
-          "count": 1,
-          "name": "Grand Crescendo"
-        },
-        {
-          "count": 1,
-          "name": "Battlefield Forge"
-        },
-        {
-          "count": 1,
-          "name": "Sundown Pass"
-        },
-        {
-          "count": 1,
-          "name": "Marsh Flats"
-        },
-        {
-          "count": 1,
-          "name": "Liliana, Dreadhorde General"
-        },
-        {
-          "count": 1,
-          "name": "Talisman of Dominance"
-        },
-        {
-          "count": 1,
-          "name": "Talisman of Conviction"
-        },
-        {
-          "count": 1,
-          "name": "Sorin, Lord of Innistrad"
-        },
-        {
-          "count": 1,
-          "name": "Teferi, Who Slows the Sunset"
-        },
-        {
-          "count": 1,
-          "name": "Jace, Multiverse Architect"
-        }
-      ],
-      "sideboard": []
-    },
-    {
-      "name": "Jean-Luc Picard, Luminary",
-      "author": "MTGGoldfish",
-      "colors": [
-        "U",
-        "R",
-        "W"
-      ],
-      "tags": [
-        "metagame"
-      ],
-      "main": [
-        {
-          "count": 1,
-          "name": "Borg Scout Sphere"
-        },
-        {
-          "count": 1,
-          "name": "Class-F Shuttlecraft"
-        },
-        {
-          "count": 1,
-          "name": "Inspirit, Flagship Vessel"
-        },
-        {
-          "count": 1,
-          "name": "Rhystic Study"
-        },
-        {
-          "count": 1,
-          "name": "The Seriema"
-        },
-        {
-          "count": 1,
-          "name": "Worn Powerstone"
-        },
-        {
-          "count": 1,
-          "name": "Jhoira, Weatherlight Captain"
-        },
-        {
-          "count": 1,
-          "name": "Jean-Luc Picard, Luminary"
-        },
-        {
-          "count": 1,
-          "name": "Esper Sentinel"
-        },
-        {
-          "count": 13,
-          "name": "Island"
-        },
-        {
-          "count": 13,
-          "name": "Mountain"
-        },
-        {
-          "count": 12,
-          "name": "Plains"
-        },
-        {
-          "count": 1,
-          "name": "Beverly Crusher, Ship's Doctor"
-        },
-        {
-          "count": 1,
-          "name": "Captain Jean-Luc Picard"
-        },
-        {
-          "count": 1,
-          "name": "Chief Miles O'Brien"
-        },
-        {
-          "count": 1,
-          "name": "Mr. Spock, Science Officer"
-        },
-        {
-          "count": 1,
-          "name": "Data, Exploring Humanity"
-        },
-        {
-          "count": 1,
-          "name": "Tom Paris, Risk-Taker"
-        },
-        {
-          "count": 1,
-          "name": "Sol Ring"
-        },
-        {
-          "count": 1,
-          "name": "Arcane Signet"
-        },
-        {
-          "count": 1,
-          "name": "Foundry Inspector"
-        },
-        {
-          "count": 1,
-          "name": "Dawnsire, Sunstar Dreadnought"
-        },
-        {
-          "count": 1,
-          "name": "Deep Space 9"
-        },
-        {
-          "count": 1,
-          "name": "Extinguisher Battleship"
-        },
-        {
-          "count": 1,
-          "name": "Honor-Worn Shaku"
-        },
-        {
-          "count": 1,
-          "name": "Relic of Legends"
-        },
-        {
-          "count": 1,
-          "name": "Shuttlecraft Galileo"
-        },
-        {
-          "count": 1,
-          "name": "Simulacrum Synthesizer"
-        },
-        {
-          "count": 1,
-          "name": "Starship Enterprise"
-        },
-        {
-          "count": 1,
-          "name": "Primary Unimatrix Adjunct"
-        },
-        {
-          "count": 1,
-          "name": "The Needs of the Many"
-        },
-        {
-          "count": 1,
-          "name": "Dawn's Truce"
-        },
-        {
-          "count": 1,
-          "name": "Grand Crescendo"
-        },
-        {
-          "count": 1,
-          "name": "Path to Exile"
-        },
-        {
-          "count": 1,
-          "name": "Perch Protection"
-        },
-        {
-          "count": 1,
-          "name": "The Beacon of Kahless"
-        },
-        {
-          "count": 1,
-          "name": "The Eternity Elevator"
-        },
-        {
-          "count": 1,
-          "name": "The Mightstone and Weakstone"
-        },
-        {
-          "count": 1,
-          "name": "Type-03 Borg Vessel"
-        },
-        {
-          "count": 1,
-          "name": "U.S.S. Prometheus, Prototype"
-        },
-        {
-          "count": 1,
-          "name": "U.S.S. Enterprise-A, Free Spirit"
-        },
-        {
-          "count": 1,
-          "name": "U.S.S. Enterprise-E, Sovereign"
-        },
-        {
-          "count": 1,
-          "name": "Uthros Research Craft"
-        },
-        {
-          "count": 1,
-          "name": "Warmaker Gunship"
-        },
-        {
-          "count": 1,
-          "name": "Brad Boimler, Eager Ensign"
-        },
-        {
-          "count": 1,
-          "name": "Cyberdrive Awakener"
-        },
-        {
-          "count": 1,
-          "name": "Geordi La Forge, Innovator"
-        },
-        {
-          "count": 1,
-          "name": "Kilo, Apogee Mind"
-        },
-        {
-          "count": 1,
-          "name": "Lt. Cmdr. Geordi La Forge"
-        },
-        {
-          "count": 1,
-          "name": "Reg Barclay, Fidgety Fantasist"
-        },
-        {
-          "count": 1,
-          "name": "Urza, Lord Protector"
-        },
-        {
-          "count": 1,
-          "name": "Vic Fontaine, One Night Only"
-        },
-        {
-          "count": 1,
-          "name": "Worf, Son of Mogh"
-        },
-        {
-          "count": 1,
-          "name": "Sulu, Heroic Helmsman"
-        },
-        {
-          "count": 1,
-          "name": "Emrakul's Messenger"
-        },
-        {
-          "count": 1,
-          "name": "Mischievous Mystic"
-        },
-        {
-          "count": 1,
-          "name": "Prince Imrahil the Fair"
-        },
-        {
-          "count": 1,
-          "name": "An Offer You Can't Refuse"
+          "name": "Abrade"
         },
         {
           "count": 1,
@@ -1711,58 +1280,115 @@
         },
         {
           "count": 1,
-          "name": "Swords to Plowshares"
+          "name": "Negate"
         },
         {
           "count": 1,
-          "name": "Dovin's Veto"
+          "name": "Bedevil"
         },
         {
           "count": 1,
-          "name": "Pongify"
+          "name": "Terminate"
         },
         {
           "count": 1,
-          "name": "Chromatic Lantern"
+          "name": "Chaos Warp"
         },
         {
           "count": 1,
-          "name": "Organic Extinction"
+          "name": "An Offer You Can't Refuse"
         },
         {
           "count": 1,
-          "name": "Patriar's Seal"
-        }
-      ],
-      "sideboard": []
-    },
-    {
-      "name": "Edgar Markov",
-      "author": "MTGGoldfish",
-      "colors": [
-        "B",
-        "R",
-        "W"
-      ],
-      "tags": [
-        "metagame"
-      ],
-      "main": [
-        {
-          "count": 1,
-          "name": "Edgar Markov"
+          "name": "Narset's Reversal"
         },
         {
           "count": 1,
-          "name": "Akroma's Will"
+          "name": "Ashiok, Dream Render"
         },
         {
           "count": 1,
-          "name": "Anguished Unmaking"
+          "name": "Withering Torment"
         },
         {
           "count": 1,
-          "name": "Anointed Procession"
+          "name": "Villainous Wrath"
+        },
+        {
+          "count": 1,
+          "name": "Toxic Deluge"
+        },
+        {
+          "count": 1,
+          "name": "Cyclonic Rift"
+        },
+        {
+          "count": 1,
+          "name": "Delayed Blast Fireball"
+        },
+        {
+          "count": 1,
+          "name": "Windfall"
+        },
+        {
+          "count": 1,
+          "name": "Aetherize"
+        },
+        {
+          "count": 1,
+          "name": "Jace's Archivist"
+        },
+        {
+          "count": 1,
+          "name": "Magus of the Wheel"
+        },
+        {
+          "count": 1,
+          "name": "Wheel of Misfortune"
+        },
+        {
+          "count": 1,
+          "name": "Whispering Madness"
+        },
+        {
+          "count": 1,
+          "name": "Dark Deal"
+        },
+        {
+          "count": 1,
+          "name": "Wheel of Fortune"
+        },
+        {
+          "count": 1,
+          "name": "Echo of Eons"
+        },
+        {
+          "count": 1,
+          "name": "Winds of Change"
+        },
+        {
+          "count": 1,
+          "name": "Demonic Tutor"
+        },
+        {
+          "count": 1,
+          "name": "Vampiric Tutor"
+        },
+        {
+          "count": 1,
+          "name": "Mystical Tutor"
+        },
+        {
+          "count": 1,
+          "name": "Memory Jar"
+        },
+        {
+          "count": 1,
+          "name": "Forced Fruition"
+        },
+        {
+          "count": 1,
+          "name": "Sol Ring"
         },
         {
           "count": 1,
@@ -1770,23 +1396,35 @@
         },
         {
           "count": 1,
-          "name": "Arid Mesa"
+          "name": "Talisman of Dominance"
         },
         {
           "count": 1,
-          "name": "Arnyn, Deathbloom Botanist"
+          "name": "Talisman of Indulgence"
         },
         {
           "count": 1,
-          "name": "Ashnod's Altar"
+          "name": "Dimir Signet"
         },
         {
           "count": 1,
-          "name": "Badlands"
+          "name": "Rakdos Signet"
         },
         {
           "count": 1,
-          "name": "Baron Bertram Graywater"
+          "name": "Izzet Signet"
+        },
+        {
+          "count": 1,
+          "name": "Mind Stone"
+        },
+        {
+          "count": 1,
+          "name": "Talisman of Creativity"
+        },
+        {
+          "count": 1,
+          "name": "Chromatic Lantern"
         },
         {
           "count": 1,
@@ -1794,67 +1432,11 @@
         },
         {
           "count": 1,
-          "name": "Blood Artist"
+          "name": "Wayfarer's Bauble"
         },
         {
           "count": 1,
-          "name": "Blood Crypt"
-        },
-        {
-          "count": 1,
-          "name": "Bloodchief Ascension"
-        },
-        {
-          "count": 1,
-          "name": "Bloodletter of Aclazotz"
-        },
-        {
-          "count": 1,
-          "name": "Bloodline Recollector"
-        },
-        {
-          "count": 1,
-          "name": "Bloodstained Mire"
-        },
-        {
-          "count": 1,
-          "name": "Brightclimb Pathway"
-        },
-        {
-          "count": 1,
-          "name": "Captivating Vampire"
-        },
-        {
-          "count": 1,
-          "name": "Cavern of Souls"
-        },
-        {
-          "count": 1,
-          "name": "Champion of Dusk"
-        },
-        {
-          "count": 1,
-          "name": "Charismatic Conqueror"
-        },
-        {
-          "count": 1,
-          "name": "Chrome Mox"
-        },
-        {
-          "count": 1,
-          "name": "City of Brass"
-        },
-        {
-          "count": 1,
-          "name": "Clavileno, First of the Blessed"
-        },
-        {
-          "count": 1,
-          "name": "Clever Concealment"
-        },
-        {
-          "count": 1,
-          "name": "Coat of Arms"
+          "name": "Solemn Simulacrum"
         },
         {
           "count": 1,
@@ -1862,11 +1444,1023 @@
         },
         {
           "count": 1,
-          "name": "Cordial Vampire"
+          "name": "Exotic Orchard"
         },
         {
           "count": 1,
-          "name": "Cruel Celebrant"
+          "name": "Polluted Delta"
+        },
+        {
+          "count": 1,
+          "name": "Bloodstained Mire"
+        },
+        {
+          "count": 1,
+          "name": "Scalding Tarn"
+        },
+        {
+          "count": 1,
+          "name": "Flooded Strand"
+        },
+        {
+          "count": 1,
+          "name": "Verdant Catacombs"
+        },
+        {
+          "count": 1,
+          "name": "Arid Mesa"
+        },
+        {
+          "count": 1,
+          "name": "Xander's Lounge"
+        },
+        {
+          "count": 1,
+          "name": "Watery Grave"
+        },
+        {
+          "count": 1,
+          "name": "Blood Crypt"
+        },
+        {
+          "count": 1,
+          "name": "Steam Vents"
+        },
+        {
+          "count": 1,
+          "name": "Morphic Pool"
+        },
+        {
+          "count": 1,
+          "name": "Luxury Suite"
+        },
+        {
+          "count": 1,
+          "name": "Training Center"
+        },
+        {
+          "count": 1,
+          "name": "Shipwreck Marsh"
+        },
+        {
+          "count": 1,
+          "name": "Haunted Ridge"
+        },
+        {
+          "count": 1,
+          "name": "Stormcarved Coast"
+        },
+        {
+          "count": 1,
+          "name": "Drowned Catacomb"
+        },
+        {
+          "count": 1,
+          "name": "Dragonskull Summit"
+        },
+        {
+          "count": 1,
+          "name": "Sulfur Falls"
+        },
+        {
+          "count": 1,
+          "name": "Undercity Sewers"
+        },
+        {
+          "count": 1,
+          "name": "Raucous Theater"
+        },
+        {
+          "count": 1,
+          "name": "Thundering Falls"
+        },
+        {
+          "count": 1,
+          "name": "Bojuka Bog"
+        },
+        {
+          "count": 3,
+          "name": "Island"
+        },
+        {
+          "count": 3,
+          "name": "Swamp"
+        },
+        {
+          "count": 3,
+          "name": "Mountain"
+        },
+        {
+          "count": 1,
+          "name": "Nekusar, the Mindrazer"
+        }
+      ],
+      "sideboard": [
+        {
+          "count": 1,
+          "name": "Scrawling Crawler"
+        }
+      ]
+    },
+    {
+      "name": "Sythis, Harvest's Hand",
+      "author": "MTGGoldfish",
+      "colors": [
+        "W",
+        "G"
+      ],
+      "tags": [
+        "metagame"
+      ],
+      "main": [
+        {
+          "count": 1,
+          "name": "Tempest Technique"
+        },
+        {
+          "count": 1,
+          "name": "Static Snare"
+        },
+        {
+          "count": 1,
+          "name": "Enchantress's Presence"
+        },
+        {
+          "count": 1,
+          "name": "Sanctum Weaver"
+        },
+        {
+          "count": 1,
+          "name": "Sterling Grove"
+        },
+        {
+          "count": 1,
+          "name": "Jukai Naturalist"
+        },
+        {
+          "count": 1,
+          "name": "Sigil of the Empty Throne"
+        },
+        {
+          "count": 1,
+          "name": "Setessan Champion"
+        },
+        {
+          "count": 1,
+          "name": "Mesa Enchantress"
+        },
+        {
+          "count": 1,
+          "name": "Eidolon of Blossoms"
+        },
+        {
+          "count": 1,
+          "name": "Wild Growth"
+        },
+        {
+          "count": 1,
+          "name": "Utopia Sprawl"
+        },
+        {
+          "count": 1,
+          "name": "Fertile Ground"
+        },
+        {
+          "count": 1,
+          "name": "Darksteel Mutation"
+        },
+        {
+          "count": 1,
+          "name": "Kenrith's Transformation"
+        },
+        {
+          "count": 1,
+          "name": "Satyr Enchanter"
+        },
+        {
+          "count": 1,
+          "name": "Archon of Sun's Grace"
+        },
+        {
+          "count": 1,
+          "name": "Ghostly Prison"
+        },
+        {
+          "count": 1,
+          "name": "Alseid of Life's Bounty"
+        },
+        {
+          "count": 1,
+          "name": "Herald of the Pantheon"
+        },
+        {
+          "count": 1,
+          "name": "Verduran Enchantress"
+        },
+        {
+          "count": 1,
+          "name": "Courser of Kruphix"
+        },
+        {
+          "count": 1,
+          "name": "Ajani's Chosen"
+        },
+        {
+          "count": 1,
+          "name": "Spirited Companion"
+        },
+        {
+          "count": 1,
+          "name": "Trickster's Elk"
+        },
+        {
+          "count": 1,
+          "name": "Farseek"
+        },
+        {
+          "count": 1,
+          "name": "Three Visits"
+        },
+        {
+          "count": 1,
+          "name": "Nature's Lore"
+        },
+        {
+          "count": 1,
+          "name": "Kodama's Reach"
+        },
+        {
+          "count": 1,
+          "name": "Sol Ring"
+        },
+        {
+          "count": 1,
+          "name": "Arcane Signet"
+        },
+        {
+          "count": 1,
+          "name": "All That Glitters"
+        },
+        {
+          "count": 1,
+          "name": "Ethereal Armor"
+        },
+        {
+          "count": 1,
+          "name": "Seal of Cleansing"
+        },
+        {
+          "count": 1,
+          "name": "Ancestral Mask"
+        },
+        {
+          "count": 1,
+          "name": "Grasp of Fate"
+        },
+        {
+          "count": 1,
+          "name": "Seal of Primordium"
+        },
+        {
+          "count": 1,
+          "name": "Strength of the Harvest"
+        },
+        {
+          "count": 1,
+          "name": "Solitary Confinement"
+        },
+        {
+          "count": 1,
+          "name": "Abundant Growth"
+        },
+        {
+          "count": 1,
+          "name": "Overgrowth"
+        },
+        {
+          "count": 1,
+          "name": "Rancor"
+        },
+        {
+          "count": 1,
+          "name": "Whip Silk"
+        },
+        {
+          "count": 1,
+          "name": "Wolfwillow Haven"
+        },
+        {
+          "count": 1,
+          "name": "Rest in Peace"
+        },
+        {
+          "count": 1,
+          "name": "Banishing Light"
+        },
+        {
+          "count": 1,
+          "name": "Song of the Dryads"
+        },
+        {
+          "count": 1,
+          "name": "Ossification"
+        },
+        {
+          "count": 1,
+          "name": "Karmic Justice"
+        },
+        {
+          "count": 1,
+          "name": "Lignify"
+        },
+        {
+          "count": 1,
+          "name": "Oblivion Ring"
+        },
+        {
+          "count": 1,
+          "name": "Soul Snare"
+        },
+        {
+          "count": 1,
+          "name": "Gift of Paradise"
+        },
+        {
+          "count": 1,
+          "name": "Decanter of Endless Water"
+        },
+        {
+          "count": 1,
+          "name": "Selesnya Signet"
+        },
+        {
+          "count": 1,
+          "name": "Talisman of Unity"
+        },
+        {
+          "count": 1,
+          "name": "Command Tower"
+        },
+        {
+          "count": 1,
+          "name": "Canopy Vista"
+        },
+        {
+          "count": 1,
+          "name": "Sunpetal Grove"
+        },
+        {
+          "count": 1,
+          "name": "Sungrass Prairie"
+        },
+        {
+          "count": 1,
+          "name": "Celestial Ancient"
+        },
+        {
+          "count": 1,
+          "name": "Arasta of the Endless Web"
+        },
+        {
+          "count": 1,
+          "name": "Generous Visitor"
+        },
+        {
+          "count": 1,
+          "name": "Calix, Destiny's Hand"
+        },
+        {
+          "count": 17,
+          "name": "Plains"
+        },
+        {
+          "count": 18,
+          "name": "Forest"
+        },
+        {
+          "count": 1,
+          "name": "Sythis, Harvest's Hand"
+        }
+      ],
+      "sideboard": []
+    },
+    {
+      "name": "Jace, Multiverse Architect",
+      "author": "MTGGoldfish",
+      "colors": [
+        "U",
+        "R",
+        "W",
+        "B"
+      ],
+      "tags": [
+        "metagame"
+      ],
+      "main": [
+        {
+          "count": 1,
+          "name": "Absolute Virtue"
+        },
+        {
+          "count": 1,
+          "name": "Akroma, Angel of Fury"
+        },
+        {
+          "count": 1,
+          "name": "Arcane Signet"
+        },
+        {
+          "count": 1,
+          "name": "Archfiend of Despair"
+        },
+        {
+          "count": 1,
+          "name": "Archon of Cruelty"
+        },
+        {
+          "count": 1,
+          "name": "Avacyn, Angel of Horror"
+        },
+        {
+          "count": 1,
+          "name": "Azorius Signet"
+        },
+        {
+          "count": 1,
+          "name": "Battlefield Forge"
+        },
+        {
+          "count": 1,
+          "name": "Brainstorm"
+        },
+        {
+          "count": 1,
+          "name": "Brainsurge"
+        },
+        {
+          "count": 1,
+          "name": "Caves of Koilos"
+        },
+        {
+          "count": 1,
+          "name": "Chandra, Torch of Defiance"
+        },
+        {
+          "count": 1,
+          "name": "Chromatic Lantern"
+        },
+        {
+          "count": 1,
+          "name": "Clifftop Retreat"
+        },
+        {
+          "count": 1,
+          "name": "Command Tower"
+        },
+        {
+          "count": 1,
+          "name": "Counterspell"
+        },
+        {
+          "count": 1,
+          "name": "Currency Converter"
+        },
+        {
+          "count": 1,
+          "name": "Cursed Mirror"
+        },
+        {
+          "count": 1,
+          "name": "Dack Fayden, Helping Hand"
+        },
+        {
+          "count": 1,
+          "name": "Darksteel Angel"
+        },
+        {
+          "count": 1,
+          "name": "Despark"
+        },
+        {
+          "count": 1,
+          "name": "Dimir Signet"
+        },
+        {
+          "count": 1,
+          "name": "Dreadhorde Invasion"
+        },
+        {
+          "count": 1,
+          "name": "Drowned Catacomb"
+        },
+        {
+          "count": 1,
+          "name": "Elspeth, Sun's Champion"
+        },
+        {
+          "count": 1,
+          "name": "Exotic Orchard"
+        },
+        {
+          "count": 1,
+          "name": "Fabled Passage"
+        },
+        {
+          "count": 1,
+          "name": "Fact or Fiction"
+        },
+        {
+          "count": 1,
+          "name": "Fatehold Charm"
+        },
+        {
+          "count": 1,
+          "name": "Fetid Heath"
+        },
+        {
+          "count": 1,
+          "name": "Flawless Maneuver"
+        },
+        {
+          "count": 1,
+          "name": "Gideon's Memorial"
+        },
+        {
+          "count": 1,
+          "name": "Glacial Fortress"
+        },
+        {
+          "count": 1,
+          "name": "Grand Crescendo"
+        },
+        {
+          "count": 3,
+          "name": "Island"
+        },
+        {
+          "count": 1,
+          "name": "Isolated Chapel"
+        },
+        {
+          "count": 1,
+          "name": "Izzet Signet"
+        },
+        {
+          "count": 1,
+          "name": "Jhoira, Weatherlight Corsair"
+        },
+        {
+          "count": 1,
+          "name": "Kher Keep"
+        },
+        {
+          "count": 1,
+          "name": "Lingering Souls"
+        },
+        {
+          "count": 1,
+          "name": "Martial Coup"
+        },
+        {
+          "count": 1,
+          "name": "Mass Polymorph"
+        },
+        {
+          "count": 1,
+          "name": "Memnarch, the Warden"
+        },
+        {
+          "count": 2,
+          "name": "Mountain"
+        },
+        {
+          "count": 1,
+          "name": "Mystic Gate"
+        },
+        {
+          "count": 1,
+          "name": "Nissa, Leyline Tamer"
+        },
+        {
+          "count": 1,
+          "name": "Ob Nixilis, the Ascended"
+        },
+        {
+          "count": 1,
+          "name": "Occult Epiphany"
+        },
+        {
+          "count": 1,
+          "name": "Omnath, Locus of the Void"
+        },
+        {
+          "count": 1,
+          "name": "Overlord of the Mistmoors"
+        },
+        {
+          "count": 1,
+          "name": "Path of Ancestry"
+        },
+        {
+          "count": 1,
+          "name": "Path to Exile"
+        },
+        {
+          "count": 1,
+          "name": "Perilous Landscape"
+        },
+        {
+          "count": 4,
+          "name": "Plains"
+        },
+        {
+          "count": 1,
+          "name": "Plan for All Outcomes"
+        },
+        {
+          "count": 1,
+          "name": "Prairie Stream"
+        },
+        {
+          "count": 1,
+          "name": "Propaganda"
+        },
+        {
+          "count": 1,
+          "name": "Proteus Staff"
+        },
+        {
+          "count": 1,
+          "name": "Radiant Summit"
+        },
+        {
+          "count": 1,
+          "name": "Rakdos Signet"
+        },
+        {
+          "count": 1,
+          "name": "Reflecting Pool"
+        },
+        {
+          "count": 1,
+          "name": "Restless Anchorage"
+        },
+        {
+          "count": 1,
+          "name": "Restless Spire"
+        },
+        {
+          "count": 1,
+          "name": "Fellwar Stone"
+        },
+        {
+          "count": 1,
+          "name": "Secure the Wastes"
+        },
+        {
+          "count": 1,
+          "name": "Serra's Emissary"
+        },
+        {
+          "count": 1,
+          "name": "Shivan Reef"
+        },
+        {
+          "count": 1,
+          "name": "Skrelv's Hive"
+        },
+        {
+          "count": 1,
+          "name": "Sol Ring"
+        },
+        {
+          "count": 1,
+          "name": "Staff of the Storyteller"
+        },
+        {
+          "count": 1,
+          "name": "Stroke of Midnight"
+        },
+        {
+          "count": 1,
+          "name": "Sulfur Falls"
+        },
+        {
+          "count": 1,
+          "name": "Sulfurous Springs"
+        },
+        {
+          "count": 1,
+          "name": "Sunfall"
+        },
+        {
+          "count": 1,
+          "name": "Sunken Ruins"
+        },
+        {
+          "count": 2,
+          "name": "Swamp"
+        },
+        {
+          "count": 1,
+          "name": "Swords to Plowshares"
+        },
+        {
+          "count": 1,
+          "name": "Synthetic Destiny"
+        },
+        {
+          "count": 1,
+          "name": "Talisman of Creativity"
+        },
+        {
+          "count": 1,
+          "name": "Talisman of Dominance"
+        },
+        {
+          "count": 1,
+          "name": "Talisman of Indulgence"
+        },
+        {
+          "count": 1,
+          "name": "Talisman of Progress"
+        },
+        {
+          "count": 1,
+          "name": "Tamiyo, Upriser Crowned"
+        },
+        {
+          "count": 1,
+          "name": "Turbulent Crater"
+        },
+        {
+          "count": 1,
+          "name": "Turbulent Shore"
+        },
+        {
+          "count": 1,
+          "name": "Turbulent Wetlands"
+        },
+        {
+          "count": 1,
+          "name": "Underground River"
+        },
+        {
+          "count": 1,
+          "name": "Venser, Fervent Forger"
+        },
+        {
+          "count": 1,
+          "name": "Whirlwind of Thought"
+        },
+        {
+          "count": 1,
+          "name": "White Sun's Twilight"
+        },
+        {
+          "count": 1,
+          "name": "Windcrag Siege"
+        },
+        {
+          "count": 1,
+          "name": "Jace, Multiverse Architect"
+        },
+        {
+          "count": 1,
+          "name": "Contaminated Landscape"
+        }
+      ],
+      "sideboard": []
+    },
+    {
+      "name": "Yawgmoth, Thran Physician",
+      "author": "MTGGoldfish",
+      "colors": [
+        "B"
+      ],
+      "tags": [
+        "metagame"
+      ],
+      "main": [
+        {
+          "count": 1,
+          "name": "Sol Ring"
+        },
+        {
+          "count": 1,
+          "name": "Arcane Signet"
+        },
+        {
+          "count": 1,
+          "name": "The Soul Stone"
+        },
+        {
+          "count": 1,
+          "name": "Phyrexian Altar"
+        },
+        {
+          "count": 1,
+          "name": "Skullclamp"
+        },
+        {
+          "count": 1,
+          "name": "Lightning Greaves"
+        },
+        {
+          "count": 1,
+          "name": "Jet Medallion"
+        },
+        {
+          "count": 1,
+          "name": "Thought Vessel"
+        },
+        {
+          "count": 1,
+          "name": "Hancock, Ghoulish Mayor"
+        },
+        {
+          "count": 1,
+          "name": "Blood Artist"
+        },
+        {
+          "count": 1,
+          "name": "Marionette Apprentice"
+        },
+        {
+          "count": 1,
+          "name": "Opposition Agent"
+        },
+        {
+          "count": 1,
+          "name": "Dauthi Voidwalker"
+        },
+        {
+          "count": 1,
+          "name": "Gravecrawler"
+        },
+        {
+          "count": 1,
+          "name": "Crypt Ghast"
+        },
+        {
+          "count": 1,
+          "name": "Pitiless Plunderer"
+        },
+        {
+          "count": 1,
+          "name": "Mikaeus, the Unhallowed"
+        },
+        {
+          "count": 1,
+          "name": "Orcish Bowmasters"
+        },
+        {
+          "count": 1,
+          "name": "Gray Merchant of Asphodel"
+        },
+        {
+          "count": 1,
+          "name": "Endrek Sahr, Master Breeder"
+        },
+        {
+          "count": 1,
+          "name": "Sheoldred, the Apocalypse"
+        },
+        {
+          "count": 1,
+          "name": "Warren Soultrader"
+        },
+        {
+          "count": 1,
+          "name": "Ophiomancer"
+        },
+        {
+          "count": 1,
+          "name": "Ayara, First of Locthwain"
+        },
+        {
+          "count": 1,
+          "name": "Braids, Arisen Nightmare"
+        },
+        {
+          "count": 1,
+          "name": "Zulaport Cutthroat"
+        },
+        {
+          "count": 1,
+          "name": "Geralf's Messenger"
+        },
+        {
+          "count": 1,
+          "name": "Boggart Trawler"
+        },
+        {
+          "count": 1,
+          "name": "Pawn of Ulamog"
+        },
+        {
+          "count": 1,
+          "name": "Reassembling Skeleton"
+        },
+        {
+          "count": 1,
+          "name": "Nether Traitor"
+        },
+        {
+          "count": 1,
+          "name": "Butcher Ghoul"
+        },
+        {
+          "count": 1,
+          "name": "Bitterbloom Bearer"
+        },
+        {
+          "count": 1,
+          "name": "Sephiroth, Fabled SOLDIER"
+        },
+        {
+          "count": 1,
+          "name": "Bloodghast"
+        },
+        {
+          "count": 1,
+          "name": "Nine-Lives Familiar"
+        },
+        {
+          "count": 1,
+          "name": "Jadar, Ghoulcaller of Nephalia"
+        },
+        {
+          "count": 1,
+          "name": "Black Market Connections"
+        },
+        {
+          "count": 1,
+          "name": "Grave Pact"
+        },
+        {
+          "count": 1,
+          "name": "Contamination"
+        },
+        {
+          "count": 1,
+          "name": "Phyrexian Reclamation"
+        },
+        {
+          "count": 1,
+          "name": "Nest of Scarabs"
+        },
+        {
+          "count": 1,
+          "name": "The Meathook Massacre"
+        },
+        {
+          "count": 1,
+          "name": "Phyrexian Arena"
+        },
+        {
+          "count": 1,
+          "name": "Necropotence"
+        },
+        {
+          "count": 1,
+          "name": "Dreadhorde Invasion"
+        },
+        {
+          "count": 1,
+          "name": "Bitterblossom"
+        },
+        {
+          "count": 1,
+          "name": "Blight Mound"
+        },
+        {
+          "count": 1,
+          "name": "Bitter Triumph"
+        },
+        {
+          "count": 1,
+          "name": "Cabal Ritual"
+        },
+        {
+          "count": 1,
+          "name": "Deadly Rollick"
+        },
+        {
+          "count": 1,
+          "name": "Fell the Profane"
+        },
+        {
+          "count": 1,
+          "name": "Imp's Mischief"
+        },
+        {
+          "count": 1,
+          "name": "Withering Torment"
+        },
+        {
+          "count": 1,
+          "name": "Vampiric Tutor"
         },
         {
           "count": 1,
@@ -1874,11 +2468,63 @@
         },
         {
           "count": 1,
-          "name": "Dawn's Truce"
+          "name": "Hagra Mauling"
         },
         {
           "count": 1,
-          "name": "Deadly Dispute"
+          "name": "Bojuka Bog"
+        },
+        {
+          "count": 1,
+          "name": "Phyrexian Tower"
+        },
+        {
+          "count": 1,
+          "name": "Nykthos, Shrine to Nyx"
+        },
+        {
+          "count": 1,
+          "name": "Cabal Stronghold"
+        },
+        {
+          "count": 1,
+          "name": "Thespian's Stage"
+        },
+        {
+          "count": 1,
+          "name": "Barad-dur"
+        },
+        {
+          "count": 1,
+          "name": "Urborg, Tomb of Yawgmoth"
+        },
+        {
+          "count": 1,
+          "name": "Takenuma, Abandoned Mire"
+        },
+        {
+          "count": 1,
+          "name": "Spymaster's Vault"
+        },
+        {
+          "count": 22,
+          "name": "Swamp"
+        },
+        {
+          "count": 1,
+          "name": "Cabal Coffers"
+        },
+        {
+          "count": 1,
+          "name": "Tomb Fortress"
+        },
+        {
+          "count": 1,
+          "name": "Castle Locthwain"
+        },
+        {
+          "count": 1,
+          "name": "Tevesh Szat, Doom of Fools"
         },
         {
           "count": 1,
@@ -1890,219 +2536,7 @@
         },
         {
           "count": 1,
-          "name": "Dragonskull Summit"
-        },
-        {
-          "count": 1,
-          "name": "Elenda, the Dusk Rose"
-        },
-        {
-          "count": 1,
-          "name": "Emeritus of Woe"
-        },
-        {
-          "count": 1,
-          "name": "Enlightened Tutor"
-        },
-        {
-          "count": 1,
-          "name": "Fetid Heath"
-        },
-        {
-          "count": 1,
-          "name": "Gemstone Mine"
-        },
-        {
-          "count": 1,
-          "name": "Godless Shrine"
-        },
-        {
-          "count": 1,
-          "name": "Haunted Ridge"
-        },
-        {
-          "count": 1,
-          "name": "Imperial Seal"
-        },
-        {
-          "count": 1,
-          "name": "Indulgent Aristocrat"
-        },
-        {
-          "count": 1,
-          "name": "Isolated Chapel"
-        },
-        {
-          "count": 1,
-          "name": "Kindred Dominance"
-        },
-        {
-          "count": 1,
-          "name": "Knight of the Ebon Legion"
-        },
-        {
-          "count": 1,
-          "name": "Legion Lieutenant"
-        },
-        {
-          "count": 1,
-          "name": "Legion's Landing"
-        },
-        {
-          "count": 1,
-          "name": "Luxury Suite"
-        },
-        {
-          "count": 1,
-          "name": "Malakir Bloodwitch"
-        },
-        {
-          "count": 1,
-          "name": "Mana Confluence"
-        },
-        {
-          "count": 1,
-          "name": "Marsh Flats"
-        },
-        {
-          "count": 1,
-          "name": "Master of Dark Rites"
-        },
-        {
-          "count": 1,
-          "name": "Mavren Fein, Dusk Apostle"
-        },
-        {
-          "count": 1,
-          "name": "Mountain"
-        },
-        {
-          "count": 1,
-          "name": "Nullpriest of Oblivion"
-        },
-        {
-          "count": 1,
-          "name": "Olivia's Wrath"
-        },
-        {
-          "count": 1,
-          "name": "Pact of the Serpent"
-        },
-        {
-          "count": 1,
-          "name": "Path to Exile"
-        },
-        {
-          "count": 1,
-          "name": "Phyrexian Tower"
-        },
-        {
-          "count": 1,
-          "name": "Plains"
-        },
-        {
-          "count": 1,
-          "name": "Plateau"
-        },
-        {
-          "count": 1,
-          "name": "Polluted Delta"
-        },
-        {
-          "count": 1,
-          "name": "Roaming Throne"
-        },
-        {
-          "count": 1,
-          "name": "Ruthless Lawbringer"
-        },
-        {
-          "count": 1,
-          "name": "Sacred Foundry"
-        },
-        {
-          "count": 1,
-          "name": "Sanctum Seeker"
-        },
-        {
-          "count": 1,
-          "name": "Savai Triome"
-        },
-        {
-          "count": 1,
-          "name": "Scheming Silvertongue"
-        },
-        {
-          "count": 1,
-          "name": "Scrubland"
-        },
-        {
-          "count": 1,
-          "name": "Shattered Sanctum"
-        },
-        {
-          "count": 1,
-          "name": "Skullclamp"
-        },
-        {
-          "count": 1,
-          "name": "Smothering Tithe"
-        },
-        {
-          "count": 1,
-          "name": "Sol Ring"
-        },
-        {
-          "count": 1,
-          "name": "Sorin, Imperious Bloodlord"
-        },
-        {
-          "count": 1,
-          "name": "Spectator Seating"
-        },
-        {
-          "count": 1,
-          "name": "Stensian Sanguinist"
-        },
-        {
-          "count": 1,
-          "name": "Stinging Study"
-        },
-        {
-          "count": 1,
-          "name": "Stromkirk Captain"
-        },
-        {
-          "count": 1,
-          "name": "Sundown Pass"
-        },
-        {
-          "count": 2,
-          "name": "Swamp"
-        },
-        {
-          "count": 1,
-          "name": "Swords to Plowshares"
-        },
-        {
-          "count": 1,
-          "name": "Teferi's Protection"
-        },
-        {
-          "count": 1,
-          "name": "The Meathook Massacre"
-        },
-        {
-          "count": 1,
-          "name": "The One Ring"
-        },
-        {
-          "count": 1,
-          "name": "The Soul Stone"
-        },
-        {
-          "count": 1,
-          "name": "Three Tree City"
+          "name": "Feed the Swarm"
         },
         {
           "count": 1,
@@ -2110,1086 +2544,170 @@
         },
         {
           "count": 1,
-          "name": "Urborg, Tomb of Yawgmoth"
+          "name": "Damnation"
         },
         {
           "count": 1,
-          "name": "Vampire of the Dire Moon"
+          "name": "Agadeem's Awakening"
         },
         {
           "count": 1,
-          "name": "Vampiric Tutor"
-        },
-        {
-          "count": 1,
-          "name": "Vault of Champions"
-        },
-        {
-          "count": 1,
-          "name": "Vein Ripper"
-        },
-        {
-          "count": 1,
-          "name": "Verdant Catacombs"
-        },
-        {
-          "count": 1,
-          "name": "Viscera Seer"
-        },
-        {
-          "count": 1,
-          "name": "Vito, Thorn of the Dusk Rose"
-        },
-        {
-          "count": 1,
-          "name": "Welcoming Vampire"
-        }
-      ],
-      "sideboard": []
-    },
-    {
-      "name": "High Perfect Morcant",
-      "author": "MTGGoldfish",
-      "colors": [
-        "B",
-        "G"
-      ],
-      "tags": [
-        "metagame"
-      ],
-      "main": [
-        {
-          "count": 1,
-          "name": "High Perfect Morcant"
-        },
-        {
-          "count": 1,
-          "name": "Llanowar Elves"
-        },
-        {
-          "count": 1,
-          "name": "Elvish Mystic"
-        },
-        {
-          "count": 1,
-          "name": "Fyndhorn Elves"
-        },
-        {
-          "count": 1,
-          "name": "Elves of Deep Shadow"
-        },
-        {
-          "count": 1,
-          "name": "Arbor Elf"
-        },
-        {
-          "count": 1,
-          "name": "Deathrite Shaman"
-        },
-        {
-          "count": 1,
-          "name": "Formidable Speaker"
-        },
-        {
-          "count": 1,
-          "name": "Viridian Corrupter"
-        },
-        {
-          "count": 1,
-          "name": "Champions of the Perfect"
-        },
-        {
-          "count": 1,
-          "name": "Selfless Safewright"
-        },
-        {
-          "count": 1,
-          "name": "Toski, Bearer of Secrets"
-        },
-        {
-          "count": 1,
-          "name": "Glissa Sunslayer"
-        },
-        {
-          "count": 1,
-          "name": "Imperious Perfect"
-        },
-        {
-          "count": 1,
-          "name": "Elvish Archdruid"
-        },
-        {
-          "count": 1,
-          "name": "Priest of Titania"
-        },
-        {
-          "count": 1,
-          "name": "Wirewood Symbiote"
-        },
-        {
-          "count": 1,
-          "name": "Beast Whisperer"
-        },
-        {
-          "count": 1,
-          "name": "Massacre Girl, Known Killer"
-        },
-        {
-          "count": 1,
-          "name": "Necroskitter"
-        },
-        {
-          "count": 1,
-          "name": "Craterhoof Behemoth"
+          "name": "Grim Tutor"
         },
         {
           "count": 1,
           "name": "Yawgmoth, Thran Physician"
-        },
-        {
-          "count": 1,
-          "name": "Shaman of the Pack"
-        },
-        {
-          "count": 1,
-          "name": "Elvish Warmaster"
-        },
-        {
-          "count": 1,
-          "name": "Ezuri, Renegade Leader"
-        },
-        {
-          "count": 1,
-          "name": "Wood Elves"
-        },
-        {
-          "count": 1,
-          "name": "Simulacrum Shaper"
-        },
-        {
-          "count": 1,
-          "name": "Lathril, Blade of the Elves"
-        },
-        {
-          "count": 1,
-          "name": "Realmwalker"
-        },
-        {
-          "count": 1,
-          "name": "Marwyn, the Nurturer"
-        },
-        {
-          "count": 1,
-          "name": "Evolution Sage"
-        },
-        {
-          "count": 1,
-          "name": "Leaf-Crowned Visionary"
-        },
-        {
-          "count": 1,
-          "name": "Circle of Dreams Druid"
-        },
-        {
-          "count": 1,
-          "name": "Species Specialist"
-        },
-        {
-          "count": 1,
-          "name": "Morcant's Loyalist"
-        },
-        {
-          "count": 1,
-          "name": "Lys Alana Huntmaster"
-        },
-        {
-          "count": 1,
-          "name": "Patriarch's Bidding"
-        },
-        {
-          "count": 1,
-          "name": "Haunting Voyage"
-        },
-        {
-          "count": 1,
-          "name": "Toxic Deluge"
-        },
-        {
-          "count": 1,
-          "name": "Elvish Promenade"
-        },
-        {
-          "count": 1,
-          "name": "Shamanic Revelation"
-        },
-        {
-          "count": 1,
-          "name": "Triumph of the Hordes"
-        },
-        {
-          "count": 1,
-          "name": "Demonic Tutor"
-        },
-        {
-          "count": 1,
-          "name": "Kindred Dominance"
-        },
-        {
-          "count": 1,
-          "name": "Natural Order"
-        },
-        {
-          "count": 1,
-          "name": "Abrupt Decay"
-        },
-        {
-          "count": 1,
-          "name": "Assassin's Trophy"
-        },
-        {
-          "count": 1,
-          "name": "Infectious Bite"
-        },
-        {
-          "count": 1,
-          "name": "Vampiric Tutor"
-        },
-        {
-          "count": 1,
-          "name": "Heroic Intervention"
-        },
-        {
-          "count": 1,
-          "name": "Tear Asunder"
-        },
-        {
-          "count": 1,
-          "name": "Beast Within"
-        },
-        {
-          "count": 1,
-          "name": "Elven Ambush"
-        },
-        {
-          "count": 1,
-          "name": "Golgari Charm"
-        },
-        {
-          "count": 1,
-          "name": "Sol Ring"
-        },
-        {
-          "count": 1,
-          "name": "Arcane Signet"
-        },
-        {
-          "count": 1,
-          "name": "Cauldron of Essence"
-        },
-        {
-          "count": 1,
-          "name": "Skullclamp"
-        },
-        {
-          "count": 1,
-          "name": "Guardian Project"
-        },
-        {
-          "count": 1,
-          "name": "Flourishing Defenses"
-        },
-        {
-          "count": 1,
-          "name": "Elven Chorus"
-        },
-        {
-          "count": 1,
-          "name": "Vraska, Golgari Queen"
-        },
-        {
-          "count": 1,
-          "name": "Tyvar Kell"
-        },
-        {
-          "count": 1,
-          "name": "Tyvar, Jubilant Brawler"
-        },
-        {
-          "count": 1,
-          "name": "Freyalise, Llanowar's Fury"
-        },
-        {
-          "count": 1,
-          "name": "Wirewood Lodge"
-        },
-        {
-          "count": 1,
-          "name": "Boseiju, Who Endures"
-        },
-        {
-          "count": 1,
-          "name": "Command Tower"
-        },
-        {
-          "count": 1,
-          "name": "Deathcap Glade"
-        },
-        {
-          "count": 1,
-          "name": "Gilt-Leaf Palace"
-        },
-        {
-          "count": 1,
-          "name": "Llanowar Wastes"
-        },
-        {
-          "count": 1,
-          "name": "Overgrown Tomb"
-        },
-        {
-          "count": 1,
-          "name": "Undergrowth Stadium"
-        },
-        {
-          "count": 1,
-          "name": "Yavimaya, Cradle of Growth"
-        },
-        {
-          "count": 1,
-          "name": "Nykthos, Shrine to Nyx"
-        },
-        {
-          "count": 1,
-          "name": "Blooming Marsh"
-        },
-        {
-          "count": 1,
-          "name": "Twilight Mire"
-        },
-        {
-          "count": 1,
-          "name": "Nurturing Peatland"
-        },
-        {
-          "count": 1,
-          "name": "Takenuma, Abandoned Mire"
-        },
-        {
-          "count": 1,
-          "name": "Bojuka Bog"
-        },
-        {
-          "count": 1,
-          "name": "Verdant Catacombs"
-        },
-        {
-          "count": 1,
-          "name": "Woodland Cemetery"
-        },
-        {
-          "count": 1,
-          "name": "Three Tree City"
-        },
-        {
-          "count": 11,
-          "name": "Forest"
-        },
-        {
-          "count": 5,
-          "name": "Swamp"
-        },
-        {
-          "count": 1,
-          "name": "Revitalizing Repast"
         }
       ],
       "sideboard": []
     },
     {
-      "name": "Commander Spock",
+      "name": "Doctor Doom, King of Latveria",
       "author": "MTGGoldfish",
       "colors": [
         "U",
-        "G",
-        "W"
-      ],
-      "tags": [
-        "commander"
-      ],
-      "main": [
-        {
-          "count": 1,
-          "name": "Misthollow Griffin"
-        },
-        {
-          "count": 1,
-          "name": "Eternal Scourge"
-        },
-        {
-          "count": 1,
-          "name": "Food Chain"
-        },
-        {
-          "count": 1,
-          "name": "Pia, Aether Ascetic"
-        },
-        {
-          "count": 1,
-          "name": "Thassa's Oracle"
-        },
-        {
-          "count": 1,
-          "name": "Displacer Kitten"
-        },
-        {
-          "count": 1,
-          "name": "Flickering Hound"
-        },
-        {
-          "count": 1,
-          "name": "Nyota Uhura, Communications"
-        },
-        {
-          "count": 1,
-          "name": "Deadeye Navigator"
-        },
-        {
-          "count": 1,
-          "name": "Emiel the Blessed"
-        },
-        {
-          "count": 1,
-          "name": "Derevi, Empyrial Tactician"
-        },
-        {
-          "count": 1,
-          "name": "The Cabbage Merchant"
-        },
-        {
-          "count": 1,
-          "name": "Formidable Speaker"
-        },
-        {
-          "count": 1,
-          "name": "Grand Abolisher"
-        },
-        {
-          "count": 1,
-          "name": "Cloud of Faeries"
-        },
-        {
-          "count": 1,
-          "name": "Jennifer Walters"
-        },
-        {
-          "count": 1,
-          "name": "Swan Song"
-        },
-        {
-          "count": 1,
-          "name": "Enlightened Tutor"
-        },
-        {
-          "count": 1,
-          "name": "Orim's Chant"
-        },
-        {
-          "count": 1,
-          "name": "Fierce Guardianship"
-        },
-        {
-          "count": 1,
-          "name": "An Offer You Can't Refuse"
-        },
-        {
-          "count": 1,
-          "name": "Strix Serenade"
-        },
-        {
-          "count": 1,
-          "name": "Mental Misstep"
-        },
-        {
-          "count": 1,
-          "name": "Mindbreak Trap"
-        },
-        {
-          "count": 1,
-          "name": "Flusterstorm"
-        },
-        {
-          "count": 1,
-          "name": "Silence"
-        },
-        {
-          "count": 1,
-          "name": "Force of Will"
-        },
-        {
-          "count": 1,
-          "name": "Mystic Remora"
-        },
-        {
-          "count": 1,
-          "name": "Rhystic Study"
-        },
-        {
-          "count": 1,
-          "name": "Esper Sentinel"
-        },
-        {
-          "count": 1,
-          "name": "Gleaming Splendor"
-        },
-        {
-          "count": 1,
-          "name": "Mirrormade"
-        },
-        {
-          "count": 1,
-          "name": "Smothering Tithe"
-        },
-        {
-          "count": 1,
-          "name": "Copy Enchantment"
-        },
-        {
-          "count": 1,
-          "name": "Sol Ring"
-        },
-        {
-          "count": 1,
-          "name": "Chrome Mox"
-        },
-        {
-          "count": 1,
-          "name": "Mox Diamond"
-        },
-        {
-          "count": 1,
-          "name": "Grim Monolith"
-        },
-        {
-          "count": 1,
-          "name": "Basalt Monolith"
-        },
-        {
-          "count": 1,
-          "name": "Commander Spock"
-        },
-        {
-          "count": 1,
-          "name": "Carpet of Flowers"
-        },
-        {
-          "count": 1,
-          "name": "Utopia Sprawl"
-        },
-        {
-          "count": 1,
-          "name": "Wild Growth"
-        },
-        {
-          "count": 1,
-          "name": "Nature's Rhythm"
-        },
-        {
-          "count": 1,
-          "name": "Finale of Devastation"
-        },
-        {
-          "count": 1,
-          "name": "Eldritch Evolution"
-        },
-        {
-          "count": 1,
-          "name": "Wargate"
-        },
-        {
-          "count": 1,
-          "name": "Bilbo's Gambit"
-        },
-        {
-          "count": 1,
-          "name": "Miscast"
-        },
-        {
-          "count": 1,
-          "name": "Dramatic Reversal"
-        },
-        {
-          "count": 1,
-          "name": "Isochron Scepter"
-        },
-        {
-          "count": 1,
-          "name": "Birds of Paradise"
-        },
-        {
-          "count": 1,
-          "name": "Exploration"
-        },
-        {
-          "count": 1,
-          "name": "Noble Hierarch"
-        },
-        {
-          "count": 1,
-          "name": "Delighted Halfling"
-        },
-        {
-          "count": 1,
-          "name": "Bloom Tender"
-        },
-        {
-          "count": 1,
-          "name": "Kinnan, Bonder Prodigy"
-        },
-        {
-          "count": 1,
-          "name": "King T'Challa"
-        },
-        {
-          "count": 1,
-          "name": "Faerie Mastermind"
-        },
-        {
-          "count": 1,
-          "name": "Lavinia, Azorius Renegade"
-        },
-        {
-          "count": 1,
-          "name": "Ephemerate"
-        },
-        {
-          "count": 1,
-          "name": "Crop Rotation"
-        },
-        {
-          "count": 1,
-          "name": "Path to Exile"
-        },
-        {
-          "count": 1,
-          "name": "Swords to Plowshares"
-        },
-        {
-          "count": 1,
-          "name": "Cloudshift"
-        },
-        {
-          "count": 1,
-          "name": "Into the Flood Maw"
-        },
-        {
-          "count": 1,
-          "name": "Boseiju, Who Endures"
-        },
-        {
-          "count": 1,
-          "name": "Otawara, Soaring City"
-        },
-        {
-          "count": 1,
-          "name": "Gaea's Cradle"
-        },
-        {
-          "count": 1,
-          "name": "Ancient Tomb"
-        },
-        {
-          "count": 1,
-          "name": "Mistrise Village"
-        },
-        {
-          "count": 1,
-          "name": "Shifting Woodland"
-        },
-        {
-          "count": 1,
-          "name": "Deserted Temple"
-        },
-        {
-          "count": 1,
-          "name": "Urza's Saga"
-        },
-        {
-          "count": 1,
-          "name": "Command Beacon"
-        },
-        {
-          "count": 1,
-          "name": "Tundra"
-        },
-        {
-          "count": 1,
-          "name": "Tropical Island"
-        },
-        {
-          "count": 1,
-          "name": "Savannah"
-        },
-        {
-          "count": 1,
-          "name": "Command Tower"
-        },
-        {
-          "count": 1,
-          "name": "Windswept Heath"
-        },
-        {
-          "count": 1,
-          "name": "Wooded Foothills"
-        },
-        {
-          "count": 1,
-          "name": "Flooded Strand"
-        },
-        {
-          "count": 1,
-          "name": "Verdant Catacombs"
-        },
-        {
-          "count": 1,
-          "name": "Scalding Tarn"
-        },
-        {
-          "count": 1,
-          "name": "Arid Mesa"
-        },
-        {
-          "count": 1,
-          "name": "Gemstone Caverns"
-        },
-        {
-          "count": 1,
-          "name": "Mana Confluence"
-        },
-        {
-          "count": 1,
-          "name": "City of Brass"
-        },
-        {
-          "count": 1,
-          "name": "Exotic Orchard"
-        },
-        {
-          "count": 1,
-          "name": "Sink into Stupor"
-        },
-        {
-          "count": 1,
-          "name": "Witch Enchanter"
-        },
-        {
-          "count": 1,
-          "name": "Breeding Pool"
-        },
-        {
-          "count": 1,
-          "name": "Hallowed Fountain"
-        },
-        {
-          "count": 1,
-          "name": "Temple Garden"
-        },
-        {
-          "count": 1,
-          "name": "Forest"
-        },
-        {
-          "count": 1,
-          "name": "Island"
-        },
-        {
-          "count": 1,
-          "name": "Plains"
-        },
-        {
-          "count": 1,
-          "name": "Snow-Covered Plains"
-        },
-        {
-          "count": 1,
-          "name": "Snow-Covered Island"
-        },
-        {
-          "count": 1,
-          "name": "Snow-Covered Forest"
-        }
-      ],
-      "sideboard": []
-    },
-    {
-      "name": "Vivi Ornitier",
-      "author": "MTGGoldfish",
-      "colors": [
-        "R",
-        "U"
+        "B",
+        "R"
       ],
       "tags": [
         "metagame"
       ],
       "main": [
         {
-          "count": 2,
-          "name": "Mountain"
-        },
-        {
-          "count": 2,
-          "name": "Island"
+          "count": 1,
+          "name": "Doctor Doom, King of Latveria"
         },
         {
           "count": 1,
-          "name": "Vexing Bauble"
+          "name": "Molecule Man"
         },
         {
           "count": 1,
-          "name": "Seat of the Synod"
+          "name": "The Frightful Four"
         },
         {
           "count": 1,
-          "name": "Opt"
+          "name": "Iron Monger, Sadistic Tycoon"
         },
         {
           "count": 1,
-          "name": "Brainstorm"
+          "name": "Abomination, World Ravager"
         },
         {
           "count": 1,
-          "name": "Snap"
+          "name": "Killmonger, Ruthless Usurper"
         },
         {
           "count": 1,
-          "name": "Mirrormade"
+          "name": "Living Laser"
         },
         {
           "count": 1,
-          "name": "Frantic Search"
+          "name": "Puppet Master, String Puller"
         },
         {
           "count": 1,
-          "name": "Mystic Remora"
+          "name": "Stilt-Man, Towering Terror"
         },
         {
           "count": 1,
-          "name": "Curiosity"
+          "name": "Kang Prime"
         },
         {
           "count": 1,
-          "name": "Urza's Bauble"
+          "name": "Loki, the Deceiver"
         },
         {
           "count": 1,
-          "name": "Sigil of Sleep"
+          "name": "Red Ghost, Intangible Genius"
         },
         {
           "count": 1,
-          "name": "Mox Opal"
+          "name": "The Squadron Sinister"
         },
         {
           "count": 1,
-          "name": "Ophidian Eye"
+          "name": "Typhoid Mary, Fractured"
         },
         {
           "count": 1,
-          "name": "Vivi Ornitier"
+          "name": "Ultron, Unlimited"
         },
         {
           "count": 1,
-          "name": "Springleaf Drum"
+          "name": "Spark Double"
         },
         {
           "count": 1,
-          "name": "Virtue of Courage"
+          "name": "Titan of Littjara"
         },
         {
           "count": 1,
-          "name": "Sensei's Divining Top"
+          "name": "Baron Strucker, HYDRA Overlord"
         },
         {
           "count": 1,
-          "name": "Expressive Iteration"
+          "name": "Moonstone, Harsh Mistress"
         },
         {
           "count": 1,
-          "name": "Steam Vents"
+          "name": "Kang, Temporal Tyrant"
         },
         {
           "count": 1,
-          "name": "Lotus Petal"
+          "name": "Madame Hydra"
         },
         {
           "count": 1,
-          "name": "Stock Up"
+          "name": "Containment Construct"
         },
         {
           "count": 1,
-          "name": "Paradise Mantle"
+          "name": "Chameleon, Master of Disguise"
         },
         {
           "count": 1,
-          "name": "Training Center"
+          "name": "Tombstone, Career Criminal"
         },
         {
           "count": 1,
-          "name": "Mox Amber"
+          "name": "Prowler, Clawed Thief"
         },
         {
           "count": 1,
-          "name": "Serum Visions"
+          "name": "Doctor Doom"
         },
         {
           "count": 1,
-          "name": "Thought Vessel"
+          "name": "Doctor Doom, Unrivaled"
         },
         {
           "count": 1,
-          "name": "Great Furnace"
+          "name": "Doctor Octopus, Master Planner"
         },
         {
           "count": 1,
-          "name": "Flow State"
+          "name": "Green Goblin, Nemesis"
         },
         {
           "count": 1,
-          "name": "Talisman of Creativity"
+          "name": "Green Goblin, Revenant"
         },
         {
           "count": 1,
-          "name": "Exotic Orchard"
+          "name": "M.O.D.O.K."
         },
         {
           "count": 1,
-          "name": "Wizard's Staff"
+          "name": "Leader, Super-Genius"
         },
         {
           "count": 1,
-          "name": "Ponder"
+          "name": "Archfiend of Ifnir"
         },
         {
           "count": 1,
-          "name": "Jeweled Amulet"
-        },
-        {
-          "count": 1,
-          "name": "Flooded Strand"
-        },
-        {
-          "count": 1,
-          "name": "Arcane Signet"
-        },
-        {
-          "count": 1,
-          "name": "Sol Ring"
-        },
-        {
-          "count": 1,
-          "name": "Mishra's Bauble"
-        },
-        {
-          "count": 1,
-          "name": "Gitaxian Probe"
-        },
-        {
-          "count": 1,
-          "name": "Mystic Sanctuary"
-        },
-        {
-          "count": 1,
-          "name": "Into the Flood Maw"
-        },
-        {
-          "count": 1,
-          "name": "Sulfur Falls"
-        },
-        {
-          "count": 1,
-          "name": "Preordain"
-        },
-        {
-          "count": 1,
-          "name": "Lindblum, Industrial Regency"
-        },
-        {
-          "count": 1,
-          "name": "Echo of Eons"
-        },
-        {
-          "count": 1,
-          "name": "Turbulent Springs"
-        },
-        {
-          "count": 1,
-          "name": "Valakut Awakening"
-        },
-        {
-          "count": 1,
-          "name": "Riverglide Pathway"
-        },
-        {
-          "count": 1,
-          "name": "Sink into Stupor"
-        },
-        {
-          "count": 1,
-          "name": "Deflecting Swat"
-        },
-        {
-          "count": 1,
-          "name": "Electro, Assaulting Battery"
-        },
-        {
-          "count": 1,
-          "name": "Twisted Image"
-        },
-        {
-          "count": 1,
-          "name": "Storm-Kiln Artist"
-        },
-        {
-          "count": 1,
-          "name": "Urza's Saga"
-        },
-        {
-          "count": 1,
-          "name": "Cyclonic Rift"
-        },
-        {
-          "count": 1,
-          "name": "Chandra's Ignition"
-        },
-        {
-          "count": 1,
-          "name": "Harmonic Prodigy"
-        },
-        {
-          "count": 1,
-          "name": "Shivan Reef"
-        },
-        {
-          "count": 1,
-          "name": "Mindbreak Trap"
-        },
-        {
-          "count": 1,
-          "name": "Faithless Looting"
-        },
-        {
-          "count": 1,
-          "name": "Wild Slash"
-        },
-        {
-          "count": 1,
-          "name": "Command Tower"
-        },
-        {
-          "count": 1,
-          "name": "Bloodstained Mire"
-        },
-        {
-          "count": 1,
-          "name": "Dizzy Spell"
+          "name": "Lethal Scheme"
         },
         {
           "count": 1,
@@ -3197,115 +2715,31 @@
         },
         {
           "count": 1,
-          "name": "Strike It Rich"
+          "name": "Bedevil"
         },
         {
           "count": 1,
-          "name": "Thundering Falls"
+          "name": "Withering Torment"
         },
         {
           "count": 1,
-          "name": "Polluted Delta"
+          "name": "Terminate"
         },
         {
           "count": 1,
-          "name": "Narset's Reversal"
+          "name": "Counterspell"
         },
         {
           "count": 1,
-          "name": "Overmaster"
+          "name": "Infernal Grasp"
         },
         {
           "count": 1,
-          "name": "Scalding Tarn"
+          "name": "Kindred Dominance"
         },
         {
           "count": 1,
-          "name": "Force of Will"
-        },
-        {
-          "count": 1,
-          "name": "Riverpyre Verge"
-        },
-        {
-          "count": 1,
-          "name": "Wooded Foothills"
-        },
-        {
-          "count": 1,
-          "name": "Force of Negation"
-        },
-        {
-          "count": 1,
-          "name": "Reliquary Tower"
-        },
-        {
-          "count": 1,
-          "name": "Pact of Negation"
-        },
-        {
-          "count": 1,
-          "name": "Sleight of Hand"
-        },
-        {
-          "count": 1,
-          "name": "Spider-Sense"
-        },
-        {
-          "count": 1,
-          "name": "Stormcarved Coast"
-        },
-        {
-          "count": 1,
-          "name": "An Offer You Can't Refuse"
-        },
-        {
-          "count": 1,
-          "name": "Hall of Echoes"
-        },
-        {
-          "count": 1,
-          "name": "Drift of Phantasms"
-        },
-        {
-          "count": 1,
-          "name": "Swan Song"
-        },
-        {
-          "count": 1,
-          "name": "Rite of Flame"
-        },
-        {
-          "count": 1,
-          "name": "Longshot, Rebel Bowman"
-        },
-        {
-          "count": 1,
-          "name": "Fierce Guardianship"
-        },
-        {
-          "count": 1,
-          "name": "Gandalf, Goblins' Bane"
-        },
-        {
-          "count": 1,
-          "name": "Consider"
-        },
-        {
-          "count": 1,
-          "name": "Tandem Lookout"
-        },
-        {
-          "count": 1,
-          "name": "Redirect Lightning"
-        },
-        {
-          "count": 1,
-          "name": "Otawara, Soaring City"
-        },
-        {
-          "count": 1,
-          "name": "Slip Out the Back"
+          "name": "Toxic Deluge"
         },
         {
           "count": 1,
@@ -3313,350 +2747,849 @@
         },
         {
           "count": 1,
-          "name": "Abrade"
+          "name": "Night's Whisper"
         },
         {
           "count": 1,
-          "name": "Past in Flames"
+          "name": "Vandalblast"
         },
         {
           "count": 1,
-          "name": "Flashback"
+          "name": "Praetor's Grasp"
+        },
+        {
+          "count": 1,
+          "name": "Loki's Scepter"
+        },
+        {
+          "count": 1,
+          "name": "Doom's Time Platform"
+        },
+        {
+          "count": 1,
+          "name": "Currency Converter"
+        },
+        {
+          "count": 1,
+          "name": "Arcane Signet"
+        },
+        {
+          "count": 1,
+          "name": "Patchwork Banner"
+        },
+        {
+          "count": 1,
+          "name": "Sol Ring"
+        },
+        {
+          "count": 1,
+          "name": "Swiftfoot Boots"
+        },
+        {
+          "count": 1,
+          "name": "Talisman of Dominance"
+        },
+        {
+          "count": 1,
+          "name": "Talisman of Indulgence"
+        },
+        {
+          "count": 1,
+          "name": "Horn of Greed"
+        },
+        {
+          "count": 1,
+          "name": "Monument to Endurance"
+        },
+        {
+          "count": 1,
+          "name": "Glorious Purpose"
+        },
+        {
+          "count": 1,
+          "name": "Archnemesis"
+        },
+        {
+          "count": 1,
+          "name": "Black Market Connections"
+        },
+        {
+          "count": 1,
+          "name": "Propaganda"
+        },
+        {
+          "count": 1,
+          "name": "Court of Ambition"
+        },
+        {
+          "count": 1,
+          "name": "Doom Reigns Supreme"
+        },
+        {
+          "count": 1,
+          "name": "Choked Estuary"
+        },
+        {
+          "count": 1,
+          "name": "Dragonskull Summit"
+        },
+        {
+          "count": 1,
+          "name": "Drowned Catacomb"
+        },
+        {
+          "count": 1,
+          "name": "Exotic Orchard"
+        },
+        {
+          "count": 1,
+          "name": "Foreboding Ruins"
+        },
+        {
+          "count": 1,
+          "name": "Frostboil Snarl"
+        },
+        {
+          "count": 1,
+          "name": "Luxury Suite"
+        },
+        {
+          "count": 1,
+          "name": "Scorched Geyser"
+        },
+        {
+          "count": 1,
+          "name": "Smoldering Marsh"
+        },
+        {
+          "count": 1,
+          "name": "Sulfur Falls"
+        },
+        {
+          "count": 1,
+          "name": "Sunken Hollow"
+        },
+        {
+          "count": 1,
+          "name": "Villainous Hideout"
+        },
+        {
+          "count": 1,
+          "name": "Command Tower"
+        },
+        {
+          "count": 1,
+          "name": "Crumbling Necropolis"
+        },
+        {
+          "count": 1,
+          "name": "Path of Ancestry"
+        },
+        {
+          "count": 1,
+          "name": "Secluded Courtyard"
+        },
+        {
+          "count": 1,
+          "name": "Unclaimed Territory"
+        },
+        {
+          "count": 4,
+          "name": "Island"
+        },
+        {
+          "count": 6,
+          "name": "Swamp"
+        },
+        {
+          "count": 5,
+          "name": "Mountain"
+        },
+        {
+          "count": 1,
+          "name": "Oscorp Industries"
+        },
+        {
+          "count": 1,
+          "name": "Hidden Lair"
+        },
+        {
+          "count": 1,
+          "name": "Dark Fortress"
+        },
+        {
+          "count": 1,
+          "name": "Castle Doom"
+        },
+        {
+          "count": 1,
+          "name": "Steam Vents"
         }
       ],
       "sideboard": []
     },
     {
-      "name": "Magda, Brazen Outlaw",
+      "name": "Kenrith, the Returned King",
       "author": "MTGGoldfish",
-      "colors": [],
+      "colors": [
+        "G",
+        "U",
+        "W",
+        "B",
+        "R"
+      ],
       "tags": [
         "metagame"
       ],
       "main": [
         {
           "count": 1,
-          "name": "Blood Moon [DRK]"
+          "name": "Arcane Signet"
         },
         {
           "count": 1,
-          "name": "Vexing Bauble [MH3]"
+          "name": "Bring to Light"
         },
         {
           "count": 1,
-          "name": "Sol Ring [3ED]"
+          "name": "Chromatic Lantern"
         },
         {
           "count": 1,
-          "name": "God-Pharaoh's Statue [WAR]"
+          "name": "Command Tower"
         },
         {
           "count": 1,
-          "name": "Magda, Brazen Outlaw [KHM]"
+          "name": "Counterspell"
         },
         {
           "count": 1,
-          "name": "Hellkite Tyrant [GTC]"
+          "name": "Eldritch Evolution"
         },
         {
           "count": 1,
-          "name": "Springleaf Drum [LRW]"
+          "name": "Exotic Orchard"
         },
         {
           "count": 1,
-          "name": "Vandalblast [RTR]"
+          "name": "Fellwar Stone"
         },
         {
+          "count": 6,
+          "name": "Forest"
+        },
+        {
+          "count": 5,
+          "name": "Island"
+        },
+        {
+          "count": 1,
+          "name": "Negate"
+        },
+        {
+          "count": 1,
+          "name": "Neoform"
+        },
+        {
+          "count": 3,
+          "name": "Plains"
+        },
+        {
+          "count": 1,
+          "name": "Sol Ring"
+        },
+        {
+          "count": 1,
+          "name": "Unburial Rites"
+        },
+        {
+          "count": 1,
+          "name": "Urban Retreat"
+        },
+        {
+          "count": 1,
+          "name": "Voidslime"
+        },
+        {
+          "count": 1,
+          "name": "Waterlogged Teachings"
+        },
+        {
+          "count": 1,
+          "name": "Whirlwind Denial"
+        },
+        {
+          "count": 1,
+          "name": "Beast Within"
+        },
+        {
+          "count": 1,
+          "name": "Analyze the Pollen"
+        },
+        {
+          "count": 1,
+          "name": "Swords to Plowshares"
+        },
+        {
+          "count": 1,
+          "name": "Wash Away"
+        },
+        {
+          "count": 1,
+          "name": "Dig Through Time"
+        },
+        {
+          "count": 1,
+          "name": "Dig Up"
+        },
+        {
+          "count": 1,
+          "name": "Farseek"
+        },
+        {
+          "count": 1,
+          "name": "Skyshroud Claim"
+        },
+        {
+          "count": 1,
+          "name": "Prairie Stream"
+        },
+        {
+          "count": 1,
+          "name": "Canopy Vista"
+        },
+        {
+          "count": 1,
+          "name": "Sodden Verdure"
+        },
+        {
+          "count": 1,
+          "name": "Wild Growth"
+        },
+        {
+          "count": 1,
+          "name": "Grasslands"
+        },
+        {
+          "count": 1,
+          "name": "Flood Plain"
+        },
+        {
+          "count": 1,
+          "name": "Vernal Fen"
+        },
+        {
+          "count": 1,
+          "name": "Cultivate"
+        },
+        {
+          "count": 1,
+          "name": "Grand Coliseum"
+        },
+        {
+          "count": 1,
+          "name": "Tranquil Landscape"
+        },
+        {
+          "count": 1,
+          "name": "Foreboding Landscape"
+        },
+        {
+          "count": 1,
+          "name": "Ash Barrens"
+        },
+        {
+          "count": 1,
+          "name": "Kenrith, the Returned King"
+        },
+        {
+          "count": 2,
+          "name": "Swamp"
+        },
+        {
+          "count": 1,
+          "name": "Mountain Valley"
+        },
+        {
+          "count": 1,
+          "name": "Eaten by Piranhas"
+        },
+        {
+          "count": 1,
+          "name": "Thassa's Oracle"
+        },
+        {
+          "count": 1,
+          "name": "Leveler"
+        },
+        {
+          "count": 1,
+          "name": "Dack Fayden, Helping Hand"
+        },
+        {
+          "count": 1,
+          "name": "Nature's Rhythm"
+        },
+        {
+          "count": 1,
+          "name": "Brainstorm"
+        },
+        {
+          "count": 1,
+          "name": "Brainsurge"
+        },
+        {
+          "count": 1,
+          "name": "Brainstone"
+        },
+        {
+          "count": 1,
+          "name": "Rampant Growth"
+        },
+        {
+          "count": 1,
+          "name": "Culling Ritual"
+        },
+        {
+          "count": 1,
+          "name": "Explosive Vegetation"
+        },
+        {
+          "count": 1,
+          "name": "Search for Tomorrow"
+        },
+        {
+          "count": 1,
+          "name": "Shared Roots"
+        },
+        {
+          "count": 1,
+          "name": "Dina's Guidance"
+        },
+        {
+          "count": 1,
+          "name": "Vanquish the Horde"
+        },
+        {
+          "count": 1,
+          "name": "Supreme Verdict"
+        },
+        {
+          "count": 1,
+          "name": "Life // Death"
+        },
+        {
+          "count": 1,
+          "name": "Embrace the Paradox"
+        },
+        {
+          "count": 1,
+          "name": "Lessons from Life"
+        },
+        {
+          "count": 1,
+          "name": "Pyre of Heroes"
+        },
+        {
+          "count": 1,
+          "name": "Bilbo's Gambit"
+        },
+        {
+          "count": 1,
+          "name": "Calamity's Wake"
+        },
+        {
+          "count": 1,
+          "name": "Myriad Landscape"
+        },
+        {
+          "count": 1,
+          "name": "Krosan Verge"
+        },
+        {
+          "count": 1,
+          "name": "Blighted Woodland"
+        },
+        {
+          "count": 1,
+          "name": "Deceptive Landscape"
+        },
+        {
+          "count": 1,
+          "name": "Dispel"
+        },
+        {
+          "count": 1,
+          "name": "Insight"
+        },
+        {
+          "count": 1,
+          "name": "Verity Circle"
+        },
+        {
+          "count": 1,
+          "name": "Underworld Breach"
+        },
+        {
+          "count": 1,
+          "name": "High Tide"
+        },
+        {
+          "count": 1,
+          "name": "Frantic Search"
+        },
+        {
+          "count": 1,
+          "name": "Brain Freeze"
+        },
+        {
+          "count": 1,
+          "name": "Dark Ritual"
+        },
+        {
           "count": 1,
-          "name": "Blasphemous Act [ISD]"
+          "name": "Hidden Strings"
         },
         {
           "count": 1,
-          "name": "Xorn <showcase> [AFR]"
+          "name": "Turnabout"
         },
         {
           "count": 1,
-          "name": "Bolt Bend [WAR]"
+          "name": "Sevinne's Reclamation"
         },
         {
           "count": 1,
-          "name": "Unexpected Windfall [MAR]"
+          "name": "Path to Exile"
         },
         {
           "count": 1,
-          "name": "Stoke the Flames [M15]"
+          "name": "Mountain"
         },
         {
           "count": 1,
-          "name": "Seize the Spoils [KHM]"
+          "name": "Azorius Chancery"
         },
         {
           "count": 1,
-          "name": "Strike It Rich [MH2]"
+          "name": "Simic Growth Chamber"
         },
         {
           "count": 1,
-          "name": "Karn, the Great Creator <Japanese> [WAR]"
+          "name": "Selesnya Sanctuary"
         },
         {
           "count": 1,
-          "name": "Liquimetal Torque [MH2]"
+          "name": "Cinder Glade"
         },
         {
           "count": 1,
-          "name": "Firdoch Core [ECL]"
+          "name": "Gifts Ungiven"
         },
         {
           "count": 1,
-          "name": "Arcane Signet <borderless> [CMM]"
+          "name": "Louisoix's Sacrifice"
         },
         {
           "count": 1,
-          "name": "Draconic Visitor <01a0a173-17cd-7f76-9854-4db0de371f0e> [FRA]"
+          "name": "Teferi, Mage of Zhalfir"
+        }
+      ],
+      "sideboard": []
+    },
+    {
+      "name": "Krenko, Mob Boss",
+      "author": "MTGGoldfish",
+      "colors": [
+        "R"
+      ],
+      "tags": [
+        "metagame"
+      ],
+      "main": [
+        {
+          "count": 1,
+          "name": "Krenko, Mob Boss"
+        },
+        {
+          "count": 1,
+          "name": "Goblin Chirurgeon"
+        },
+        {
+          "count": 1,
+          "name": "Goblin Motivator"
+        },
+        {
+          "count": 1,
+          "name": "Skirk Prospector"
+        },
+        {
+          "count": 1,
+          "name": "Battle Cry Goblin"
         },
         {
           "count": 1,
-          "name": "Dwarven Grunt [OD]"
+          "name": "Conspicuous Snoop"
         },
         {
           "count": 1,
-          "name": "Universal Automaton [MH1]"
+          "name": "Dark-Dweller Oracle"
         },
         {
           "count": 1,
-          "name": "Plundering Barbarian [AFR]"
+          "name": "Goblin Instigator"
         },
         {
           "count": 1,
-          "name": "Bloodfire Dwarf [AP]"
+          "name": "Goblin Lookout"
         },
         {
           "count": 1,
-          "name": "Dwarven Bloodboiler [JUD]"
+          "name": "Goblin Piledriver"
         },
         {
           "count": 1,
-          "name": "Clock of Omens [5DN]"
+          "name": "Goblin Recruiter"
         },
         {
           "count": 1,
-          "name": "Enslaved Dwarf [TOR]"
+          "name": "Goro-Goro, Disciple of Ryusei"
         },
         {
           "count": 1,
-          "name": "Liberated Dwarf [JUD]"
+          "name": "Marvin, Murderous Mimic"
         },
         {
           "count": 1,
-          "name": "Dwarven Armorer [FEM]"
+          "name": "Mogg War Marshal"
         },
         {
           "count": 1,
-          "name": "Dwarven Scorcher [JUD]"
+          "name": "Moria Marauder"
         },
         {
           "count": 1,
-          "name": "Dwarven Trader <B> [HML]"
+          "name": "Rundvelt Hordemaster"
         },
         {
           "count": 1,
-          "name": "Spark Mage [OD]"
+          "name": "Searslicer Goblin"
         },
         {
           "count": 1,
-          "name": "Ghost Vacuum <showcase> [DSK]"
+          "name": "Dropkick Bomber"
         },
         {
           "count": 1,
-          "name": "Dwarven Miner [MI]"
+          "name": "Gempalm Incinerator"
         },
         {
           "count": 1,
-          "name": "Smaug the Magnificent <019de533-a02c-7e23-8236-6a2379118894> [HOB]"
+          "name": "Goblin Chieftain"
         },
         {
           "count": 1,
-          "name": "Chaos Warp <japanese> [STA]"
+          "name": "Goblin King"
         },
         {
           "count": 1,
-          "name": "Gamble [UZ]"
+          "name": "Goblin Matron"
         },
         {
           "count": 1,
-          "name": "Return the Favor <019d6922-6f6f-775d-ac38-a0aeace746de> [SOA]"
+          "name": "Goblin Warchief"
         },
         {
           "count": 1,
-          "name": "Tibalt's Trickery [KHM]"
+          "name": "Hobgoblin Bandit Lord"
         },
         {
           "count": 1,
-          "name": "Dwarven Reinforcements [KHM]"
+          "name": "Howlsquad Heavy"
         },
         {
           "count": 1,
-          "name": "Holdout Settlement [OGW]"
+          "name": "Krenko, Tin Street Kingpin"
         },
         {
           "count": 1,
-          "name": "Dwarven Mine [ELD]"
+          "name": "Legion Warboss"
         },
         {
           "count": 1,
-          "name": "The Lonely Mountain <019f760b-677b-79c1-9a7b-2d27ddc49e1d> [HOB]"
+          "name": "Pashalik Mons"
         },
         {
           "count": 1,
-          "name": "Cursed Mirror <Avatar: Ember Island Players> [SLD]"
+          "name": "Squee, Dubious Monarch"
         },
         {
           "count": 1,
-          "name": "Survivors' Encampment [HOU]"
+          "name": "Beetleback Chief"
         },
         {
           "count": 1,
-          "name": "Urza's Cave [MH3]"
+          "name": "Goblin Ringleader"
         },
         {
           "count": 1,
-          "name": "Strip Mine <Even Horizon> [ATQ]"
+          "name": "Goblin Trashmaster"
         },
         {
           "count": 1,
-          "name": "Treasure Vault <classic module> [AFR]"
+          "name": "Siege-Gang Lieutenant"
         },
         {
           "count": 1,
-          "name": "Mutavault [MOR]"
+          "name": "Siege-Gang Commander"
         },
         {
           "count": 1,
-          "name": "Sokenzan, Crucible of Defiance <borderless> [NEO]"
+          "name": "Brightstone Ritual"
         },
         {
           "count": 1,
-          "name": "Portal to Phyrexia [BRO]"
+          "name": "Faithless Looting"
         },
         {
           "count": 1,
-          "name": "Volatile Fault [LCI]"
+          "name": "Goblin Grenade"
         },
         {
-          "count": 20,
-          "name": "Mountain <B> [MI]"
+          "count": 1,
+          "name": "Goblin War Strike"
+        },
+        {
+          "count": 1,
+          "name": "Vandalblast"
+        },
+        {
+          "count": 1,
+          "name": "Abrade"
         },
         {
           "count": 1,
-          "name": "Hexing Squelcher <showcase> [ECL]"
+          "name": "Battle Hymn"
         },
         {
           "count": 1,
-          "name": "Magda, the Hoardmaster [OTJ]"
+          "name": "Dragon Fodder"
         },
         {
           "count": 1,
-          "name": "Urza's Saga <showcase> [MH2]"
+          "name": "Krenko's Command"
         },
         {
           "count": 1,
-          "name": "Daretti, Scrap Savant [C14]"
+          "name": "Mob Justice"
         },
         {
           "count": 1,
-          "name": "Metallic Mimic <borderless> [PZA]"
+          "name": "Thrill of Possibility"
         },
         {
           "count": 1,
-          "name": "Battered Golem [5DN]"
+          "name": "Chaos Warp"
         },
         {
           "count": 1,
-          "name": "Paradise Mantle [5DN]"
+          "name": "Goblin Surprise"
         },
         {
           "count": 1,
-          "name": "Cultivator's Caravan [KLD]"
+          "name": "Hordeling Outburst"
         },
         {
           "count": 1,
-          "name": "Kyren Negotiations [MM]"
+          "name": "Massive Raid"
         },
         {
           "count": 1,
-          "name": "Soul-Guide Lantern [THB]"
+          "name": "Blasphemous Act"
         },
         {
           "count": 1,
-          "name": "Liquimetal Coating [SOM]"
+          "name": "Skullclamp"
         },
         {
           "count": 1,
-          "name": "Mirror of the Forebears [C17]"
+          "name": "Sol Ring"
         },
         {
           "count": 1,
-          "name": "Unlicensed Hearse <showcase> [OTP]"
+          "name": "Arcane Signet"
         },
         {
           "count": 1,
-          "name": "Ruby Medallion <borderless> [MH3]"
+          "name": "Lightning Greaves"
         },
         {
           "count": 1,
-          "name": "Goldspan Dragon [KHM]"
+          "name": "Mind Stone"
         },
         {
           "count": 1,
-          "name": "Bottle-Cap Blast [PIP]"
+          "name": "Sting, the Glinting Dagger"
         },
         {
           "count": 1,
-          "name": "Untimely Malfunction [DSK]"
+          "name": "Swiftfoot Boots"
         },
         {
           "count": 1,
-          "name": "Magus of the Moon [FUT]"
+          "name": "Hazoret's Monument"
         },
         {
           "count": 1,
-          "name": "Torpor Orb [NPH]"
+          "name": "Heraldic Banner"
         },
         {
           "count": 1,
-          "name": "Sculpting Steel [MRD]"
+          "name": "Patriar's Seal"
         },
         {
           "count": 1,
-          "name": "Lifecraft Engine <showcase> [DFT]"
+          "name": "Quest for the Goblin Lord"
         },
         {
           "count": 1,
-          "name": "Professional Face-Breaker [FIC]"
+          "name": "Goblin Bombardment"
         },
         {
           "count": 1,
-          "name": "Flywheel Racer [MOM]"
+          "name": "Impact Tremors"
         },
         {
           "count": 1,
-          "name": "Axgard Cavalry [KHM]"
+          "name": "Boggart Shenanigans"
         },
         {
           "count": 1,
-          "name": "Kavaron, Memorial World <borderless> [EOE]"
+          "name": "Shared Animosity"
         },
         {
           "count": 1,
-          "name": "Expedition Map <01a0da3d-1e3b-7fb4-9316-779b9603a32c> [SLD]"
+          "name": "Castle Embereth"
         },
         {
           "count": 1,
-          "name": "Three Tree Mascot [BLB]"
+          "name": "Den of the Bugbear"
+        },
+        {
+          "count": 1,
+          "name": "Forgotten Cave"
+        },
+        {
+          "count": 1,
+          "name": "Hidden Volcano"
+        },
+        {
+          "count": 30,
+          "name": "Mountain"
         },
         {
           "count": 1,
-          "name": "Redirect Lightning <showcase> [TLA]"
+          "name": "Path of Ancestry"
         }
       ],
       "sideboard": []

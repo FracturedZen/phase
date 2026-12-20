@@ -1,6 +1,6 @@
 use std::borrow::Cow;
-use std::str::FromStr;
 
+use crate::parser::oracle_nom::bridge::nom_on_lower;
 use crate::parser::oracle_nom::error::OracleError;
 use nom::branch::alt;
 use nom::bytes::complete::{tag, take_until};
@@ -11,14 +11,16 @@ use nom::sequence::{preceded, terminated};
 use nom::Parser;
 
 use crate::parser::oracle_ir::context::{ParseContext, TokenPtFollowup};
-use crate::parser::oracle_nom::error::OracleResult;
+use crate::parser::oracle_nom::error::{oracle_err, OracleResult};
+use crate::types::ability::AttackRelationReading;
 use crate::types::ability::{
     ContinuousModification, ControllerRef, Effect, FilterProp, NamedDefenderScope, ObjectScope,
-    PtValue, QuantityExpr, QuantityRef, StaticDefinition, TargetFilter, ThisWayCause,
-    TokenAttackDestination, TypeFilter,
+    PtValue, QuantityExpr, QuantityRef, StaticDefinition, TargetChoiceTiming, TargetFilter,
+    ThisWayCause, TokenAttackDestination, TokenCreationMember, TypeFilter,
 };
 use crate::types::ability_visit::{
-    nested_definitions_name_granter, own_fields_name_granter, token_static_grants_to_itself,
+    nested_definitions_name_granter, own_fields_name_granter, token_static_creator_grant,
+    token_static_grants_to_itself,
 };
 use crate::types::card_type::Supertype;
 use crate::types::keywords::Keyword;
@@ -30,28 +32,37 @@ use super::super::oracle_static::{
     classify_quoted_inner, parse_static_line_multi, promote_nested_ability_quotes,
     strip_enclosing_sentence_comma,
 };
-use super::super::oracle_target::parse_target_with_ctx;
+use super::super::oracle_target::{parse_direct_attacker_target, parse_target_with_ctx};
 use super::super::oracle_util::{
     comma_short_self_name, granting_self_reference_count, normalize_card_name_refs_reporting,
-    parse_count_expr, parse_count_head, parse_count_slot, parse_rounding_suffix_only,
-    rewrite_quantity_expr_rounding, strip_reminder_text, CountHead, TextPair,
+    parse_count_head, parse_count_slot, parse_rounding_suffix_only, rewrite_quantity_expr_rounding,
+    strip_reminder_text, CountHead, TextPair,
 };
 use crate::parser::oracle_ir::ast::*;
 
-/// Bridge: run a nom combinator on a lowercase copy, mapping the consumed length
-/// back to the original-case text to compute the correct remainder.
-fn nom_on_lower<'a, T, F>(text: &'a str, lower: &str, mut parser: F) -> Option<(T, &'a str)>
-where
-    F: FnMut(&str) -> OracleResult<'_, T>,
-{
-    let (rest, result) = parser(lower).ok()?;
-    let consumed = lower.len() - rest.len();
-    Some((result, &text[consumed..]))
+/// CR 111.4 + CR 704.5j: a token clause ending "... and name it" (A Girl and
+/// Her Dogs) lets the controller choose each token's name. Nothing implements
+/// that choice, and without it every legendary token would share one name and
+/// the legend rule would put all but one into the graveyard, so the whole
+/// clause stays an honest gap instead of creating a misnamed token.
+pub(super) fn try_fence_token_naming(tp: TextPair<'_>) -> Option<Effect> {
+    nom_primitives::scan_at_word_boundaries(tp.lower.trim(), |input| {
+        value(
+            (),
+            all_consuming(terminated(tag("and name it"), opt(tag(".")))),
+        )
+        .parse(input)
+    })
+    .map(|()| Effect::unimplemented("name_created_token", tp.original))
 }
 
 pub fn try_parse_token(_lower: &str, text: &str, ctx: &mut ParseContext) -> Option<Effect> {
     let text = strip_reminder_text(text);
     let lower = text.to_lowercase();
+
+    if let Some(gap) = try_fence_token_naming(TextPair::new(&text, &lower)) {
+        return Some(gap);
+    }
 
     // "create a token that's a copy of {target}"
     if let Ok((_, (mut tapped, mut enters_attacking))) = parse_copy_token_entry_modifiers(&lower) {
@@ -83,7 +94,20 @@ pub fn try_parse_token(_lower: &str, text: &str, ctx: &mut ParseContext) -> Opti
         let (target_text, extra_keywords, additional_modifications) =
             split_token_except_clause(target_text, ctx);
         let target_lower = target_text.trim().to_lowercase();
-        let (mut target, target_remainder) = if parse_cost_paid_object_copy_target(&target_lower) {
+        let linked_attack = parse_exiled_copy_source(&target_lower)
+            .and_then(|(rest, ())| parse_copy_token_attack_destination(rest))
+            .ok();
+        let (mut target, target_remainder) = if linked_attack.is_some() {
+            (
+                super::resolve_singular_exiled_card_target(
+                    ctx.chain_prior_publishers,
+                    TargetFilter::TrackedSet {
+                        id: crate::types::identifiers::TrackedSetId(0),
+                    },
+                ),
+                "",
+            )
+        } else if parse_cost_paid_object_copy_target(&target_lower) {
             (TargetFilter::CostPaidObject, "")
         } else {
             parse_target_with_ctx(target_text, ctx)
@@ -140,10 +164,13 @@ pub fn try_parse_token(_lower: &str, text: &str, ctx: &mut ParseContext) -> Opti
             // subject is lifted into `owner` later by `inject_subject_target`.
             owner: TargetFilter::Controller,
             source_filter: None,
-            enters_attacking,
-            // CR 508.4: the copy modifiers name no destination; a following
-            // "enters tapped and attacking …" sentence sets it.
-            attack_destination: TokenAttackDestination::ControllerChooses,
+            enters_attacking: enters_attacking || linked_attack.is_some(),
+            // CR 508.4: an explicitly named defender takes precedence over
+            // the controller's default choice on entry.
+            attack_destination: linked_attack.map_or(
+                TokenAttackDestination::ControllerChooses,
+                |(_, destination)| destination,
+            ),
             tapped,
             count,
             extra_keywords,
@@ -169,7 +196,11 @@ pub fn try_parse_token(_lower: &str, text: &str, ctx: &mut ParseContext) -> Opti
     {
         super::rebind_anaphoric_object_scope(&mut token.count, ObjectScope::Source);
     }
-    Some(Effect::Token {
+    Some(token_description_to_effect(token))
+}
+
+fn token_description_to_effect(token: TokenDescription) -> Effect {
+    Effect::Token {
         name: token.name,
         power: token.power.unwrap_or(PtValue::Fixed(0)),
         toughness: token.toughness.unwrap_or(PtValue::Fixed(0)),
@@ -182,12 +213,14 @@ pub fn try_parse_token(_lower: &str, text: &str, ctx: &mut ParseContext) -> Opti
         attach_to: token.attach_to,
         enters_attacking: token.enters_attacking,
         attack_destination: token.attack_destination,
+        enters_blocking: token.enters_blocking,
         // CR 205.4a: Carry parsed supertypes (e.g. "legendary" for Marit Lage)
         // onto the token so the legend rule (CR 704.5j) applies.
         supertypes: token.supertypes,
         static_abilities: token.static_abilities,
         enter_with_counters: vec![],
-    })
+        additional_members: Vec::new(),
+    }
 }
 
 pub(super) fn parse_copy_token_entry_modifiers(input: &str) -> OracleResult<'_, (bool, bool)> {
@@ -200,10 +233,10 @@ pub(super) fn parse_copy_token_entry_modifiers(input: &str) -> OracleResult<'_, 
     let (rest, has_count) =
         if let Ok((rest, _)) = alt((tag::<_, _, OracleError<'_>>("a "), tag("one "))).parse(rest) {
             (rest, true)
-        } else if let Some((_, rest_after)) = parse_count_expr(rest) {
-            (rest_after, true)
         } else {
-            (rest, false)
+            let (rest, count) =
+                opt(super::super::oracle_util::parse_count_expr_combinator).parse(rest)?;
+            (rest, count.is_some())
         };
     let (rest, _) = if has_count {
         opt(tag(" ")).parse(rest)?
@@ -272,11 +305,67 @@ fn parse_copy_token_trailing_entry_modifiers(
         .map(|(_, flags)| flags)
 }
 
-fn parse_cost_paid_object_copy_target(lower: &str) -> bool {
-    matches!(
-        lower.trim_end_matches('.'),
-        "the exiled card" | "the card exiled this way"
+/// CR 607.3: "a card exiled with" selects one member of the linked pile.
+/// The ordinary target parser supplies the filter, including the card type.
+pub(super) fn chooses_linked_copy_source(input: &str) -> bool {
+    let Ok((donor, _)) = parse_copy_token_entry_modifiers(input) else {
+        return false;
+    };
+    let donor = parse_token_except_boundary(donor).map_or(donor, |(_, head)| head);
+    let Ok((tail, _)) = (
+        alt((tag("a "), tag("an "))),
+        opt(terminated(nom_primitives::parse_core_type, tag(" "))),
+        tag("card exiled with "),
+        verify(
+            crate::parser::oracle_nom::target::parse_self_reference,
+            |f| *f == TargetFilter::SelfRef,
+        ),
     )
+        .parse(donor.trim())
+    else {
+        return false;
+    };
+    all_consuming(opt(tag::<_, _, OracleError<'_>>(".")))
+        .parse(tail)
+        .is_ok()
+        || parse_copy_token_trailing_entry_modifiers(tail, false).is_some()
+}
+
+fn parse_exiled_copy_source(input: &str) -> OracleResult<'_, ()> {
+    value((), tag("the exiled card")).parse(input)
+}
+
+fn complete_exiled_copy_source(input: &str) -> OracleResult<'_, ()> {
+    all_consuming(terminated(parse_exiled_copy_source, opt(tag(".")))).parse(input)
+}
+
+/// CR 607.3: only the naked singular definite operand requests a printed
+/// supplier. Entry modifiers, exceptions and indefinite operands bind separately.
+pub(crate) fn parse_direct_exiled_card_copy(input: &str) -> OracleResult<'_, ()> {
+    let (input, _) = peek(tag("create a token ")).parse(input)?;
+    let (input, _) = verify(parse_copy_token_entry_modifiers, |flags| {
+        *flags == (false, false)
+    })
+    .parse(input)?;
+    preceded(tag(" "), complete_exiled_copy_source).parse(input)
+}
+
+fn parse_copy_token_attack_destination(input: &str) -> OracleResult<'_, TokenAttackDestination> {
+    all_consuming(terminated(
+        preceded(tag(" attacking"), parse_token_attack_destination),
+        opt(tag(".")),
+    ))
+    .parse(input)
+}
+
+fn parse_cost_paid_object_copy_target(lower: &str) -> bool {
+    complete_exiled_copy_source(lower).is_ok()
+        || all_consuming(terminated(
+            tag::<_, _, OracleError<'_>>("the card exiled this way"),
+            opt(tag(".")),
+        ))
+        .parse(lower)
+        .is_ok()
 }
 
 /// CR 707.2 + CR 707.9: Split off a trailing `[, ]except <body>` clause from a
@@ -503,6 +592,107 @@ pub(crate) fn parse_token_description(text: &str) -> Option<TokenDescription> {
     parse_token_description_with_context(text, &ParseContext::default())
 }
 
+/// CR 111.3: Parse one characteristic-only modal token bullet into
+/// the same typed token data used by ordinary create-token instructions. The
+/// modal header supplies the shared colors; the bullet supplies P/T and the
+/// remaining token characteristics.
+///
+/// This deliberately returns the typed effect rather than rewriting the mode's
+/// Oracle text. The caller can therefore keep the original mode source and
+/// parsing context while replacing only the fail-closed placeholder effect.
+pub(crate) fn parse_characteristic_only_token_modal_mode(
+    header: &str,
+    mode: &str,
+    ctx: &ParseContext,
+) -> Option<Effect> {
+    let shared_colors = parse_characteristic_only_token_header(header)?;
+    let token = parse_characteristic_only_token_mode(mode, &shared_colors, ctx)?;
+    Some(token_description_to_effect(token))
+}
+
+fn parse_characteristic_only_token_header(header: &str) -> Option<Vec<ManaColor>> {
+    let lower = header.to_lowercase();
+    let (_, _, after_create) =
+        nom_primitives::scan_preceded(&lower, |input| value((), tag("create ")).parse(input))?;
+    let (after_article, _) = tag::<_, _, OracleError<'_>>("a ")
+        .parse(after_create)
+        .ok()?;
+    let (colors, rest) = parse_token_color_prefix(after_article);
+    let (rest, _) = tag::<_, _, OracleError<'_>>("creature token with those characteristics")
+        .parse(rest)
+        .ok()?;
+    all_consuming(terminated(
+        opt(tag::<_, _, OracleError<'_>>(".")),
+        nom::character::complete::multispace0,
+    ))
+    .parse(rest)
+    .ok()?;
+    Some(colors)
+}
+
+fn parse_characteristic_only_token_mode(
+    mode: &str,
+    shared_colors: &[ManaColor],
+    ctx: &ParseContext,
+) -> Option<TokenDescription> {
+    let mode = mode.trim();
+    let mode = mode.trim_end_matches('.').trim_end();
+    let mut supertypes = Vec::new();
+    let characteristics = strip_token_supertypes(mode, &mut supertypes);
+    let (after_pt, (power, toughness)) = nom_primitives::parse_pt_value
+        .parse(characteristics.trim_start())
+        .ok()?;
+    let characteristics = after_pt.trim_start();
+    let characteristics_lower = characteristics.to_lowercase();
+    let with_offset =
+        nom_primitives::scan_at_word_boundaries_with_offset(&characteristics_lower, |input| {
+            value((), tag("with ")).parse(input)
+        })
+        .map(|(offset, _, _)| offset);
+    let (head, suffix) = with_offset.map_or((characteristics, ""), |offset| {
+        (&characteristics[..offset], &characteristics[offset..])
+    });
+    let (mode_colors, descriptor) = parse_token_color_prefix(head.trim());
+    if descriptor.trim().is_empty() {
+        return None;
+    }
+    let (name, types) = parse_token_identity_with_default_type(
+        descriptor.trim(),
+        ctx.card_name.as_deref(),
+        Some("Creature"),
+    )?;
+    let (suffix, is_all_colors) = strip_token_all_colors_suffix(suffix.trim());
+    let mut colors = if is_all_colors {
+        ManaColor::ALL.to_vec()
+    } else {
+        shared_colors.to_vec()
+    };
+    for color in mode_colors {
+        if !colors.contains(&color) {
+            colors.push(color);
+        }
+    }
+    let keywords = parse_token_keyword_clause(suffix);
+    let static_abilities = extract_token_static_abilities(suffix, &name)?;
+
+    Some(TokenDescription {
+        name,
+        power: Some(power),
+        toughness: Some(toughness),
+        types,
+        supertypes,
+        colors,
+        keywords,
+        tapped: false,
+        count: QuantityExpr::Fixed { value: 1 },
+        attach_to: None,
+        static_abilities,
+        enters_attacking: false,
+        enters_blocking: None,
+        attack_destination: TokenAttackDestination::ControllerChooses,
+    })
+}
+
 /// True iff a `for each … this way` count restricts to a specific card type
 /// (Dread Summons' "creature card"), so it should override the unfiltered
 /// `TrackedSetSize`. A bare/generic "card" filter (e.g. "card discarded this
@@ -582,6 +772,44 @@ fn first_token_attachment_connector(lower: &str) -> Option<&'static str> {
     })
 }
 
+pub(super) fn parse_token_creation_member(
+    original: &str,
+    lower: &str,
+    ctx: &mut ParseContext,
+) -> Option<TokenCreationMember> {
+    let effect = try_parse_token(lower, original.trim(), ctx)?;
+    let timing = match &effect {
+        Effect::Token {
+            attach_to: Some(filter),
+            ..
+        } if !filter.is_context_ref() => {
+            let connector = first_token_attachment_connector(lower)?;
+            let (_, host) = TextPair::new(original, lower).split_around(connector)?;
+            // CR 115.10a: the host description announces a target only if it
+            // uses the word "target" ("target creature", "up to one target
+            // creature you control"). Only the instruction's own token surfaces
+            // a target slot, so a later member's announced target would be
+            // lost: leave the whole list unparsed instead.
+            let names_target = nom_primitives::scan_at_word_boundaries(host.lower, |input| {
+                value(
+                    (),
+                    terminated(
+                        tag::<_, _, OracleError<'_>>("target"),
+                        alt((tag("s "), tag(" "), eof)),
+                    ),
+                )
+                .parse(input)
+            });
+            if names_target.is_some() {
+                return None;
+            }
+            TargetChoiceTiming::Resolution
+        }
+        _ => TargetChoiceTiming::Stack,
+    };
+    TokenCreationMember::with_host_choice_timing(effect, timing)
+}
+
 fn parse_token_description_with_context(
     text: &str,
     ctx: &ParseContext,
@@ -610,13 +838,13 @@ fn parse_token_description_with_context(
     // CR 111.1 + CR 107.3c: the token count is the shared count position; its
     // noun is the token descriptor. A body with no count word is a named-token
     // preamble ("Tibalt, the Fiend-Blooded, a … token").
-    let (slot_count, slot_where_x, text) = if matches!(parse_count_head(text).0, CountHead::Absent)
-    {
-        (None, None, text)
-    } else {
-        let slot = parse_count_slot(text, &mut ctx.clone())?;
-        (Some(slot.count), slot.where_x, slot.noun)
-    };
+    let (slot_count, slot_where_x, text) =
+        if matches!(parse_count_head(text).ok()?.0, CountHead::Absent) {
+            (None, None, text)
+        } else {
+            let slot = parse_count_slot(text, &mut ctx.clone())?;
+            (Some(slot.count), slot.where_x, slot.noun)
+        };
 
     // CR 508.4 + CR 506.3a: Strip inline "that's tapped and attacking" /
     // "that is tapped and attacking" / "thats tapped and attacking" /
@@ -688,6 +916,39 @@ fn parse_token_description_with_context(
                 false,
                 TokenAttackDestination::ControllerChooses,
             ),
+        };
+    // CR 509.1h + CR 506.3e + CR 509.4: Read the blocking rider before token keywords.
+    // An attack trigger supplies its attacker; a qualified block trigger
+    // instead binds the attacker from the declared blocker/attacker pair.
+    let blocking_lower = text.to_ascii_lowercase();
+    let outside = nom_primitives::mask_double_quoted_spans_preserving_len(&blocking_lower);
+    let blocking_clause = |i| -> OracleResult<'_, TargetFilter> {
+        let (i, _) =
+            alt((tag("that's"), tag("that is"), tag("thats"), tag("that are"))).parse(i)?;
+        let (i, _) = tag(" blocking ").parse(i)?;
+        let (i, filter) = alt((
+            value(
+                ctx.blocking_rider_antecedent
+                    .clone()
+                    .unwrap_or(TargetFilter::TriggeringSource),
+                tag("that creature"),
+            ),
+            parse_direct_attacker_target,
+        ))
+        .parse(i)?;
+        let (i, _) = alt((
+            value((), nom::combinator::eof),
+            value((), tag(" ")),
+            value((), tag(",")),
+            value((), tag(".")),
+        ))
+        .parse(i)?;
+        Ok((i, filter))
+    };
+    let (text, enters_blocking) =
+        match nom_primitives::scan_at_word_boundaries_with_offset(&outside, blocking_clause) {
+            Some((offset, filter, _)) => (text[..offset].trim_end(), Some(filter)),
+            None => (text, None),
         };
     let (mut count, leading_name, mut rest) = match slot_count {
         Some(count) => (count, None, text),
@@ -775,8 +1036,8 @@ fn parse_token_description_with_context(
         break;
     }
 
-    let (supertypes, rest_after_supertypes) = strip_token_supertypes(rest);
-    rest = rest_after_supertypes;
+    let mut supertypes = Vec::new();
+    rest = strip_token_supertypes(rest, &mut supertypes);
 
     let (mut power, mut toughness, rest) =
         if let Ok((rest, (power, toughness))) = nom_primitives::parse_pt_value.parse(rest) {
@@ -786,6 +1047,7 @@ fn parse_token_description_with_context(
         };
 
     let (mut colors, rest) = parse_token_color_prefix(rest);
+    let rest = strip_token_supertypes(rest, &mut supertypes);
     let (descriptor, suffix) = split_token_head(rest)?;
     let (name_override, suffix) = parse_token_name_clause(suffix);
     // CR 105.1 + CR 105.2: "that's all colors" (Mechtitan Core, etc.) makes the
@@ -794,8 +1056,20 @@ fn parse_token_description_with_context(
     // then set the colors.
     let saved_all_colors_where_x_expr = extract_token_where_x_expression(&suffix);
     let (suffix, is_all_colors) = strip_token_all_colors_suffix(&suffix);
+    // CR 111.3: the spell or ability that creates the token defines its
+    // characteristics, so "Beast creature token that's red, green, and white"
+    // names the token's colours in a relative-pronoun clause rather than in the
+    // leading descriptor; the shared colour-list reader therefore takes the
+    // list from the suffix too (Godsire). The words it reads are the five
+    // colours of CR 105.1.
+    let (suffix, suffix_colors) = strip_token_color_suffix(suffix);
     if is_all_colors {
         colors = ManaColor::ALL.to_vec();
+    }
+    for color in suffix_colors {
+        if !colors.contains(&color) {
+            colors.push(color);
+        }
     }
     // CR 107.1a: Parse and apply standalone trailing rounding suffix.
     if let Some(rounding) = parse_rounding_suffix_only(suffix) {
@@ -945,6 +1219,7 @@ fn parse_token_description_with_context(
         static_abilities,
         enters_attacking,
         attack_destination,
+        enters_blocking,
     })
 }
 
@@ -952,6 +1227,10 @@ fn parse_token_description_with_context(
 /// "that player", "that opponent", optionally "or a planeswalker they
 /// control". Input starts at the space after "attacking"; the phrase must end
 /// the clause.
+///
+/// The `DefendingPlayer` is the context-free "that player" placeholder; an
+/// attack-declaration head rebinds it to `DefendingPlayer { reading: AsDeclared }`
+/// (`oracle_effect::rebind_attack_anaphor_placeholders_to_attacked_player`).
 pub(super) fn parse_token_attack_destination(
     input: &str,
 ) -> OracleResult<'_, TokenAttackDestination> {
@@ -968,7 +1247,9 @@ pub(super) fn parse_token_attack_destination(
     Ok((
         rest,
         TokenAttackDestination::Player {
-            player: ControllerRef::DefendingPlayer,
+            player: ControllerRef::DefendingPlayer {
+                reading: AttackRelationReading::Current,
+            },
             scope,
         },
     ))
@@ -1088,13 +1369,12 @@ fn parse_named_token_preamble(text: &str) -> Option<(String, &str)> {
     None
 }
 
-/// CR 205.4a: Strip leading supertype words from the token description and
-/// return the captured supertypes alongside the remaining text. Previously the
-/// supertypes were discarded; capturing them lets legendary/snow tokens (Marit
-/// Lage etc.) carry their supertype through to `Effect::Token` — load-bearing
-/// for the legend rule (CR 704.5j).
-fn strip_token_supertypes(mut text: &str) -> (Vec<Supertype>, &str) {
-    let mut supertypes = Vec::new();
+/// CR 205.4a: Capture leading supertype words into `supertypes` and return
+/// the rest of the token description. Called before the P/T and again after
+/// the color descriptor ("a colorless snow artifact token"), so legendary and
+/// snow tokens (Marit Lage, Icy Manalith) carry their supertypes through to
+/// `Effect::Token`, which the legend rule (CR 704.5j) needs.
+fn strip_token_supertypes<'a>(mut text: &'a str, supertypes: &mut Vec<Supertype>) -> &'a str {
     loop {
         let trimmed = text.trim_start();
         let trimmed_lower = trimmed.to_lowercase();
@@ -1106,7 +1386,7 @@ fn strip_token_supertypes(mut text: &str) -> (Vec<Supertype>, &str) {
             ))
             .parse(i)
         }) else {
-            return (supertypes, trimmed);
+            return trimmed;
         };
         if !supertypes.contains(&supertype) {
             supertypes.push(supertype);
@@ -1159,7 +1439,16 @@ fn strip_token_all_colors_suffix(text: &str) -> (&str, bool) {
     (text, false)
 }
 
-fn parse_token_color_prefix(mut text: &str) -> (Vec<ManaColor>, &str) {
+/// Read one token colour list — the five CR 105.1 colour words joined by the
+/// separators of `token_color_list_separator` — from the start of `text`,
+/// returning the colours in printed order and the text after the list.
+///
+/// CR 111.3: the creating ability defines the token's characteristics, and its
+/// colours are one of them, so both surfaces that name them share this reader:
+/// the leading descriptor form ("a red, green, and white Sand Warrior creature
+/// token") and the relative-pronoun suffix (`strip_token_color_suffix`). One
+/// grammar, so a list shape learned on one surface is read on the other.
+fn take_token_color_list(mut text: &str) -> (Vec<ManaColor>, &str) {
     let mut colors = Vec::new();
 
     loop {
@@ -1174,9 +1463,7 @@ fn parse_token_color_prefix(mut text: &str) -> (Vec<ManaColor>, &str) {
 
         let trimmed = text.trim_start();
         let trimmed_lower = trimmed.to_lowercase();
-        if let Some((_, rest)) = nom_on_lower(trimmed, &trimmed_lower, |i| {
-            alt((value((), tag("and ")), value((), tag(", ")))).parse(i)
-        }) {
+        if let Some((_, rest)) = nom_on_lower(trimmed, &trimmed_lower, token_color_list_separator) {
             text = rest;
             continue;
         }
@@ -1184,6 +1471,87 @@ fn parse_token_color_prefix(mut text: &str) -> (Vec<ManaColor>, &str) {
     }
 
     (colors, text.trim_start())
+}
+
+/// The leading-descriptor surface of `take_token_color_list` ("a red, green, and
+/// white Sand Warrior creature token").
+fn parse_token_color_prefix(text: &str) -> (Vec<ManaColor>, &str) {
+    take_token_color_list(text)
+}
+
+/// CR 111.3: the relative-pronoun colour clause of a token description —
+/// "that's red, green, and white" / "that are …" — is one surface on which the
+/// creating ability defines the token's characteristics. The pronoun is the
+/// same relative clause `token_all_colors_clause` reads for "that's all
+/// colors", and the list after it is read by `take_token_color_list` (the five
+/// CR 105.1 colour words), so both colour surfaces speak one grammar.
+///
+/// The clause must close the description (end of input, or a printed full stop).
+/// That terminator is a parser convention, not a rule: a colour list followed by
+/// more prose ("… that are red, green, and white at the beginning of your next
+/// upkeep") is a different clause and is left for its own parser.
+fn token_color_suffix_clause(i: &str) -> OracleResult<'_, Vec<ManaColor>> {
+    let (i, _) = alt((tag("that's"), tag("that is"), tag("thats"), tag("that are"))).parse(i)?;
+    let (i, _) = tag(" ").parse(i)?;
+    let (colors, i) = take_token_color_list(i);
+    if colors.is_empty() {
+        return Err(oracle_err(i));
+    }
+    let (i, _) = opt(tag(".")).parse(i)?;
+    if !i.is_empty() {
+        return Err(oracle_err(i));
+    }
+    Ok((i, colors))
+}
+
+/// Strip a relative-pronoun colour clause from a token description and return
+/// the colours it named. Mirrors `strip_token_all_colors_suffix`: the clause may
+/// open the suffix (Godsire's "Beast creature token that's red, green, and
+/// white") or trail a keyword clause ("… with flying that's red, green, and
+/// white").
+fn strip_token_color_suffix(text: &str) -> (&str, Vec<ManaColor>) {
+    let trimmed = text.trim_start();
+    // The shared scanner owns the word-boundary traversal and returns an offset
+    // that indexes `trimmed`, so the caller splits the original text instead of
+    // re-implementing the cursor. The clause needs a case-folded view and
+    // `to_lowercase()` can change byte lengths, so each candidate is folded on
+    // its own; the clause is all-consuming, which is why the remainder it
+    // returns is always empty.
+    let Some((offset, colors, _)) = nom_primitives::scan_at_word_boundaries_with_offset(
+        trimmed,
+        |candidate| -> OracleResult<'_, Vec<ManaColor>> {
+            match token_color_suffix_clause(&candidate.to_lowercase()) {
+                Ok((_, colors)) => Ok((&candidate[candidate.len()..], colors)),
+                Err(_) => Err(oracle_err(candidate)),
+            }
+        },
+    ) else {
+        return (text, Vec::new());
+    };
+
+    (trimmed[..offset].trim_end(), colors)
+}
+
+/// The separators of a token's colour list. CR 105.1 supplies the colour
+/// vocabulary (the five named colours) but says nothing about punctuation; the
+/// list surface — "red, green, and white" (Oxford comma), "red, green" (bare
+/// comma list), "green and white" (plain conjunction) — is an Oracle-text
+/// convention this parser reads.
+///
+/// The conjunction leg of the Oxford form must be consumed with its comma, and
+/// the longest alternative is tried first, or `", and "` is read as `", "` and
+/// leaves a stranded "and" for the type-line reader.
+fn token_color_list_separator(i: &str) -> OracleResult<'_, ()> {
+    alt((
+        value((), tag(", and ")),
+        // The separator input is left-trimmed (`take_token_color_list` trims
+        // before matching), so an arm opening with a space can never match:
+        // the plain conjunction is `"and "`, and `", and "` above is what
+        // rescues the Oxford form.
+        value((), tag("and ")),
+        value((), tag(", ")),
+    ))
+    .parse(i)
 }
 
 /// Strip a lowercase color word from the start of text, returning the parsed
@@ -1199,7 +1567,7 @@ fn strip_color_word(text: &str) -> Option<(Option<ManaColor>, &str)> {
     if let Some((_, rest)) =
         nom_on_lower(text, &text_lower, |i| value((), tag("colorless")).parse(i))
     {
-        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        if is_color_word_boundary(rest) {
             return Some((None, rest.trim_start()));
         }
     }
@@ -1207,12 +1575,20 @@ fn strip_color_word(text: &str) -> Option<(Option<ManaColor>, &str)> {
     // nom's parse_color expects lowercase, and we match only lowercase here
     // (Oracle text preserves original casing in token descriptions).
     if let Ok((rest, color)) = nom_primitives::parse_color.parse(text) {
-        // Word boundary: color word must be followed by whitespace or end
-        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        if is_color_word_boundary(rest) {
             return Some((Some(color), rest.trim_start()));
         }
     }
     None
+}
+
+/// A colour word ends at end of input, whitespace, or a comma. CR 105.1 gives
+/// the colour vocabulary, not the boundary; the boundary mechanics here are a
+/// parser convention. The comma is a list separator ("red, green, and white"),
+/// so refusing it would reject the whole list before the separator can be read —
+/// the first word of every multi-colour token description is comma-terminated.
+fn is_color_word_boundary(rest: &str) -> bool {
+    rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with(',')
 }
 
 fn split_token_head(text: &str) -> Option<(&str, &str)> {
@@ -1518,6 +1894,10 @@ fn push_parsed_statics(
     if token_refs > 0
         && defs.iter().any(|d| {
             own_fields_name_granter(d)
+                || d.modifications
+                    .iter()
+                    .filter_map(token_static_creator_grant)
+                    .any(own_fields_name_granter)
                 || (token_static_grants_to_itself(d) && nested_definitions_name_granter(d))
         })
     {
@@ -1677,6 +2057,14 @@ fn parse_token_identity(
     descriptor: &str,
     source_name: Option<&str>,
 ) -> Option<(String, Vec<String>)> {
+    parse_token_identity_with_default_type(descriptor, source_name, None)
+}
+
+fn parse_token_identity_with_default_type(
+    descriptor: &str,
+    source_name: Option<&str>,
+    default_core_type: Option<&str>,
+) -> Option<(String, Vec<String>)> {
     let mut core_types = Vec::new();
     let mut subtypes = Vec::new();
 
@@ -1686,13 +2074,19 @@ fn parse_token_identity(
             "creature" => push_unique_string(&mut core_types, "Creature"),
             "enchantment" => push_unique_string(&mut core_types, "Enchantment"),
             "land" => push_unique_string(&mut core_types, "Land"),
+            // CR 205.4a: supertypes are captured by `strip_token_supertypes`
+            // before the descriptor; never mistake one for a subtype.
             "snow" | "legendary" | "basic" => {}
             _ => subtypes.push(title_case_word(word)),
         }
     }
 
     if core_types.is_empty() {
-        return known_named_token_identity(descriptor, source_name);
+        if let Some(default_core_type) = default_core_type {
+            push_unique_string(&mut core_types, default_core_type);
+        } else {
+            return known_named_token_identity(descriptor, source_name);
+        }
     }
 
     let name = if subtypes.is_empty() {
@@ -1728,7 +2122,6 @@ fn known_named_token_identity(
         "map" => "Map",
         "powerstone" => "Powerstone",
         "junk" => "Junk",
-        "shard" => "Shard",
         "gold" => "Gold",
         "lander" => "Lander",
         "mutagen" => "Mutagen",
@@ -1884,18 +2277,15 @@ pub(super) fn split_token_keyword_list(text: &str) -> Vec<&str> {
 }
 
 pub(super) fn map_token_keyword(text: &str) -> Option<Keyword> {
+    // "all creature types" is a type grant, never the Changeling keyword
+    // (CR 205.3m + CR 613.1d); animation lists classify it through
+    // `classify_animation_grant`.
     let trimmed = text.trim();
-    if trimmed.eq_ignore_ascii_case("all creature types") {
-        return Some(Keyword::Changeling);
-    }
-    match Keyword::from_str(trimmed) {
-        Ok(Keyword::Unknown(_)) => {
+    match super::super::oracle_keyword::parse_oracle_keyword_from_str(trimmed) {
+        Some(Keyword::Unknown(_)) => {
             super::super::oracle_keyword::parse_granted_keyword_fragment(&trimmed.to_lowercase())
         }
-        Ok(keyword) => Some(keyword),
-        Err(_) => {
-            super::super::oracle_keyword::parse_granted_keyword_fragment(&trimmed.to_lowercase())
-        }
+        keyword => keyword,
     }
 }
 
@@ -2129,7 +2519,7 @@ mod tests {
                 "Create an X/X green Ooze creature token, where X is the sacrificed creature's power.",
                 QuantityExpr::Ref {
                     qty: QuantityRef::Power {
-                        scope: ObjectScope::CostPaidObject,
+                        scope: ObjectScope::CostPaidObject, target_slot: crate::types::ability::PowerTargetSlot::Derived,
                     },
                 },
             ),
@@ -2137,7 +2527,7 @@ mod tests {
                 "Create an X/X green Ooze creature token, where X is this card's power.",
                 QuantityExpr::Ref {
                     qty: QuantityRef::Power {
-                        scope: ObjectScope::Source,
+                        scope: ObjectScope::Source, target_slot: crate::types::ability::PowerTargetSlot::Derived,
                     },
                 },
             ),
@@ -2391,9 +2781,10 @@ mod tests {
             panic!("expected typed target, got {target:?}");
         };
         assert!(typed_target.type_filters.contains(&TypeFilter::Creature));
-        assert!(typed_target
-            .properties
-            .contains(&FilterProp::Attacking { defender: None }));
+        assert!(typed_target.properties.contains(&FilterProp::Attacking {
+            scope: Default::default(),
+            defender: None
+        }));
         assert_eq!(remainder, " and that's tapped and attacking.");
 
         let oracle = "Create a token that's a copy of another target attacking creature and that's tapped and attacking.";
@@ -2412,9 +2803,10 @@ mod tests {
             panic!("expected typed copy target, got {target:?}");
         };
         assert!(typed_target.type_filters.contains(&TypeFilter::Creature));
-        assert!(typed_target
-            .properties
-            .contains(&FilterProp::Attacking { defender: None }));
+        assert!(typed_target.properties.contains(&FilterProp::Attacking {
+            scope: Default::default(),
+            defender: None
+        }));
         assert!(typed_target.properties.contains(&FilterProp::Another));
         assert!(tapped, "trailing tapped clause must set tapped=true");
         assert!(
@@ -2441,7 +2833,7 @@ mod tests {
         assert!(matches!(
             target,
             TargetFilter::Typed(ref typed)
-                if typed.properties.contains(&FilterProp::Attacking { defender: None })
+                if typed.properties.contains(&FilterProp::Attacking { scope: Default::default(), defender: None })
         ));
         assert!(
             !tapped,
@@ -2482,9 +2874,10 @@ mod tests {
             panic!("expected full attack trigger to start with CopyTokenOf, got {execute:?}");
         };
         assert!(target.type_filters.contains(&TypeFilter::Creature));
-        assert!(target
-            .properties
-            .contains(&FilterProp::Attacking { defender: None }));
+        assert!(target.properties.contains(&FilterProp::Attacking {
+            scope: Default::default(),
+            defender: None
+        }));
         assert!(target.properties.contains(&FilterProp::Another));
         assert!(*tapped && *enters_attacking);
 
@@ -2632,7 +3025,7 @@ mod tests {
                     qty: QuantityRef::ObjectCount {
                         filter: TargetFilter::Typed(filter),
                     },
-                } if filter.controller == Some(ControllerRef::DefendingPlayer)
+                } if filter.controller == Some(ControllerRef::DefendingPlayer { reading: AttackRelationReading::Current })
                     && filter.type_filters.contains(&TypeFilter::Creature)
             ),
             "where-X must count creatures defending player controls, got {count:?}"
@@ -2987,8 +3380,8 @@ mod tests {
 
     /// Issue #1424 — The Scarab God activated: 4/4 black Zombie copy exceptions.
     /// CR 707.9d: with no "in addition to its other types" carve-out, color and
-    /// creature subtypes REPLACE the copied values — `SetColor` (not `AddColor`)
-    /// and `RemoveAllSubtypes { Creature }` + `AddType { Creature }`.
+    /// creature subtypes replace the copied values via `SetColor`,
+    /// `RemoveAllSubtypes { Creature }`, and `AddSubtype("Zombie")`.
     #[test]
     fn scarab_god_copy_token_carries_pt_color_and_zombie_modifications() {
         let effect = try_parse_token(
@@ -3019,7 +3412,7 @@ mod tests {
                 set: crate::types::card_type::SubtypeSet::Creature
             }
         )));
-        assert!(additional_modifications.iter().any(|m| matches!(
+        assert!(!additional_modifications.iter().any(|m| matches!(
             m,
             ContinuousModification::AddType {
                 core_type: CoreType::Creature
@@ -3071,7 +3464,7 @@ mod tests {
                 inner.as_ref(),
                 QuantityExpr::Ref {
                     qty: QuantityRef::Power {
-                        scope: ObjectScope::Source
+                        scope: ObjectScope::Source, ..
                     }
                 }
             )
@@ -3520,6 +3913,246 @@ mod tests {
         let (suffix, is_all_colors) = strip_token_all_colors_suffix("with flying");
         assert!(!is_all_colors);
         assert_eq!(suffix, "with flying");
+    }
+
+    /// CR 105.1: the five colour words are the vocabulary; the list shapes below
+    /// — single word, plain conjunction, Oxford comma, bare comma list, and the
+    /// no-Oxford three-colour form — are Oracle surface conventions with no CR
+    /// backing. Design invariant: each shape must set exactly its colours, leave
+    /// no colour word or list separator in the type line, and keep a printed
+    /// keyword rider in `keywords` rather than in `colors` or `types`.
+    ///
+    /// The first three clauses are printed, verbatim from the local Oracle corpus
+    /// (`client/public/card-data.json`, snapshot 2026-12-08): Chishiro, the
+    /// Shattered Blade (single colour, with the `with menace` rider), Cabaretti
+    /// Charm (plain conjunction), Hazezon, Shaper of Sand (Oxford comma). The
+    /// Oxford row is the one that pins the separator arm order: its input holds
+    /// `", and "`, so `", and "` must be tried before `", "` or the conjunction
+    /// is read as a bare comma and `and` strands in the type line.
+    ///
+    /// The last two have no printed token clause in that corpus, so each is a
+    /// control named with its nearest printed card and the one invariant its own
+    /// input distinguishes:
+    ///
+    /// - bare comma list ("red, green"): nearest printed form is Quirion Dryad,
+    ///   "Whenever you cast a spell that's white, blue, black, or red" — the
+    ///   bare-comma list is printed on the relative-pronoun surface, never in a
+    ///   leading descriptor. The invariant: a colour word may end at a comma, so
+    ///   the comma must be read as a list separator and never reach the type
+    ///   line.
+    /// - no-Oxford three-colour list ("red, green and white"): no printed form
+    ///   anywhere in that corpus. Its input carries no `", and "`, so it cannot
+    ///   pin that arm order — the printed Oxford row above does — and its `and `
+    ///   arm alone is already pinned by the printed plain-conjunction row. What
+    ///   this control adds is the transition: the list must continue across a run
+    ///   that mixes an already-consumed `", "` with a plain `and `, so `and ` is
+    ///   reachable after a comma-separated element and `and` never reaches the
+    ///   type line.
+    #[test]
+    fn token_color_list_shapes_set_colors_and_keep_them_out_of_types() {
+        struct Shape {
+            clause: &'static str,
+            colors: &'static [ManaColor],
+            name: &'static str,
+            types: &'static [&'static str],
+            keywords: &'static [Keyword],
+        }
+
+        let shapes = [
+            // Chishiro, the Shattered Blade — printed (mid-sentence form),
+            // `with menace` rider kept whole.
+            Shape {
+                clause: "create a 2/2 red Spirit creature token with menace.",
+                colors: &[ManaColor::Red],
+                name: "Spirit",
+                types: &["Creature", "Spirit"],
+                keywords: &[Keyword::Menace],
+            },
+            // Cabaretti Charm — printed (bullet-initial form).
+            Shape {
+                clause: "Create two 1/1 green and white Citizen creature tokens.",
+                colors: &[ManaColor::Green, ManaColor::White],
+                name: "Citizen",
+                types: &["Creature", "Citizen"],
+                keywords: &[],
+            },
+            // Hazezon, Shaper of Sand — printed (mid-sentence form).
+            Shape {
+                clause: "create two 1/1 red, green, and white Sand Warrior creature tokens.",
+                colors: &[ManaColor::Red, ManaColor::Green, ManaColor::White],
+                name: "Sand Warrior",
+                types: &["Creature", "Sand", "Warrior"],
+                keywords: &[],
+            },
+            // Synthetic control: bare comma list (its own invariant: the comma
+            // is a list separator).
+            Shape {
+                clause: "create a 1/1 red, green Soldier creature token",
+                colors: &[ManaColor::Red, ManaColor::Green],
+                name: "Soldier",
+                types: &["Creature", "Soldier"],
+                keywords: &[],
+            },
+            // Synthetic control: no-Oxford three-colour list (its own invariant:
+            // `and ` separates after comma-terminated words).
+            Shape {
+                clause: "create a 1/1 red, green and white Soldier creature token",
+                colors: &[ManaColor::Red, ManaColor::Green, ManaColor::White],
+                name: "Soldier",
+                types: &["Creature", "Soldier"],
+                keywords: &[],
+            },
+        ];
+
+        for shape in shapes {
+            let clause = shape.clause;
+            let effect =
+                try_parse_token(&clause.to_lowercase(), clause, &mut ParseContext::default())
+                    .unwrap_or_else(|| panic!("`{clause}` must parse as a token colour list"));
+            let Effect::Token {
+                name,
+                colors,
+                types,
+                keywords,
+                ..
+            } = effect
+            else {
+                panic!("expected Token effect for `{clause}`, got {effect:?}");
+            };
+
+            assert_eq!(colors, shape.colors, "`{clause}`: the colours it names");
+            assert_eq!(
+                keywords, shape.keywords,
+                "`{clause}`: a printed keyword rider stays a keyword — it must not \
+                 be absorbed by the colour list or the type line"
+            );
+            assert_eq!(
+                name, shape.name,
+                "`{clause}`: the list must not spill into the name"
+            );
+            assert_eq!(
+                types, shape.types,
+                "`{clause}`: no colour word or joining comma may reach the type line"
+            );
+        }
+    }
+
+    /// CR 111.3: Godsire prints the colour list in a relative-pronoun suffix
+    /// ("8/8 Beast creature token that's red, green, and white") instead of in
+    /// the leading descriptor. The reader is built for the clause — the same
+    /// pronoun `token_all_colors_clause` reads and the same list reader the
+    /// descriptor uses — not for the card.
+    #[test]
+    fn relative_pronoun_color_suffix_sets_colors() {
+        let clause = "create an 8/8 Beast creature token that's red, green, and white";
+        let effect = try_parse_token(&clause.to_lowercase(), clause, &mut ParseContext::default())
+            .expect("Godsire's token clause must parse");
+        let Effect::Token {
+            name,
+            colors,
+            types,
+            power,
+            toughness,
+            ..
+        } = effect
+        else {
+            panic!("expected Token effect, got {effect:?}");
+        };
+
+        assert_eq!(name, "Beast");
+        assert_eq!(
+            colors,
+            vec![ManaColor::Red, ManaColor::Green, ManaColor::White]
+        );
+        assert_eq!(
+            types,
+            vec!["Creature".to_string(), "Beast".to_string()],
+            "the colour clause must not reach the type line"
+        );
+        assert_eq!(power, PtValue::Fixed(8));
+        assert_eq!(toughness, PtValue::Fixed(8));
+
+        // A colour clause followed by more prose is a different clause, so the
+        // suffix reader declines instead of eating Hazezon Tamar's tail.
+        let prose = "that are red, green, and white at the beginning of your next upkeep";
+        let (suffix, colors) = strip_token_color_suffix(prose);
+        assert!(
+            colors.is_empty(),
+            "a colour clause followed by prose is not this clause"
+        );
+        assert_eq!(suffix, prose);
+    }
+
+    /// CR 111.3: the colour clause is read from the suffix in either position —
+    /// alone (Godsire) or trailing a keyword clause — the printed full stop is
+    /// optional, and everything the clause does not take survives verbatim.
+    #[test]
+    fn relative_pronoun_color_suffix_keeps_text_it_does_not_take() {
+        // Godsire, with and without the printed full stop.
+        let (suffix, colors) = strip_token_color_suffix("that's red, green, and white");
+        assert_eq!(suffix, "", "the clause is the whole suffix");
+        assert_eq!(
+            colors,
+            vec![ManaColor::Red, ManaColor::Green, ManaColor::White]
+        );
+        for clause in [
+            "create an 8/8 Beast creature token that's red, green, and white",
+            "create an 8/8 Beast creature token that's red, green, and white.",
+        ] {
+            let effect =
+                try_parse_token(&clause.to_lowercase(), clause, &mut ParseContext::default())
+                    .unwrap_or_else(|| panic!("`{clause}` must parse"));
+            let Effect::Token { colors, .. } = effect else {
+                panic!("expected Token effect, got {effect:?}");
+            };
+            assert_eq!(
+                colors,
+                vec![ManaColor::Red, ManaColor::Green, ManaColor::White],
+                "`{clause}`: the list it names"
+            );
+        }
+
+        // Trailing a keyword clause: the keyword text is not the clause's to
+        // take. No printed card pairs a keyword clause with an explicit colour
+        // list — the nearest printed forms are the keyword-plus-relative-colour
+        // shape with "all colors" (Jared Carthalion's "+1: Create a 3/3 Kavu
+        // creature token with trample that's all colors"; Mechtitan Core's
+        // keyword list) — so this control is synthetic. The invariant it alone
+        // pins: the explicit colour list is read from the suffix *after* the
+        // keyword clause, and the keyword text survives for the keyword reader.
+        let (suffix, colors) = strip_token_color_suffix("with flying that's red, green, and white");
+        assert_eq!(suffix, "with flying");
+        assert_eq!(
+            colors,
+            vec![ManaColor::Red, ManaColor::Green, ManaColor::White]
+        );
+
+        // A clause fused to the preceding word is not a word-boundary clause.
+        let fused = "token-that's red, green, and white";
+        assert_eq!(strip_token_color_suffix(fused), (fused, Vec::new()));
+
+        // End to end: the reader runs before keyword parsing, so the clause it
+        // declined to take still reaches the keyword list.
+        let clause =
+            "create a 1/1 green Soldier creature token with flying that's red, green, and white";
+        let effect = try_parse_token(&clause.to_lowercase(), clause, &mut ParseContext::default())
+            .expect("a keyword clause followed by a colour suffix must parse");
+        let Effect::Token {
+            colors,
+            keywords,
+            types,
+            ..
+        } = effect
+        else {
+            panic!("expected Token effect, got {effect:?}");
+        };
+        assert_eq!(
+            colors,
+            vec![ManaColor::Green, ManaColor::Red, ManaColor::White],
+            "the prefix colour and the suffix colours merge without a duplicate"
+        );
+        assert_eq!(keywords, vec![Keyword::Flying]);
+        assert_eq!(types, vec!["Creature".to_string(), "Soldier".to_string()]);
     }
 
     #[test]
@@ -4014,6 +4647,33 @@ mod tests {
         assert!(keywords.contains(&Keyword::Indestructible));
     }
 
+    /// CR 111.3 + CR 205.4a: Supertypes after the color descriptor belong
+    /// to the created token's type line.
+    ///
+    /// Synthetic shape: no printed card creates a colorless legendary snow
+    /// artifact token. Combining both supertypes checks that the stripper
+    /// collects every supertype after the color in order, which no single
+    /// printed token shows. Nearest printed witness: Svella, Ice Shaper's
+    /// "colorless snow artifact token named Icy Manalith".
+    #[test]
+    fn named_noncreature_token_captures_supertypes_after_color() {
+        let clause = "create a colorless legendary snow artifact token named Winter Relic";
+        let effect = try_parse_token(&clause.to_lowercase(), clause, &mut ParseContext::default())
+            .expect("expected Token effect");
+        let Effect::Token {
+            name,
+            types,
+            supertypes,
+            ..
+        } = effect
+        else {
+            panic!("expected Token effect, got {effect:?}");
+        };
+        assert_eq!(name, "Winter Relic");
+        assert_eq!(types, ["Artifact"]);
+        assert_eq!(supertypes, [Supertype::Legendary, Supertype::Snow]);
+    }
+
     #[test]
     fn token_with_cant_block_produces_static() {
         let effect = try_parse_token(
@@ -4210,7 +4870,9 @@ mod tests {
         assert_eq!(
             attack_destination,
             TokenAttackDestination::Player {
-                player: ControllerRef::DefendingPlayer,
+                player: ControllerRef::DefendingPlayer {
+                    reading: AttackRelationReading::Current
+                },
                 scope: NamedDefenderScope::PlayerOrPlaneswalker,
             },
             "the trailing defender phrase names the destination"
@@ -4223,7 +4885,9 @@ mod tests {
     #[test]
     fn token_attack_destination_phrase_ends_the_clause() {
         let player = |scope| TokenAttackDestination::Player {
-            player: ControllerRef::DefendingPlayer,
+            player: ControllerRef::DefendingPlayer {
+                reading: AttackRelationReading::Current,
+            },
             scope,
         };
         for (input, scope) in [
@@ -4521,6 +5185,62 @@ mod tests {
             assert_eq!(name, descriptor);
             assert_eq!(types, expected);
         }
+    }
+
+    /// CR 111.10e: Shard tokens fall through to `known_registry_token_identity`
+    /// (`known-tokens.toml`) rather than the inline artifact match, so both
+    /// direct identity lookup and end-to-end token clause parsing (Niko, Light
+    /// of Hope, Niko Aris, Niko, Spark of Victory, and source-less unique-body
+    /// fallback) emit Enchantment — Shard rather than Artifact — Shard.
+    #[test]
+    fn shard_token_clause_parses_as_enchantment() {
+        for source in [
+            None,
+            Some("Niko, Light of Hope"),
+            Some("Niko Aris"),
+            Some("Niko, Spark of Victory"),
+        ] {
+            let (identity_name, identity_types) = known_named_token_identity("Shard", source)
+                .expect("Shard must resolve via registry");
+            assert_eq!(identity_name, "Shard");
+            assert_eq!(
+                identity_types,
+                vec!["Enchantment".to_string(), "Shard".to_string()],
+                "CR 111.10e: Shard must resolve as Enchantment — Shard for source {source:?}"
+            );
+        }
+
+        let clause = "Create two Shard tokens.";
+        let effect = try_parse_token(&clause.to_lowercase(), clause, &mut ParseContext::default())
+            .expect("Shard token clause must parse");
+        let Effect::Token { name, types, .. } = effect else {
+            panic!("expected Effect::Token, got {effect:?}");
+        };
+        assert_eq!(name, "Shard");
+        assert_eq!(types, vec!["Enchantment".to_string(), "Shard".to_string()]);
+
+        let spark_clause =
+            "Create X Shard tokens, where X is the number of other creatures you control.";
+        let mut spark_ctx = ParseContext {
+            card_name: Some("Niko, Spark of Victory".to_string()),
+            ..ParseContext::default()
+        };
+        let spark_effect =
+            try_parse_token(&spark_clause.to_lowercase(), spark_clause, &mut spark_ctx)
+                .expect("Niko, Spark of Victory Shard token clause must parse");
+        let Effect::Token {
+            name: spark_name,
+            types: spark_types,
+            ..
+        } = spark_effect
+        else {
+            panic!("expected Effect::Token, got {spark_effect:?}");
+        };
+        assert_eq!(spark_name, "Shard");
+        assert_eq!(
+            spark_types,
+            vec!["Enchantment".to_string(), "Shard".to_string()]
+        );
     }
 }
 

@@ -4,6 +4,7 @@ import type { ComboDeclaration, CommanderBracketTier } from "../../types/bracket
 
 type Deck = {
   main_deck: string[];
+  sleeve?: { type: string; design: string };
   bracket_tier?: CommanderBracketTier | null;
   combo_declaration?: ComboDeclaration;
 };
@@ -144,6 +145,8 @@ vi.mock("../../stores/gameStore", () => ({
   clearP2PHostSession: vi.fn(),
   loadActiveGame: vi.fn(() => null),
   loadGame: vi.fn(async () => null),
+  hasLocalInstallation: vi.fn(() => false),
+  retireLocalInstallation: vi.fn(),
   loadP2PHostSession: vi.fn(async () => null),
   nextGameSessionGeneration: vi.fn(() => 1),
   saveActiveGame: vi.fn(),
@@ -226,7 +229,7 @@ vi.mock("../../services/quickDraftPersistence", () => ({
 }));
 vi.mock("../../services/serverDetection", () => ({ detectServerUrl: vi.fn(async () => "ws://test-server") }));
 
-import { ACTIVE_DECK_KEY, RANDOM_DECK_SELECTION, STORAGE_KEY_PREFIX } from "../../constants/storage";
+import { ACTIVE_DECK_KEY, DECK_METADATA_KEY, RANDOM_DECK_SELECTION, STORAGE_KEY_PREFIX } from "../../constants/storage";
 import { formatMetadata } from "../../data/formatRegistry";
 import { GameProvider } from "../GameProvider";
 
@@ -253,13 +256,17 @@ function seat(deckId: string) {
   return { difficulty: "Medium", deckId };
 }
 
-async function startedDeckList(playerCount: number): Promise<DeckList> {
+async function startedDeckList(
+  playerCount: number,
+  launchAiSeats?: { difficulty: string; deckId: string }[],
+): Promise<DeckList> {
   render(
     <GameProvider
       gameId="saved-declarations"
       mode="ai"
       playerCount={playerCount}
       formatConfig={formatMetadata("Commander")!.default_config}
+      launchAiSeats={launchAiSeats}
     >
       <div />
     </GameProvider>,
@@ -312,6 +319,36 @@ describe("a saved deck's combo declaration reaches its own seat", () => {
     for (const deck of [deckList.player, deckList.opponent, ...deckList.ai_decks]) {
       expect(deck.bracket_tier).toBeNull();
     }
+  });
+
+  it("seats the launch's opponent over the preferences when the game's pointer was not stored", async () => {
+    for (const name of ["Mine", "Launched", "Preferred"]) saveDeck(name, UNDECLARED);
+    localStorage.setItem(ACTIVE_DECK_KEY, "Mine");
+    preferences.aiSeats = [seat("saved:Preferred")];
+
+    const deckList = await startedDeckList(2, [seat("saved:Launched")]);
+
+    expect(deckList.opponent.main_deck).toEqual(["Launched Card"]);
+  });
+
+  it("binds a saved custom sleeve to the extra AI seat and keeps its hash out of the deck list", async () => {
+    const custom = "a".repeat(64);
+    for (const name of ["Mine", "Opponent", "Extra"]) saveDeck(name, UNDECLARED);
+    localStorage.setItem(ACTIVE_DECK_KEY, "Mine");
+    localStorage.setItem(DECK_METADATA_KEY, JSON.stringify({
+      Extra: { addedAt: 1, sleeve: { choice: { custom }, updatedAt: 1 } },
+    }));
+    preferences.aiSeats = [seat("saved:Opponent"), seat("saved:Extra")];
+
+    const deckList = await startedDeckList(3);
+
+    expect(deckList.opponent.sleeve).toBeUndefined();
+    expect(deckList.ai_decks[0].main_deck).toEqual(["Extra Card"]);
+    expect(deckList.ai_decks[0].sleeve).toEqual({ type: "Pattern", pattern: "Panel", color: "#171e2a" });
+    expect(JSON.stringify(deckList)).not.toContain(custom);
+    expect(JSON.parse(localStorage.getItem("phase-local-game-sleeves")!)).toEqual([
+      ["saved-declarations", { 2: [custom] }],
+    ]);
   });
 
   it("files an early-combo deck in bracket 4, so a bracket 2 pool never draws it", async () => {

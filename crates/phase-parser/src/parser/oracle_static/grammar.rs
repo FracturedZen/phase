@@ -131,9 +131,11 @@ pub(crate) fn lower_rule_static(
             }])
             .description(description.to_string()),
         RuleStaticPredicate::MayLookAtTopOfLibrary => {
-            StaticDefinition::new(StaticMode::MayLookAtTopOfLibrary)
-                .affected(affected)
-                .description(description.to_string())
+            StaticDefinition::new(StaticMode::MayLookAtTopOfLibrary {
+                library: crate::types::ability::ControllerRef::You,
+            })
+            .affected(affected)
+            .description(description.to_string())
         }
         RuleStaticPredicate::LoseAllAbilities => StaticDefinition::continuous()
             .affected(affected)
@@ -171,7 +173,7 @@ pub(crate) fn rule_static_affected_is_player_scope(affected: &TargetFilter) -> b
             | TargetFilter::TriggeringSpellController
             | TargetFilter::TriggeringSpellOwner
             | TargetFilter::TriggeringPlayer
-            | TargetFilter::DefendingPlayer
+            | TargetFilter::DefendingPlayer { .. }
     ) || matches!(
         affected,
         TargetFilter::Typed(TypedFilter {
@@ -1793,19 +1795,9 @@ pub(crate) fn parse_quoted_rule_static_modifications(
         return None;
     }
 
-    // CR 113.3d + CR 604.1: A quoted static ability is granted to the recipient
-    // verbatim. If `parse_static_line_multi` produces nothing, the inner text
-    // isn't a recognized static — fall through to the spell-like `GrantAbility`
-    // path. Otherwise, emit one `ContinuousModification` per inner static:
-    //   - `affected == Some(SelfRef)` with no condition / no layered modifications
-    //     stays on the existing `AddStaticMode` path (the trivial recipient-anchored
-    //     case — e.g. "can't be blocked", "must attack each combat").
-    //   - Everything else (non-SelfRef scope, conditional, or carrying layered
-    //     P/T / keyword modifications — e.g. Dancer's Chakrams' inner clause
-    //     "Other commanders you control get +2/+2 and have lifelink") emits
-    //     `GrantStaticAbility` so the inner static's scope, condition, and
-    //     modifications are preserved verbatim on the recipient (CR 611.2c +
-    //     CR 613.1f).
+    // CR 113.10 + CR 113.3d: Grant each parsed static ability in order and
+    // preserve its full definition, including its functioning zones and scope.
+    // Unrecognized static text falls through to the other quote classifiers.
     //
     // Trailing punctuation: the host clause leaves the inner text bookended
     // by a list comma or period (e.g. `..., "Other commanders you control get
@@ -1818,19 +1810,8 @@ pub(crate) fn parse_quoted_rule_static_modifications(
     }
     let modifications: Vec<_> = defs
         .into_iter()
-        .map(|definition| {
-            if definition.affected == Some(TargetFilter::SelfRef)
-                && definition.condition.is_none()
-                && definition.modifications.is_empty()
-            {
-                ContinuousModification::AddStaticMode {
-                    mode: definition.mode,
-                }
-            } else {
-                ContinuousModification::GrantStaticAbility {
-                    definition: Box::new(definition),
-                }
-            }
+        .map(|definition| ContinuousModification::GrantStaticAbility {
+            definition: Box::new(definition),
         })
         .collect();
     Some(modifications)
@@ -1896,7 +1877,7 @@ pub(crate) fn parse_quoted_ability(text: &str) -> AbilityDefinition {
     if let Some(colon_pos) = find_cost_separator(text) {
         let cost_text = text[..colon_pos].trim();
         let effect_text = text[colon_pos + 1..].trim();
-        let cost = parse_oracle_cost(cost_text);
+        let cost = crate::parser::oracle_cost::parse_activation_cost(cost_text);
         // CR 602.5c: When an object acquires an activated ability with a
         // use restriction (e.g. "Activate only as a sorcery", "Activate only
         // once each turn") from another object, that restriction applies to
@@ -2230,8 +2211,19 @@ fn map_self_cost_graveyard_keyword(word: &str) -> Option<Keyword> {
     Some(keyword)
 }
 
-/// Map a keyword text to a Keyword enum variant using the FromStr impl.
-/// Returns None only for `Keyword::Unknown`.
+/// CR 205.3 + CR 613.1d: "all creature types" as the object of a grant ("gains
+/// all creature types", "with all creature types") is a type-changing effect
+/// (layer 4), not the Changeling keyword (layer 6). The phrase must be the whole
+/// fragment (trailing period allowed).
+pub(crate) fn is_all_creature_types_phrase(text: &str) -> bool {
+    let lower = text.trim().trim_end_matches('.').trim().to_lowercase();
+    let matched = all_consuming(tag::<_, _, OracleError<'_>>("all creature types"))
+        .parse(lower.as_str())
+        .is_ok();
+    matched
+}
+
+/// Map a keyword grant to its typed form, declining unsupported payloads.
 pub(crate) fn map_keyword(text: &str) -> Option<Keyword> {
     let word = text.trim().trim_end_matches('.').trim();
     if word.is_empty() {
@@ -2250,22 +2242,19 @@ pub(crate) fn map_keyword(text: &str) -> Option<Keyword> {
     if let Some(keyword) = map_self_cost_graveyard_keyword(word) {
         return Some(keyword);
     }
-    // CR 702.73a: "all creature types" is the Changeling CDA effect.
-    // Granting Changeling keyword triggers layer system post-fixup to add all types.
-    if word.eq_ignore_ascii_case("all creature types") {
-        return Some(Keyword::Changeling);
-    }
+    // "all creature types" is NOT a keyword: it is a layer-4 type grant
+    // (`ContinuousModification::AddAllCreatureTypes`). Callers that accept the
+    // phrase check `is_all_creature_types_phrase` before mapping a keyword.
     if let Some(keyword) = parse_landwalk_keyword(word) {
         return Some(keyword);
     }
-    match Keyword::from_str(word) {
-        Ok(Keyword::Unknown(_)) => {
+    match super::oracle_keyword::parse_oracle_keyword_from_str(word) {
+        Some(Keyword::Unknown(_)) => {
             // Fall through to Oracle-format parser for parameterized keywords
             // like "protection from red" that use spaces instead of colons.
             super::oracle_keyword::parse_granted_keyword_fragment(word)
         }
-        Ok(kw) => Some(kw),
-        Err(_) => None, // Infallible, but satisfy the compiler
+        keyword => keyword,
     }
 }
 

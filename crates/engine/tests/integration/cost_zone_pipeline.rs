@@ -3,6 +3,7 @@ use engine::database::synthesis::synthesize_plot;
 use engine::game::effects::resolve_ability_chain;
 use engine::game::game_object::AttachTarget;
 use engine::game::mana_abilities::activate_mana_ability;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::zone_pipeline::{move_object_for_test, ZoneMoveRequest};
 use engine::parser::oracle_cost::parse_oracle_cost;
@@ -36,7 +37,7 @@ use engine::types::phase::Phase;
 use engine::types::proposed_event::{ProposedEvent, ReplacementId};
 use engine::types::replacements::ReplacementEvent;
 use engine::types::resolution::ResolutionStateWire;
-use engine::types::triggers::TriggerMode;
+use engine::types::triggers::{ExploredCard, TriggerMode};
 use engine::types::zones::{EtbTapState, Zone};
 use serde_json::Value;
 use std::sync::Arc;
@@ -237,6 +238,9 @@ fn dig_rest_pile_library_redirect_pauses_before_tracked_set_publish() {
             enter_tapped: false,
             enters_attacking: false,
             source: DigSource::Library,
+            enter_with_counters: vec![],
+            second_keep: None,
+            constraint: None,
         },
         vec![],
         source,
@@ -392,6 +396,9 @@ fn held_decisions_whose_replacements_are_gone_are_not_asked_when_selected() {
             enter_tapped: false,
             enters_attacking: false,
             source: DigSource::Library,
+            enter_with_counters: vec![],
+            second_keep: None,
+            constraint: None,
         },
         vec![],
         source,
@@ -485,6 +492,9 @@ fn dig_zero_kept_deferred_rest_pile_publishes_an_empty_tracked_set() {
             enter_tapped: false,
             enters_attacking: false,
             source: DigSource::Library,
+            enter_with_counters: vec![],
+            second_keep: None,
+            constraint: None,
         },
         vec![],
         source,
@@ -609,6 +619,9 @@ fn dig_mass_put_all_nonbattlefield_redirect_publishes_only_delivered_set() {
             enter_tapped: false,
             enters_attacking: false,
             source: DigSource::Library,
+            enter_with_counters: vec![],
+            second_keep: None,
+            constraint: None,
         },
         vec![],
         source,
@@ -771,6 +784,9 @@ fn uninterrupted_dig_rest_and_mass_put_all_complete_synchronously() {
             enter_tapped: false,
             enters_attacking: false,
             source: DigSource::Library,
+            enter_with_counters: vec![],
+            second_keep: None,
+            constraint: None,
         },
         vec![],
         dig_source,
@@ -831,6 +847,9 @@ fn uninterrupted_dig_rest_and_mass_put_all_complete_synchronously() {
             enter_tapped: false,
             enters_attacking: false,
             source: DigSource::Library,
+            enter_with_counters: vec![],
+            second_keep: None,
+            constraint: None,
         },
         vec![],
         mass_source,
@@ -920,6 +939,9 @@ fn dig_deferred_reveal_rest_pile_repauses_and_completes_once() {
             enter_tapped: false,
             enters_attacking: false,
             source: DigSource::Library,
+            enter_with_counters: vec![],
+            second_keep: None,
+            constraint: None,
         },
         vec![],
         source,
@@ -1175,6 +1197,7 @@ fn stage_prevented_cost_move(state: &mut GameState, source: engine::types::ident
         .description("Prevent the staged mana cost move".to_string())]
     .into();
     state.pending_replacement = Some(PendingReplacement {
+        damage_delivery_owner: None,
         settled_damage_guards: Vec::new(),
         proposed: ProposedEvent::Destroy {
             object_id: source,
@@ -1182,7 +1205,9 @@ fn stage_prevented_cost_move(state: &mut GameState, source: engine::types::ident
             cant_regenerate: false,
             applied: Default::default(),
         },
+        token_substitute: None,
         sacrifice_provenance: None,
+        destroy_provenance: None,
         candidates: vec![ReplacementId { source, index: 0 }],
         search_found_candidates: Vec::new(),
         ordering_peers: Vec::new(),
@@ -1407,7 +1432,8 @@ fn unless_bounce_cost_pauses_for_moved_redirect_before_avoiding_the_effect() {
             vec![],
             bounced,
             P0,
-        )),
+        ))
+        .into(),
         remaining: 1,
     };
 
@@ -1478,7 +1504,8 @@ fn unless_bounce_cost_remains_paid_when_the_replacement_dispatcher_prevents_its_
             vec![],
             bounced,
             P0,
-        )),
+        ))
+        .into(),
         remaining: 1,
     };
 
@@ -1565,7 +1592,8 @@ fn collect_evidence_and_unless_bounce_costs_complete_synchronously_without_repla
             vec![],
             bounced,
             P0,
-        )),
+        ))
+        .into(),
         remaining: 1,
     };
     let bounce_result = bounce_runner
@@ -1614,7 +1642,8 @@ fn ward_multi_sacrifice_payment_reparks_each_replacement_before_effect_resolved(
             vec![],
             source,
             P0,
-        )),
+        ))
+        .into(),
         remaining: 1,
         min_total_power: Some(2),
         trigger_event: None,
@@ -1724,7 +1753,8 @@ fn ward_sequential_sacrifice_payment_reprompts_only_after_replacement_resolves()
             vec![],
             source,
             P0,
-        )),
+        ))
+        .into(),
         remaining: 2,
         min_total_power: None,
         trigger_event: None,
@@ -1836,7 +1866,8 @@ fn ward_sacrifice_payment_completes_synchronously_without_replacements() {
             vec![],
             aggregate_source,
             P0,
-        )),
+        ))
+        .into(),
         remaining: 1,
         min_total_power: Some(2),
         trigger_event: None,
@@ -1882,7 +1913,8 @@ fn ward_sacrifice_payment_completes_synchronously_without_replacements() {
             vec![],
             sequential_source,
             P0,
-        )),
+        ))
+        .into(),
         remaining: 2,
         min_total_power: None,
         trigger_event: None,
@@ -2609,6 +2641,125 @@ fn paused_mana_source_funds_a_combat_tax_through_the_resumable_root() {
         1,
         "the resumed cost produces mana exactly once"
     );
+}
+
+/// CR 508.1i + CR 508.2 + CR 117.3a + CR 616.1: Blood Pet sacrifices itself to
+/// add {B} for Archangel of Tithes's attack tax. Rest in Peace and the defender's
+/// Dauthi Voidwalker compete for the sacrificed card, so the tax payment pauses
+/// for Blood Pet's controller to choose. Answering finishes the attack; Blood
+/// Pet's departure triggers Extractor Demon, whose controller chooses its target,
+/// and the active player then has priority.
+#[test]
+fn attack_finished_by_a_paused_tax_payment_leaves_priority_with_the_active_player() {
+    use engine::game::combat::AttackTarget;
+    use engine::types::ability::TargetRef;
+
+    const BLOOD_PET: &str = "Sacrifice this creature: Add {B}.";
+    const REST_IN_PEACE: &str = "When this enchantment enters, exile all graveyards.\nIf a card or token would be put into a graveyard from anywhere, exile it instead.";
+    const DAUTHI_VOIDWALKER: &str = "Shadow (This creature can block or be blocked by only creatures with shadow.)\nIf a card would be put into an opponent's graveyard from anywhere, instead exile it with a void counter on it.\n{T}, Sacrifice this creature: Choose an exiled card an opponent owns with a void counter on it. You may play it this turn without paying its mana cost.";
+    const ARCHANGEL_OF_TITHES: &str = "Flying\nAs long as this creature is untapped, creatures can't attack you or planeswalkers you control unless their controller pays {1} for each of those creatures.\nAs long as this creature is attacking, creatures can't block unless their controller pays {1} for each of those creatures.";
+    const EXTRACTOR_DEMON_ORACLE: &str = "Flying\n\
+         Whenever another creature leaves the battlefield, you may have target player mill two \
+         cards.\n\
+         Unearth {2}{B} ({2}{B}: Return this card from your graveyard to the battlefield. It gains \
+         haste. Exile it at the beginning of the next end step or if it would leave the battlefield. \
+         Unearth only as a sorcery.)";
+
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let pet = scenario
+        .add_creature_from_oracle(P0, "Blood Pet", 1, 1, BLOOD_PET)
+        .id();
+    let attacker = scenario.add_creature(P0, "Bear", 2, 2).id();
+    scenario.add_enchantment_from_oracle(P0, "Rest in Peace", REST_IN_PEACE);
+    scenario.add_creature_from_oracle(P1, "Dauthi Voidwalker", 3, 2, DAUTHI_VOIDWALKER);
+    scenario.add_creature_from_oracle(P1, "Archangel of Tithes", 3, 5, ARCHANGEL_OF_TITHES);
+    let demon = scenario
+        .add_creature_from_oracle(P1, "Extractor Demon", 5, 5, EXTRACTOR_DEMON_ORACLE)
+        .id();
+    let mut runner = scenario.build();
+    runner.pass_both_players();
+
+    runner
+        .act(GameAction::DeclareAttackers {
+            attacks: vec![(attacker, AttackTarget::Player(P1))],
+            bands: vec![],
+        })
+        .expect("the taxed attack opens the combat-tax prompt");
+    assert!(
+        matches!(
+            runner.state().waiting_for,
+            WaitingFor::CombatTaxPayment { player: P0, .. }
+        ),
+        "expected P0's attack tax, got {:?}",
+        runner.state().waiting_for
+    );
+
+    runner
+        .act(GameAction::PayCombatTax { accept: true })
+        .expect("paying the tax pauses on Blood Pet's sacrifice replacement choice");
+    let waiting = runner.state().waiting_for.clone();
+    match waiting {
+        WaitingFor::ReplacementChoice {
+            player,
+            candidate_count,
+            candidates,
+            ..
+        } => {
+            assert_eq!(player, P0, "Blood Pet's controller chooses");
+            assert_eq!(
+                candidate_count, 2,
+                "Rest in Peace and Dauthi Voidwalker compete"
+            );
+            let mut names: Vec<&str> = candidates.iter().map(|c| c.source_name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, vec!["Dauthi Voidwalker", "Rest in Peace"]);
+        }
+        other => panic!("expected Blood Pet's replacement choice, got {other:?}"),
+    }
+
+    runner
+        .act(GameAction::ChooseReplacement { index: 0 })
+        .expect("answering the replacement finishes the payment and the attack");
+    assert_eq!(
+        runner.state().objects[&pet].zone,
+        Zone::Exile,
+        "the chosen replacement exiles Blood Pet"
+    );
+    assert!(
+        matches!(
+            runner.state().waiting_for,
+            WaitingFor::TriggerTargetSelection { player: P1, .. }
+        ),
+        "expected Extractor Demon's controller to choose a target, got {:?}",
+        runner.state().waiting_for
+    );
+
+    runner
+        .act(GameAction::ChooseTarget {
+            target: Some(TargetRef::Player(P0)),
+        })
+        .expect("P1's Extractor Demon targets P0");
+    assert_eq!(
+        runner.state().waiting_for,
+        WaitingFor::Priority { player: P0 }
+    );
+    assert_eq!(
+        runner
+            .state()
+            .combat
+            .as_ref()
+            .map(|combat| combat.attackers.len()),
+        Some(1),
+        "the attack commits once the tax is paid"
+    );
+    let sources: Vec<ObjectId> = runner
+        .state()
+        .stack
+        .iter()
+        .map(|entry| entry.source_id)
+        .collect();
+    assert_eq!(sources, vec![demon]);
 }
 
 /// Well of Lost Dreams ("Whenever you gain life, you may pay {X}, where X is less
@@ -4361,7 +4512,7 @@ fn mana_self_exile_cost_redirect_serializes_and_resumes_unless_payment_once() {
     let resume = ManaAbilityResume::UnlessPayment {
         outer_player: Some(P0),
         cost: Box::new(unless_cost.clone()),
-        pending_effect: Box::new(pending_effect.clone()),
+        pending_effect: Box::new(pending_effect.clone()).into(),
         trigger_event: None,
         effect_description: Some("unless payment witness".to_string()),
         remaining: vec![P1],
@@ -4398,7 +4549,7 @@ fn mana_self_exile_cost_redirect_serializes_and_resumes_unless_payment_once() {
                 remaining,
 
                 ..} if cost.as_ref() == &unless_cost
-                && paused_effect.as_ref() == &pending_effect
+                && paused_effect.ability == pending_effect
                 && description == "unless payment witness"
                 && remaining == &vec![P1]
         ) && cursor.remaining.is_empty()
@@ -4443,7 +4594,7 @@ fn mana_self_exile_cost_redirect_serializes_and_resumes_unless_payment_once() {
         } => {
             assert_eq!(*player, P0);
             assert_eq!(cost, &unless_cost);
-            assert_eq!(resumed_effect.as_ref(), &pending_effect);
+            assert_eq!(resumed_effect.ability, pending_effect);
             assert!(trigger_event.is_none());
             assert_eq!(
                 effect_description.as_deref(),
@@ -4577,7 +4728,7 @@ fn auto_tap_cost_move_redirect_preserves_outer_unless_payment() {
     runner.state_mut().waiting_for = WaitingFor::UnlessPayment {
         player: P0,
         cost: unless_cost.clone(),
-        pending_effect: Box::new(pending_effect.clone()),
+        pending_effect: Box::new(pending_effect.clone()).into(),
         trigger_event: None,
         effect_description: Some("auto-tap unless payment witness".to_string()),
         remaining: vec![P1],
@@ -4605,7 +4756,7 @@ fn auto_tap_cost_move_redirect_preserves_outer_unless_payment() {
                 remaining,
 
                 ..} if cost.as_ref() == &unless_cost
-                && paused_effect.as_ref() == &pending_effect
+                && paused_effect.ability == pending_effect
                 && description == "auto-tap unless payment witness"
                 && remaining == &vec![P1]
         ) && cursor.remaining.is_empty()
@@ -5046,6 +5197,9 @@ fn repeated_discard_activation_witness(
         .id();
     let first = scenario.add_card_to_hand(P0, "First Repeated Discard Witness");
     let second = scenario.add_card_to_hand(P0, "Second Repeated Discard Witness");
+    // A third card keeps the second leg a real choice (CR 701.9b), so each
+    // repeated leg still surfaces its own prompt.
+    scenario.add_card_to_hand(P0, "Spare Repeated Discard Witness");
     (scenario.build(), source, [first, second])
 }
 
@@ -5654,6 +5808,7 @@ fn effect_pay_cost_composite_mana_life_prevention_serializes_and_rides_once() {
         .description("Prevent the staged cost move".to_string())]
     .into();
     runner.state_mut().pending_replacement = Some(PendingReplacement {
+        damage_delivery_owner: None,
         settled_damage_guards: Vec::new(),
         proposed: ProposedEvent::Destroy {
             object_id: source,
@@ -5661,7 +5816,9 @@ fn effect_pay_cost_composite_mana_life_prevention_serializes_and_rides_once() {
             cant_regenerate: false,
             applied: Default::default(),
         },
+        token_substitute: None,
         sacrifice_provenance: None,
+        destroy_provenance: None,
         candidates: vec![ReplacementId { source, index: 0 }],
         search_found_candidates: Vec::new(),
         ordering_peers: Vec::new(),
@@ -8042,7 +8199,7 @@ fn manual_cast_tap_land_for_mana_defers_its_reflexive_and_observer_as_one_group(
         .into_iter()
         .flatten()
         .find_map(|action| match action {
-            GameAction::TapLandForMana { selection } => Some(selection.clone()),
+            GameAction::TapLandForMana { selection, .. } => Some(selection.clone()),
             _ => None,
         })
         .expect("the engine authors a ManaSourceSelection for L at the payment prompt");
@@ -8054,7 +8211,10 @@ fn manual_cast_tap_land_for_mana_defers_its_reflexive_and_observer_as_one_group(
     );
 
     let tapped = runner
-        .act(GameAction::TapLandForMana { selection })
+        .act(GameAction::TapLandForMana {
+            selection,
+            payment_mode: CastPaymentMode::Auto,
+        })
         .expect("the engine-authored land tap is submitted as its own action");
 
     assert!(runner.state().objects[&land_l].tapped, "L is tapped");
@@ -10097,7 +10257,7 @@ fn prevented_mana_cost_move_serializes_and_restores_unless_payment_root() {
         ManaAbilityResume::UnlessPayment {
             outer_player: Some(P0),
             cost: Box::new(unless_cost.clone()),
-            pending_effect: Box::new(pending_effect.clone()),
+            pending_effect: Box::new(pending_effect.clone()).into(),
             trigger_event: None,
             effect_description: Some("prevented unless payment witness".to_string()),
             remaining: vec![P1],
@@ -10130,7 +10290,7 @@ fn prevented_mana_cost_move_serializes_and_restores_unless_payment_root() {
             ref remaining,
 
             ..} if cost == &unless_cost
-            && resumed_effect.as_ref() == &pending_effect
+            && resumed_effect.ability == pending_effect
             && description == "prevented unless payment witness"
             && remaining == &vec![P1]
     ));
@@ -11027,7 +11187,8 @@ fn mana_cost_proliferate_post_effect_serializes_until_answered_then_resumes_root
         WaitingFor::ManaPayment { player: P0, .. }
     ));
     assert_eq!(
-        runner.state().objects[&proliferate_target].counters[&CounterType::Plus1Plus1],
+        runner.state().objects[&proliferate_target].counters(Reader::Outside)
+            [&CounterType::Plus1Plus1],
         2,
         "the interactive post-effect settles before the outer mana root resumes"
     );
@@ -11398,6 +11559,9 @@ impl DelveWitness {
                 || path.starts_with("/resolved_rules_journal/")
                 // Monotone mana-unit id counter, never rewound.
                 || path == "/next_pip_id"
+                // CR 104.4b: monotone loop-decision tally; only a difference between reads counts.
+                || path == "/loop_decision_tally"
+                || path.starts_with("/loop_decision_tally/")
                 // CR 601.2a + CR 733.1: monotone spell-announcement counter; an
                 // undone announcement's id is never reminted.
                 || path == "/next_spell_announcement"
@@ -12441,7 +12605,7 @@ fn cast_from_zone_exile_redirect_pauses_before_lingering_permission_tail() {
             alt_ability_cost: None,
             constraint: None,
             duration: None,
-            driver: CastFromZoneDriver::LingeringPermission,
+            driver: CastFromZoneDriver::PER_OBJECT_LINGERING,
             mana_spend_permission: None,
             additional_cost: None,
             cast_cost_modifier: None,
@@ -12529,7 +12693,7 @@ fn cast_from_zone_exile_delivery_stays_synchronous_and_grants_permission() {
             alt_ability_cost: None,
             constraint: None,
             duration: None,
-            driver: CastFromZoneDriver::LingeringPermission,
+            driver: CastFromZoneDriver::PER_OBJECT_LINGERING,
             mana_spend_permission: None,
             additional_cost: None,
             cast_cost_modifier: None,
@@ -13652,6 +13816,9 @@ fn dig_kept_nonbattlefield_redirect_pauses_before_tail() {
             enter_tapped: false,
             enters_attacking: false,
             source: DigSource::Library,
+            enter_with_counters: vec![],
+            second_keep: None,
+            constraint: None,
         },
         vec![],
         source,
@@ -13804,6 +13971,9 @@ fn r2_effect_zone_moves_stay_synchronous_without_redirects() {
             enter_tapped: false,
             enters_attacking: false,
             source: DigSource::Library,
+            enter_with_counters: vec![],
+            second_keep: None,
+            constraint: None,
         },
         vec![],
         dig_source,
@@ -14214,7 +14384,7 @@ fn targeted_sacrifice_reparks_replacement_before_terminal_effect_resolved() {
     let ability = ResolvedAbility::new(
         Effect::Sacrifice {
             target: TargetFilter::Any,
-            count: QuantityExpr::Fixed { value: 2 },
+            count: QuantityExpr::Fixed { value: 2 }.into(),
             min_count: 0,
         },
         vec![TargetRef::Object(first), TargetRef::Object(second)],
@@ -14314,7 +14484,7 @@ fn mandatory_all_sacrifice_completes_synchronously() {
     let ability = ResolvedAbility::new(
         Effect::Sacrifice {
             target: TargetFilter::Typed(TypedFilter::creature()),
-            count: QuantityExpr::Fixed { value: 2 },
+            count: QuantityExpr::Fixed { value: 2 }.into(),
             min_count: 0,
         },
         vec![],
@@ -14368,7 +14538,7 @@ fn effect_zone_sacrifice_replacement_preserves_tracked_set_and_tail() {
     let ability = ResolvedAbility::new(
         Effect::Sacrifice {
             target: TargetFilter::Typed(TypedFilter::creature()),
-            count: QuantityExpr::Fixed { value: 1 },
+            count: QuantityExpr::Fixed { value: 1 }.into(),
             min_count: 0,
         },
         vec![],
@@ -14948,6 +15118,7 @@ fn effect_zone_put_at_library_position_mixed_sources_preserves_legacy_library_or
     ] {
         let mut runner = GameRunner::from_state(base_state.clone());
         runner.state_mut().waiting_for = WaitingFor::EffectZoneChoice {
+            prior_choices: Default::default(),
             performed_by: None,
             player: P0,
             cards: vec![hand_first, library_first, hand_second, library_second],
@@ -15168,8 +15339,8 @@ fn cloak_tracked_exile_delivery_stays_synchronous_and_cloaks_every_member() {
         let object = &runner.state().objects[&member];
         assert_eq!(object.zone, Zone::Battlefield);
         assert!(object.face_down);
-        assert_eq!(object.power, Some(2));
-        assert_eq!(object.toughness, Some(2));
+        assert_eq!(object.power(Reader::Outside), Some(2));
+        assert_eq!(object.toughness(Reader::Outside), Some(2));
         assert!(object.keywords.iter().any(|keyword| matches!(
             keyword,
             Keyword::Ward(cost) if *cost == engine::types::keywords::WardCost::Mana(ManaCost::generic(2))
@@ -15224,6 +15395,19 @@ fn cloak_tracked_exile_delivery_stays_synchronous_and_cloaks_every_member() {
 
 /// W-169 (red first): a revealed explore land's replaceable Library→Hand move
 /// must settle before the Explore trigger event or a chained continuation runs.
+///
+/// The redirect board is synthetic because no printed, non-Un card redirects a
+/// card being put into a hand. The MTGJSON `5.3.0+20261203` AtomicCards query
+/// for "would be put into … hand … instead" / "instead of putting … into …
+/// hand" hits only Back for Seconds, Caravan Vigil, Celestial Reunion and The
+/// Five Doctors (alternatives inside the spell's own instruction, not standing
+/// replacements) and The Grand Calcutron. The Grand Calcutron is disqualified:
+/// it is an Un-card (UST/ULST, `isFunny`, no format legality) and its
+/// "program" destination is not a zone in the Comprehensive Rules. Draw
+/// replacements do not apply, since explore's land delivery is a put-into-hand,
+/// not a draw. The real-card counterpart for the same paused-completion seam
+/// is `nicanzil_nonland_graveyard_redirect_publishes_after_replacement_choice`
+/// (Rest in Peace + Leyline of the Void on the nonland graveyard move).
 #[test]
 fn explore_land_redirect_pauses_before_explore_tail() {
     let mut scenario = GameScenario::new();
@@ -15282,6 +15466,12 @@ fn explore_land_redirect_pauses_before_explore_tail() {
         )),
         "the explore tail must not precede the replacement choice"
     );
+    assert!(
+        !initial_events
+            .iter()
+            .any(|event| matches!(event, GameEvent::Explored { .. })),
+        "CR 701.44b: the permanent has not explored before the land delivery settles"
+    );
 
     let completed = runner
         .act(GameAction::ChooseReplacement { index: 0 })
@@ -15307,6 +15497,29 @@ fn explore_land_redirect_pauses_before_explore_tail() {
             .count(),
         1,
         "a redirected land still completes exactly one explore"
+    );
+    // CR 701.44a: the branch is bound at reveal, so a land redirected away
+    // from the hand still made this an explore of a land card.
+    let explored: Vec<_> = initial_events
+        .iter()
+        .chain(completed.events.iter())
+        .filter_map(|event| match event {
+            GameEvent::Explored {
+                explorer: snapshot,
+                revealed,
+            } => Some((
+                snapshot
+                    .as_deref()
+                    .map(|snapshot| snapshot.identity.object_id),
+                *revealed,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        explored,
+        vec![(Some(explorer), Some(ExploredCard::Land))],
+        "a redirected land is still explored as a land card, exactly once"
     );
     assert_eq!(
         initial_events
@@ -15357,7 +15570,7 @@ fn explore_land_delivery_stays_synchronous_and_nonland_path_is_unchanged() {
     assert_eq!(land_runner.state().objects[&land].zone, Zone::Hand);
     assert!(
         !land_runner.state().objects[&land_explorer]
-            .counters
+            .counters(Reader::Outside)
             .contains_key(&CounterType::Plus1Plus1),
         "a land explore does not add a +1/+1 counter"
     );
@@ -15382,7 +15595,8 @@ fn explore_land_delivery_stays_synchronous_and_nonland_path_is_unchanged() {
     .expect("nonland explore keeps its counter-then-choice path");
 
     assert_eq!(
-        nonland_runner.state().objects[&nonland_explorer].counters[&CounterType::Plus1Plus1],
+        nonland_runner.state().objects[&nonland_explorer].counters(Reader::Outside)
+            [&CounterType::Plus1Plus1],
         1
     );
     assert!(matches!(
@@ -15686,6 +15900,15 @@ fn commander_zone_return_redirect_pauses_and_reoffers_only_for_fresh_exile_arriv
     );
 }
 
+/// CR 117.3c: the durable trigger-construction recipient, read through the
+/// serialized authoritative state (the field is crate-private).
+fn construction_recipient_is_installed(runner: &GameRunner) -> bool {
+    serde_json::to_value(runner.state())
+        .expect("the authoritative state serializes")
+        .get("pending_trigger_construction_priority_recipient")
+        .is_some()
+}
+
 /// W-171-REG: the ordinary accept path remains synchronous, and declining keeps
 /// the commander in its zone with the existing same-stay ledger behavior.
 #[test]
@@ -15717,6 +15940,10 @@ fn commander_zone_return_stays_synchronous_and_decline_is_unchanged() {
         accepted.waiting_for,
         WaitingFor::Priority { player: P0 }
     ));
+    // CR 117.3c: no announcement settlement owes a seat here, so the answer
+    // installs and leaves no construction recipient (no installed field means
+    // no settlement-answer branch).
+    assert!(!construction_recipient_is_installed(&accept_runner));
     assert_eq!(
         accept_runner.state().objects[&accepted_commander].zone,
         Zone::Command
@@ -15764,6 +15991,7 @@ fn commander_zone_return_stays_synchronous_and_decline_is_unchanged() {
         declined.waiting_for,
         WaitingFor::Priority { player: P0 }
     ));
+    assert!(!construction_recipient_is_installed(&decline_runner));
     assert_eq!(
         decline_runner.state().objects[&declined_commander].zone,
         Zone::Graveyard
@@ -16682,7 +16910,7 @@ fn delve_commit_with_parking_fuel(selected: &str, mode: LoopDetectionMode) -> ([
     }
     let state = runner.state();
     let counters = state.objects[&watcher]
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Plus1Plus1)
         .copied()
         .unwrap_or(0);
@@ -16754,4 +16982,327 @@ fn commit_with_one_parking_fuel_among_three_triggers_for_every_fuel() {
         );
         assert_eq!(counters, 3);
     }
+}
+
+/// CR 118.11 + CR 702.62a: the paid self-exile may be redirected. Only face-up exile gets counters.
+#[test]
+fn suspend_payment_witness_resumes_the_optional_exile_redirect() {
+    use engine::ai_support::{candidate_actions, legal_actions, witness_payment_continuations};
+
+    let mut s = GameScenario::new();
+    s.at_phase(Phase::PreCombatMain);
+    let mountain = s.add_basic_land(P0, ManaColor::Red);
+    let card = s.add_creature_to_hand_from_oracle(P0, "Greater Gargadon", 9, 7,
+        "Suspend 10—{R}\nSacrifice an artifact, creature, or land: Remove a time counter from this card. Activate only if this card is suspended.").id();
+    // No printed card makes this Hand-to-Exile move optionally go to the graveyard.
+    // Dauthi Voidwalker redirects moves in the opposite direction. This optional
+    // fixture exercises the same cost-move continuation as the Plot witness above.
+    s.add_creature(P0, "Optional Suspend Exile Redirect", 0, 0)
+        .as_enchantment()
+        .with_replacement_definition(
+            redirect_moved_to(Zone::Exile, Zone::Graveyard)
+                .mode(ReplacementMode::Optional { decline: None }),
+        );
+    let mut r = s.build();
+    let action = legal_actions(r.state())
+        .into_iter()
+        .find(|action| {
+            matches!(action,
+                GameAction::ActivateAbility { source_id, .. } if *source_id == card
+            )
+        })
+        .expect("Suspend is offered through the real action");
+    let GameAction::ActivateAbility { ability_index, .. } = action else {
+        unreachable!()
+    };
+    let opened = r
+        .act(GameAction::ActivateAbility {
+            source_id: card,
+            ability_index,
+            payment_mode: CastPaymentMode::Manual,
+        })
+        .expect("the selected Suspend opens Manual payment");
+    assert!(matches!(
+        opened.waiting_for,
+        WaitingFor::ManaPayment { player: P0, .. }
+    ));
+    let (_, _, mut grouped) = engine::ai_support::legal_actions_for_viewer(r.state(), P0);
+    let tap = grouped
+        .remove(&mountain)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|action| {
+            matches!(
+                action,
+                GameAction::TapLandForMana { .. } | GameAction::ActivateManaSource { .. }
+            )
+        })
+        .expect("the Mountain offers its mana action");
+    r.act(tap).unwrap();
+
+    let confirm = witness_payment_continuations(r.state(), &[GameAction::PassPriority]);
+    assert!(
+        confirm.successors[0].is_some(),
+        "the witness follows the parked self-exile"
+    );
+    let paused = r
+        .act(GameAction::PassPriority)
+        .expect("pay the red and reach the move choice");
+    assert!(matches!(
+        paused.waiting_for,
+        WaitingFor::ReplacementChoice { player: P0, .. }
+    ));
+    assert_eq!(r.state().objects[&card].zone, Zone::Hand);
+    assert!(r.state().objects[&card]
+        .counters(Reader::Outside)
+        .is_empty());
+    assert!(paused.events.iter().all(|event| !matches!(
+        event,
+        GameEvent::AbilityActivated { .. } | GameEvent::CounterAdded { .. }
+    )));
+    assert!(r.state().stack.is_empty());
+    assert_eq!(r.state().players[P0.0 as usize].mana_pool.total(), 0);
+
+    let actions: Vec<_> = candidate_actions(r.state())
+        .into_iter()
+        .map(|candidate| candidate.action)
+        .collect();
+    let certificates = witness_payment_continuations(r.state(), &actions);
+    for (index, destination) in [(0, Zone::Graveyard), (1, Zone::Exile)] {
+        let selection = GameAction::ChooseReplacement { index };
+        let slot = actions
+            .iter()
+            .position(|action| *action == selection)
+            .unwrap();
+        assert!(
+            certificates.successors[slot].is_some(),
+            "certify redirect and ordinary delivery"
+        );
+        let mut branch = GameRunner::from_state(r.state().clone());
+        let result = branch
+            .act(selection)
+            .expect("settle the selected replacement branch");
+        assert!(matches!(
+            result.waiting_for,
+            WaitingFor::Priority { player: P0 }
+        ));
+        let object = &branch.state().objects[&card];
+        assert_eq!(object.zone, destination);
+        assert!(!object.face_down);
+        let should_suspend = destination == Zone::Exile;
+        assert_eq!(
+            object
+                .counters(Reader::Outside)
+                .get(&CounterType::Time)
+                .copied()
+                .unwrap_or_default(),
+            if should_suspend { 10 } else { 0 }
+        );
+        assert_eq!(branch.state().players[P0.0 as usize].mana_pool.total(), 0);
+        assert!(branch.state().stack.is_empty());
+        let events: Vec<_> = paused.events.iter().chain(&result.events).collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, GameEvent::ZoneChanged {
+            object_id, from: Some(Zone::Hand), to, ..
+        } if *object_id == card && *to == destination))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, GameEvent::CounterAdded {
+            object_id, counter_type: CounterType::Time, count: 10, actor: P0,
+            instruction_lead: _,
+        } if *object_id == card))
+                .count(),
+            usize::from(should_suspend)
+        );
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, GameEvent::AbilityActivated { .. })));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One announcement-completion settlement: the two accepted triggered-mana
+// pause families, driven around a real cast by the non-active player.
+// ---------------------------------------------------------------------------
+
+const OPT_ORACLE: &str = "Scry 1. (Look at the top card of your library. You may put that card on the bottom.)\nDraw a card.";
+
+/// CR 117.3c + CR 603.3b: the durable construction recipient, read through the
+/// serialized authoritative state because the field is crate-private.
+fn construction_recipient(runner: &GameRunner) -> Option<engine::types::player::PlayerId> {
+    serde_json::to_value(runner.state())
+        .expect("the authoritative state serializes")
+        .get("pending_trigger_construction_priority_recipient")
+        .and_then(serde_json::Value::as_u64)
+        .map(|seat| engine::types::player::PlayerId(seat as u8))
+}
+
+fn triggered_mana_resume_is_live(runner: &GameRunner) -> bool {
+    serde_json::to_value(runner.state())
+        .expect("the authoritative state serializes")
+        .get("pending_triggered_mana_resume")
+        .is_some_and(|value| !value.is_null())
+}
+
+fn add_kaervek_for_completion_row(
+    scenario: &mut GameScenario,
+    db: &engine::database::card_db::CardDatabase,
+) -> ObjectId {
+    engine::game::scenario_db::GameScenarioDbExt::add_real_card(
+        scenario,
+        P0,
+        "Kaervek the Merciless",
+        engine::types::zones::Zone::Battlefield,
+        db,
+    )
+}
+
+fn add_opt_for_completion_row(scenario: &mut GameScenario) -> ObjectId {
+    scenario
+        .add_spell_to_hand_from_oracle(P1, "Opt", true, OPT_ORACLE)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue],
+            generic: 0,
+        })
+        .id()
+}
+
+fn cast_opt_by_p1(runner: &mut GameRunner, opt: ObjectId) {
+    // CR 117.4: P0 passes, so non-active P1 has the priority window.
+    runner
+        .act(GameAction::PassPriority)
+        .expect("P0 passes priority");
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::Priority { player: P1 }
+    ));
+    let card_id = runner.state().objects[&opt].card_id;
+    runner
+        .act(GameAction::CastSpell {
+            object_id: opt,
+            card_id,
+            targets: vec![],
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .expect("P1 announces Opt");
+}
+
+fn assert_kaervek_prompt_and_answer_keeps_p1(runner: &mut GameRunner, kaervek: ObjectId) {
+    assert!(
+        matches!(
+            &runner.state().waiting_for,
+            WaitingFor::TriggerTargetSelection { player, .. }
+                | WaitingFor::TargetSelection { player, .. }
+                if *player == P0
+        ),
+        "REACH: Kaervek's target prompt is open, got {:?}",
+        runner.state().waiting_for
+    );
+    assert_eq!(
+        construction_recipient(runner),
+        Some(P1),
+        "CR 117.3c + CR 603.3b: the caster's seat is retained across the prompt"
+    );
+    assert!(
+        runner.state().stack.iter().any(|entry| {
+            entry.source_id == kaervek
+                && matches!(&entry.kind, StackEntryKind::TriggeredAbility { .. })
+        }),
+        "Kaervek's cast trigger is placed: {:?}",
+        runner.state().stack
+    );
+    runner
+        .act(GameAction::ChooseTarget {
+            target: Some(TargetRef::Player(P0)),
+        })
+        .expect("P0 answers Kaervek's damage target");
+    assert!(
+        matches!(
+            &runner.state().waiting_for,
+            WaitingFor::Priority { player } if *player == P1
+        ),
+        "CR 117.3c: the non-active caster receives priority afterward, got {:?}",
+        runner.state().waiting_for
+    );
+}
+
+/// F1b (CR 605.4a + CR 608.2d + CR 117.3c): P0's `optional_for` triggered-mana
+/// observer pauses on the opponent's (P1, the caster's) `OpponentMayChoice`
+/// while P1 pays for Opt. Without the settlement carrying the caster's seat,
+/// the completion drain opens Kaervek's prompt with no recipient installed.
+#[test]
+fn f1b_opponent_may_triggered_mana_completion_owes_the_caster() {
+    let Some(db) = crate::support::shared_card_db() else {
+        return;
+    };
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let kaervek = add_kaervek_for_completion_row(&mut scenario, db);
+    let _bonus =
+        opponent_may_mana_added_bonus_observer(&mut scenario, "M Opponent-May Mana-Added Bonus");
+    let opt = add_opt_for_completion_row(&mut scenario);
+    scenario.add_basic_land(P1, ManaColor::Blue);
+    let mut runner = scenario.build();
+
+    cast_opt_by_p1(&mut runner, opt);
+    assert!(
+        matches!(
+            &runner.state().waiting_for,
+            WaitingFor::OpponentMayChoice { player, .. } if *player == P1
+        ),
+        "REACH: the observer's decision belongs to the caster, got {:?}",
+        runner.state().waiting_for
+    );
+    assert!(
+        triggered_mana_resume_is_live(&runner),
+        "REACH: the paused triggered-mana root owns the payment"
+    );
+    runner
+        .act(GameAction::DecideOptionalEffect { accept: true })
+        .expect("P1 accepts the opponent-may mana body");
+
+    assert_kaervek_prompt_and_answer_keeps_p1(&mut runner, kaervek);
+}
+
+/// M1/OC (CR 605.4a + CR 608.2d + CR 117.3c): P0's `optional` triggered-mana
+/// observer pauses on its own `OptionalEffectChoice` while P1 pays for Opt.
+/// The completion drain opens Kaervek's prompt with no recipient installed, so
+/// the caster's owed seat is the settlement's responsibility.
+#[test]
+fn m1_optional_triggered_mana_completion_owes_the_caster() {
+    let Some(db) = crate::support::shared_card_db() else {
+        return;
+    };
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let kaervek = add_kaervek_for_completion_row(&mut scenario, db);
+    let _bonus = optional_mana_added_bonus_observer(&mut scenario, "M Optional Mana-Added Bonus");
+    let opt = add_opt_for_completion_row(&mut scenario);
+    scenario.add_basic_land(P1, ManaColor::Blue);
+    let mut runner = scenario.build();
+
+    cast_opt_by_p1(&mut runner, opt);
+    assert!(
+        matches!(
+            &runner.state().waiting_for,
+            WaitingFor::OptionalEffectChoice { player, .. } if *player == P0
+        ),
+        "REACH: the observer's own optional body is the live pause, got {:?}",
+        runner.state().waiting_for
+    );
+    assert!(
+        triggered_mana_resume_is_live(&runner),
+        "REACH: the paused triggered-mana root owns the payment"
+    );
+    runner
+        .act(GameAction::DecideOptionalEffect { accept: true })
+        .expect("P0 accepts the optional mana body");
+
+    assert_kaervek_prompt_and_answer_keeps_p1(&mut runner, kaervek);
 }

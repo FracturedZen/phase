@@ -17,6 +17,7 @@
 
 use engine::game::combat::{build_declare_attackers_waiting_for, AttackTarget};
 use engine::game::game_object::AttachTarget;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::game::visibility::{
@@ -115,7 +116,7 @@ fn elf_warrior_token_count(runner: &GameRunner) -> usize {
 
 fn plus_one_counters(runner: &GameRunner, id: ObjectId) -> u32 {
     runner.state().objects[&id]
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Plus1Plus1)
         .copied()
         .unwrap_or(0)
@@ -666,8 +667,14 @@ fn raph_and_mikey_kept_creature_entry_attack_choice_selects_a_planeswalker() {
             player,
             object_id,
             valid_targets,
+            purpose,
         } => {
             assert_eq!(*player, P0, "the entrant's controller chooses");
+            assert_eq!(
+                *purpose,
+                engine::types::game_state::AttackTargetChoicePurpose::EnterAttacking,
+                "an entering creature's choice"
+            );
             assert_eq!(
                 *object_id, dreadmaw,
                 "the choice is for the revealed creature"
@@ -805,7 +812,10 @@ fn destroy_the_evidence_mills_the_whole_revealed_pile_as_one_event() {
     // Discriminating assertion: one event, one trigger (+1/+1, not +2/+2).
     let devourer_obj = &runner.state().objects[&devourer];
     assert_eq!(
-        (devourer_obj.power, devourer_obj.toughness),
+        (
+            devourer_obj.power(Reader::Outside),
+            devourer_obj.toughness(Reader::Outside)
+        ),
         (Some(3), Some(4)),
         "Devourer of Memory must trigger exactly once for the one milled pile"
     );

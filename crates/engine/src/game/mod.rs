@@ -13,6 +13,7 @@ pub mod blitz;
 #[cfg(test)]
 #[path = "blitz_tests.rs"]
 mod blitz_tests;
+mod block_requirement_solver;
 pub mod boosters;
 pub mod bracket_estimate;
 // The bracket corpus harness: labelled-deck fixtures, the scorer, and the
@@ -44,6 +45,7 @@ pub mod contraptions;
 mod contraptions_tests;
 pub mod cost_payability;
 pub(crate) mod costs;
+pub mod could_produce;
 pub mod coverage;
 pub mod crew_payment;
 pub mod dash;
@@ -77,6 +79,7 @@ pub(crate) mod engine_stack;
 pub mod end_continuous_effect;
 pub(crate) mod exert;
 pub(crate) mod exile_links;
+pub mod extremum;
 pub mod filter;
 // CR 710: Kamigawa flip cards (flipping, alternative-face application).
 pub mod flip;
@@ -134,10 +137,12 @@ mod conspiracy_tests;
 mod merge_tests;
 pub mod morph;
 pub mod mulligan;
+pub mod object_reads;
 pub mod object_state;
 pub(crate) mod off_zone_characteristics;
 pub mod pairing;
 pub mod perf_counters;
+pub mod period_batch;
 pub mod period_confirm;
 // Tests for `archenemy` live in a sibling file (declared here, not in
 // `archenemy.rs`, so `archenemy.rs` stays implementation-only).
@@ -155,6 +160,7 @@ pub mod planechase;
 #[path = "planechase_tests.rs"]
 mod planechase_tests;
 pub mod planeswalker;
+pub(crate) mod player_damage_history;
 pub mod players;
 pub(crate) mod pre_entry_view;
 pub(crate) mod precast_copy_shortcut;
@@ -185,6 +191,7 @@ pub mod quantity;
 pub mod replacement;
 pub mod replay;
 pub(crate) mod resolution_prompt;
+pub(crate) mod restore_history_scan;
 pub mod restrictions;
 pub(crate) mod retarget_completion;
 pub mod room;
@@ -240,7 +247,7 @@ pub(crate) mod zones;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
 
-pub use ante::face_uses_ante;
+pub use ante::{ante_policy_admits_face, face_uses_ante};
 #[cfg(any(test, feature = "bracket-corpus"))]
 pub use bracket_corpus::{
     assert_floor_matches_population, assert_ratchet_history, expectation_row_from_reading,
@@ -274,7 +281,8 @@ pub use bracket_explanation::{
 #[cfg(feature = "test-support")]
 pub use casting_costs::{
     alternative_mana_payable_with_nothing_held, oracle_alternative_reservation_verdict,
-    ReservationVerdict, RESERVATION_PROBE_BUDGET,
+    oracle_alternative_reservation_verdict_with_budget, ReservationVerdict,
+    RESERVATION_PROBE_BUDGET,
 };
 pub use casting_costs::{extract_mana_leg, extract_x_mana_cost, max_x_value};
 pub use deck_loading::{
@@ -282,12 +290,13 @@ pub use deck_loading::{
     resolve_deck_list, resolve_player_deck_list, DeckEntry, DeckList, DeckPayload, PlayerDeckList,
 };
 pub use deck_validation::{
-    can_pair_commanders, companion_candidates, deck_copy_limit_for, evaluate_deck_compatibility,
-    is_brawl_commander_eligible, is_commander_eligible, is_freeform_commander_eligible,
+    can_pair_commanders, commander_candidates, companion_candidates, deck_copy_limit_for,
+    evaluate_deck_compatibility, infer_commander, is_brawl_commander_eligible,
+    is_card_commander_eligible_for_format, is_commander_eligible, is_freeform_commander_eligible,
     is_tiny_leader_eligible, max_deck_copies, signature_spell_selection_policy,
     validate_deck_for_format, validate_name_deck_for_format, validate_name_deck_for_format_full,
-    CompatibilityCheck, DeckCompatibilityRequest, DeckCompatibilityResult, DeckCoverage,
-    SignatureSpellSelectionPolicy, UnsupportedCard,
+    CommanderDeckComposition, CommanderInferenceRow, CompatibilityCheck, DeckCompatibilityRequest,
+    DeckCompatibilityResult, DeckCoverage, SignatureSpellSelectionPolicy, UnsupportedCard,
 };
 pub use engine::{
     apply, apply_as_current, apply_with_rejection, new_game, preflight_debug_action,

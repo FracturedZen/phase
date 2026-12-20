@@ -49,6 +49,11 @@ fn resolve_object_targets(state: &GameState, ability: &ResolvedAbility) -> Vec<O
     // CR 608.2c: a context ref (`ParentTarget`/`TriggeringSource`) resolves from
     // the trigger event; empty for a plain targeted effect, which falls through
     // to the announced targets below.
+    // CR 400.7 + CR 608.2k: an event subject binds only while it can be found.
+    if let Some(ids) = crate::game::targeting::bound_event_referent_objects(state, ability, target)
+    {
+        return ids;
+    }
     let event_targets =
         crate::game::targeting::resolve_event_context_targets(state, target, ability.source_id);
     if !event_targets.is_empty() {
@@ -126,10 +131,10 @@ mod tests {
         );
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.base_power = Some(2);
-        obj.base_toughness = Some(2);
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_copiable_base_power(Some(2));
+        obj.set_copiable_base_toughness(Some(2));
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
         let combat = state.combat.get_or_insert_with(CombatState::default);
         let mut info = AttackerInfo::new(id, AttackTarget::Player(PlayerId(1)), PlayerId(1));
         info.blocked = blocked;

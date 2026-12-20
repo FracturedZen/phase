@@ -7,6 +7,7 @@ import { U8_MAX } from "../adapter/types";
 import {
   formatMetadata,
   formatSuppliesDeck,
+  isArchenemyFamilyFormat,
   isPlanechaseFamilyFormat,
   isSetupFormat,
   SETUP_FORMATS,
@@ -52,7 +53,7 @@ import { canAttemptNativeEngine } from "../services/nativeEngine";
 import { FORMAT_DEFAULTS } from "../stores/multiplayerStore";
 import { usePreferencesStore } from "../stores/preferencesStore";
 import { useCardDataStore } from "../stores/cardDataStore";
-import { saveActiveGame, useGameStore } from "../stores/gameStore";
+import { launchAiGame } from "../services/aiGameLaunch";
 import type { DeckCompatibilityResult } from "../services/deckCompatibility";
 import { DEFAULT_PILE_CHOICE, pileSourceParam, type PileChoice } from "../services/pileSource";
 
@@ -184,6 +185,18 @@ export function GameSetupPage() {
     setMatchType(restoredLastFormat ? lastMatchType : "Bo1");
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // A picked archenemy seat strands when the table shrinks below it. Clamp to
+  // the last seat (an AI seat in solo play), preserving the "someone else is
+  // the archenemy" intent rather than silently handing the role to the player.
+  // Guarded on the comparison so it settles after one correction.
+  useEffect(() => {
+    if (!formatConfig || !isArchenemyFamilyFormat(formatConfig.format)) return;
+    const seat = formatConfig.archenemy_player ?? 0;
+    if (seat >= playerCount) {
+      setFormatConfig({ ...formatConfig, archenemy_player: playerCount - 1 });
+    }
+  }, [formatConfig, playerCount]);
+
   function applyFormat(format: GameFormat) {
     const defaults = setupDefaults(format);
     if (!defaults) return;
@@ -253,7 +266,6 @@ export function GameSetupPage() {
     if (!activeDeckName && !suppliesDeck) return;
     if (!pile.legal) return;
     if (activeDeckName && !isRandomDeckSelection(activeDeckName)) void withSavedDeckLibraryOrSkip((txn) => touchDeckPlayed(txn, activeDeckName), "run-unguarded");
-    const gameId = crypto.randomUUID();
     // Snapshot the per-seat AI config from preferences into the active-game
     // record. `AiOpponentConfig`'s `ensureAiSeatCount` effect normally syncs
     // the seat list before the user can click Start, but we re-invoke it
@@ -273,18 +285,23 @@ export function GameSetupPage() {
       deckId: s.deckId === "Random" ? null : s.deckId,
     }));
     const headDifficulty = aiSeats[0]?.difficulty ?? "Medium";
+    // Clamp a stranded archenemy seat at the submit boundary too: the
+    // effect above normally corrects it live, but a click that beats the
+    // effect to the commit boundary must not submit a past-the-edge seat.
+    const submitConfig =
+      isArchenemyFamilyFormat(formatConfig.format) &&
+      (formatConfig.archenemy_player ?? 0) >= playerCount
+        ? { ...formatConfig, archenemy_player: playerCount - 1 }
+        : formatConfig;
     // The native server owns a fresh AI session and v1 deliberately has no
     // resume contract. Preserve the existing pointer only for the WASM route.
-    if (!canAttemptNativeEngine(prefs.nativeEngineEnabled) || firstPlayer !== "random") {
-      saveActiveGame({ id: gameId, mode: "ai", difficulty: headDifficulty, aiSeats, formatConfig });
-    }
-    useGameStore.setState({ gameId });
-    const firstParam = firstPlayer !== "random" ? `&first=${firstPlayer}` : "";
+    const first = firstPlayer === "random" ? undefined : firstPlayer;
+    const pileName = pileSourceParam(pile.source);
+    const firstParam = first ? `&first=${first}` : "";
     // CR 732.2a: carry the creation-time combo-detector opt-in into the game URL;
     // GamePage projects it onto the local MatchConfig. Omitted = Off (engine default).
     const loopMode = loopDetectionModeToQuery(loopDetection);
     const loopParam = loopMode ? `&loop=${loopMode}` : "";
-    const pileName = pileSourceParam(pile.source);
     // Horde: carry the picked challenge deck in the URL so it survives reload and
     // lands in the saved game record. GamePage applies it to the FormatConfig via
     // `withChallengeDeck` (which applies that deck's whole engine-resolved
@@ -297,10 +314,13 @@ export function GameSetupPage() {
     // `FORMAT_DEFAULTS` and silently discards the edit. Router state — the
     // same channel `useBroker` uses — rather than a URL param, because the
     // native-engine route above deliberately writes no resume pointer.
-    navigate(
-      `/game/${gameId}?mode=ai&difficulty=${headDifficulty}&format=${formatConfig.format}&players=${playerCount}&match=${effectiveMatchType.toLowerCase()}${loopParam}${firstParam}${pileParam}${hordeDeckParam}`,
-      { state: { formatConfig } },
-    );
+    launchAiGame(navigate, {
+      formatConfig: submitConfig,
+      resume: !canAttemptNativeEngine(prefs.nativeEngineEnabled) || first
+        ? { difficulty: headDifficulty, aiSeats, pile: pileName ?? undefined, first }
+        : null,
+      query: `difficulty=${headDifficulty}&format=${formatConfig.format}&players=${playerCount}&match=${effectiveMatchType.toLowerCase()}${loopParam}${firstParam}${pileParam}${hordeDeckParam}`,
+    });
   };
 
   // Sidebar deck preview. `selectedCompat` is now state pushed up from MyDecks
@@ -647,6 +667,30 @@ export function GameSetupPage() {
                         className="w-full"
                       />
                     </label>
+                  )}
+
+                  {isArchenemyFamilyFormat(formatConfig.format) && (
+                    <div className="flex flex-col gap-1">
+                      <span className="text-xs text-slate-400">{t("gameSetup.config.archenemySeat")}</span>
+                      <div className="flex flex-wrap gap-1 rounded-[10px] border border-gray-700 bg-gray-950/70 p-1">
+                        {Array.from({ length: playerCount }, (_, seat) => (
+                          <button
+                            key={seat}
+                            type="button"
+                            onClick={() => setFormatConfig({ ...formatConfig, archenemy_player: seat })}
+                            className={`min-w-0 flex-1 whitespace-nowrap rounded-[7px] px-3 py-1.5 text-xs font-medium transition-colors ${
+                              (formatConfig.archenemy_player ?? 0) === seat
+                                ? "bg-indigo-600 text-white"
+                                : "bg-gray-800 text-gray-400 hover:bg-gray-700 hover:text-gray-200"
+                            }`}
+                          >
+                            {seat === 0
+                              ? t("gameSetup.config.archenemyYou")
+                              : t("gameSetup.config.archenemyOpponent", { number: seat })}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   )}
 
                   <div className="grid grid-cols-2 gap-1 rounded-[10px] border border-gray-700 bg-gray-950/70 p-1">

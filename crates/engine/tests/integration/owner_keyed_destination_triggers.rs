@@ -1,5 +1,7 @@
 //! Real-card runtime tests for owner-keyed destination-zone triggers (CR 400.3, CR 108.2b, CR 110.1).
 
+use engine::game::combat::{has_cant_be_blocked_static, AttackTarget};
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::parser::oracle::parse_oracle_text;
 use engine::types::ability::{
@@ -11,7 +13,7 @@ use engine::types::card_type::CoreType;
 use engine::types::counter::CounterType;
 use engine::types::game_state::{CastPaymentMode, GameState, StackEntryKind, WaitingFor};
 use engine::types::identifiers::ObjectId;
-use engine::types::mana::{ManaType, ManaUnit};
+use engine::types::mana::{ManaCost, ManaCostShard, ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::triggers::TriggerMode;
@@ -125,6 +127,40 @@ fn assert_settled(runner: &GameRunner) {
     assert!(
         matches!(runner.state().waiting_for, WaitingFor::Priority { .. }),
         "{:?}",
+        runner.state().waiting_for
+    );
+}
+
+fn add_mana(runner: &mut GameRunner, player: PlayerId, mana_type: ManaType, amount: u32) {
+    let dummy = ObjectId(0);
+    let pool = &mut runner
+        .state_mut()
+        .players
+        .iter_mut()
+        .find(|p| p.id == player)
+        .unwrap()
+        .mana_pool;
+    for _ in 0..amount {
+        pool.add(ManaUnit::new(mana_type, dummy, false, vec![]));
+    }
+}
+
+fn drive_to_declare_blockers(runner: &mut GameRunner) {
+    for _ in 0..8 {
+        match &runner.state().waiting_for {
+            WaitingFor::DeclareBlockers { .. } => break,
+            WaitingFor::Priority { .. } => {
+                runner.act(GameAction::PassPriority).expect("pass priority");
+            }
+            other => panic!("unexpected waiting state: {other:?}"),
+        }
+    }
+    assert!(
+        matches!(
+            runner.state().waiting_for,
+            WaitingFor::DeclareBlockers { .. }
+        ),
+        "expected DeclareBlockers, got {:?}",
         runner.state().waiting_for
     );
 }
@@ -352,7 +388,9 @@ fn v5b_robot_domination_nontoken_death_draws_loses_life_and_adds_plan_counter() 
     let mut runner = s.build();
     assert_settled(&runner);
     let before = life(&runner, P0);
-    assert!(runner.state().objects[&robot].counters.is_empty());
+    assert!(runner.state().objects[&robot]
+        .counters(Reader::Outside)
+        .is_empty());
     cast_until_resolved(&mut runner, murder, &[victim]);
     assert_eq!(runner.state().objects[&victim].zone, Zone::Graveyard);
     assert_eq!(
@@ -367,7 +405,7 @@ fn v5b_robot_domination_nontoken_death_draws_loses_life_and_adds_plan_counter() 
     assert_eq!(runner.state().objects[&drawn].zone, Zone::Hand);
     assert_eq!(
         runner.state().objects[&robot]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Generic("plan".into()))
             .copied()
             .unwrap_or(0),
@@ -402,7 +440,7 @@ fn v5v_voracious_brood_nontoken_death_adds_one_counter() {
     assert_settled(&runner);
     // CR 603.2c: one matching subject supplies one additional counter.
     assert_eq!(
-        runner.state().objects[&brood].counters[&CounterType::Plus1Plus1],
+        runner.state().objects[&brood].counters(Reader::Outside)[&CounterType::Plus1Plus1],
         2
     );
 }
@@ -661,7 +699,7 @@ fn v6_clear_the_mind_two_card_batch_resolves_each_observer_once() {
         } else {
             assert_eq!(
                 runner.state().objects[&observer]
-                    .counters
+                    .counters(Reader::Outside)
                     .get(&CounterType::Plus1Plus1),
                 Some(&1)
             );
@@ -790,7 +828,7 @@ fn v5v_voracious_brood_two_milled_creatures_add_two_counters() {
     assert_settled(&runner);
     assert_eq!(
         runner.state().objects[&brood]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1),
         Some(&2)
     );
@@ -1388,7 +1426,7 @@ fn card_observer_victim_pairs(name: &str, text: &str, opponent: bool) {
             CounterType::Plus1Plus1
         };
         let counters = runner.state().objects[&observer]
-            .counters
+            .counters(Reader::Outside)
             .get(&counter_type)
             .copied()
             .unwrap_or(0);
@@ -1419,7 +1457,7 @@ fn card_observer_victim_pairs(name: &str, text: &str, opponent: bool) {
             ),
             "Quest for Ancient Secrets" | "The Haunt of Hightower" => assert_eq!(
                 runner.state().objects[&observer]
-                    .counters
+                    .counters(Reader::Outside)
                     .get(&counter_type)
                     .copied()
                     .unwrap_or(0)
@@ -1641,7 +1679,7 @@ fn v11_devourer_mill_pumps_but_token_death_does_not() {
         assert_settled(&runner);
         let obj = &runner.state().objects[&source];
         assert_eq!(
-            (obj.power, obj.toughness),
+            (obj.power(Reader::Outside), obj.toughness(Reader::Outside)),
             if mill {
                 (Some(3), Some(2))
             } else {
@@ -1649,6 +1687,330 @@ fn v11_devourer_mill_pumps_but_token_death_does_not() {
             }
         );
     }
+}
+
+/// CR 608.2c + CR 611.2c + CR 509.1b: Devourer of Memory — "Whenever one
+/// or more cards are put into your graveyard from your library, this
+/// creature gets +1/+1 until end of turn and can't be blocked this turn."
+/// The evasion remainder binds the source itself (affected SelfRef, no
+/// target slot) through the SelfRef installer. This extends the V11
+/// printed-mill setup through combat and proves both halves behaviorally:
+/// the Devourer is pumped and the same wall can block a decoy attacker but
+/// is rejected from blocking the Devourer, and 3 damage lands from it.
+/// REVERT-FAIL: with the unbound parse the wall→devourer block is accepted,
+/// so the rejection assertion fails (and the damage assertion flips with it).
+#[test]
+fn devourer_mill_pumps_and_makes_unblockable() {
+    const DEVOURER_SELF: &str = "Whenever one or more cards are put into your graveyard from your library, this creature gets +1/+1 until end of turn and can't be blocked this turn.\n{1}{U}{B}: Mill a card.";
+    let mut s = GameScenario::new();
+    s.at_phase(Phase::PreCombatMain);
+    let source = s
+        .add_creature_from_oracle(P0, "Devourer of Memory", 2, 1, DEVOURER_SELF)
+        .id();
+    // Decoy attacker: blockable, so the DeclareBlockers prompt opens (with
+    // only an unblockable attacker the engine skips declaring entirely).
+    let bears = s.add_creature(P0, "Grizzly Bears", 2, 2).id();
+    let wall = s.add_creature(P1, "Wall of Omens", 0, 4).id();
+    let library = s.add_card_to_library_top(P0, "Milled card");
+    s.with_mana_pool(
+        P0,
+        [ManaType::Colorless, ManaType::Blue, ManaType::Black]
+            .into_iter()
+            .map(|color| ManaUnit::new(color, source, false, vec![]))
+            .collect(),
+    );
+    let mut runner = s.build();
+
+    // Activate the printed mill (V11 flow); the self-pump trigger resolves
+    // through the SelfRef installer with no target prompt (CR 608.2c).
+    give_priority(&mut runner, P0);
+    runner
+        .act(GameAction::ActivateAbility {
+            source_id: source,
+            ability_index: 0,
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .expect("activate printed mill");
+    for _ in 0..16 {
+        if matches!(runner.state().waiting_for, WaitingFor::Priority { .. })
+            && !runner.state().stack.iter().any(|e| {
+                e.source_id == source && matches!(e.kind, StackEntryKind::ActivatedAbility { .. })
+            })
+        {
+            break;
+        }
+        runner
+            .act(GameAction::PassPriority)
+            .expect("pay and resolve mill activation");
+    }
+    assert_eq!(runner.state().objects[&library].zone, Zone::Graveyard);
+    assert_eq!(trigger_instances(runner.state()), 1);
+    drain_to_optional_or_priority(&mut runner);
+    assert_settled(&runner);
+
+    // The pump half lands on the Devourer itself.
+    let obj = &runner.state().objects[&source];
+    assert_eq!(
+        (obj.power(Reader::Outside), obj.toughness(Reader::Outside)),
+        (Some(3), Some(2))
+    );
+
+    // Attack with the pumped Devourer and the decoy bears.
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[
+            (source, AttackTarget::Player(P1)),
+            (bears, AttackTarget::Player(P1)),
+        ])
+        .expect("declare attackers");
+    for _ in 0..8 {
+        match &runner.state().waiting_for {
+            WaitingFor::DeclareBlockers { .. } => break,
+            WaitingFor::Priority { .. } => {
+                runner.act(GameAction::PassPriority).expect("pass priority");
+            }
+            other => panic!("unexpected waiting state: {other:?}"),
+        }
+    }
+    assert!(
+        matches!(
+            runner.state().waiting_for,
+            WaitingFor::DeclareBlockers { .. }
+        ),
+        "expected DeclareBlockers, got {:?}",
+        runner.state().waiting_for
+    );
+
+    // The evasion half: blocking the Devourer is illegal (CR 509.1b).
+    let blocked = runner.act(GameAction::DeclareBlockers {
+        assignments: vec![(wall, source)],
+    });
+    assert!(
+        blocked.is_err(),
+        "blocking an unblockable attacker must be rejected: {blocked:?}"
+    );
+
+    // Reach-guard: the same wall CAN block the decoy bears, so the rejection
+    // above proves evasion rather than an inability to block at all.
+    runner
+        .act(GameAction::DeclareBlockers {
+            assignments: vec![(wall, bears)],
+        })
+        .expect("blocking the decoy bears is legal");
+
+    // The pumped power half lands as 3 combat damage from the unblocked
+    // Devourer (CR 510.1b); the blocked bears deal none to P1.
+    let outcome = runner.combat_damage();
+    outcome.assert_life_delta(P1, -3);
+}
+
+/// CR 400.7 + CR 509.1b + CR 611.2c: Devourer of Memory — "Whenever one
+/// or more cards are put into your graveyard from your library, this
+/// creature gets +1/+1 until end of turn and can't be blocked this turn."
+/// The evasion remainder binds the source incarnation as `SpecificObject`
+/// through the SelfRef installer, so it ends when the Devourer leaves the
+/// battlefield: a Cloudshift blink (same storage id, bumped incarnation)
+/// drops both halves, and the returned Devourer — hasty via Mass Hysteria
+/// so it can attack in an additional combat from Relentless Assault, all
+/// in the same turn — is legally blockable. Pre-blink the same block is
+/// rejected, proving the evasion was live before the blink.
+/// REVERT-FAIL: with the broadcast intact-filter branch admitting SelfRef,
+/// the TCE survives the blink (the layer matcher resolves SelfRef by
+/// storage id) and the post-blink block is still rejected.
+#[test]
+fn devourer_blink_drops_evasion_returned_devourer_is_blockable() {
+    const DEVOURER_BLINK: &str = "Whenever one or more cards are put into your graveyard from your library, this creature gets +1/+1 until end of turn and can't be blocked this turn.\n{1}{U}{B}: Mill a card.";
+    const MASS_HYSTERIA: &str = "All creatures have haste.";
+    const CLOUDSHIFT: &str = "Exile target creature you control, then return that card to the battlefield under your control.";
+    const RELENTLESS_ASSAULT: &str = "Untap all creatures that attacked this turn. After this main phase, there is an additional combat phase followed by an additional main phase.";
+    let mut s = GameScenario::new();
+    s.at_phase(Phase::PreCombatMain);
+    let devourer = s
+        .add_creature_from_oracle(P0, "Devourer of Memory", 2, 1, DEVOURER_BLINK)
+        .id();
+    let giant = s.add_creature(P0, "Hill Giant", 3, 3).id();
+    s.add_enchantment_from_oracle(P0, "Mass Hysteria", MASS_HYSTERIA);
+    // Two blockers: the first dies blocking the giant in combat 1, the
+    // second proves the pre-blink rejection and post-blink acceptance.
+    let bears_one = s.add_creature(P1, "Grizzly Bears", 2, 2).id();
+    let bears_two = s.add_creature(P1, "Grizzly Bears", 2, 2).id();
+    let library = s.add_card_to_library_top(P0, "Milled card");
+    let cloudshift = s
+        .add_spell_to_hand_from_oracle(P0, "Cloudshift", true, CLOUDSHIFT)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::White],
+            generic: 0,
+        })
+        .id();
+    let relentless = s
+        .add_spell_to_hand_from_oracle(P0, "Relentless Assault", false, RELENTLESS_ASSAULT)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Red, ManaCostShard::Red],
+            generic: 3,
+        })
+        .id();
+    s.with_mana_pool(
+        P0,
+        [ManaType::Colorless, ManaType::Blue, ManaType::Black]
+            .into_iter()
+            .map(|color| ManaUnit::new(color, devourer, false, vec![]))
+            .collect(),
+    );
+    let mut runner = s.build();
+
+    // Activate the printed mill; the self-pump trigger resolves through the
+    // SelfRef installer with no target prompt (CR 608.2c).
+    give_priority(&mut runner, P0);
+    runner
+        .act(GameAction::ActivateAbility {
+            source_id: devourer,
+            ability_index: 0,
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .expect("activate printed mill");
+    for _ in 0..16 {
+        if matches!(runner.state().waiting_for, WaitingFor::Priority { .. })
+            && !runner.state().stack.iter().any(|e| {
+                e.source_id == devourer && matches!(e.kind, StackEntryKind::ActivatedAbility { .. })
+            })
+        {
+            break;
+        }
+        runner
+            .act(GameAction::PassPriority)
+            .expect("pay and resolve mill activation");
+    }
+    assert_eq!(runner.state().objects[&library].zone, Zone::Graveyard);
+    assert_eq!(trigger_instances(runner.state()), 1);
+    drain_to_optional_or_priority(&mut runner);
+    assert_settled(&runner);
+
+    // The pump half lands on the Devourer itself, with the evasion graft.
+    let obj = &runner.state().objects[&devourer];
+    assert_eq!(
+        (obj.power(Reader::Outside), obj.toughness(Reader::Outside)),
+        (Some(3), Some(2))
+    );
+    assert!(
+        has_cant_be_blocked_static(runner.state(), devourer),
+        "the pumped Devourer can't be blocked"
+    );
+
+    // Combat 1: attack with the pumped Devourer and the decoy giant.
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[
+            (devourer, AttackTarget::Player(P1)),
+            (giant, AttackTarget::Player(P1)),
+        ])
+        .expect("declare attackers");
+    drive_to_declare_blockers(&mut runner);
+
+    // Pre-blink: blocking the Devourer is illegal (CR 509.1b).
+    let blocked = runner.act(GameAction::DeclareBlockers {
+        assignments: vec![(bears_two, devourer)],
+    });
+    assert!(
+        blocked.is_err(),
+        "blocking an unblockable attacker must be rejected: {blocked:?}"
+    );
+
+    // The first bears CAN block the decoy giant (and dies doing so).
+    runner
+        .act(GameAction::DeclareBlockers {
+            assignments: vec![(bears_one, giant)],
+        })
+        .expect("blocking the decoy giant is legal");
+    let outcome = runner.combat_damage();
+    outcome.assert_life_delta(P1, -3);
+    assert!(
+        !runner.state().objects.contains_key(&bears_one)
+            || runner.state().objects[&bears_one].zone != Zone::Battlefield,
+        "reach guard: the first bears died blocking the giant"
+    );
+
+    // Drive to the post-combat main phase.
+    for _ in 0..32 {
+        if runner.state().phase == Phase::PostCombatMain
+            && runner.state().stack.is_empty()
+            && matches!(runner.state().waiting_for, WaitingFor::Priority { .. })
+        {
+            break;
+        }
+        match &runner.state().waiting_for {
+            WaitingFor::Priority { .. } => {
+                runner.act(GameAction::PassPriority).expect("pass priority");
+            }
+            other => panic!("unexpected state leaving combat 1: {other:?}"),
+        }
+    }
+    assert_eq!(
+        runner.state().phase,
+        Phase::PostCombatMain,
+        "reach guard: combat 1 ended in the post-combat main phase"
+    );
+
+    // Blink the Devourer: CR 400.7 makes the returned permanent (same
+    // storage id, bumped incarnation) a new object.
+    let incarnation_before = runner.state().objects[&devourer].incarnation;
+    add_mana(&mut runner, P0, ManaType::White, 1);
+    cast_until_resolved(&mut runner, cloudshift, &[devourer]);
+    drain_to_optional_or_priority(&mut runner);
+    assert_settled(&runner);
+    assert_eq!(
+        runner.state().objects[&devourer].zone,
+        Zone::Battlefield,
+        "reach guard: Cloudshift returned the Devourer"
+    );
+    assert_ne!(
+        runner.state().objects[&devourer].incarnation,
+        incarnation_before,
+        "reach guard: Cloudshift made a new object (CR 400.7)"
+    );
+    // Both halves left with the old incarnation.
+    let obj = &runner.state().objects[&devourer];
+    assert_eq!(
+        (obj.power(Reader::Outside), obj.toughness(Reader::Outside)),
+        (Some(2), Some(1))
+    );
+    assert!(
+        !has_cant_be_blocked_static(runner.state(), devourer),
+        "the returned Devourer lost the evasion with its old incarnation"
+    );
+
+    // An additional combat from Relentless Assault (same turn, so the
+    // "until end of turn" window is still open — a surviving TCE would
+    // still apply). It untaps the giant, which attacked in combat 1.
+    add_mana(&mut runner, P0, ManaType::Colorless, 3);
+    add_mana(&mut runner, P0, ManaType::Red, 2);
+    cast_until_resolved(&mut runner, relentless, &[]);
+    drain_to_optional_or_priority(&mut runner);
+    assert_settled(&runner);
+    assert!(
+        !runner.state().objects[&giant].tapped,
+        "reach guard: Relentless Assault untapped the giant"
+    );
+
+    // Combat 2: the returned Devourer attacks (hasty via Mass Hysteria).
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[
+            (devourer, AttackTarget::Player(P1)),
+            (giant, AttackTarget::Player(P1)),
+        ])
+        .expect("declare attackers in the additional combat");
+    drive_to_declare_blockers(&mut runner);
+
+    // Post-blink: blocking the returned Devourer is legal (CR 400.7).
+    runner
+        .act(GameAction::DeclareBlockers {
+            assignments: vec![(bears_two, devourer)],
+        })
+        .expect("blocking the returned Devourer is legal");
+
+    // The blocked Devourer deals none to P1; the unblocked giant deals 3.
+    let outcome = runner.combat_damage();
+    outcome.assert_life_delta(P1, -3);
 }
 
 /// S1 SHAPE: no printed qualified-library consumer exists. The nearest printed
@@ -1732,7 +2094,7 @@ fn typed_batched_card_heads_reject_tokens_and_resolve_cards(robot: bool) {
             CounterType::Plus1Plus1
         };
         let before_counter = runner.state().objects[&observer]
-            .counters
+            .counters(Reader::Outside)
             .get(&counter)
             .copied()
             .unwrap_or(0);
@@ -1747,7 +2109,7 @@ fn typed_batched_card_heads_reject_tokens_and_resolve_cards(robot: bool) {
         assert_settled(&runner);
         assert_eq!(
             runner.state().objects[&observer]
-                .counters
+                .counters(Reader::Outside)
                 .get(&counter)
                 .copied()
                 .unwrap_or(0)
@@ -1907,7 +2269,7 @@ fn v6_library_observers_oust_token_and_card_pairs() {
             } else {
                 assert_eq!(
                     runner.state().objects[&observer]
-                        .counters
+                        .counters(Reader::Outside)
                         .get(&CounterType::Plus1Plus1)
                         .copied()
                         .unwrap_or(0),
@@ -2093,7 +2455,9 @@ fn v9_bloodchief_condition_rechecks_and_optional_decline() {
                 .stop_at_optional()
                 .resolve();
             assert_eq!(runner.state().objects[&hexmage].zone, Zone::Graveyard);
-            assert!(runner.state().objects[&observer].counters.is_empty());
+            assert!(runner.state().objects[&observer]
+                .counters(Reader::Outside)
+                .is_empty());
         }
         drain_to_optional_or_priority(&mut runner);
         if initial == 3 && !remove_counters {
@@ -2510,7 +2874,7 @@ fn v5_quest_counter_accept_and_decline() {
         assert_settled(&runner);
         assert_eq!(
             runner.state().objects[&observer]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Generic("quest".into()))
                 .copied()
                 .unwrap_or(0),
@@ -2943,10 +3307,10 @@ fn v12_disa_mill_returns_only_owned_lhurgoyf_and_excludes_battlefield() {
         if origin == Zone::Library {
             stage_library_creature(&mut runner, victim);
             let object = runner.state_mut().objects.get_mut(&victim).unwrap();
-            object.power = Some(2);
-            object.toughness = Some(2);
-            object.base_power = Some(2);
-            object.base_toughness = Some(2);
+            object.set_power(Some(2));
+            object.set_toughness(Some(2));
+            object.set_copiable_base_power(Some(2));
+            object.set_copiable_base_toughness(Some(2));
             if lhurgoyf {
                 let object = runner.state_mut().objects.get_mut(&victim).unwrap();
                 object.card_types.subtypes.push("Lhurgoyf".into());

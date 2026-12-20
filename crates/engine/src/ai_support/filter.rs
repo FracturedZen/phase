@@ -29,6 +29,7 @@
 //! ("resolve_trigger", "apply_damage") here is out of scope; this is a
 //! structural legality pipeline, not a rules engine.
 
+use crate::game::object_reads::Reader;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -54,7 +55,7 @@ use crate::types::game_state::{
 };
 use crate::types::identifiers::{ObjectId, ObjectIncarnationRef};
 use crate::types::keywords::Keyword;
-use crate::types::mana::{ManaColor, ManaCost};
+use crate::types::mana::{ManaColor, ManaCost, ManaSourceSelection};
 use crate::types::player::PlayerId;
 use crate::types::statics::StaticMode;
 use crate::types::zones::Zone;
@@ -105,8 +106,8 @@ pub trait CandidateFilter {
 /// - CR 601.2: casting/activation announcement steps (mode count, phyrexian
 ///   shard choices, modal bounds, target-set bounds).
 /// - CR 508/509: combat declarations (attackers/blockers must be valid).
-/// - CR 732.2b: a loop-shortcut responder's `Shorten` at a place `shorten_refusal`
-///   refuses.
+/// - CR 732.2b: loop `Shorten` uses the measured `shorten_refusal`; the
+///   pre-cast `Shorten` asks the live admission gate in [`SimulationFilter`].
 ///
 /// This is the current workhorse. A future follow-up should decompose it into
 /// the four named sub-filters originally planned: `ManaAvailabilityFilter`,
@@ -149,16 +150,19 @@ impl CandidateFilter for SimulationFilter {
         if structurally_valid_pass_priority(state, candidate) {
             return true;
         }
+        if structurally_valid_turn_up_x(state, candidate) {
+            return true;
+        }
         if super::structurally_valid_prompt_answer(state, &candidate.action) {
             return true;
         }
         if super::structurally_valid_tap_for_convoke_payment(state, &candidate.action) {
             return true;
         }
-        if structurally_valid_priority_activation(state, &candidate.action) {
+        if structurally_valid_priority_activation(state, candidate) {
             return true;
         }
-        if structurally_valid_priority_cast(state, &candidate.action) {
+        if structurally_valid_priority_cast(state, candidate) {
             return true;
         }
         self.fallback_simulation(state, candidate)
@@ -173,24 +177,69 @@ impl CandidateFilter for SimulationFilter {
         if structurally_valid_pass_priority(state, candidate) {
             return true;
         }
+        if structurally_valid_turn_up_x(state, candidate) {
+            return true;
+        }
         if super::structurally_valid_prompt_answer(state, &candidate.action) {
             return true;
         }
         if super::structurally_valid_tap_for_convoke_payment(state, &candidate.action) {
             return true;
         }
-        if structurally_valid_priority_activation(state, &candidate.action) {
+        if structurally_valid_priority_activation(state, candidate) {
             return true;
         }
-        if structurally_valid_priority_cast_with_probe(state, &candidate.action, probe) {
+        if structurally_valid_priority_cast_with_probe(state, candidate, probe) {
             return true;
         }
         self.fallback_simulation(state, candidate)
     }
 }
 
+/// CR 107.3d: the turn-face-up prompt takes its range from the payment preview
+/// (`morph::begin_turn_face_up`, re-derived after a departure). An amount in that range is listed
+/// without trying the turn-up once per amount. The reducer still validates and pays the one
+/// submitted, and can refuse it where the preview misses something the payment does.
+fn structurally_valid_turn_up_x(state: &GameState, candidate: &CandidateAction) -> bool {
+    matches!(
+        (&state.waiting_for, &candidate.action),
+        (
+            WaitingFor::PayAmountChoice { min, max, .. },
+            GameAction::SubmitPayAmount { amount },
+        ) if state.waiting_for.is_turn_face_up_announcement() && (*min..=*max).contains(amount)
+    )
+}
+
 impl SimulationFilter {
     fn fallback_simulation(&self, state: &GameState, candidate: &CandidateAction) -> bool {
+        if let GameAction::PrecastCopyShortcut {
+            epoch,
+            response: crate::types::actions::PrecastCopyShortcutResponse::Shorten { breakpoint_id },
+        } = &candidate.action
+        {
+            let WaitingFor::RespondToPrecastCopyShortcut {
+                player,
+                breakpoint_ids,
+                ..
+            } = &state.waiting_for
+            else {
+                return false;
+            };
+            let actor = candidate
+                .metadata
+                .actor
+                .unwrap_or_else(|| turn_control::authorized_submitter_for_player(state, *player));
+            return breakpoint_ids.contains(breakpoint_id)
+                && crate::game::engine::check_actor_authorization(state, actor, &candidate.action)
+                    .is_ok()
+                && crate::game::precast_copy_shortcut::admits_issued_shorten(
+                    state,
+                    *player,
+                    *epoch,
+                    *breakpoint_id,
+                );
+        }
+
         let _phase = crate::game::perf_counters::LegalityClonePhaseGuard::enter(
             crate::game::perf_counters::LegalityClonePhase::RawValidation,
         );
@@ -399,6 +448,19 @@ fn structurally_valid_pass_priority(state: &GameState, candidate: &CandidateActi
         return false;
     };
 
+    // CR 805.5a: under shared team turns a teammate's pass carries a different
+    // semantic owner than the window holder. Judge the pass under its own owner
+    // (their submitter mapping), while window liveness stays on the holder —
+    // and crucially stay on this fast path: falling through to simulation for a
+    // pass re-enters the stack-resolution session decision, which re-runs the
+    // meaningful-action check that called this filter (unbounded recursion).
+    let owner = candidate.metadata.semantic_owner.unwrap_or(*player);
+    // The owner must own a decision in this window — a teammate's pass is
+    // judged under the teammate, but a stranger's pass (e.g. P1 on a 2-player
+    // P0 window) is rejected exactly as the authorization boundary rejects it.
+    if !turn_control::decision_owners(state).contains(&owner) {
+        return false;
+    }
     // CR 723.5: the simulation submits under `candidate.metadata.actor` when set.
     // `PassPriority` carries no payload, so submitter identity IS half of its
     // legality — accept only the actor the engine's own candidate stamping would
@@ -407,7 +469,7 @@ fn structurally_valid_pass_priority(state: &GameState, candidate: &CandidateActi
     if candidate
         .metadata
         .actor
-        .is_some_and(|actor| actor != turn_control::authorized_submitter_for_player(state, *player))
+        .is_some_and(|actor| actor != turn_control::authorized_submitter_for_player(state, owner))
     {
         return false;
     }
@@ -415,7 +477,7 @@ fn structurally_valid_pass_priority(state: &GameState, candidate: &CandidateActi
     crate::game::priority::pass_priority_structurally_legal(state, *player)
 }
 
-fn structurally_valid_priority_activation(state: &GameState, action: &GameAction) -> bool {
+fn structurally_valid_priority_activation(state: &GameState, candidate: &CandidateAction) -> bool {
     let (
         WaitingFor::Priority { player },
         GameAction::ActivateAbility {
@@ -423,11 +485,21 @@ fn structurally_valid_priority_activation(state: &GameState, action: &GameAction
             ability_index,
             payment_mode,
         },
-    ) = (&state.waiting_for, action)
+    ) = (&state.waiting_for, &candidate.action)
     else {
         return false;
     };
 
+    // CR 805.5a: judge the activation under the candidate's own semantic
+    // owner, not the window holder. A teammate activating their own permanent
+    // must not be judged as the representative activating it (non-controller
+    // permissions could otherwise accept a candidate the owner cannot take).
+    // Strangers to the window (not a decision owner) fall through to the
+    // simulation, which rejects them at the authorization boundary.
+    let owner = candidate.metadata.semantic_owner.unwrap_or(*player);
+    if !turn_control::decision_owners(state).contains(&owner) {
+        return false;
+    }
     // CR 602.2 + CR 602.5: `can_activate_ability_now` is the engine's
     // structural authority for beginning an activation. Avoid re-simulating the
     // same priority activation just to enter target selection and discard the
@@ -436,7 +508,7 @@ fn structurally_valid_priority_activation(state: &GameState, action: &GameAction
     // complete it.
     crate::game::casting::can_activate_ability_now_with_payment_mode(
         state,
-        *player,
+        owner,
         *source_id,
         *ability_index,
         *payment_mode,
@@ -447,13 +519,13 @@ fn structurally_valid_priority_activation(state: &GameState, action: &GameAction
 // `can_cast_object_now` / `effective_spell_cost` below are the engine's
 // structural authorities for the cast — this fast path only avoids
 // re-simulating the full cast to discard the clone.
-fn structurally_valid_priority_cast(state: &GameState, action: &GameAction) -> bool {
-    structurally_valid_priority_cast_with_probe(state, action, None)
+fn structurally_valid_priority_cast(state: &GameState, candidate: &CandidateAction) -> bool {
+    structurally_valid_priority_cast_with_probe(state, candidate, None)
 }
 
 fn structurally_valid_priority_cast_with_probe(
     state: &GameState,
-    action: &GameAction,
+    candidate: &CandidateAction,
     probe: Option<&casting::PriorityCastProbe>,
 ) -> bool {
     let _phase = crate::game::perf_counters::LegalityClonePhaseGuard::enter(
@@ -467,10 +539,18 @@ fn structurally_valid_priority_cast_with_probe(
             targets,
             payment_mode: CastPaymentMode::Auto,
         },
-    ) = (&state.waiting_for, action)
+    ) = (&state.waiting_for, &candidate.action)
     else {
         return false;
     };
+
+    // CR 805.5a: a teammate's cast must be judged under its own owner with its
+    // own castability, never under the window holder or the holder's probe.
+    // Skip this fast path and let the simulation validate the teammate cast.
+    let owner = candidate.metadata.semantic_owner.unwrap_or(*player);
+    if owner != *player {
+        return false;
+    }
 
     if !targets.is_empty()
         || state.priority_player != turn_control::authorized_submitter_for_player(state, *player)
@@ -528,7 +608,9 @@ impl FilterPipeline {
     }
 
     pub fn accepts(&self, state: &GameState, candidate: &CandidateAction) -> bool {
-        self.filters.iter().all(|f| f.accept(state, candidate))
+        crate::game::casting::with_untap_witness_search_scope(|| {
+            self.filters.iter().all(|f| f.accept(state, candidate))
+        })
     }
 
     pub fn accepts_with_probe(
@@ -537,9 +619,11 @@ impl FilterPipeline {
         candidate: &CandidateAction,
         probe: Option<&casting::PriorityCastProbe>,
     ) -> bool {
-        self.filters
-            .iter()
-            .all(|f| f.accept_with_probe(state, candidate, probe))
+        crate::game::casting::with_untap_witness_search_scope(|| {
+            self.filters
+                .iter()
+                .all(|f| f.accept_with_probe(state, candidate, probe))
+        })
     }
 
     /// Apply the pipeline to an iterator of candidates.
@@ -563,6 +647,20 @@ impl FilterPipeline {
     }
 
     pub fn apply_with_probe<I>(
+        &self,
+        state: &GameState,
+        candidates: I,
+        probe: Option<&casting::PriorityCastProbe>,
+    ) -> Vec<CandidateAction>
+    where
+        I: IntoIterator<Item = CandidateAction>,
+    {
+        crate::game::casting::with_untap_witness_search_scope(|| {
+            self.apply_with_probe_inner(state, candidates, probe)
+        })
+    }
+
+    fn apply_with_probe_inner<I>(
         &self,
         state: &GameState,
         candidates: I,
@@ -628,9 +726,9 @@ impl FilterPipeline {
 /// identity. Two objects with equal fingerprints are interchangeable for the
 /// purpose of the expensive legality simulation: every field the conservative
 /// SAFE classifiers read is captured here, while pure identity/ordering fields
-/// (`id`, `incarnation`, `timestamp`) and display-derived fields (recomputed
-/// under `PublicFinalizeMode::DeferredDisplay`, which the legality probe's
-/// `apply_as_current_for_simulation` uses) are excluded.
+/// (`id`, `incarnation`, `timestamp`) and display-derived fields are excluded.
+/// The legality probe's `apply_interaction_for_simulation` uses
+/// `PublicFinalizeMode::RulesOnly` and does not recompute display fields.
 ///
 /// CR 400.7: object identity (`id`/`incarnation`) is intentionally NOT part of
 /// the fingerprint — the whole point is to collapse distinct-id, content-identical
@@ -792,18 +890,18 @@ fn object_fingerprint(state: &GameState, id: ObjectId) -> Option<ObjectFingerpri
         mana_cost: obj.mana_cost.clone(),
         cost_x_paid: obj.cost_x_paid,
         zone: obj.zone,
-        counters: obj.counters.clone(),
-        power: obj.power,
-        toughness: obj.toughness,
-        base_power: obj.layer_base_power.or(obj.base_power),
-        base_toughness: obj.layer_base_toughness.or(obj.base_toughness),
+        counters: obj.counters(Reader::Outside).clone(),
+        power: obj.power(Reader::Outside),
+        toughness: obj.toughness(Reader::Outside),
+        base_power: obj.effective_base_power(Reader::Outside),
+        base_toughness: obj.effective_base_toughness(Reader::Outside),
         name: obj.name.clone(),
         foretold: obj.foretold,
         is_saddled: obj.is_saddled,
         is_suspected: obj.is_suspected,
         is_renowned: obj.is_renowned,
         is_commander: obj.is_commander,
-        loyalty: obj.loyalty,
+        loyalty: obj.loyalty(Reader::Outside),
         loyalty_activations_this_turn: obj.loyalty_activations_this_turn,
         extra_loyalty_activations_this_turn: obj.extra_loyalty_activations_this_turn,
         granted_abilities_from: obj.granted_abilities_from,
@@ -820,7 +918,7 @@ fn object_fingerprint(state: &GameState, id: ObjectId) -> Option<ObjectFingerpri
         cast_from_zone: obj.cast_from_zone,
         goaded_by: obj.goaded_by.clone(),
         detained_by: obj.detained_by.clone(),
-        damage_marked: obj.damage_marked,
+        damage_marked: obj.damage_marked(Reader::Outside),
         dealt_deathtouch_damage: obj.dealt_deathtouch_damage,
         summoning_sick: obj.summoning_sick,
         entered_battlefield_turn: obj.entered_battlefield_turn,
@@ -829,7 +927,7 @@ fn object_fingerprint(state: &GameState, id: ObjectId) -> Option<ObjectFingerpri
         flipped: obj.flipped,
         transformed: obj.transformed,
         transformed_permanent: crate::game::transform::is_transformed_permanent(obj),
-        defense: obj.defense,
+        defense: obj.defense(Reader::Outside),
         class_level: obj.class_level,
         room_unlocks: obj.room_unlocks,
         case_solved: obj.case_state.as_ref().map(|c| c.is_solved),
@@ -908,9 +1006,10 @@ struct LegalityKey {
     /// DeclareBlocker only: the blocked attacker's interned fingerprint id plus
     /// its ring-bearer designation (CR 701.54c/e). `None` for other classes.
     counterpart: Option<(u32, bool)>,
-    /// ActivateAbility only: the payment mode the activation is judged in
-    /// (CR 602.2b + CR 601.2g — a manual payment's life is judged after the
-    /// mana-ability window). `None` for other classes.
+    /// ActivateAbility and TapLandForMana only: the payment mode the activation
+    /// is judged in (CR 602.2b + CR 601.2g — a manual payment's life is judged
+    /// after the mana-ability window, and a manual land mana ability stops at
+    /// its own payment window). `None` for other classes.
     payment_mode: Option<CastPaymentMode>,
 }
 
@@ -1001,6 +1100,7 @@ fn filterprop_reads_only_candidate_fp(p: &FilterProp) -> bool {
         | FilterProp::HasColor { .. }
         | FilterProp::NotColor { .. }
         | FilterProp::ColorCount { .. }
+        | FilterProp::CardTypeCount { .. }
         | FilterProp::ManaSymbolCount { .. }
         | FilterProp::HasSupertype { .. }
         | FilterProp::NotSupertype { .. }
@@ -1035,10 +1135,14 @@ fn filterprop_reads_only_candidate_fp(p: &FilterProp) -> bool {
         FilterProp::Not { prop } => filterprop_reads_only_candidate_fp(prop),
 
         // POISON — read another object / side-table / combat / history / identity.
+        // CR 601.2a + CR 400.11: cast-origin matching reads the shared cast
+        // provenance authority, including whether the object was created
+        // outside the game, which is not fully represented by ObjectFingerprint.
+        FilterProp::CastFromZone { .. }
         // ControllerChoseLabel reads the controller's per-player anchor state.
         // ControllerMatches reads live per-turn history (damage ledger, life
         // tallies) via the controller's inner PlayerFilter predicate.
-        FilterProp::CastThisTurn { .. }
+        | FilterProp::CastThisTurn { .. }
         | FilterProp::ControllerChoseLabel { .. }
         | FilterProp::ControllerMatches { .. }
         | FilterProp::Attacking { .. }
@@ -1110,14 +1214,15 @@ fn filterprop_reads_only_candidate_fp(p: &FilterProp) -> bool {
         | FilterProp::DistinctFrom { .. }
         | FilterProp::SharesQuality { .. }
         | FilterProp::CanEnchant { .. }
-        | FilterProp::IsChosenCreatureType
-        | FilterProp::IsChosenColor
+        | FilterProp::IsChosenCreatureType { .. }
+        | FilterProp::IsChosenColor { .. }
         | FilterProp::IsChosenCardType
         | FilterProp::MatchesLastChosenCardPredicate
         | FilterProp::MostPrevalentCreatureTypeIn { .. }
         | FilterProp::ProtectorMatches { .. }
         | FilterProp::HasHasteOrControlledSinceTurnBegan
         | FilterProp::Unpaired
+        | FilterProp::OtherThanEarlierTargets
         // CR 205.3m + CR 903.3: POISON, and deliberately NOT grouped with
         // `IsCommander` above. `IsCommander` reads `obj.is_commander` — a field ON
         // the candidate. This one reads the CONTROLLER'S COMMANDER (the deck-pool
@@ -1146,6 +1251,7 @@ fn condition_reads_only_memo_safe_state(c: &ParsedCondition) -> bool {
     match c {
         ParsedCondition::QuantityComparison { .. }
         | ParsedCondition::QuantityVsEachOpponent { .. }
+        | ParsedCondition::SourceMatchesFilter { .. }
         | ParsedCondition::SpellTargetsFilter { .. } => false,
 
         // Combinators read the union of their children: SAFE iff all children SAFE.
@@ -1216,6 +1322,9 @@ fn condition_reads_only_memo_safe_state(c: &ParsedCondition) -> bool {
         | ParsedCondition::PlayerCountAtLeast { .. }
         | ParsedCondition::HasCityBlessing
         | ParsedCondition::HasEnduringStory
+        // CR 725.1: reads `state.monarch`, a single apply()-constant game field,
+        // exactly like the two designation predicates above.
+        | ParsedCondition::IsMonarch
         // CR 309.7: reads `state.dungeon_progress` for the scoped player (via
         // `game::dungeon`) — a per-player completion set that only a dungeon
         // card's removal from the game mutates. apply()-constant and
@@ -1389,6 +1498,8 @@ impl LegalityPoisonGates {
             }
             // CR 602.5 / CR 117.1b: activation prohibitions and per-turn limit
             // modifiers (the latter make the folded activation count insufficient).
+            // CR 701.21a: a sacrifice prohibition bars sacrifice costs of activations,
+            // the same effect `CantPayCost` has on them.
             if matches!(
                 def.mode,
                 StaticMode::CantBeActivated { .. }
@@ -1396,6 +1507,7 @@ impl LegalityPoisonGates {
                     | StaticMode::CantTap
                     | StaticMode::CantUntap
                     | StaticMode::CantPayCost { .. }
+                    | StaticMode::CantSacrifice { .. }
                     | StaticMode::ModifyActivationLimit { .. }
             ) {
                 g.has_activation = true;
@@ -1561,34 +1673,19 @@ fn legality_equivalence_key(
             key.is_blocked = crate::game::restrictions::is_source_blocked(state, *source_id);
             Some(key)
         }
-        GameAction::TapLandForMana { selection } | GameAction::ActivateManaSource { selection } => {
-            if poison.has_activation {
-                return None;
-            }
-            let object_id = selection.source.object_id;
-            state.objects.get(&object_id)?;
-            let fp = interner.intern(state, object_id)?;
-            let mut key = LegalityKey::new(LegalityClass::ManaTap, fp);
-            let ability_index = selection.ability_index;
-            key.ability_index = ability_index;
-            let lookup_index = ability_index.unwrap_or(0);
-            // CR 602.5c: fold the per-acquisition budget; an unresolvable
-            // slot reads a missing entry as count 0.
-            let usage =
-                crate::game::restrictions::ability_usage_key(state, object_id, lookup_index);
-            key.activations_this_turn = usage
-                .as_ref()
-                .and_then(|usage| state.activated_abilities_this_turn.get(usage).copied())
-                .unwrap_or(0);
-            key.activations_this_game = usage
-                .as_ref()
-                .and_then(|usage| state.activated_abilities_this_game.get(usage).copied())
-                .unwrap_or(0);
-            key.source_attacked_this_turn = state.creatures_attacked_this_turn.contains(&object_id);
-            key.is_attacking = crate::game::restrictions::is_source_attacking(state, object_id);
-            key.is_blocking = crate::game::restrictions::is_source_blocking(state, object_id);
-            key.is_blocked = crate::game::restrictions::is_source_blocked(state, object_id);
+        GameAction::TapLandForMana {
+            selection,
+            payment_mode,
+        } => {
+            let mut key = mana_tap_key(state, selection, poison, interner)?;
+            // CR 602.2b + CR 601.2g: the payment mode decides whether the land's
+            // mana ability stops at its own payment window, so Auto and Manual
+            // siblings are judged apart.
+            key.payment_mode = Some(*payment_mode);
             Some(key)
+        }
+        GameAction::ActivateManaSource { selection } => {
+            mana_tap_key(state, selection, poison, interner)
         }
         GameAction::UntapLandForMana { object_id } => {
             if poison.has_activation {
@@ -1614,6 +1711,42 @@ fn legality_equivalence_key(
         // non-object ChooseTarget): fresh per-candidate simulation.
         _ => None,
     }
+}
+
+/// The `ManaTap` legality key shared by both mana-source actions: the source's
+/// class and the activated ability's per-acquisition budget and combat role.
+fn mana_tap_key(
+    state: &GameState,
+    selection: &ManaSourceSelection,
+    poison: &LegalityPoisonGates,
+    interner: &mut FingerprintInterner,
+) -> Option<LegalityKey> {
+    if poison.has_activation {
+        return None;
+    }
+    let object_id = selection.source.object_id;
+    state.objects.get(&object_id)?;
+    let fp = interner.intern(state, object_id)?;
+    let mut key = LegalityKey::new(LegalityClass::ManaTap, fp);
+    let ability_index = selection.ability_index;
+    key.ability_index = ability_index;
+    let lookup_index = ability_index.unwrap_or(0);
+    // CR 602.5c: fold the per-acquisition budget; an unresolvable
+    // slot reads a missing entry as count 0.
+    let usage = crate::game::restrictions::ability_usage_key(state, object_id, lookup_index);
+    key.activations_this_turn = usage
+        .as_ref()
+        .and_then(|usage| state.activated_abilities_this_turn.get(usage).copied())
+        .unwrap_or(0);
+    key.activations_this_game = usage
+        .as_ref()
+        .and_then(|usage| state.activated_abilities_this_game.get(usage).copied())
+        .unwrap_or(0);
+    key.source_attacked_this_turn = state.creatures_attacked_this_turn.contains(&object_id);
+    key.is_attacking = crate::game::restrictions::is_source_attacking(state, object_id);
+    key.is_blocking = crate::game::restrictions::is_source_blocking(state, object_id);
+    key.is_blocked = crate::game::restrictions::is_source_blocked(state, object_id);
+    Some(key)
 }
 
 #[cfg(test)]
@@ -2228,13 +2361,6 @@ mod tests {
         }
     }
 
-    fn cand_with_actor(action: GameAction, actor: PlayerId) -> CandidateAction {
-        CandidateAction {
-            action,
-            metadata: ActionMetadata::for_actor(Some(actor), TacticalClass::Spell),
-        }
-    }
-
     fn zero_cost_sorcery_priority_state() -> (GameState, ObjectId, CardId) {
         let mut state = GameState::new_two_player(42);
         state.phase = Phase::PreCombatMain;
@@ -2277,7 +2403,10 @@ mod tests {
             targets: Vec::new(),
             payment_mode: CastPaymentMode::Auto,
         };
-        assert!(structurally_valid_priority_cast(&state, &action));
+        assert!(structurally_valid_priority_cast(
+            &state,
+            &cand(action.clone())
+        ));
 
         let mut oracle = state.clone();
         assert!(
@@ -2286,7 +2415,7 @@ mod tests {
         );
 
         crate::game::perf_counters::reset();
-        assert!(SimulationFilter.accept(&state, &cand_with_actor(action, PlayerId(1))));
+        assert!(SimulationFilter.accept(&state, &cand(action)));
         let clones = crate::game::perf_counters::snapshot().state_clone_for_legality;
         assert_eq!(
             clones, 0,
@@ -2307,7 +2436,7 @@ mod tests {
             payment_mode: CastPaymentMode::Auto,
         };
         assert!(
-            structurally_valid_priority_cast(&state, &action),
+            structurally_valid_priority_cast(&state, &cand(action.clone())),
             "fixture must reach the positive shortcut before split second is added"
         );
 
@@ -2336,7 +2465,10 @@ mod tests {
             },
         });
 
-        assert!(!structurally_valid_priority_cast(&state, &action));
+        assert!(!structurally_valid_priority_cast(
+            &state,
+            &cand(action.clone())
+        ));
         let mut oracle = state.clone();
         assert!(
             apply_as_current_for_simulation(&mut oracle, action.clone()).is_err(),
@@ -2364,7 +2496,10 @@ mod tests {
             payment_mode: CastPaymentMode::Manual,
         };
 
-        assert!(!structurally_valid_priority_cast(&state, &action));
+        assert!(!structurally_valid_priority_cast(
+            &state,
+            &cand(action.clone())
+        ));
         let mut oracle = state.clone();
         assert!(
             apply_as_current_for_simulation(&mut oracle, action.clone()).is_ok(),
@@ -2663,6 +2798,53 @@ mod tests {
         );
     }
 
+    /// CR 602.2b + CR 601.2g: a land tap's payment mode decides whether its
+    /// mana ability stops at its own payment window, so the Auto and Manual
+    /// siblings of one land tap never share a memoized legality verdict. An
+    /// `ActivateManaSource` carries no mode.
+    #[test]
+    fn payment_mode_is_folded_into_a_land_tap_key() {
+        let mut state = GameState::new_two_player(42);
+        state.waiting_for = WaitingFor::Priority {
+            player: PlayerId(0),
+        };
+        let land = make_object(&mut state, 200, 0, "Overflowing Basin");
+        let selection = ManaSourceSelection {
+            source: crate::types::identifiers::ObjectIncarnationRef {
+                object_id: land,
+                incarnation: 0,
+            },
+            ability_index: Some(0),
+            mana_type: ManaType::Green,
+            output: crate::types::mana::ManaSourceOutput::Concrete(ManaType::Green),
+            atomic_combination: Some(vec![ManaType::Green, ManaType::Blue]),
+            restrictions: Vec::new(),
+            penalty: crate::types::mana::ManaSourcePenalty::None,
+            taps_for_mana: Vec::new(),
+        };
+        let poison = LegalityPoisonGates::compute(&state);
+        let mut interner = FingerprintInterner::default();
+        let mut key =
+            |action: GameAction| legality_equivalence_key(&state, &action, &poison, &mut interner);
+        let auto = key(GameAction::TapLandForMana {
+            selection: selection.clone(),
+            payment_mode: CastPaymentMode::Auto,
+        });
+        let manual = key(GameAction::TapLandForMana {
+            selection: selection.clone(),
+            payment_mode: CastPaymentMode::Manual,
+        });
+        let source = key(GameAction::ActivateManaSource { selection });
+        assert!(auto.is_some() && manual.is_some(), "reach guard: keyed");
+        assert_ne!(auto, manual, "the land tap's mode is folded into its key");
+        assert_eq!(
+            source
+                .expect("the mana-source action is keyed")
+                .payment_mode,
+            None
+        );
+    }
+
     /// #11: a source's live combat role is folded into the key.
     #[test]
     fn combat_role_is_folded_into_key() {
@@ -2846,6 +3028,11 @@ mod tests {
                 caster: crate::types::ability::ControllerRef::You,
             }
         ));
+        assert!(!filterprop_reads_only_candidate_fp(
+            &FilterProp::CastFromZone {
+                zone: crate::types::zones::Zone::Graveyard,
+            }
+        ));
         assert!(filterprop_reads_only_candidate_fp(&FilterProp::Tapped));
         assert!(filterprop_reads_only_candidate_fp(&FilterProp::Named {
             name: "Squirrel".to_string()
@@ -2971,6 +3158,7 @@ mod tests {
                     affected_recipient: Some(recipient),
                     duration_subject: None,
                     granting_object: None,
+                    fixed_affected_set: None,
                 },
             );
         runner.state_mut().layers_dirty.mark_full();
@@ -3067,9 +3255,10 @@ mod tests {
     // `structurally_valid_named_choice_answer` — the sixth structural hatch.
     //
     // The hatch decides the submission guard's verdict, not the apply's: an
-    // answer it admits can still fail later in the action (a life gain the
-    // engine cannot represent), so the condition is agreement on the fixtures
-    // below, not a general implication as for the pass-priority hatch above:
+    // answer it admits can still fail later in the action (an energy or
+    // player-counter change the engine cannot represent), so the condition is
+    // agreement on the fixtures below, not a general implication as for the
+    // pass-priority hatch above:
     //
     //   structurally_valid_named_choice_answer(state, action) == true
     //     ⇒ fallback_simulation(state, candidate) == true
@@ -3458,7 +3647,7 @@ mod tests {
     //
     // Agreement on the fixtures below, against both simulation entries (not a
     // general implication: an admitted answer can still fail when applied, e.g.
-    // a life gain the engine cannot represent, which is why phase-ai's chooser
+    // an energy gain the engine cannot represent, which is why phase-ai's chooser
     // simulates the answer it submits):
     //
     //   structurally_valid_prompt_answer(state, action) == true
@@ -3639,6 +3828,7 @@ mod tests {
                     leading_aims: Vec::new(),
                     counted_take: Default::default(),
                     period: Default::default(),
+                    deliverable_capacity: Some(crate::game::engine::MAX_SHORTCUT_CYCLES),
                 },
             };
             state
@@ -3715,6 +3905,7 @@ mod tests {
                     leading_aims: Vec::new(),
                     counted_take,
                     period: Default::default(),
+                    deliverable_capacity: Some(crate::game::engine::MAX_SHORTCUT_CYCLES),
                 },
             };
             state

@@ -257,10 +257,13 @@ fn rewrite_resolved_ability(
         targets: _,
         declares_chosen_group: _,
         reads_chosen_group: _,
+        linked_exile_role: _, // printed identity is fixed across text changes
         declares_return_result: _,
+        instruction_card_type: _, // card types are outside the text-change axes
         reads_return_result: _,
         source_id: _,
         cast_occurrence: _,
+        cycling_occurrence: _,
         source_incarnation: _,
         announced_source_incarnation: _,
         trigger_source: _,
@@ -286,6 +289,8 @@ fn rewrite_resolved_ability(
         context: _,
         optional_targeting: _,
         optional: _,
+        printed_clause: _,
+        accepted_counter_placement: _,
         optional_for: _,
         target_choice_timing: _,
         description: _,
