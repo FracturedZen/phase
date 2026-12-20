@@ -107,6 +107,7 @@ mod tests {
         state.push_proliferate_frame(PendingProliferateActions {
             actor: PlayerId(0),
             source_id: ObjectId(9_505),
+            referent_set: None,
             remaining: 1,
         });
 
@@ -244,6 +245,7 @@ mod tests {
                 is_oathbreaker: false,
                 deck_copy_limit: None,
                 deck_size_override: None,
+                pregame_color_choice: None,
                 metadata: Default::default(),
                 rarities: Default::default(),
                 attraction_lights: vec![],
@@ -398,6 +400,7 @@ mod tests {
 
         state.waiting_for = WaitingFor::EffectZoneChoice {
             performed_by: None,
+            prior_choices: Default::default(),
             // CR 402.3: the producer captured the Hand scan scope; the prompt
             // owns it so restore and projection agree on what is private.
             privacy_zones: Some(vec![Zone::Hand]),
@@ -468,6 +471,7 @@ mod tests {
         state.waiting_for = WaitingFor::EffectZoneChoice {
             library_shuffle: engine::types::ability::LibraryShuffleMode::PerObject,
             performed_by: Some(PlayerId(1)),
+            prior_choices: Default::default(),
             // CR 402.3: the producer captured the Hand scan scope.
             privacy_zones: Some(vec![Zone::Hand]),
             player: PlayerId(1),
@@ -547,14 +551,17 @@ mod tests {
         );
         let members = [card_a, card_b]
             .into_iter()
-            .map(|id| MassLibraryOrderMember {
-                identity: ObjectIncarnationRef::from_object(&state.objects[&id]),
-                origin: Zone::Library,
+            .map(|id| {
+                MassLibraryOrderMember::card(
+                    ObjectIncarnationRef::from_object(&state.objects[&id]),
+                    Zone::Library,
+                )
             })
             .collect();
 
         state.waiting_for = WaitingFor::EffectZoneChoice {
             performed_by: None,
+            prior_choices: Default::default(),
             // CR 401.4: the producer captured the Library scan scope.
             privacy_zones: Some(vec![Zone::Library]),
             player: PlayerId(0),
@@ -598,19 +605,21 @@ mod tests {
                 owner: PlayerId(1),
                 members: [queued_card_a, queued_card_b]
                     .into_iter()
-                    .map(|id| MassLibraryOrderMember {
-                        identity: ObjectIncarnationRef::from_object(&state.objects[&id]),
-                        origin: Zone::Library,
+                    .map(|id| {
+                        MassLibraryOrderMember::card(
+                            ObjectIncarnationRef::from_object(&state.objects[&id]),
+                            Zone::Library,
+                        )
                     })
                     .collect(),
                 arranger: None,
             }]),
             arranged_batches: vec![MassLibraryOrderBatch {
                 owner: PlayerId(0),
-                members: vec![MassLibraryOrderMember {
-                    identity: ObjectIncarnationRef::from_object(&state.objects[&card_a]),
-                    origin: Zone::Library,
-                }],
+                members: vec![MassLibraryOrderMember::card(
+                    ObjectIncarnationRef::from_object(&state.objects[&card_a]),
+                    Zone::Library,
+                )],
                 arranger: None,
             }],
             resolving_entry: Some(ObjectId(1)),
@@ -720,6 +729,7 @@ mod tests {
             constraints: Vec::new(),
             mode_costs: Vec::new(),
             mode_pawprints: Vec::new(),
+            pawprint_block: None,
             entwine_cost: None,
             chooser: PlayerFilter::Controller,
             selection: engine::types::ability::TargetSelectionMode::Chosen,
@@ -746,6 +756,7 @@ mod tests {
             description: Some(description.to_string()),
             may_trigger_origin: None,
             subject_match_count: None,
+            damage_total: None,
             die_result: None,
             provenance: None,
         };
@@ -1004,7 +1015,10 @@ mod tests {
         );
 
         let mut state = GameState::new_two_player(42);
-        state.deferred_triggers = vec![ctx0, ctx1];
+        state.deferred_triggers =
+            engine::types::game_state::DeferredTriggerQueue::from_contexts_for_tests(vec![
+                ctx0, ctx1,
+            ]);
 
         let p0_view = filter_state_for_player(&state, PlayerId(0));
         assert_eq!(p0_view.deferred_triggers.len(), 2);

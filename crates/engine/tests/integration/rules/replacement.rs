@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use engine::game::object_reads::Reader;
 
 use crate::support::shared_card_db;
 
@@ -309,6 +310,53 @@ fn spelunking_order_can_leave_tapland_untapped() {
     );
 }
 
+/// CR 614.12 + CR 616.1e (#11883): Gond Gate's "Gates you control enter
+/// untapped." competes with a Guildgate's own "This land enters tapped." —
+/// applying the tapped replacement first lets Gond Gate's untap it, so the
+/// Gate enters untapped. The ordering prompt is the reach-guard that both
+/// replacements apply to the entering Gate.
+#[test]
+fn gond_gate_lets_a_gate_that_enters_tapped_enter_untapped() {
+    const GOND_GATE: &str = "Gates you control enter untapped.\n{T}: Add {C}.\n{T}: Add one \
+         mana of any color that a Gate you control could produce.";
+    const BOROS_GUILDGATE: &str = "This land enters tapped.\n{T}: Add {R} or {W}.";
+
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario
+        .add_land(P0, "Gond Gate")
+        .with_subtypes(vec!["Gate"])
+        .from_oracle_text(GOND_GATE);
+    let land_id = scenario
+        .add_land_to_hand(P0, "Boros Guildgate")
+        .with_subtypes(vec!["Gate"])
+        .from_oracle_text(BOROS_GUILDGATE)
+        .id();
+
+    let mut runner = scenario.build();
+    let card_id = runner.state().objects[&land_id].card_id;
+
+    runner
+        .act(GameAction::PlayLand {
+            object_id: land_id,
+            card_id,
+        })
+        .expect("play land should succeed");
+    let tapland_first = replacement_choice_index(&runner, "Enters tapped");
+    runner
+        .act(GameAction::ChooseReplacement {
+            index: tapland_first,
+        })
+        .expect("replacement choice should resolve");
+
+    let obj = &runner.state().objects[&land_id];
+    assert_eq!(obj.zone, Zone::Battlefield);
+    assert!(
+        !obj.tapped,
+        "Gond Gate's untap replacement applies after the Gate's own tapped one"
+    );
+}
+
 #[test]
 fn archelos_untapped_makes_other_taplands_enter_untapped() {
     let mut scenario = GameScenario::new();
@@ -357,10 +405,10 @@ const KAROO_LOTUS_VALE: &str = "If this land would enter, sacrifice two untapped
     lands instead. If you do, put this land onto the battlefield. If you don't, \
     put it into its owner's graveyard.";
 
-/// CR 614.12a: declining a Karoo land's `MayCost` cost redirects the ETB to the
-/// owner's graveyard — the land never appears on the battlefield.
+/// CR 118.3 + CR 614.12a: an unpayable Karoo land cost auto-applies its decline
+/// branch without a choice — the land still goes to the graveyard.
 #[test]
-fn karoo_land_decline_routes_to_graveyard() {
+fn karoo_land_unpayable_cost_routes_to_graveyard_without_prompt() {
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain);
 
@@ -379,53 +427,11 @@ fn karoo_land_decline_routes_to_graveyard() {
         })
         .expect("play land should succeed");
 
-    let decline = replacement_choice_index(&runner, "Decline");
-    runner
-        .act(GameAction::ChooseReplacement { index: decline })
-        .expect("declining the Karoo cost should resolve");
-
     let obj = &runner.state().objects[&land_id];
     assert_eq!(
         obj.zone,
         Zone::Graveyard,
-        "a declined Karoo land must be routed to its owner's graveyard"
-    );
-}
-
-/// CR 614.12a: accepting a Karoo land's cost when it is unpayable (no untapped
-/// lands to sacrifice) falls through to the decline branch — the land still
-/// goes to the graveyard, never the battlefield.
-#[test]
-fn karoo_land_accept_with_unpayable_cost_routes_to_graveyard() {
-    let mut scenario = GameScenario::new();
-    scenario.at_phase(Phase::PreCombatMain);
-
-    let land_id = scenario
-        .add_land_to_hand(P0, "Lotus Vale")
-        .from_oracle_text(KAROO_LOTUS_VALE)
-        .id();
-
-    let mut runner = scenario.build();
-    let card_id = runner.state().objects[&land_id].card_id;
-
-    runner
-        .act(GameAction::PlayLand {
-            object_id: land_id,
-            card_id,
-        })
-        .expect("play land should succeed");
-
-    // Accept (index 0) — but no untapped lands exist to sacrifice.
-    let accept = replacement_choice_index(&runner, "Sacrifice");
-    runner
-        .act(GameAction::ChooseReplacement { index: accept })
-        .expect("accepting the Karoo cost should resolve");
-
-    let obj = &runner.state().objects[&land_id];
-    assert_eq!(
-        obj.zone,
-        Zone::Graveyard,
-        "an unpayable Karoo cost must fall through to the graveyard redirect"
+        "an unpayable Karoo cost must auto-decline and redirect to the graveyard"
     );
 }
 
@@ -707,7 +713,9 @@ fn ral_returned_transformed_applies_back_face_loyalty_replacement() {
         "CR 614.12 + CR 712.14a: the transformed entry must deliver Ral to the battlefield"
     );
     assert_eq!(
-        obj.counters.get(&CounterType::Loyalty).copied(),
+        obj.counters(Reader::Outside)
+            .get(&CounterType::Loyalty)
+            .copied(),
         Some(3),
         "CR 614.12 + CR 712.14a: printed loyalty 2 plus the back face's own \
          replacement (+1 for the instant cast this turn)"
@@ -785,7 +793,9 @@ fn ral_returned_transformed_under_non_owner_counts_entering_controllers_spells()
          controller, not its owner"
     );
     assert_eq!(
-        obj.counters.get(&CounterType::Loyalty).copied(),
+        obj.counters(Reader::Outside)
+            .get(&CounterType::Loyalty)
+            .copied(),
         Some(3),
         "CR 614.12: printed 2 + 1 for the instant the ENTERING controller (P0) cast; \
          the owner (P1) cast none"
@@ -887,7 +897,9 @@ fn ral_returned_transformed_counts_spells_of_controller_set_by_earlier_entry_rep
         "reach guard: the entry-controller replacement must deliver Ral under P0"
     );
     assert_eq!(
-        obj.counters.get(&CounterType::Loyalty).copied(),
+        obj.counters(Reader::Outside)
+            .get(&CounterType::Loyalty)
+            .copied(),
         Some(3),
         "CR 614.12 + CR 616.1f: printed 2 + 1 for the instant P0, the controller the \
          earlier replacement installed, cast; the entry's starting controller P1 cast none"
@@ -1046,7 +1058,10 @@ fn two_entry_controller_replacements_are_ordered_before_the_counter_replacement(
     assert!(obj.transformed);
     assert_eq!(obj.name, "Ral, Leyline Prodigy");
     let final_controller = obj.controller;
-    let loyalty = obj.counters.get(&CounterType::Loyalty).copied();
+    let loyalty = obj
+        .counters(Reader::Outside)
+        .get(&CounterType::Loyalty)
+        .copied();
     assert_eq!(
         loyalty,
         Some(2 + spells_cast(&runner, final_controller) as u32),
@@ -1098,7 +1113,9 @@ fn sheoldred_returns_true_scriptures_with_one_lore_counter() {
     assert_eq!(obj.name, "The True Scriptures");
     assert!(obj.card_types.subtypes.iter().any(|s| s == "Saga"));
     assert_eq!(
-        obj.counters.get(&CounterType::Lore).copied(),
+        obj.counters(Reader::Outside)
+            .get(&CounterType::Lore)
+            .copied(),
         Some(1),
         "CR 714.3a + CR 614.12: exactly one lore counter, from the back \
          face's own replacement"

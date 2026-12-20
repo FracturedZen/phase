@@ -38,6 +38,7 @@ import {
   writeSavedDeckData,
   STORAGE_KEY_PREFIX,
 } from "../storage";
+import { serializeSavedDeck } from "../../services/savedDeckProjection";
 import { expandParsedDeck } from "../../services/deckParser";
 import {
   installFifoWebLocks,
@@ -79,6 +80,33 @@ describe("profile-replacement generation", () => {
     bumpProfileReplacementGeneration(testSavedDeckTxn);
     expect(profileReplacementGeneration()).toBe(2);
   });
+});
+
+it("preserves all three Forest printings through save and reload", () => {
+  const main = [
+    { count: 4, name: "Forest", sourcePrinting: { setCode: "one", collectorNumber: "276" } },
+    { count: 3, name: "Forest", sourcePrinting: { setCode: "dmu", collectorNumber: "277" } },
+    { count: 5, name: "Forest", sourcePrinting: { setCode: "neo", collectorNumber: "292" } },
+  ];
+  const raw = serializeSavedDeck({ main, sideboard: [] }, "Modern", null, { kind: "undeclared" });
+  writeSavedDeckData(testSavedDeckTxn, "Split Forests", raw);
+  expect(loadSavedDeck("Split Forests")?.main).toEqual(main);
+});
+
+it("reopens a mixed commander list and keeps the source bytes unchanged", () => {
+  const key = STORAGE_KEY_PREFIX + "Printed Partners";
+  const ardenn = { name: "Ardenn, Intrepid Archaeologist", sourcePrinting: { setCode: "cmr", collectorNumber: "549" }, finishIntent: "etched" };
+  const main = [{ count: 98, name: "Mountain" }];
+  const commander = [ardenn, "Rograkh, Son of Rohgahh"];
+  const raw = JSON.stringify({ main, sideboard: [], commander, format: "Commander" });
+  localStorage.setItem(key, raw);
+  const loaded = loadSavedDeck("Printed Partners");
+  expect(loaded?.commander).toEqual(commander);
+  expect(JSON.stringify(loaded?.main)).toBe(JSON.stringify(main));
+  expect(expandParsedDeck(loaded!).commander).toEqual([ardenn.name, commander[1]]);
+  expect(localStorage.getItem(key)).toBe(raw);
+  localStorage.setItem(key, JSON.stringify({ main, sideboard: [], commander: [null] }));
+  expect(loadSavedDeck("Printed Partners")).toBeNull();
 });
 
 describe("saved-deck bracket sidecar", () => {

@@ -8,6 +8,7 @@ use engine::game::combat::{
     collect_blocker_allowed_statics, collect_blocker_restriction_statics, AttackTarget,
 };
 use engine::game::functioning_abilities::static_kind_present;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::ability::{ChoiceType, TargetFilter, TargetRef};
 use engine::types::actions::GameAction;
@@ -150,10 +151,10 @@ fn multiplayer(with_rikku: bool) -> Board {
 }
 
 fn pass(runner: &mut GameRunner) -> Vec<GameEvent> {
-    runner
-        .act(GameAction::PassPriority)
-        .expect("priority pass")
-        .events
+    // CR 805.5b (F8-class driver): pass the whole holding team — passing only
+    // the parked holder stalls a shared-team window. Identical to a holder
+    // pass in individual-turn formats.
+    runner.pass_holding_team().expect("priority pass")
 }
 
 fn priority_of(runner: &mut GameRunner, player: PlayerId) {
@@ -178,7 +179,7 @@ fn complete(runner: &mut GameRunner) {
 
 fn counters(runner: &GameRunner, creature: ObjectId) -> u32 {
     runner.state().objects[&creature]
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Plus1Plus1)
         .copied()
         .unwrap_or_default()

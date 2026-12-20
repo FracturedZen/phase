@@ -4,6 +4,7 @@
 //! `GameRunner` (step-by-step execution), and `GameSnapshot` (insta-compatible projections).
 //! Zero filesystem dependencies -- all cards are constructed inline.
 
+use crate::game::object_reads::Reader;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -26,8 +27,8 @@ use crate::types::counter::CounterType;
 use crate::types::events::GameEvent;
 use crate::types::game_state::{
     ActionResult, CastOfferKind, CastPaymentMode, CastingVariant, CastingVariantChoiceOption,
-    CastingVariantFace, ConvokeMode, GameState, ManaChoice, ManaChoicePrompt, PendingCast,
-    WaitingFor,
+    CastingVariantFace, ConvokeMode, DistributionScope, GameState, ManaChoice, ManaChoicePrompt,
+    PendingCast, ReplacementChoiceKind, WaitingFor,
 };
 use crate::types::identifiers::{CardId, ObjectId};
 use crate::types::keywords::Keyword;
@@ -141,8 +142,8 @@ fn build_face_from_oracle(
 
     let mut face = CardFace {
         name: obj.name.clone(),
-        power: obj.power.map(PtValue::Fixed),
-        toughness: obj.toughness.map(PtValue::Fixed),
+        power: obj.power(Reader::Outside).map(PtValue::Fixed),
+        toughness: obj.toughness(Reader::Outside).map(PtValue::Fixed),
         card_type: obj.card_types.clone(),
         mana_cost: obj.mana_cost.clone(),
         oracle_text: Some(oracle_text.to_string()),
@@ -332,7 +333,7 @@ impl GameScenario {
                 .objects
                 .get_mut(&object_id)
                 .expect("object must exist")
-                .counters
+                .counters_mut(Reader::Outside)
                 .entry(counter)
                 .or_insert(0) += count;
         }
@@ -380,10 +381,10 @@ impl GameScenario {
         let obj = self.state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(power);
-        obj.toughness = Some(toughness);
-        obj.base_power = Some(power);
-        obj.base_toughness = Some(toughness);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
+        obj.set_copiable_base_power(Some(power));
+        obj.set_copiable_base_toughness(Some(toughness));
         obj.entered_battlefield_turn = Some(entered_turn);
         // CR 302.6: Scenario builder places pre-existing creatures (entered
         // on a prior turn), so they are not summoning-sick. `create_object`
@@ -523,10 +524,10 @@ impl GameScenario {
         let obj = self.state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(power);
-        obj.toughness = Some(toughness);
-        obj.base_power = Some(power);
-        obj.base_toughness = Some(toughness);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
+        obj.set_copiable_base_power(Some(power));
+        obj.set_copiable_base_toughness(Some(toughness));
 
         CardBuilder {
             state: &mut self.state,
@@ -555,10 +556,10 @@ impl GameScenario {
         let obj = self.state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(power);
-        obj.toughness = Some(toughness);
-        obj.base_power = Some(power);
-        obj.base_toughness = Some(toughness);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
+        obj.set_copiable_base_power(Some(power));
+        obj.set_copiable_base_toughness(Some(toughness));
 
         CardBuilder {
             state: &mut self.state,
@@ -630,10 +631,10 @@ impl GameScenario {
         let obj = self.state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(power);
-        obj.toughness = Some(toughness);
-        obj.base_power = Some(power);
-        obj.base_toughness = Some(toughness);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
+        obj.set_copiable_base_power(Some(power));
+        obj.set_copiable_base_toughness(Some(toughness));
 
         CardBuilder {
             state: &mut self.state,
@@ -678,16 +679,20 @@ impl GameScenario {
         builder
     }
 
-    /// Add a nonbasic land to the battlefield with abilities parsed from Oracle
-    /// text. Mirrors `add_creature_from_oracle`; no existing helper places a
-    /// land on the battlefield with parsed Oracle text (`add_basic_land` wires a
-    /// hard-coded mana ability; `add_land_to_hand` places in `Zone::Hand`).
+    /// Add a nonbasic land to the battlefield with abilities parsed from Oracle text.
     pub fn add_land_from_oracle(
         &mut self,
         player: PlayerId,
         name: &str,
         oracle_text: &str,
     ) -> CardBuilder<'_> {
+        let mut builder = self.add_land(player, name);
+        builder.from_oracle_text(oracle_text);
+        builder
+    }
+
+    /// Add a nonbasic land to the battlefield so its type line can be set before parsing.
+    pub fn add_land(&mut self, player: PlayerId, name: &str) -> CardBuilder<'_> {
         let card_id = CardId(self.state.next_object_id);
         let id = create_object(
             &mut self.state,
@@ -706,12 +711,10 @@ impl GameScenario {
         // matching `add_creature`'s override.
         obj.summoning_sick = false;
 
-        let mut builder = CardBuilder {
+        CardBuilder {
             state: &mut self.state,
             id,
-        };
-        builder.from_oracle_text(oracle_text);
-        builder
+        }
     }
 
     /// Add a nonland, noncreature permanent (e.g. an enchantment) to the
@@ -853,8 +856,8 @@ impl GameScenario {
         // dependency on an incidental layer pass rather than repairing a
         // permanent loss.
         let obj = builder.state.objects.get_mut(&id).unwrap();
-        obj.loyalty = Some(loyalty);
-        obj.counters
+        obj.set_loyalty(Some(loyalty));
+        obj.counters_mut(Reader::Outside)
             .insert(crate::types::counter::CounterType::Loyalty, loyalty);
         builder
     }
@@ -947,6 +950,42 @@ impl GameScenario {
         builder
     }
 
+    /// CR 310.1 + CR 310.12: Add a Siege card to hand with abilities
+    /// parsed from Oracle text. Siege-subtyped before synthesis so the
+    /// face carries the Siege intrinsics (as-enters protector choice,
+    /// CR 310.12a), and battle-typed from the start, so a cast Siege
+    /// enters as a Siege with its ETB ability — never a converted
+    /// creature. Set
+    /// printed defense plus counters on the battlefield object after
+    /// the cast (CR 310.4b sets them from the printed card, which an
+    /// Oracle-text card does not carry).
+    pub fn add_siege_to_hand_from_oracle(
+        &mut self,
+        player: PlayerId,
+        name: &str,
+        oracle_text: &str,
+    ) -> CardBuilder<'_> {
+        let card_id = CardId(self.state.next_object_id);
+        let id = create_object(
+            &mut self.state,
+            card_id,
+            player,
+            name.to_string(),
+            Zone::Hand,
+        );
+        let obj = self.state.objects.get_mut(&id).unwrap();
+        obj.card_types.core_types.push(CoreType::Battle);
+        obj.card_types.subtypes = vec!["Siege".to_string()];
+        obj.base_card_types = obj.card_types.clone();
+
+        let mut builder = CardBuilder {
+            state: &mut self.state,
+            id,
+        };
+        builder.from_oracle_text(oracle_text);
+        builder
+    }
+
     /// Add an enchantment card to hand with abilities parsed from Oracle text.
     ///
     /// Mirrors `add_artifact_to_hand_from_oracle` for enchantments (CR 303.1).
@@ -1002,6 +1041,39 @@ impl GameScenario {
         is_instant: bool,
     ) -> CardBuilder<'_> {
         self.add_spell_to_zone(player, name, is_instant, Zone::Library)
+    }
+
+    /// Add a creature card to the top of a player's library. Mirrors
+    /// [`Self::add_creature_to_graveyard`]; used to stage the creature an
+    /// "exile/reveal cards until a creature card" loop stops on.
+    pub fn add_creature_to_library_top(
+        &mut self,
+        player: PlayerId,
+        name: &str,
+        power: i32,
+        toughness: i32,
+    ) -> CardBuilder<'_> {
+        let card_id = CardId(self.state.next_object_id);
+        let id = create_object(
+            &mut self.state,
+            card_id,
+            player,
+            name.to_string(),
+            Zone::Library,
+        );
+        let obj = self.state.objects.get_mut(&id).unwrap();
+        obj.card_types.core_types.push(CoreType::Creature);
+        obj.base_card_types = obj.card_types.clone();
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
+        obj.set_copiable_base_power(Some(power));
+        obj.set_copiable_base_toughness(Some(toughness));
+        self.place_on_library_top(player, id);
+
+        CardBuilder {
+            state: &mut self.state,
+            id,
+        }
     }
 
     /// Add a land to the top of a player's library. Mirrors
@@ -1415,14 +1487,26 @@ impl<'a> CardBuilder<'a> {
             obj.card_types.core_types.push(CoreType::Planeswalker);
         }
         obj.card_types.subtypes = vec![subtype.to_string()];
-        obj.power = None;
-        obj.toughness = None;
-        obj.base_power = None;
-        obj.base_toughness = None;
-        obj.loyalty = Some(loyalty);
+        obj.set_power(None);
+        obj.set_toughness(None);
+        obj.set_copiable_base_power(None);
+        obj.set_copiable_base_toughness(None);
+        obj.set_loyalty(Some(loyalty));
         obj.base_loyalty = Some(loyalty);
         if obj.zone == Zone::Battlefield {
-            obj.counters.insert(CounterType::Loyalty, loyalty);
+            obj.counters_mut(Reader::Outside)
+                .insert(CounterType::Loyalty, loyalty);
+        }
+        self.sync_base_card_types();
+        self
+    }
+
+    /// Add the Basic supertype (CR 205.4c). Set any land subtypes separately
+    /// with `.with_subtypes(..)`.
+    pub fn as_basic(&mut self) -> &mut Self {
+        let obj = self.obj();
+        if !obj.card_types.supertypes.contains(&Supertype::Basic) {
+            obj.card_types.supertypes.push(Supertype::Basic);
         }
         self.sync_base_card_types();
         self
@@ -1535,14 +1619,22 @@ impl<'a> CardBuilder<'a> {
     /// Add +1/+1 counters to this creature.
     pub fn with_plus_counters(&mut self, count: u32) -> &mut Self {
         let counter = crate::types::counter::CounterType::Plus1Plus1;
-        *self.obj().counters.entry(counter).or_insert(0) += count;
+        *self
+            .obj()
+            .counters_mut(Reader::Outside)
+            .entry(counter)
+            .or_insert(0) += count;
         self
     }
 
     /// Add -1/-1 counters to this creature.
     pub fn with_minus_counters(&mut self, count: u32) -> &mut Self {
         let counter = crate::types::counter::CounterType::Minus1Minus1;
-        *self.obj().counters.entry(counter).or_insert(0) += count;
+        *self
+            .obj()
+            .counters_mut(Reader::Outside)
+            .entry(counter)
+            .or_insert(0) += count;
         self
     }
 
@@ -1563,7 +1655,7 @@ impl<'a> CardBuilder<'a> {
 
     /// Pre-mark damage on this permanent (for SBA / deathtouch tests).
     pub fn with_damage_marked(&mut self, damage: u32) -> &mut Self {
-        self.obj().damage_marked = damage;
+        self.obj().set_damage_marked(damage);
         self
     }
 
@@ -1681,8 +1773,10 @@ impl GameRunner {
                 && matches!(self.state.waiting_for, WaitingFor::Priority { .. })
                 && self.state.stack.is_empty()
             {
-                pass_events
-                    .extend(apply_as_current(&mut self.state, GameAction::PassPriority)?.events);
+                // CR 805.5b: the whole holding team must pass to leave the
+                // window — passing only the representative stalls a shared
+                // team here with no budget, so this loop would never end.
+                pass_events.extend(self.pass_holding_team()?);
             }
             let mut result = apply_as_current(&mut self.state, action)?;
             pass_events.append(&mut result.events);
@@ -1757,6 +1851,67 @@ impl GameRunner {
         let _ = apply_as_current(&mut self.state, GameAction::PassPriority);
     }
 
+    /// CR 805.5b: pass priority once for the current holder and every living
+    /// teammate, collecting the emitted events.
+    ///
+    /// A team passes only when no member wishes to act, and the engine
+    /// advances a window only after every living player has passed — so a
+    /// driver that passes solely as the current holder stalls on any
+    /// shared-team window (the holder's pass alone never advances it).
+    /// Passing holder + teammates is exactly one current-holder pass in
+    /// individual-turn formats (`teammates` is empty there), so single-seat
+    /// drivers keep their behavior.
+    ///
+    /// CR 723.3 + CR 723.5: each seat's pass is submitted as its authorized
+    /// submitter, so a controlled seat's pass is made by its controller —
+    /// the same mapping `apply_as_current` performs.
+    pub fn pass_holding_team(&mut self) -> Result<Vec<GameEvent>, EngineError> {
+        let holder = match &self.state.waiting_for {
+            WaitingFor::Priority { player } => *player,
+            other => {
+                return Err(EngineError::InvalidAction(format!(
+                    "pass_holding_team needs a Priority window, got {other:?}"
+                )))
+            }
+        };
+        let holding_team = super::topology::team_id(&self.state, holder);
+        let mut seats = vec![holder];
+        seats.extend(super::players::teammates(&self.state, holder));
+        // CR 117.3d + CR 117.4: the holder holds priority, so its pass is
+        // always submitted — even over a pass recorded earlier in the window
+        // (CR 117.5: a trigger put on the stack as a player would receive
+        // priority hands priority back without clearing that record). Skipping the holder would submit nothing and leave every
+        // drain loop spinning on an unchanged window. CR 805.5b: a teammate
+        // that already passed is skipped — its pass stands until a game
+        // action clears it. Collected up front: the filter borrows the pass
+        // records while the submit loop below needs the state mutably.
+        let seats: Vec<PlayerId> = seats
+            .into_iter()
+            .filter(|&seat| seat == holder || !self.state.priority_passes.contains(&seat))
+            .collect();
+        let mut events = Vec::new();
+        for seat in seats {
+            let submitter = super::turn_control::authorized_submitter_for_player(&self.state, seat);
+            events.extend(
+                super::engine::apply(&mut self.state, submitter, GameAction::PassPriority)?.events,
+            );
+            // CR 805.5b + CR 805.8: a submitter outside the team (a whole-team
+            // controller) can complete the team's pass early — stop once the
+            // window leaves the holding team instead of submitting stale
+            // passes into the next team's window and losing these events to
+            // the `?` above.
+            let still_holding = matches!(
+                &self.state.waiting_for,
+                WaitingFor::Priority { player }
+                    if super::topology::team_id(&self.state, *player) == holding_team
+            );
+            if !still_holding {
+                break;
+            }
+        }
+        Ok(events)
+    }
+
     /// Drive `auto_advance` and then drain Upkeep and Draw priority windows so
     /// callers can test PreCombatMain trigger behavior without rebuilding the
     /// "skip empty priority steps" optimization at every call site. Stops as
@@ -1771,8 +1926,9 @@ impl GameRunner {
         let mut waiting = crate::game::turns::auto_advance(&mut self.state, &mut events);
 
         // Drain priority windows until the active player has priority during
-        // PreCombatMain. Each iteration passes both players through one step;
-        // bounded loop guards against unexpected non-priority states.
+        // PreCombatMain. Each iteration passes the holding team through one
+        // step (one seat in individual-turn formats); bounded loop guards
+        // against unexpected non-priority states.
         for _ in 0..8 {
             if self.state.phase == Phase::PreCombatMain {
                 break;
@@ -1780,11 +1936,9 @@ impl GameRunner {
             if !matches!(waiting, WaitingFor::Priority { .. }) {
                 break;
             }
-            let r1 = apply_as_current(&mut self.state, GameAction::PassPriority);
-            let r2 = apply_as_current(&mut self.state, GameAction::PassPriority);
-            match (r1, r2) {
-                (Ok(_), Ok(result)) => waiting = result.waiting_for,
-                _ => break,
+            match self.pass_holding_team() {
+                Ok(_) => waiting = self.state.waiting_for.clone(),
+                Err(_) => break,
             }
         }
         waiting
@@ -1817,15 +1971,14 @@ impl GameRunner {
             if !matches!(waiting, WaitingFor::Priority { .. }) {
                 break;
             }
-            let r1 = apply_as_current(&mut self.state, GameAction::PassPriority);
-            let r2 = apply_as_current(&mut self.state, GameAction::PassPriority);
-            match (r1, r2) {
-                (Ok(first), Ok(result)) => {
-                    events.extend(first.events);
-                    events.extend(result.events);
-                    waiting = result.waiting_for;
+            // CR 805.5b: pass the holding team, not a fixed two seats — a
+            // shared team (or a wider table) needs every living member.
+            match self.pass_holding_team() {
+                Ok(passed) => {
+                    events.extend(passed);
+                    waiting = self.state.waiting_for.clone();
                 }
-                _ => break,
+                Err(_) => break,
             }
         }
         events
@@ -1944,8 +2097,8 @@ impl GameRunner {
             if !matches!(self.state.waiting_for, WaitingFor::Priority { .. }) {
                 break;
             }
-            match apply_as_current(&mut self.state, GameAction::PassPriority) {
-                Ok(result) => events.extend(result.events),
+            match self.pass_holding_team() {
+                Ok(passed) => events.extend(passed),
                 Err(_) => break,
             }
         }
@@ -2004,7 +2157,9 @@ impl GameRunner {
             if self.state.stack.len() < initial_stack_len {
                 break;
             }
-            if apply_as_current(&mut self.state, GameAction::PassPriority).is_err() {
+            // CR 805.5b: the holding team passes together, or a shared-team
+            // window never advances past its representative.
+            if self.pass_holding_team().is_err() {
                 break;
             }
         }
@@ -2053,7 +2208,9 @@ impl GameRunner {
             if self.state.stack.is_empty() {
                 break;
             }
-            if apply_as_current(&mut self.state, GameAction::PassPriority).is_err() {
+            // CR 805.5b: the holding team passes together, or a shared-team
+            // window never advances past its representative.
+            if self.pass_holding_team().is_err() {
                 break;
             }
         }
@@ -2167,6 +2324,7 @@ impl GameRunner {
             WaitingFor::GameOver { .. } => "GameOver",
             WaitingFor::ReplacementChoice { .. } => "ReplacementChoice",
             WaitingFor::EntryControllerChoice { .. } => "EntryControllerChoice",
+            WaitingFor::ReplacementDecisionOrder { .. } => "ReplacementDecisionOrder",
             WaitingFor::OrderTriggers { .. } => "OrderTriggers",
             WaitingFor::CopyTargetChoice { .. } => "CopyTargetChoice",
             WaitingFor::ExploreChoice { .. } => "ExploreChoice",
@@ -2178,6 +2336,7 @@ impl GameRunner {
             WaitingFor::RippleBottomOrder { .. } => "RippleBottomOrder",
             WaitingFor::RevealUntilBottomOrder { .. } => "RevealUntilBottomOrder",
             WaitingFor::DigBottomOrder { .. } => "DigBottomOrder",
+            WaitingFor::LibraryTopArrangement { .. } => "LibraryTopArrangement",
             WaitingFor::ArrangePlanarDeckTopChoice { .. } => "ArrangePlanarDeckTopChoice",
             WaitingFor::RedistributeLifeTotals { .. } => "RedistributeLifeTotals",
             WaitingFor::CoinFlipKeepChoice { .. } => "CoinFlipKeepChoice",
@@ -2204,6 +2363,7 @@ impl GameRunner {
             WaitingFor::BetweenGamesSideboard { .. } => "BetweenGamesSideboard",
             WaitingFor::BetweenGamesChoosePlayDraw { .. } => "BetweenGamesChoosePlayDraw",
             WaitingFor::ChooseStartingPlayer { .. } => "ChooseStartingPlayer",
+            WaitingFor::ChooseDrawStepOrder { .. } => "ChooseDrawStepOrder",
             WaitingFor::NamedChoice { .. } => "NamedChoice",
             WaitingFor::OpponentGuess { .. } => "OpponentGuess",
             WaitingFor::SpellbookDraft { .. } => "SpellbookDraft",
@@ -2341,6 +2501,7 @@ impl GameRunner {
             WaitingFor::WardDiscardChoice { .. } => "WardDiscardChoice",
             WaitingFor::WardSacrificeChoice { .. } => "WardSacrificeChoice",
             WaitingFor::UnlessBounceChoice { .. } => "UnlessBounceChoice",
+            WaitingFor::UnlessBlightChoice { .. } => "UnlessBlightChoice",
             WaitingFor::LearnChoice { .. } => "LearnChoice",
             WaitingFor::CrewVehicle { .. } => "CrewVehicle",
             WaitingFor::StationTarget { .. } => "StationTarget",
@@ -2445,6 +2606,7 @@ pub struct SpellCast<'a> {
     casting_variant: Option<CastingVariant>,
     casting_variant_face: Option<CastingVariantFace>,
     casting_keyword: Option<crate::types::keywords::Keyword>,
+    library_permission: Option<ObjectId>,
     free_cast: bool,
     modes: Option<Vec<usize>>,
     x: Option<u32>,
@@ -2476,6 +2638,7 @@ impl<'a> SpellCast<'a> {
             casting_variant: None,
             casting_variant_face: None,
             casting_keyword: None,
+            library_permission: None,
             free_cast: false,
             modes: None,
             x: None,
@@ -2574,6 +2737,13 @@ impl<'a> SpellCast<'a> {
         self
     }
 
+    /// CR 601.2b: elects the top-of-library permission from `source` at a
+    /// `CastingVariantChoice`.
+    pub fn library_permission(mut self, source: ObjectId) -> Self {
+        self.library_permission = Some(source);
+        self
+    }
+
     /// Elect the free `HandPermission` option at a `CastingVariantChoice` without
     /// having to name the granting source's `ObjectId` (CR 118.9 / CR 118.9a). The
     /// driver picks the first `CastingVariant::HandPermission` option the menu
@@ -2635,8 +2805,8 @@ impl<'a> SpellCast<'a> {
         self.pay_cost_with(objects)
     }
 
-    /// Submit an explicit distribution for a `DistributeAmong` prompt
-    /// (CR 601.2d / CR 608.2d).
+    /// Submit one distribution (CR 601.2d / CR 608.2d). For a CR 614.9
+    /// redirection, include every incoming occurrence in order, even zeros.
     pub fn distribute_among(mut self, distribution: &[(TargetRef, u32)]) -> Self {
         self.distribution = Some(distribution.to_vec());
         self
@@ -2726,13 +2896,14 @@ impl<'a> SpellCast<'a> {
             casting_variant,
             casting_variant_face,
             casting_keyword,
+            library_permission,
             free_cast,
             modes,
             x,
             target_players,
             target_objects,
             cost_objects,
-            distribution,
+            mut distribution,
             convoke_with,
             delve_with,
             optional,
@@ -2853,12 +3024,14 @@ impl<'a> SpellCast<'a> {
                                 )
                             })
                     } else {
-                        let variant = casting_variant.unwrap_or_else(|| {
-                            panic!(
-                                "SpellCast reached WaitingFor::CastingVariantChoice but no \
-                                 .casting_variant(..) was declared — declare the intended cast variant"
-                            )
-                        });
+                        let variant = casting_variant
+                            .or(library_permission.map(|_| CastingVariant::Normal))
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "SpellCast reached WaitingFor::CastingVariantChoice but no \
+                                     .casting_variant(..) was declared — declare the intended cast variant"
+                                )
+                            });
                         let matching: Vec<_> = options
                             .iter()
                             .enumerate()
@@ -2867,6 +3040,10 @@ impl<'a> SpellCast<'a> {
                                     && casting_variant_face.is_none_or(|face| option.face == face)
                                     && casting_keyword.as_ref().is_none_or(|keyword| {
                                         option.alternative_cost_keyword.as_ref() == Some(keyword)
+                                    })
+                                    && library_permission.is_none_or(|source| {
+                                        option.library_permission.as_ref().map(|l| l.source)
+                                            == Some(source)
                                     }))
                                 .then_some(index)
                             })
@@ -2957,10 +3134,16 @@ impl<'a> SpellCast<'a> {
                         &mut events,
                     )?;
                 }
-                WaitingFor::DistributeAmong { total, targets, .. } => {
-                    let distribution = distribution
-                        .clone()
-                        .unwrap_or_else(|| default_distribution(*total, targets));
+                WaitingFor::DistributeAmong {
+                    total,
+                    targets,
+                    scope,
+                    ..
+                } => {
+                    let distribution = scenario_distribution(&mut distribution, scope, *total, targets)
+                        .ok_or_else(|| EngineError::InvalidAction(
+                            "Damage redirection requires an explicit distribution before cast commitment".into(),
+                        ))?;
                     act_collect(
                         runner,
                         GameAction::DistributeAmong { distribution },
@@ -3339,6 +3522,7 @@ fn waiting_for_variant_name(waiting: &WaitingFor) -> &'static str {
         WaitingFor::Priority { .. } => "Priority",
         WaitingFor::OrderTriggers { .. } => "OrderTriggers",
         WaitingFor::ScryChoice { .. } => "ScryChoice",
+        WaitingFor::LibraryTopArrangement { .. } => "LibraryTopArrangement",
         WaitingFor::ArrangePlanarDeckTopChoice { .. } => "ArrangePlanarDeckTopChoice",
         WaitingFor::SearchChoice { .. } => "SearchChoice",
         WaitingFor::OptionalCostChoice { .. } => "OptionalCostChoice",
@@ -3397,6 +3581,22 @@ fn pick_declared_cards(
     );
     declared.retain(|id| !selected.contains(id));
     selected
+}
+
+/// CR 614.9: one declared answer belongs to one prompt. Never apply a
+/// division from a previous prompt to the next shield's occurrences.
+fn scenario_distribution(
+    declared: &mut Option<Vec<(TargetRef, u32)>>,
+    scope: &DistributionScope,
+    total: u32,
+    targets: &[TargetRef],
+) -> Option<Vec<(TargetRef, u32)>> {
+    declared.take().or_else(|| match scope {
+        DistributionScope::DamageReplacement { .. } => None,
+        DistributionScope::AnnouncedTargets | DistributionScope::ResolutionCandidates { .. } => {
+            Some(default_distribution(total, targets))
+        }
+    })
 }
 
 fn default_distribution(total: u32, targets: &[TargetRef]) -> Vec<(TargetRef, u32)> {
@@ -3788,8 +3988,8 @@ pub struct ResolutionPolicy {
     /// Player targets the driver may assign, reusable across slots (one player
     /// may be targeted by several modes — see [`pick_slot_target`]).
     pub targets_players: Vec<PlayerId>,
-    /// Explicit distribution for `DistributeAmong`; otherwise the driver uses a
-    /// deterministic legal split.
+    /// Explicit distribution for the first `DistributeAmong`. Without one the
+    /// driver stops at damage redirection and defaults other divisions.
     pub distribution: Option<Vec<(TargetRef, u32)>>,
     /// How to answer a `SearchChoice` (CR 701.23). Defaults to `Stop`.
     pub search_pick: SearchPolicy,
@@ -3832,6 +4032,8 @@ fn drive_resolution(
     let mut remaining_players: Vec<PlayerId> = policy.targets_players.clone();
     let mut discard_cards = policy.discard_cards.clone();
     let mut effect_zone_cards = policy.effect_zone_cards.clone();
+    let mut distribution = policy.distribution.clone();
+    let mut replacement_choice = policy.replacement_choice;
     let mut events = Vec::new();
 
     for _ in 0..64 {
@@ -3967,11 +4169,17 @@ fn drive_resolution(
                     &mut events,
                 )?;
             }
-            WaitingFor::DistributeAmong { total, targets, .. } => {
-                let distribution = policy
-                    .distribution
-                    .clone()
-                    .unwrap_or_else(|| default_distribution(*total, targets));
+            WaitingFor::DistributeAmong {
+                total,
+                targets,
+                scope,
+                ..
+            } => {
+                let Some(distribution) =
+                    scenario_distribution(&mut distribution, scope, *total, targets)
+                else {
+                    break;
+                };
                 act_collect(
                     runner,
                     GameAction::DistributeAmong { distribution },
@@ -4049,10 +4257,13 @@ fn drive_resolution(
                     &mut events,
                 )?;
             }
-            WaitingFor::ReplacementChoice { .. } => {
-                let Some(index) = policy.replacement_choice else {
+            WaitingFor::ReplacementChoice { kind, .. } => {
+                let Some(index) = replacement_choice else {
                     break;
                 };
+                if matches!(kind, ReplacementChoiceKind::DamageBatch) {
+                    replacement_choice = None;
+                }
                 act_collect(runner, GameAction::ChooseReplacement { index }, &mut events)?;
             }
             WaitingFor::NamedChoice { .. } => {
@@ -4083,12 +4294,13 @@ fn drive_resolution(
                 cards,
                 count,
                 up_to,
+                min_count,
                 ..
             } => {
                 if discard_cards.is_empty() {
                     break;
                 }
-                let min = if *up_to { 0 } else { *count };
+                let min = if *up_to { *min_count } else { *count };
                 let chosen =
                     pick_declared_cards(cards, min, *count, &mut discard_cards, "DiscardChoice");
                 act_collect(
@@ -4167,9 +4379,12 @@ fn drive_resolution(
                 if runner.state.stack.is_empty() {
                     break;
                 }
-                match runner.act(GameAction::PassPriority) {
-                    Ok(result) => events.extend(result.events),
-                    // An unrepresentable life change is an engine limit, not an
+                // CR 805.5b: the holding team passes together — passing only
+                // the representative stalls a shared-team window with a live
+                // stack, so the spell under test would never resolve.
+                match runner.pass_holding_team() {
+                    Ok(passed) => events.extend(passed),
+                    // An unrepresentable player-counter or energy change is an engine limit, not an
                     // unhandled prompt: the driver must report it rather than
                     // silently stop with a partially resolved effect.
                     Err(error @ EngineError::LifeChangeUnrepresentable { .. }) => {
@@ -4353,7 +4568,7 @@ impl Outcome {
         self.state
             .objects
             .get(&obj)
-            .and_then(|o| o.counters.get(&kind).copied())
+            .and_then(|o| o.counters(Reader::Outside).get(&kind).copied())
             .unwrap_or(0)
     }
 
@@ -4401,7 +4616,12 @@ impl Outcome {
         self.state
             .objects
             .get(&obj)
-            .map(|o| (o.power.unwrap_or(0), o.toughness.unwrap_or(0)))
+            .map(|o| {
+                (
+                    o.power(Reader::Outside).unwrap_or(0),
+                    o.toughness(Reader::Outside).unwrap_or(0),
+                )
+            })
             .unwrap_or((0, 0))
     }
 
@@ -4417,7 +4637,7 @@ impl Outcome {
         self.state
             .objects
             .get(&obj)
-            .map(|o| o.damage_marked)
+            .map(|o| o.damage_marked(Reader::Outside))
             .unwrap_or(0)
     }
 
@@ -4692,10 +4912,10 @@ impl GameSnapshot {
             .map(|o| BattlefieldEntry {
                 name: o.name.clone(),
                 owner: o.owner.0,
-                power: o.power,
-                toughness: o.toughness,
+                power: o.power(Reader::Outside),
+                toughness: o.toughness(Reader::Outside),
                 tapped: o.tapped,
-                damage: o.damage_marked,
+                damage: o.damage_marked(Reader::Outside),
                 keywords: o.keywords.iter().map(|k| format!("{:?}", k)).collect(),
             })
             .collect();
@@ -4836,6 +5056,7 @@ mod tests {
                 cost: AbilityCost::Mana {
                     cost: crate::types::mana::ManaCost::zero(),
                 },
+                printed_additional_cost_ordinal: None,
                 repeatability: AdditionalCostRepeatability::Once,
             })
             .id();
@@ -4887,6 +5108,7 @@ mod tests {
                 cost: AbilityCost::Mana {
                     cost: crate::types::mana::ManaCost::zero(),
                 },
+                printed_additional_cost_ordinal: None,
                 repeatability: AdditionalCostRepeatability::Once,
             })
             .id();
@@ -5336,7 +5558,8 @@ mod tests {
                     target: filter.clone(),
                     count: QuantityExpr::up_to(QuantityExpr::Ref {
                         qty: crate::types::ability::QuantityRef::ObjectCount { filter },
-                    }),
+                    })
+                    .into(),
                     min_count: 0,
                 },
             ))),
@@ -5548,18 +5771,36 @@ mod tests {
             crate::game::effects::resolve_ability_chain(runner.state_mut(), &put, &mut events, 0)
                 .expect("start the forwarded move");
             let mut replacement_choices = 0;
+            let mut decision_orders = 0;
             for _ in 0..8 {
-                if !matches!(
-                    runner.state().waiting_for,
-                    WaitingFor::ReplacementChoice { .. }
-                ) {
-                    break;
+                match runner.state().waiting_for.clone() {
+                    // CR 101.4c + CR 616.1: the staged sweep consulted both
+                    // entrants, so with both pausing P0 holds both decisions
+                    // and makes them in announcement order.
+                    WaitingFor::ReplacementDecisionOrder { player, objects } => {
+                        assert_eq!(player, P0);
+                        assert_eq!(objects, vec![first, second]);
+                        decision_orders += 1;
+                        runner
+                            .act(GameAction::SelectCards {
+                                cards: vec![objects[0]],
+                            })
+                            .unwrap();
+                    }
+                    WaitingFor::ReplacementChoice { .. } => {
+                        replacement_choices += 1;
+                        runner
+                            .act(GameAction::ChooseReplacement { index: 0 })
+                            .unwrap();
+                    }
+                    _ => break,
                 }
-                replacement_choices += 1;
-                runner
-                    .act(GameAction::ChooseReplacement { index: 0 })
-                    .unwrap();
             }
+            assert_eq!(
+                decision_orders,
+                if only_second_pauses { 0 } else { 1 },
+                "P0 orders its decisions only when both entrants hold one ({only_second_pauses})"
+            );
             assert!(
                 replacement_choices >= if only_second_pauses { 1 } else { 2 },
                 "the move must pause for its replacement choice ({only_second_pauses})"
@@ -6192,29 +6433,67 @@ mod tests {
             })
             .expect("selected move parks for replacement ordering");
 
-        assert!(matches!(
+        // CR 101.4c + CR 616.1: the staged sweep consulted all three selected
+        // cards and P0 holds one ordering decision for each, so the move parks
+        // first on P0's choice of which to make first.
+        assert_eq!(
             runner.state().waiting_for,
-            WaitingFor::ReplacementChoice { .. }
-        ));
-        assert!(runner.state().active_change_zone_frame().is_some());
+            WaitingFor::ReplacementDecisionOrder {
+                player: P0,
+                objects: selected.to_vec(),
+            }
+        );
+        // R4c: a three-member ChangeZone population parks the staged marker +
+        // batch child; the legacy `pending` carrier is gone for this shape. The
+        // typed completion is the family authority.
+        assert!(
+            runner.state().active_change_zone_frame().is_none(),
+            "a multi-member population must not fall back to the legacy carrier"
+        );
+        assert!(
+            runner.state().resolution_stack.iter().any(|frame| matches!(
+                frame,
+                crate::types::resolution::ResolutionFrame::BatchDelivery(batch)
+                    if batch.is_change_zone_population()
+            )),
+            "the ChangeZone delivery parks its staged resume carrier at the replacement choice"
+        );
         assert!(runner.state().resolution_stack.iter().any(|frame| matches!(
             frame,
             crate::types::resolution::ResolutionFrame::AbilityContinuation(_)
         )));
         assert!(!runner.state().objects[&wurm].assigns_no_combat_damage);
 
-        for _ in 0..selected.len() {
-            if !matches!(
-                runner.state().waiting_for,
-                WaitingFor::ReplacementChoice { .. }
-            ) {
-                break;
+        // Make the decisions in announcement order: P0 orders them while two or
+        // more remain, and each published choice is answered.
+        let mut answered = 0;
+        for _ in 0..2 * selected.len() {
+            match runner.state().waiting_for.clone() {
+                WaitingFor::ReplacementDecisionOrder { player, objects } => {
+                    assert_eq!(player, P0);
+                    assert_eq!(objects, selected[answered..].to_vec());
+                    assert!(!runner.state().objects[&wurm].assigns_no_combat_damage);
+                    runner
+                        .act(GameAction::SelectCards {
+                            cards: vec![objects[0]],
+                        })
+                        .expect("P0 makes the next selected card's decision first");
+                }
+                WaitingFor::ReplacementChoice { .. } => {
+                    assert!(!runner.state().objects[&wurm].assigns_no_combat_damage);
+                    runner
+                        .act(GameAction::ChooseReplacement { index: 0 })
+                        .expect("chosen redirect advances the selected move");
+                    answered += 1;
+                }
+                _ => break,
             }
-            assert!(!runner.state().objects[&wurm].assigns_no_combat_damage);
-            runner
-                .act(GameAction::ChooseReplacement { index: 0 })
-                .expect("chosen redirect advances the selected move");
         }
+        assert_eq!(
+            answered,
+            selected.len(),
+            "every selected card's choice is asked"
+        );
 
         assert_ne!(runner.state().objects[&selected[0]].zone, Zone::Exile);
         assert!(runner.state().objects[&wurm].assigns_no_combat_damage);
@@ -6223,6 +6502,14 @@ mod tests {
             WaitingFor::Priority { .. }
         ));
         assert!(runner.state().active_change_zone_frame().is_none());
+        assert!(
+            !runner.state().resolution_stack.iter().any(|frame| matches!(
+                frame,
+                crate::types::resolution::ResolutionFrame::BatchDelivery(batch)
+                    if batch.staged.is_some()
+            )),
+            "answering the replacement choice drains the staged ChangeZone owner"
+        );
         assert!(runner.state().active_ability_continuation().is_none());
     }
 
@@ -6329,10 +6616,10 @@ mod tests {
 
         let obj = &state.objects[&bear_id];
         assert_eq!(obj.name, "Bear");
-        assert_eq!(obj.power, Some(2));
-        assert_eq!(obj.toughness, Some(2));
-        assert_eq!(obj.base_power, Some(2));
-        assert_eq!(obj.base_toughness, Some(2));
+        assert_eq!(obj.power(Reader::Outside), Some(2));
+        assert_eq!(obj.toughness(Reader::Outside), Some(2));
+        assert_eq!(obj.copiable_base_power(Reader::Outside), Some(2));
+        assert_eq!(obj.copiable_base_toughness(Reader::Outside), Some(2));
         assert!(obj.card_types.core_types.contains(&CoreType::Creature));
         assert_eq!(obj.zone, Zone::Battlefield);
         // Not summoning sick by default (entered previous turn)
@@ -6351,8 +6638,8 @@ mod tests {
 
         let obj = &state.objects[&id];
         assert!(obj.card_types.core_types.contains(&CoreType::Creature));
-        assert_eq!(obj.power, Some(2));
-        assert_eq!(obj.toughness, Some(2));
+        assert_eq!(obj.power(Reader::Outside), Some(2));
+        assert_eq!(obj.toughness(Reader::Outside), Some(2));
         assert_eq!(obj.zone, Zone::Battlefield);
     }
 
@@ -6614,9 +6901,9 @@ mod tests {
         let state = runner.state();
         assert_eq!(state.players.len(), 4);
         assert_eq!(state.seat_order.len(), 4);
-        for i in 0..4 {
-            assert_eq!(state.players[i].id, PlayerId(i as u8));
-            assert_eq!(state.players[i].life, 20);
+        for (i, player) in state.players.iter().enumerate() {
+            assert_eq!(player.id, PlayerId(i as u8));
+            assert_eq!(player.life, 20);
         }
     }
 
@@ -6736,10 +7023,10 @@ mod tests {
         let obj = &runner.state().objects[&id];
 
         assert_eq!(obj.name, "Bear");
-        assert_eq!(obj.power, Some(2));
-        assert_eq!(obj.toughness, Some(2));
-        assert_eq!(obj.base_power, Some(2));
-        assert_eq!(obj.base_toughness, Some(2));
+        assert_eq!(obj.power(Reader::Outside), Some(2));
+        assert_eq!(obj.toughness(Reader::Outside), Some(2));
+        assert_eq!(obj.copiable_base_power(Reader::Outside), Some(2));
+        assert_eq!(obj.copiable_base_toughness(Reader::Outside), Some(2));
         assert!(obj.card_types.core_types.contains(&CoreType::Creature));
     }
 
@@ -6863,8 +7150,16 @@ mod tests {
         assert!(obj.card_types.core_types.contains(&CoreType::Instant));
         assert!(!obj.abilities.is_empty());
         // Instants/sorceries must not have power/toughness
-        assert_eq!(obj.power, None, "instants should not have power");
-        assert_eq!(obj.toughness, None, "instants should not have toughness");
+        assert_eq!(
+            obj.power(Reader::Outside),
+            None,
+            "instants should not have power"
+        );
+        assert_eq!(
+            obj.toughness(Reader::Outside),
+            None,
+            "instants should not have toughness"
+        );
     }
 
     #[test]
@@ -6880,7 +7175,7 @@ mod tests {
 
         assert!(obj.keywords.contains(&Keyword::Flying));
         assert_eq!(
-            obj.counters
+            obj.counters(Reader::Outside)
                 .get(&crate::types::counter::CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -6900,7 +7195,7 @@ mod tests {
         let obj = &runner.state().objects[&id];
 
         assert_eq!(obj.name, "Vanilla Bear");
-        assert_eq!(obj.power, Some(2));
+        assert_eq!(obj.power(Reader::Outside), Some(2));
         assert!(obj.abilities.is_empty());
         assert!(obj.keywords.is_empty());
     }
@@ -6980,7 +7275,7 @@ mod tests {
             "CR 701.19b: a regenerated creature is tapped"
         );
         assert_eq!(
-            outcome.state().objects[&victim].damage_marked,
+            outcome.state().objects[&victim].damage_marked(Reader::Outside),
             0,
             "CR 701.19a: regeneration removes all marked damage"
         );
@@ -7075,16 +7370,16 @@ mod tests {
 
         // (c) CR 613.4b: base power and toughness set to 1/1.
         assert_eq!(
-            obj.power,
+            obj.power(Reader::Outside),
             Some(1),
             "effective power must be 1, got {:?}",
-            obj.power
+            obj.power(Reader::Outside)
         );
         assert_eq!(
-            obj.toughness,
+            obj.toughness(Reader::Outside),
             Some(1),
             "effective toughness must be 1, got {:?}",
-            obj.toughness
+            obj.toughness(Reader::Outside)
         );
     }
 }

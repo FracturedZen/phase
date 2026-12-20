@@ -91,10 +91,12 @@ fn real_single_owner_mass_library_order_state(
             enter_tapped: EtbTapState::Unspecified,
             enters_attacking: false,
             enter_with_counters: vec![],
+            conditional_enter_with_counters: vec![],
             face_down_profile: None,
             library_position: Some(LibraryPosition::Bottom),
             library_shuffle: Default::default(),
             random_order: false,
+            host_restriction: None,
         },
         vec![],
         ObjectId(900),
@@ -282,10 +284,10 @@ fn mass_library_order_rejects_stale_typed_incarnation_and_legacy_origin() {
         .expect("fixture current member exists");
     let batch = MassLibraryOrderBatch {
         owner: PlayerId(0),
-        members: vec![MassLibraryOrderMember {
-            identity: ObjectIncarnationRef::from_object(object),
-            origin: Zone::Battlefield,
-        }],
+        members: vec![MassLibraryOrderMember::card(
+            ObjectIncarnationRef::from_object(object),
+            Zone::Battlefield,
+        )],
         arranger: None,
     };
     let WaitingFor::EffectZoneChoice {

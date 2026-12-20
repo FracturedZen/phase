@@ -1,39 +1,25 @@
 #![cfg(test)]
 //! Shared card-data fixture loader for inline `#[cfg(test)]` unit tests in `src/`.
-//! TWIN-SYNC: keep the fixture path here in lockstep with
-//! `crates/engine/tests/integration/support.rs` — both must track the fixture file.
+//! The fixture itself is read through `crate::database::integration_fixture`, the one
+//! reader shared with `crates/engine/tests/integration/support.rs` and the other crates.
 
-use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::database::card_db::CardDatabase;
+use crate::database::integration_fixture;
 use crate::database::mtgjson::load_atomic_cards;
 use crate::database::oracle_loader::load_from_atomic_cards;
-use flate2::read::GzDecoder;
 
 const PARSER_BACKED_CARD: &str = "witherbloom apprentice";
 
-pub(crate) fn fixture_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/integration_cards.json.gz")
-}
-
-pub(crate) fn load_fixture(path: &Path) -> CardDatabase {
-    let file = File::open(path).expect("integration fixture should open");
-    let reader = BufReader::new(file);
-    let decoder = GzDecoder::new(reader);
-    CardDatabase::from_export_reader_typing_faces_on_read(decoder)
+pub(crate) fn load_fixture() -> CardDatabase {
+    CardDatabase::from_integration_fixture_typing_faces_on_read()
         .expect("integration fixture should load")
 }
 
-fn load_fixture_cached(path: &Path) -> CardDatabase {
-    let file = File::open(path).expect("integration fixture should open");
-    let reader = BufReader::new(file);
-    CardDatabase::from_compressed_export_cached(reader, |gz| {
-        std::io::read_to_string(GzDecoder::new(gz))
-    })
-    .expect("integration fixture should load")
+fn load_fixture_cached() -> CardDatabase {
+    CardDatabase::from_integration_fixture_cached().expect("integration fixture should load")
 }
 
 fn export_path() -> PathBuf {
@@ -73,6 +59,8 @@ pub(crate) fn assert_same_database(expected: &CardDatabase, actual: &CardDatabas
         bracket_signals_by_name,
         creature_type_vocabulary,
         valid_subtypes: _,
+        card_names: _,
+        damage_readers: _,
     } = expected;
     assert!(!face_index.is_empty(), "face_index is empty");
     assert!(!name_alias_index.is_empty(), "name_alias_index is empty");
@@ -172,8 +160,12 @@ fn overlay_parser_backed_fixture_card(
         .push(PARSER_BACKED_CARD.to_string());
 
     db.name_alias_index = crate::database::card_db::build_name_alias_index(db.face_index.keys());
-    db.creature_type_vocabulary =
-        crate::database::card_db::collect_creature_type_vocabulary(db.face_index.card_types());
+    db.creature_type_vocabulary = crate::database::card_db::collect_creature_type_vocabulary(
+        db.face_index.headers().map(|(_, header)| header.card_type),
+    );
+    // The face set changed, so drop any cached name list with the other derived indexes.
+    db.card_names = OnceLock::new();
+    db.damage_readers = Default::default();
     db
 }
 
@@ -183,9 +175,8 @@ pub(crate) fn shared_card_db() -> &'static CardDatabase {
     static DB: OnceLock<CardDatabase> = OnceLock::new();
     DB.get_or_init(|| {
         let db = if std::env::var_os("FORGE_TEST_FULL_DB").is_none() {
-            let fixture = fixture_path();
-            if fixture.exists() {
-                load_fixture_cached(&fixture)
+            if integration_fixture::exists() {
+                load_fixture_cached()
             } else {
                 CardDatabase::from_export(&export_path()).expect("card-data export should load")
             }
@@ -196,13 +187,61 @@ pub(crate) fn shared_card_db() -> &'static CardDatabase {
     })
 }
 
+pub(crate) fn gollum_db() -> std::sync::Arc<CardDatabase> {
+    std::sync::Arc::new(
+        CardDatabase::from_mtgjson(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/player_damage/gollum.json"),
+        )
+        .unwrap(),
+    )
+}
+
+/// Tale of Katara and Toph, Captain America, Living Legend, Dryad Arbor and
+/// Booster Tutor (MTGJSON AtomicCards records, identifiers trimmed to the
+/// oracle id), parsed by the current Oracle parser.
+pub(crate) fn tap_history_db() -> std::sync::Arc<CardDatabase> {
+    std::sync::Arc::new(
+        CardDatabase::from_mtgjson(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/tap_history/atomic.json"),
+        )
+        .unwrap(),
+    )
+}
+
+/// Rewrites serialized definitions as a writer whose parse held no first-tap
+/// reader saved them (the released v0.145.0 parse of Tale of Katara and Toph
+/// dropped the condition; tests also strip it from Captain America, Living
+/// Legend, whose released parse kept it, so the reader appears only after
+/// rehydration): every `condition` holding `FirstTimeObjectTappedThisTurn` is removed. Returns
+/// how many it removed.
+pub(crate) fn strip_first_tap_conditions(value: &mut serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Object(map) => map
+            .iter_mut()
+            .map(|(key, value)| {
+                if key == "condition" && value.to_string().contains("FirstTimeObjectTappedThisTurn")
+                {
+                    *value = serde_json::Value::Null;
+                    1
+                } else {
+                    strip_first_tap_conditions(value)
+                }
+            })
+            .sum(),
+        serde_json::Value::Array(items) => items.iter_mut().map(strip_first_tap_conditions).sum(),
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::types::ability::{Effect, PlayerFilter, QuantityExpr, TargetFilter};
     use crate::types::triggers::TriggerMode;
 
     use super::{
-        assert_same_database, fixture_path, load_fixture, overlay_parser_backed_fixture_card,
+        assert_same_database, load_fixture, overlay_parser_backed_fixture_card,
         parser_backed_card_db, parser_fixture_path, shared_card_db,
     };
     use crate::database::card_db::CardDatabase;
@@ -210,13 +249,11 @@ mod tests {
     #[test]
     fn lone_card_overlay_matches_the_full_parser_fixture_overlay() {
         let reference = overlay_parser_backed_fixture_card(
-            load_fixture(&fixture_path()),
+            load_fixture(),
             &CardDatabase::from_mtgjson(&parser_fixture_path()).unwrap(),
         );
-        let candidate = overlay_parser_backed_fixture_card(
-            load_fixture(&fixture_path()),
-            &parser_backed_card_db(),
-        );
+        let candidate =
+            overlay_parser_backed_fixture_card(load_fixture(), &parser_backed_card_db());
         assert_same_database(&reference, &candidate);
     }
 

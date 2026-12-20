@@ -22,7 +22,7 @@ use crate::types::game_state::{GameState, StackEntryKind};
 
 /// CR 702.184a/702.122/702.171: object referent for Stationed/VehicleCrewed/Saddled
 /// trigger anaphora while a triggered ability is resolving.
-fn parent_object_from_trigger_event(
+pub(in crate::game) fn parent_object_from_trigger_event(
     event: Option<&GameEvent>,
 ) -> Option<crate::types::identifiers::ObjectId> {
     match event? {
@@ -41,15 +41,24 @@ fn parent_object_from_trigger_event(
     }
 }
 
+fn named_parent_object(
+    event: &GameEvent,
+) -> Option<(&GameEvent, crate::types::identifiers::ObjectId)> {
+    parent_object_from_trigger_event(Some(event)).map(|id| (event, id))
+}
+
 fn parent_object_from_resolution_trigger_context(
     state: &GameState,
-) -> Option<crate::types::identifiers::ObjectId> {
-    parent_object_from_trigger_event(state.current_trigger_event.as_ref())
+) -> Option<(&GameEvent, crate::types::identifiers::ObjectId)> {
+    state
+        .current_trigger_event
+        .as_ref()
+        .and_then(named_parent_object)
         .or_else(|| {
             state
                 .current_trigger_events
                 .iter()
-                .find_map(|event| parent_object_from_trigger_event(Some(event)))
+                .find_map(named_parent_object)
         })
         .or_else(|| {
             state
@@ -59,10 +68,31 @@ fn parent_object_from_resolution_trigger_context(
                     StackEntryKind::TriggeredAbility {
                         trigger_event: Some(te),
                         ..
-                    } => parent_object_from_trigger_event(Some(te)),
+                    } => named_parent_object(te),
                     _ => None,
                 })
         })
+}
+
+/// CR 400.7 + CR 608.2k: the perpetual-local event referent, bound only while
+/// the ability can still find the object the event named.
+fn bound_parent_object(
+    state: &GameState,
+    ability: &ResolvedAbility,
+) -> Option<Vec<crate::types::identifiers::ObjectId>> {
+    let (event, id) = parent_object_from_resolution_trigger_context(state)?;
+    Some(
+        crate::game::targeting::event_referent_is_findable(
+            state,
+            Some(ability),
+            &TargetFilter::ParentTarget,
+            event,
+            id,
+        )
+        .then_some(id)
+        .into_iter()
+        .collect(),
+    )
 }
 
 fn perpetual_target_object_ids(
@@ -74,8 +104,8 @@ fn perpetual_target_object_ids(
     // binds before propagated chain targets — a stale source-only fallback in
     // `ability.targets` must not beat the live trigger event.
     if matches!(target, TargetFilter::ParentTarget) {
-        if let Some(id) = parent_object_from_resolution_trigger_context(state) {
-            return vec![id];
+        if let Some(ids) = bound_parent_object(state, ability) {
+            return ids;
         }
     }
 
@@ -94,12 +124,18 @@ fn perpetual_target_object_ids(
     // every member of the set the preceding instruction published (Circadian
     // Struggle's sought cards), not the first one the singular
     // `resolved_targets` path would pick.
+    // CR 730.3c: "those cards perpetually ..." acts upon every object the set finds.
     if let TargetFilter::TrackedSet { id } = target {
-        return crate::game::quantity::tracked_set_object_ids(state, *id);
+        return crate::game::quantity::tracked_set_found_object_ids(state, *id, Some(ability));
     }
 
     if !ability.targets.is_empty() {
-        let propagated = super::effect_object_targets(target, &ability.targets);
+        // CR 400.7 + CR 603.7c: a propagated event referent keeps its captured pin.
+        let propagated = if matches!(target, TargetFilter::ParentTarget) {
+            super::effect_object_targets(target, &ability.live_object_targets(state))
+        } else {
+            super::effect_object_targets(target, &ability.targets)
+        };
         if !propagated.is_empty()
             && !(matches!(target, TargetFilter::ParentTarget) && propagated == [ability.source_id])
         {
@@ -128,8 +164,8 @@ fn perpetual_target_object_ids(
     let mut ids = super::resolved_effect_object_ids(state, ability, target);
 
     if matches!(target, TargetFilter::ParentTarget) && ids == [ability.source_id] {
-        if let Some(id) = parent_object_from_resolution_trigger_context(state) {
-            return vec![id];
+        if let Some(ids) = bound_parent_object(state, ability) {
+            return ids;
         }
     }
 
@@ -142,6 +178,9 @@ fn perpetual_target_object_ids(
     if let Some(zone) = target.extract_in_zone() {
         if zone != crate::types::zones::Zone::Battlefield {
             let ctx = crate::game::filter::FilterContext::from_source(state, ability.source_id);
+            // CR 607.2a: a pile filter's direct `ExiledBySource` membership reads the link store once for this scan, not per candidate.
+            let pile = crate::game::filter::scan_linked_pile(state, target, &ctx);
+            let ctx = ctx.scoped_to(&pile);
             return crate::game::targeting::zone_object_ids(state, zone)
                 .into_iter()
                 .filter(|&id| crate::game::filter::matches_target_filter(state, id, target, &ctx))
@@ -246,6 +285,7 @@ pub fn resolve(
 #[cfg(test)]
 mod tests {
     use crate::game::effects::resolve_ability_chain;
+    use crate::game::object_reads::Reader;
     use crate::game::scenario::GameRunner;
     use crate::game::zones::create_object;
     use crate::types::ability::{
@@ -269,8 +309,16 @@ mod tests {
             "Three Tree Battalion Duplicate".to_string(),
             Zone::Battlefield,
         );
-        state.objects.get_mut(&id).unwrap().base_power = Some(5);
-        state.objects.get_mut(&id).unwrap().base_toughness = Some(5);
+        state
+            .objects
+            .get_mut(&id)
+            .unwrap()
+            .set_copiable_base_power(Some(5));
+        state
+            .objects
+            .get_mut(&id)
+            .unwrap()
+            .set_copiable_base_toughness(Some(5));
 
         let modification = PerpetualModification::SetBasePowerToughness {
             power: 1,
@@ -289,8 +337,8 @@ mod tests {
         super::resolve(&mut state, &ability, &mut events).unwrap();
 
         let obj = state.objects.get(&id).unwrap();
-        assert_eq!(obj.base_power, Some(1));
-        assert_eq!(obj.base_toughness, Some(1));
+        assert_eq!(obj.copiable_base_power(Reader::Outside), Some(1));
+        assert_eq!(obj.copiable_base_toughness(Reader::Outside), Some(1));
         assert!(obj.perpetual_mods.contains(&modification));
     }
 
@@ -310,13 +358,16 @@ mod tests {
         );
         {
             let obj = state.objects.get_mut(&id).unwrap();
-            obj.base_power = Some(2);
-            obj.base_toughness = Some(2);
+            obj.set_copiable_base_power(Some(2));
+            obj.set_copiable_base_toughness(Some(2));
         }
         // Establish the pre-effect live P/T through the normal layer pass.
         crate::game::layers::mark_layers_full(&mut state);
         crate::game::layers::flush_layers(&mut state);
-        assert_eq!(state.objects.get(&id).unwrap().power, Some(2));
+        assert_eq!(
+            state.objects.get(&id).unwrap().power(Reader::Outside),
+            Some(2)
+        );
 
         let ability = ResolvedAbility::new(
             Effect::ApplyPerpetual {
@@ -336,8 +387,8 @@ mod tests {
         // The resolver must have dirtied layers; flushing recomputes live P/T.
         crate::game::layers::flush_layers(&mut state);
         let obj = state.objects.get(&id).unwrap();
-        assert_eq!(obj.power, Some(4));
-        assert_eq!(obj.toughness, Some(1));
+        assert_eq!(obj.power(Reader::Outside), Some(4));
+        assert_eq!(obj.toughness(Reader::Outside), Some(1));
     }
 
     #[test]
@@ -352,8 +403,8 @@ mod tests {
         );
         {
             let obj = state.objects.get_mut(&id).unwrap();
-            obj.base_power = Some(1);
-            obj.base_toughness = Some(1);
+            obj.set_copiable_base_power(Some(1));
+            obj.set_copiable_base_toughness(Some(1));
         }
         crate::game::layers::mark_layers_full(&mut state);
         crate::game::layers::flush_layers(&mut state);
@@ -376,10 +427,10 @@ mod tests {
 
         crate::game::layers::flush_layers(&mut state);
         let obj = state.objects.get(&id).unwrap();
-        assert_eq!(obj.base_power, Some(4));
-        assert_eq!(obj.base_toughness, Some(4));
-        assert_eq!(obj.power, Some(4));
-        assert_eq!(obj.toughness, Some(4));
+        assert_eq!(obj.copiable_base_power(Reader::Outside), Some(4));
+        assert_eq!(obj.copiable_base_toughness(Reader::Outside), Some(4));
+        assert_eq!(obj.power(Reader::Outside), Some(4));
+        assert_eq!(obj.toughness(Reader::Outside), Some(4));
     }
 
     #[test]
@@ -966,7 +1017,7 @@ mod tests {
         // Worship's own quoted body), through the REAL parser -- this is what
         // exercises Blocker 2's fix (bare "it" binds to the chain's most
         // recently CREATED object) and `classify_quoted_inner`'s static-line
-        // classification of the cost body into `AddStaticMode`. The leading
+        // classification of the cost body and conversion to a perpetual mode. The leading
         // "Conjure ..." clause is included so the SAME parse call seeds
         // `ctx.token_created_in_chain`, matching how a real two-clause
         // Oracle-text ability is parsed as one chain.
@@ -1239,8 +1290,8 @@ mod tests {
         );
         {
             let obj = state.objects.get_mut(&duplicate).unwrap();
-            obj.base_power = Some(5);
-            obj.base_toughness = Some(5);
+            obj.set_copiable_base_power(Some(5));
+            obj.set_copiable_base_toughness(Some(5));
         }
 
         let ability = ResolvedAbility::new(
@@ -1259,9 +1310,16 @@ mod tests {
         super::resolve(&mut state, &ability, &mut events).unwrap();
 
         let obj = state.objects.get(&duplicate).unwrap();
-        assert_eq!(obj.base_power, Some(2));
-        assert_eq!(obj.base_toughness, Some(2));
-        assert_eq!(state.objects.get(&source).unwrap().base_power, None);
+        assert_eq!(obj.copiable_base_power(Reader::Outside), Some(2));
+        assert_eq!(obj.copiable_base_toughness(Reader::Outside), Some(2));
+        assert_eq!(
+            state
+                .objects
+                .get(&source)
+                .unwrap()
+                .copiable_base_power(Reader::Outside),
+            None
+        );
     }
 
     #[test]
@@ -1402,14 +1460,15 @@ mod tests {
             .find(|&id| id != source && state.objects[&id].name == "Grizzly Bears")
             .expect("conjured Grizzly Bears must enter the battlefield");
         let conjured = state.objects.get(&conjured_id).unwrap();
-        assert_eq!(conjured.base_power, Some(2));
-        assert_eq!(conjured.base_toughness, Some(2));
-        assert_eq!(conjured.power, Some(2));
-        assert_eq!(conjured.toughness, Some(2));
+        assert_eq!(conjured.copiable_base_power(Reader::Outside), Some(2));
+        assert_eq!(conjured.copiable_base_toughness(Reader::Outside), Some(2));
+        assert_eq!(conjured.power(Reader::Outside), Some(2));
+        assert_eq!(conjured.toughness(Reader::Outside), Some(2));
 
         let spell = state.objects.get(&source).unwrap();
         assert!(
-            spell.base_power != Some(2) || spell.base_toughness != Some(2),
+            spell.copiable_base_power(Reader::Outside) != Some(2)
+                || spell.copiable_base_toughness(Reader::Outside) != Some(2),
             "spell source must not receive the perpetual base P/T edit"
         );
         assert!(
@@ -1448,8 +1507,8 @@ mod tests {
             .id();
         {
             let obj = scenario.state.objects.get_mut(&library_creature).unwrap();
-            obj.base_power = Some(2);
-            obj.base_toughness = Some(2);
+            obj.set_copiable_base_power(Some(2));
+            obj.set_copiable_base_toughness(Some(2));
         }
 
         let spell_id = scenario
@@ -1518,8 +1577,8 @@ mod tests {
 
         let original = state.objects.get(&library_creature).unwrap();
         assert_eq!(original.zone, Zone::Battlefield);
-        assert_eq!(original.base_power, Some(2));
-        assert_eq!(original.base_toughness, Some(2));
+        assert_eq!(original.copiable_base_power(Reader::Outside), Some(2));
+        assert_eq!(original.copiable_base_toughness(Reader::Outside), Some(2));
 
         let duplicate_id = state
             .battlefield
@@ -1528,10 +1587,10 @@ mod tests {
             .find(|&id| id != library_creature && state.objects[&id].name == "Grizzly Bears")
             .expect("conjured duplicate must be on the battlefield");
         let duplicate = state.objects.get(&duplicate_id).unwrap();
-        assert_eq!(duplicate.base_power, Some(1));
-        assert_eq!(duplicate.base_toughness, Some(1));
-        assert_eq!(duplicate.power, Some(1));
-        assert_eq!(duplicate.toughness, Some(1));
+        assert_eq!(duplicate.copiable_base_power(Reader::Outside), Some(1));
+        assert_eq!(duplicate.copiable_base_toughness(Reader::Outside), Some(1));
+        assert_eq!(duplicate.power(Reader::Outside), Some(1));
+        assert_eq!(duplicate.toughness(Reader::Outside), Some(1));
         assert!(duplicate.perpetual_mods.iter().any(|m| matches!(
             m,
             PerpetualModification::SetBasePowerToughness {
@@ -1542,7 +1601,8 @@ mod tests {
 
         let spell = state.objects.get(&spell_id).unwrap();
         assert!(
-            spell.base_power != Some(1) || spell.base_toughness != Some(1),
+            spell.copiable_base_power(Reader::Outside) != Some(1)
+                || spell.copiable_base_toughness(Reader::Outside) != Some(1),
             "spell must not receive the duplicate's perpetual base P/T edit"
         );
         assert!(
@@ -1644,8 +1704,8 @@ mod tests {
             obj.card_types.core_types.push(CoreType::Creature);
             obj.card_types.subtypes.push("Pig".to_string());
             obj.base_card_types = obj.card_types.clone();
-            obj.base_power = Some(2);
-            obj.base_toughness = Some(2);
+            obj.set_copiable_base_power(Some(2));
+            obj.set_copiable_base_toughness(Some(2));
         }
         crate::game::layers::mark_layers_full(&mut state);
         crate::game::layers::flush_layers(&mut state);
@@ -1685,8 +1745,8 @@ mod tests {
             .subtypes
             .iter()
             .any(|s| s.eq_ignore_ascii_case("Pig")));
-        assert_eq!(obj.power, Some(4));
-        assert_eq!(obj.toughness, Some(4));
+        assert_eq!(obj.power(Reader::Outside), Some(4));
+        assert_eq!(obj.toughness(Reader::Outside), Some(4));
         assert!(obj.has_keyword(&Keyword::Flying));
         assert!(obj.perpetual_mods.contains(&modification));
     }

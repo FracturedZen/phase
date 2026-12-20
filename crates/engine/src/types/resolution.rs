@@ -5,8 +5,10 @@
 //! families remain in their legacy `GameState` slots until their Phase-3 turn.
 
 mod frame_vec;
+mod public_zone_choices;
+pub use public_zone_choices::{PublicZoneChoice, PublicZoneChoices, PublicZoneObject};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -16,31 +18,34 @@ use frame_vec::{FrameSlot, FrameVec};
 
 use crate::game::game_object::ObjectIncarnationRefExt;
 use crate::types::ability::{
-    AbilityDefinition, ContinuousEffectOnset, DieResultBranch, DieRollIgnoreRule, DieRollModifier,
-    DiscardedCardResult, EffectKind, ForwardedResultContext, ParentTargetMissingReason,
-    ResolvedAbility, TargetRef,
+    AbilityDefinition, ChosenGroupId, ContinuousEffectOnset, CostPaidObjectSnapshot,
+    DieResultBranch, DieRollIgnoreRule, DieRollModifier, DiscardedCardResult, Effect, EffectKind,
+    ForwardedResultContext, ObjectScope, ParentTargetMissingReason, QuantityExpr, QuantityRef,
+    ResolvedAbility, RevealedCardsByPlayer, TargetRef,
 };
 use crate::types::counter::CounterType;
 use crate::types::events::GameEvent;
 use crate::types::game_state::{
-    AbilityOnsetRecord, ChangeZoneMemberEntry, CostResume, DrainStatus, DrawSequenceStack,
-    GameState, GameStateDecode, GameStateDecodeMode, LogicalZoneChangeGroup,
+    AbilityOnsetRecord, BatchDeliveryStage, ChangeZoneMemberEntry, CostResume, DrainStatus,
+    DrawSequenceStack, GameState, GameStateDecode, GameStateDecodeMode, LogicalZoneChangeGroup,
     LogicalZoneChangeTerminalOutcome, ParentTargetOccurrences, PayCostKind, PendingBatchDeliveries,
     PendingChangeZoneIteration, PendingChooseOneOf, PendingComponentDeliveryParent,
     PendingConniveReentry, PendingContinuation, PendingCopyTokenResolution,
     PendingCounterAdditionQueue, PendingCounterMoveQueue, PendingCounterRemoval,
-    PendingCounterRemovalInFlight, PendingCounterRemovalQueue, PendingDebugCardEntries,
-    PendingEachPlayerCopyChosen, PendingLifeTotalAssignment, PendingMultiDraw,
-    PendingPerCategoryZoneChoice, PendingPerPlayerZoneChoice, PendingRepeatIteration,
-    PendingRepeatUntil, PendingSpellResolution, PendingVoteBallotIteration,
-    PendingZoneChangeDelivery, PostReplacementDrain, PostReplacementDrainDispatch,
-    PostReplacementDrainStack, PostReplacementFrameId, RepeatIterationChoice, ResidentDrainPolicy,
-    ResolvingTriggerContext, WaitingFor, ABILITY_ONSET_RECORD_FIELD,
+    PendingCounterRemovalQueue, PendingDebugCardEntries, PendingEachPlayerCopyChosen,
+    PendingLifeTotalAssignment, PendingMultiDraw, PendingPerCategoryZoneChoice,
+    PendingPerPlayerZoneChoice, PendingRepeatIteration, PendingRepeatUntil, PendingSpellResolution,
+    PendingVoteBallotIteration, PendingZoneChangeDelivery, PostReplacementDrain,
+    PostReplacementDrainDispatch, PostReplacementDrainStack, PostReplacementFrameId,
+    RepeatIterationChoice, ResidentDrainPolicy, ResolvingTriggerContext, StagedBatchMemberState,
+    WaitingFor, ABILITY_ONSET_RECORD_FIELD,
 };
-use crate::types::identifiers::{DiscardFrameId, ObjectId, ObjectIncarnationRef};
+use crate::types::identifiers::{
+    DiscardFrameId, LogicalZoneChangeGroupId, ObjectId, ObjectIncarnationRef, TrackedSetId,
+};
 use crate::types::player::PlayerId;
 use crate::types::proposed_event::ProposedEvent;
-use crate::types::zones::EtbTapState;
+use crate::types::zones::{EtbTapState, Zone};
 
 /// The complete shipped draw authority carried by one `MultiDraw` frame.
 ///
@@ -112,13 +117,33 @@ pub struct ParkedOpponentMayPoll {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_subject_id: Option<ObjectId>,
     pub source_id: ObjectId,
+    /// Captured source display name, preserved so the re-offer names the same
+    /// source the first offer did. Display-only.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::types::display_only::DisplayOnly::is_none"
+    )]
+    pub source_display_name: crate::types::display_only::DisplayOnly<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+/// CR 701.20e + CR 609.3: the logical library and actual size of a private look.
+/// Only the presentation for the immediately following offer may use it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookEvidence {
+    pub library: PlayerId,
+    pub count: u32,
 }
 
 /// The complete parked optional-effect authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OptionalEffectFrame {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::types::display_only::DisplayOnly::is_none"
+    )]
+    pub completed_look: crate::types::display_only::DisplayOnly<Option<LookEvidence>>,
     pub ability: Box<ResolvedAbility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_event: Option<GameEvent>,
@@ -131,6 +156,8 @@ pub struct OptionalEffectFrame {
     pub trigger_events: Vec<GameEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_match_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damage_total: Option<u32>,
     /// CR 608.2c: the resolving instruction-result frame survives a choice
     /// prompt, including save/reload before its named result is published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +181,40 @@ pub struct OptionalEffectFrame {
     /// default to `None`, i.e. an ordinary live offer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_poll: Option<Box<ParkedOpponentMayPoll>>,
+    /// CR 605.3a + CR 608.2d: who owns the live prompt while this offer is
+    /// pending — the frame itself ([`OptionalEffectPromptOwner::Frame`]), or a
+    /// mana ability the payer activated at the offer that is asking its own
+    /// question ([`OptionalEffectPromptOwner::ManaAbility`]). Legacy saves
+    /// default to `Frame`, i.e. an ordinary live offer.
+    #[serde(default, skip_serializing_if = "OptionalEffectPromptOwner::is_frame")]
+    pub prompt_owner: OptionalEffectPromptOwner,
+}
+
+/// CR 605.3a + CR 608.2d: the owner of an [`OptionalEffectFrame`]'s prompt.
+/// Mana abilities function while a spell or ability is resolving, so at a
+/// "you may pay {cost}" offer (Extort) the payer may activate one to build
+/// their pool before answering. When that ability asks its own question — a
+/// `ChooseManaColor` prompt, its own `ManaAbilityManaPayment` window, a paused
+/// cost move — the child pause owns the prompt and the frame waits on it like
+/// every other [`FrameGate::AfterChild`] owner, exactly as a
+/// [`OptionalEffectFrame::parked_poll`] cursor does. The completed (or
+/// cancelled) ability's root hands the prompt back
+/// (`mana_abilities::restore_optional_effect_offer`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OptionalEffectPromptOwner {
+    /// The frame owns the live `WaitingFor::OptionalEffectChoice` prompt.
+    #[default]
+    Frame,
+    /// A mana ability activated at the offer owns the live prompt; the offer
+    /// returns when its root completes.
+    ManaAbility,
+}
+
+impl OptionalEffectPromptOwner {
+    /// Serde skip predicate: the default owner is omitted from the wire.
+    pub fn is_frame(&self) -> bool {
+        matches!(self, Self::Frame)
+    }
 }
 
 impl OptionalEffectFrame {
@@ -177,11 +238,14 @@ impl OptionalEffectFrame {
             // sub-effect) resumes with the same `EventContextAmount` the pre-pause resolution
             // observed.
             trigger_match_count: state.current_trigger_match_count,
+            damage_total: state.current_trigger_damage_total,
             return_result_occurrence: state.active_return_result_occurrence,
             // CR 614.6 + CR 615.5: the replacement action this offer is made in, if it owns an
             // amount.
             replacement_action: crate::game::quantity::current_replacement_action(),
+            completed_look: Default::default(),
             parked_poll: None,
+            prompt_owner: OptionalEffectPromptOwner::Frame,
         }
     }
 }
@@ -492,6 +556,9 @@ pub struct CapturedDeclarationPayload {
     /// authority.
     #[serde(default)]
     pub ahead: usize,
+    /// CR 608.2b + CR 608.2c: legally announced players by group at suspension.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_players: Vec<(ChosenGroupId, PlayerId)>,
 }
 
 /// The dice have all been rolled (`results` holds their NATURAL values) but no
@@ -647,6 +714,13 @@ pub struct PendingDieRoll {
     /// through the legacy reconstruction.
     #[serde(default)]
     pub declared_player: Option<crate::game::filter::DeclaredPlayerTarget>,
+    /// CR 706.3a + CR 608.2c: Enclosing chain's `chain_tracked_set_id` captured
+    /// when this die roll began, carried across CR 706.6 keep choices and
+    /// mid-loop results-table branch pauses so every surviving die's branch and
+    /// any post-roll sibling sees the same pre-roll tracked set. Omitted on the
+    /// wire when absent; v17 and earlier payloads decode as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_tracked_set_id: Option<TrackedSetId>,
 }
 
 /// CR 706.1 + CR 616.1: A die-roll INSTRUCTION parked across a replacement
@@ -781,6 +855,9 @@ pub enum DieRollContinuation {
 pub struct PendingProliferateActions {
     pub actor: PlayerId,
     pub source_id: ObjectId,
+    /// The instruction's result across all repetitions and counter choices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referent_set: Option<TrackedSetId>,
     pub remaining: u32,
 }
 
@@ -800,6 +877,80 @@ pub struct PendingMutateMerge {
     /// The mutate spell's controller — the player who chooses top/bottom
     /// (CR 702.140c).
     pub controller: PlayerId,
+    /// CR 400.7: historical frames may lack a recoverable original stack or target identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) spell_pin: Option<ObjectIncarnationRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_pin: Option<ObjectIncarnationRef>,
+    /// Current writers must explicitly own or acknowledge the merge report.
+    pub(crate) report: MergeReport,
+}
+
+impl PendingMutateMerge {
+    fn recorded_pins(
+        &self,
+        state: &GameState,
+    ) -> (Option<ObjectIncarnationRef>, Option<ObjectIncarnationRef>) {
+        let Some(entry) = state
+            .resolving_stack_entry
+            .as_ref()
+            .filter(|entry| entry.id == self.merging_id)
+        else {
+            return (None, None);
+        };
+        let crate::types::game_state::StackEntryKind::Spell {
+            ability,
+            casting_variant: crate::types::game_state::CastingVariant::Mutate,
+            ..
+        } = &entry.kind
+        else {
+            return (None, None);
+        };
+        (
+            state
+                .resolving_stack_object
+                .filter(|pin| pin.object_id == self.merging_id),
+            ability
+                .as_ref()
+                .and_then(|ability| ability.target_pin_at(0))
+                .filter(|pin| pin.object_id == self.target_id),
+        )
+    }
+
+    fn recover_legacy_pins(&mut self, state: &GameState) {
+        (self.spell_pin, self.host_pin) = self.recorded_pins(state);
+    }
+
+    pub(crate) fn validate(&self, state: &GameState) -> Result<(), String> {
+        let (spell, host) = self.recorded_pins(state);
+        if self.merging_id == self.target_id
+            || self.spell_pin.is_some() && self.spell_pin != spell
+            || self.host_pin.is_some() && self.host_pin != host
+            || self.spell_pin.is_some_and(|pin| {
+                pin.is_current(state)
+                    && state.objects.get(&pin.object_id).is_some_and(|obj| {
+                        obj.zone == crate::types::zones::Zone::Stack
+                            && obj.controller != self.controller
+                    })
+            })
+            || self.report == MergeReport::Owed
+                && (self.spell_pin.is_none() || self.host_pin.is_none())
+            || !matches!(state.waiting_for, WaitingFor::MutateMergeChoice { player, merging_id, target_id }
+                if player == self.controller && merging_id == self.merging_id && target_id == self.target_id)
+        {
+            return Err(
+                "mutate choice does not match its original resolving spell, target and chooser"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum MergeReport {
+    Owed,
+    Published,
 }
 
 /// CR 702.99a: Context stored when a Cipher spell has finished its own effects
@@ -879,6 +1030,35 @@ pub struct ChangeZoneFrame {
         serialize_with = "crate::types::deterministic_serde::option_hash_set"
     )]
     pub devour_eligible_snapshot: Option<HashSet<ObjectId>>,
+    /// CR 608.2c: the ChangeZone family's structural parent for one
+    /// staged batch child. Mutually exclusive with `pending`; holds no group,
+    /// suffix or tail (the child owns the group and the completion owns the
+    /// tail).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_batch: Option<ChangeZoneBatchMarker>,
+}
+
+/// Identifies the staged batch a ChangeZone parent frame awaits. Structural
+/// identity only: the marker holds no choice of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeZoneBatchMarker {
+    pub group_id: LogicalZoneChangeGroupId,
+    #[serde(default, skip_serializing_if = "BatchMarkerResidency::is_parked")]
+    pub residency: BatchMarkerResidency,
+}
+
+/// Whether a marker's batch is parked on the stack or detached for a run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BatchMarkerResidency {
+    #[default]
+    Parked,
+    Detached,
+}
+
+impl BatchMarkerResidency {
+    pub fn is_parked(&self) -> bool {
+        matches!(self, Self::Parked)
+    }
 }
 
 /// The complete parked continuation authority.
@@ -906,6 +1086,7 @@ pub struct PerCategoryZoneChoiceFrame {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum ResolutionFrame {
+    UnlessCompletion(Box<crate::game::stack::DetachedUnlessReport>),
     AbilityContinuation(AbilityContinuationFrame),
     RepeatFor(PendingRepeatIteration),
     RepeatUntil(PendingRepeatUntil),
@@ -941,6 +1122,7 @@ pub enum ResolutionFrame {
 /// transitions without exposing the backing vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FrameKind {
+    UnlessCompletion,
     AbilityContinuation,
     RepeatFor,
     RepeatUntil,
@@ -975,6 +1157,7 @@ pub enum FrameKind {
 impl ResolutionFrame {
     pub const fn kind(&self) -> FrameKind {
         match self {
+            Self::UnlessCompletion(_) => FrameKind::UnlessCompletion,
             Self::AbilityContinuation(_) => FrameKind::AbilityContinuation,
             Self::RepeatFor(_) => FrameKind::RepeatFor,
             Self::RepeatUntil(_) => FrameKind::RepeatUntil,
@@ -1014,7 +1197,8 @@ impl ResolutionFrame {
     /// decode, so they may follow an active stack-resident child in wire order.
     const fn is_runtime_stack_resident(&self) -> bool {
         match self {
-            Self::AbilityContinuation(_)
+            Self::UnlessCompletion(_)
+            | Self::AbilityContinuation(_)
             | Self::RepeatFor(_)
             | Self::RepeatUntil(_)
             | Self::RepeatedOptionalPayment(_)
@@ -1063,11 +1247,16 @@ impl ResolutionFrame {
             // `Parked` Cipher offer do. Reporting `DirectChoice` here would
             // demand the top frame match an `OpponentMayChoice` that is not, and
             // must not be, the active prompt.
-            Self::OptionalEffect(OptionalEffectFrame {
-                parked_poll: Some(_),
-                ..
-            }) => FrameGate::AfterChild,
-            Self::OptionalEffect(_) => FrameGate::DirectChoice(DirectChoiceGate::OptionalEffect),
+            Self::OptionalEffect(frame) if frame.parked_poll.is_some() => FrameGate::AfterChild,
+            // CR 605.3a + CR 608.2d: while a mana ability activated at this
+            // offer asks its own question, the child pause owns the prompt and
+            // the frame waits on it, like a parked poll cursor above.
+            Self::OptionalEffect(frame) => match frame.prompt_owner {
+                OptionalEffectPromptOwner::Frame => {
+                    FrameGate::DirectChoice(DirectChoiceGate::OptionalEffect)
+                }
+                OptionalEffectPromptOwner::ManaAbility => FrameGate::AfterChild,
+            },
             Self::CoinFlip(_) => FrameGate::DirectChoice(DirectChoiceGate::CoinFlipKeep),
             // CR 706.6 + CR 706.3a: the die-roll frame serves two distinct
             // roles, and its cursor is what tells them apart.
@@ -1101,6 +1290,7 @@ impl ResolutionFrame {
                 stage: CipherEncodeStage::Parked,
                 ..
             })
+            | Self::UnlessCompletion(_)
             | Self::AbilityContinuation(_)
             | Self::RepeatFor(_)
             | Self::RepeatUntil(_)
@@ -1347,6 +1537,42 @@ impl IdentifiedPostReplacementDispatch {
     }
 }
 
+/// CR 800.4a: the exact staged owner of one action, captured once.
+///
+/// `component` is the child's captured parent boundary when the owner is a
+/// linked component batch. It is part of the identity, so a later mutation can
+/// never land on a different staged frame that merely shares the bounded top
+/// window. Both parts come from the frame itself — never from a root census.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StagedOwnerIdentity {
+    pub group: crate::types::identifiers::LogicalZoneChangeGroupId,
+    pub component: Option<PendingComponentDeliveryParent>,
+}
+
+/// Synchronous provenance for a batch owner, captured before it produces
+/// children or returned when it parks beneath a member's choice.
+///
+/// Access must still check the exact group and any component edge immediately
+/// above it. Never serialize or retain this witness beyond that delivery call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RetainedBatchOwner {
+    group: LogicalZoneChangeGroupId,
+    boundary: BatchOwnerBoundary,
+}
+
+impl RetainedBatchOwner {
+    pub(crate) fn group(self) -> LogicalZoneChangeGroupId {
+        self.group
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchOwnerBoundary {
+    ActiveOrLinked,
+    BeforeChild(ChildStackDepth),
+    InsertedAtChild(ChildStackDepth),
+}
+
 /// How much resolution work is left: the stack depth, then the drain count of the active
 /// post-replacement frame (or its paired parent), compared lexicographically. Positional on
 /// purpose: a resume loop only needs a measure that strictly decreases while it makes progress,
@@ -1423,6 +1649,7 @@ impl ResolutionStack {
                 | ResolutionFrame::ConniveReentry(_)
                 | ResolutionFrame::LifeTotalAssignment(_)
                 | ResolutionFrame::SpellResolution(_)
+                | ResolutionFrame::UnlessCompletion(_)
                 | ResolutionFrame::MutateMerge(_)
                 | ResolutionFrame::CipherEncode(_)
                 | ResolutionFrame::EntryAttackSeat(_)
@@ -1466,6 +1693,7 @@ impl ResolutionStack {
                 | ResolutionFrame::ConniveReentry(_)
                 | ResolutionFrame::LifeTotalAssignment(_)
                 | ResolutionFrame::SpellResolution(_)
+                | ResolutionFrame::UnlessCompletion(_)
                 | ResolutionFrame::MutateMerge(_)
                 | ResolutionFrame::CipherEncode(_)
                 | ResolutionFrame::EntryAttackSeat(_)
@@ -1546,6 +1774,7 @@ impl ResolutionStack {
     /// Restores a v2 payload written before the outer allocator was serialized.
     /// The active frame's allocator is the lower bound, never a reset value.
     fn recover_draw_sequence_allocator(&mut self) {
+        #[expect(clippy::disallowed_methods, reason = "allocator high-water mark")]
         let next_frame_id = self
             .frames
             .iter()
@@ -1562,6 +1791,7 @@ impl ResolutionStack {
     /// Restores the monotonic discard allocator from persisted in-flight
     /// operations when an older wire payload omits its outer allocator.
     fn recover_discard_allocator(&mut self) {
+        #[expect(clippy::disallowed_methods, reason = "allocator high-water mark")]
         let next_frame_id = self
             .frames
             .iter()
@@ -1585,6 +1815,7 @@ impl ResolutionStack {
     /// any recovery — and it does not provide uniqueness against unstamped
     /// frames, which are `None` and unaddressable by type.
     fn recover_post_replacement_frame_id_allocator(&mut self) {
+        #[expect(clippy::disallowed_methods, reason = "allocator high-water mark")]
         let last_frame_id = self
             .frames
             .iter()
@@ -1608,18 +1839,21 @@ impl ResolutionStack {
     /// without its Devour sidecar. The derived stack equality remains strict for
     /// wire round-trip validation.
     pub(crate) fn game_state_eq(&self, other: &Self) -> bool {
-        let mut left = self.frames.iter().filter(|frame| {
-            !matches!(
+        // Only a Devour-only sidecar (no iteration, no batch marker) is omitted.
+        // An awaiting-batch marker is retained state: two states that differ in
+        // marker presence or group must not compare equal.
+        let is_devour_sidecar = |frame: &ResolutionFrame| {
+            matches!(
                 frame,
-                ResolutionFrame::ChangeZone(change_zone) if change_zone.pending.is_none()
+                ResolutionFrame::ChangeZone(change_zone)
+                    if change_zone.pending.is_none() && change_zone.awaiting_batch.is_none()
             )
-        });
-        let mut right = other.frames.iter().filter(|frame| {
-            !matches!(
-                frame,
-                ResolutionFrame::ChangeZone(change_zone) if change_zone.pending.is_none()
-            )
-        });
+        };
+        let mut left = self.frames.iter().filter(|frame| !is_devour_sidecar(frame));
+        let mut right = other
+            .frames
+            .iter()
+            .filter(|frame| !is_devour_sidecar(frame));
 
         loop {
             match (left.next(), right.next()) {
@@ -1628,7 +1862,8 @@ impl ResolutionStack {
                     Some(ResolutionFrame::ChangeZone(left)),
                     Some(ResolutionFrame::ChangeZone(right)),
                 ) => {
-                    if left.pending != right.pending {
+                    if left.pending != right.pending || left.awaiting_batch != right.awaiting_batch
+                    {
                         return false;
                     }
                 }
@@ -1651,6 +1886,17 @@ impl ResolutionStack {
             Some(ResolutionFrame::AbilityContinuation(frame)) => Some(frame),
             Some(_) | None => None,
         }
+    }
+
+    /// Every parked ability continuation, for load migrations that rewrite a
+    /// legacy chain shape in place. It exposes only continuation payloads.
+    pub(crate) fn ability_continuations_mut(
+        &mut self,
+    ) -> impl Iterator<Item = &mut AbilityContinuationFrame> {
+        self.frames.iter_mut().filter_map(|frame| match frame {
+            ResolutionFrame::AbilityContinuation(frame) => Some(frame),
+            _ => None,
+        })
     }
 
     /// Mutable counterpart to [`Self::active_ability_continuation`].
@@ -1711,6 +1957,7 @@ impl ResolutionStack {
                         | ResolutionFrame::ConniveReentry(_)
                         | ResolutionFrame::LifeTotalAssignment(_)
                         | ResolutionFrame::SpellResolution(_)
+                        | ResolutionFrame::UnlessCompletion(_)
                         | ResolutionFrame::MutateMerge(_)
                         | ResolutionFrame::CipherEncode(_)
                         | ResolutionFrame::EntryAttackSeat(_)
@@ -2003,6 +2250,49 @@ impl ResolutionStack {
         }
     }
 
+    /// CR 608.2c + CR 400.7j: the ability continuation that is the stack top or
+    /// its immediate parent. A staged ChangeZone batch parks above the
+    /// resolving continuation, so the forwarded-result parking gates must see
+    /// that exact bounded neighbour — never a deeper scan.
+    pub fn ability_continuation_at_top_or_parent(&self) -> Option<&AbilityContinuationFrame> {
+        let top = self.frames.top()?;
+        if let Some(ResolutionFrame::AbilityContinuation(frame)) = self.frames.get(top) {
+            return Some(frame);
+        }
+        let parent = self.frames.below(top)?;
+        match self.frames.get(parent) {
+            Some(ResolutionFrame::AbilityContinuation(frame)) => Some(frame),
+            _ => None,
+        }
+    }
+
+    /// Mutable twin of [`Self::ability_continuation_at_top_or_parent`].
+    pub fn ability_continuation_at_top_or_parent_mut(
+        &mut self,
+    ) -> Option<&mut AbilityContinuationFrame> {
+        let top = self.frames.top()?;
+        if matches!(
+            self.frames.get(top),
+            Some(ResolutionFrame::AbilityContinuation(_))
+        ) {
+            return match self.frames.get_mut(top) {
+                Some(ResolutionFrame::AbilityContinuation(frame)) => Some(frame),
+                _ => None,
+            };
+        }
+        let parent = self.frames.below(top)?;
+        if !matches!(
+            self.frames.get(parent),
+            Some(ResolutionFrame::AbilityContinuation(_))
+        ) {
+            return None;
+        }
+        match self.frames.get_mut(parent) {
+            Some(ResolutionFrame::AbilityContinuation(frame)) => Some(frame),
+            _ => None,
+        }
+    }
+
     /// Mutable top-only access to the complete ChangeZone owner.
     pub fn active_change_zone_mut(&mut self) -> Option<&mut ChangeZoneFrame> {
         match self.frames.last_mut() {
@@ -2072,13 +2362,17 @@ impl ResolutionStack {
         };
 
         if let Some(ResolutionFrame::ChangeZone(frame)) = self.frames.get(boundary) {
-            if frame.pending.is_none() && frame.devour_eligible_snapshot.is_some() {
+            if frame.pending.is_none()
+                && frame.awaiting_batch.is_none()
+                && frame.devour_eligible_snapshot.is_some()
+            {
                 let devour_eligible_snapshot = frame.devour_eligible_snapshot.clone();
                 self.frames.replace(
                     boundary,
                     ResolutionFrame::ChangeZone(Box::new(ChangeZoneFrame {
                         pending: Some(pending),
                         devour_eligible_snapshot,
+                        awaiting_batch: None,
                     })),
                 );
                 return Ok(());
@@ -2087,13 +2381,17 @@ impl ResolutionStack {
 
         if let Some(parent) = self.frames.below(boundary) {
             if let Some(ResolutionFrame::ChangeZone(frame)) = self.frames.get(parent) {
-                if frame.pending.is_none() && frame.devour_eligible_snapshot.is_some() {
+                if frame.pending.is_none()
+                    && frame.awaiting_batch.is_none()
+                    && frame.devour_eligible_snapshot.is_some()
+                {
                     let devour_eligible_snapshot = frame.devour_eligible_snapshot.clone();
                     self.frames.replace(
                         parent,
                         ResolutionFrame::ChangeZone(Box::new(ChangeZoneFrame {
                             pending: Some(pending),
                             devour_eligible_snapshot,
+                            awaiting_batch: None,
                         })),
                     );
                     return Ok(());
@@ -2105,6 +2403,7 @@ impl ResolutionStack {
             ResolutionFrame::ChangeZone(Box::new(ChangeZoneFrame {
                 pending: Some(pending),
                 devour_eligible_snapshot: None,
+                awaiting_batch: None,
             })),
             child_stack_start,
         )
@@ -2133,6 +2432,7 @@ impl ResolutionStack {
                         ResolutionFrame::ChangeZone(Box::new(ChangeZoneFrame {
                             pending: Some(pending),
                             devour_eligible_snapshot,
+                            awaiting_batch: None,
                         })),
                     );
                     return Ok(());
@@ -2172,9 +2472,283 @@ impl ResolutionStack {
             ResolutionFrame::ChangeZone(Box::new(ChangeZoneFrame {
                 pending: Some(pending),
                 devour_eligible_snapshot,
+                awaiting_batch: None,
             })),
         );
         Ok(())
+    }
+
+    /// Whether `frame` is the ChangeZone marker that awaits exactly the staged
+    /// batch of `group_id`.
+    fn awaits_batch(
+        frame: &ResolutionFrame,
+        group_id: crate::types::identifiers::LogicalZoneChangeGroupId,
+    ) -> bool {
+        matches!(
+            frame,
+            ResolutionFrame::ChangeZone(frame)
+                if frame.pending.is_none()
+                    && frame.awaiting_batch.is_some_and(|m| m.group_id == group_id)
+        )
+    }
+
+    /// The marker of the staged population whose batch is at `batch`, when the
+    /// delivery already spliced its one resolving continuation between them.
+    ///
+    /// Bounded neighbour access only, as in
+    /// [`Self::take_change_zone_batch_marker_at_top_or_parent`]: never a search
+    /// for a buried marker.
+    fn staged_marker_beneath_spliced_continuation(
+        &self,
+        batch: FrameSlot,
+        group_id: crate::types::identifiers::LogicalZoneChangeGroupId,
+    ) -> Option<FrameSlot> {
+        let spliced = self.frames.below(batch)?;
+        if !matches!(
+            self.frames.get(spliced)?,
+            ResolutionFrame::AbilityContinuation(_)
+        ) {
+            return None;
+        }
+        let marker = self.frames.below(spliced)?;
+        Self::awaits_batch(self.frames.get(marker)?, group_id).then_some(marker)
+    }
+
+    /// CR 608.2c: retire the ChangeZone marker that awaits exactly
+    /// `group_id` when it owns the stack top or when it is the immediate parent
+    /// of the resolving ability continuation spliced above it by the staged
+    /// delivery. Returns whether a frame was consumed.
+    pub fn take_change_zone_batch_marker_at_top_or_parent(
+        &mut self,
+        group_id: crate::types::identifiers::LogicalZoneChangeGroupId,
+    ) -> bool {
+        let is_marker = |frame: &ResolutionFrame| Self::awaits_batch(frame, group_id);
+        match self.last() {
+            Some(frame) if is_marker(frame) => {
+                let _ = self
+                    .pop_expected(FrameKind::ChangeZone)
+                    .expect("checked ChangeZone marker frame must be active");
+                true
+            }
+            // The staged delivery may splice the resolving continuation between
+            // the marker and its batch; once the batch is settled the
+            // continuation is the top and the marker is its immediate parent.
+            // Only that exact bounded neighbour is consumed — never a deeper
+            // scan for a buried marker.
+            Some(ResolutionFrame::AbilityContinuation(_)) => {
+                let Some(top) = self.frames.top() else {
+                    return false;
+                };
+                let Some(parent) = self.frames.below(top) else {
+                    return false;
+                };
+                if !self.frames.get(parent).is_some_and(is_marker) {
+                    return false;
+                }
+                let Some(continuation) = self.frames.pop() else {
+                    return false;
+                };
+                let _ = self.frames.pop();
+                self.push_inner(continuation);
+                true
+            }
+            Some(_) | None => false,
+        }
+    }
+
+    /// Flip the residency of the marker awaiting `group_id` at
+    /// the bounded neighbour `candidate` (or the predecessor of exactly one
+    /// AbilityContinuation at `candidate`).
+    fn flip_batch_marker_from(
+        &mut self,
+        group_id: crate::types::identifiers::LogicalZoneChangeGroupId,
+        candidate: Option<FrameSlot>,
+        residency: BatchMarkerResidency,
+    ) {
+        let is_marker = |frame: Option<&ResolutionFrame>| {
+            matches!(
+                frame,
+                Some(ResolutionFrame::ChangeZone(f))
+                    if f.pending.is_none() && f.awaiting_batch.is_some_and(|m| m.group_id == group_id)
+            )
+        };
+        let Some(c0) = candidate else {
+            return;
+        };
+        let target = if is_marker(self.frames.get(c0)) {
+            Some(c0)
+        } else if matches!(
+            self.frames.get(c0),
+            Some(ResolutionFrame::AbilityContinuation(_))
+        ) {
+            self.frames
+                .below(c0)
+                .filter(|slot| is_marker(self.frames.get(*slot)))
+        } else {
+            None
+        };
+        if let Some(slot) = target {
+            if let Some(ResolutionFrame::ChangeZone(f)) = self.frames.get_mut(slot) {
+                if let Some(marker) = f.awaiting_batch.as_mut() {
+                    marker.residency = residency;
+                }
+            }
+        }
+    }
+
+    /// Capture the stack boundary and active drain length before consulting.
+    pub(crate) fn consult_drain_point(&self) -> (ChildStackDepth, Option<usize>) {
+        let depth = self.frames.capture_depth();
+        let active = match self.frames.last() {
+            Some(ResolutionFrame::PostReplacement(drains)) => Some(drains.len()),
+            _ => None,
+        };
+        (depth, active)
+    }
+
+    /// Retain only unstamped Ready work produced by the current consultation.
+    pub(crate) fn retain_consultation_post_replacement(
+        &mut self,
+        point: (ChildStackDepth, Option<usize>),
+    ) -> Option<PostReplacementDrainStack> {
+        let (depth, active) = point;
+        if self.frames.capture_depth() > depth {
+            let top = self.frames.top()?;
+            let ResolutionFrame::PostReplacement(drains) = self.frames.get(top)? else {
+                return None;
+            };
+            if drains.frame_id().is_some()
+                || drains.is_empty()
+                || drains.drains().any(|d| d.ready_continuation().is_none())
+            {
+                return None;
+            }
+            return match self.frames.pop() {
+                Some(ResolutionFrame::PostReplacement(drains)) => Some(drains),
+                _ => unreachable!(),
+            };
+        }
+        let from_len = active?;
+        match self.frames.last_mut() {
+            Some(ResolutionFrame::PostReplacement(drains)) => drains.take_trailing_ready(from_len),
+            _ => None,
+        }
+    }
+
+    /// Whether the captured slot still contains this exact batch owner.
+    pub(crate) fn batch_at_captured_depth(
+        &self,
+        group: crate::types::identifiers::LogicalZoneChangeGroupId,
+        depth: ChildStackDepth,
+    ) -> bool {
+        self.frames
+            .slot_at_captured_depth(depth)
+            .and_then(|slot| self.frames.get(slot))
+            .is_some_and(|frame| {
+                matches!(frame, ResolutionFrame::BatchDelivery(b) if b.logical_zone_change_group.logical_group_id == group)
+            })
+    }
+
+    /// Take a top PostReplacement frame (all Ready, unstamped)
+    /// whose immediate predecessor is BatchDelivery(group).
+    pub(crate) fn take_ready_post_replacement_above_batch(
+        &mut self,
+        group: crate::types::identifiers::LogicalZoneChangeGroupId,
+    ) -> Option<PostReplacementDrainStack> {
+        if !self
+            .batch_delivery_below_ready_post_replacement()
+            .is_some_and(|batch| batch.logical_zone_change_group.logical_group_id == group)
+        {
+            return None;
+        }
+        match self.frames.pop() {
+            Some(ResolutionFrame::PostReplacement(drains)) => {
+                (!drains.is_empty()).then_some(drains)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Every staged BatchDelivery owner on the stack, for checked restore.
+    pub(crate) fn staged_batch_owners_mut(
+        &mut self,
+    ) -> impl Iterator<Item = &mut PendingBatchDeliveries> {
+        self.frames.iter_mut().filter_map(|frame| match frame {
+            ResolutionFrame::BatchDelivery(batch) if batch.staged.is_some() => Some(&mut **batch),
+            _ => None,
+        })
+    }
+
+    /// CR 616.1: a save written before the replacement-choice scheduler
+    /// existed parks the member being asked AT the approval cursor. Make that
+    /// member the asking one and move the sweep past it: either its own pause
+    /// boundary captures it, or it is `PreventedWithChild` with no boundary and
+    /// a decision is published (`published`). Any other shape is left for the
+    /// stage validator to refuse.
+    pub(crate) fn upgrade_pre_scheduler_staged_owners(&mut self, published: bool) {
+        for owner in self.staged_batch_owners_mut() {
+            let paused_member = owner.paused_current.as_ref().map(|paused| paused.member);
+            let Some(staged) = owner.staged.as_mut() else {
+                continue;
+            };
+            if staged.stage != BatchDeliveryStage::Approving || staged.asking.is_some() {
+                continue;
+            }
+            let Some(member) = staged.members.get(staged.cursor) else {
+                continue;
+            };
+            let own = paused_member == Some(member.identity)
+                && matches!(
+                    member.state,
+                    StagedBatchMemberState::OuterConsulting
+                        | StagedBatchMemberState::InnerConsulting
+                );
+            let child = member.state == StagedBatchMemberState::PreventedWithChild
+                && paused_member.is_none()
+                && published;
+            if own || child {
+                staged.asking = Some(member.identity);
+                staged.cursor += 1;
+            }
+        }
+    }
+
+    /// Every staged BatchDelivery owner on the stack, bottom first.
+    pub(crate) fn staged_batch_owners(&self) -> impl Iterator<Item = &PendingBatchDeliveries> {
+        self.frames.iter().filter_map(|frame| match frame {
+            ResolutionFrame::BatchDelivery(batch) if batch.staged.is_some() => Some(&**batch),
+            _ => None,
+        })
+    }
+
+    /// CR 616.1 + CR 614.6: the BatchDelivery owner directly below a ready
+    /// PostReplacement drain on the stack top. A staged member's consultation
+    /// can leave such a drain above its owner (a redirect that carries its own
+    /// follow-up, such as Progenitus's "shuffle it into its owner's library"),
+    /// and publishing a held decision puts it back there; it is the drain
+    /// `take_ready_post_replacement_above_batch` detaches when the answer's
+    /// approved result is recorded.
+    pub(crate) fn batch_delivery_below_ready_post_replacement(
+        &self,
+    ) -> Option<&PendingBatchDeliveries> {
+        let top = self.frames.top()?;
+        let ResolutionFrame::PostReplacement(drains) = self.frames.get(top)? else {
+            return None;
+        };
+        // An emptied drain (its follow-up no longer applies, such as
+        // Progenitus's shuffle after its owner chose the command zone) carries
+        // no work and does not bury the owner.
+        if drains.frame_id().is_some()
+            || drains
+                .drains()
+                .any(|drain| drain.ready_continuation().is_none())
+        {
+            return None;
+        }
+        match self.frames.get(self.frames.below(top)?)? {
+            ResolutionFrame::BatchDelivery(batch) => Some(batch),
+            _ => None,
+        }
     }
 
     /// Returns the complete BatchDelivery owner only when it owns the stack
@@ -2225,6 +2799,7 @@ impl ResolutionStack {
         child: &PendingBatchDeliveries,
         owner_group: &LogicalZoneChangeGroup,
         owner_paused: Option<&PendingZoneChangeDelivery>,
+        owner_staged: Option<&crate::types::game_state::StagedBatchDelivery>,
     ) -> Result<(), ResolutionStackError> {
         let valid = child.component_delivery_parent.as_ref().is_some_and(|link| {
             let owner_state = match owner_group.member_outcome(link.member) {
@@ -2244,6 +2819,18 @@ impl ResolutionStack {
                 && matches!(&link.expected_event, crate::types::proposed_event::ProposedEvent::ZoneChange { object_id, .. } if *object_id == link.member.object_id)
                 && child.logical_zone_change_group.prospective_battlefield_members.iter()
                     .any(|member| member.identity == link.member)
+                // R4c: the arrangements a staged component child inherits are the
+                // ones its staged owner holds for exactly this departing member.
+                && link.inherited_arrangements.iter().eq(owner_staged
+                    .iter()
+                    .flat_map(|staged| &staged.arrangements)
+                    .filter(|arrangement| {
+                        arrangement
+                            .batch
+                            .members
+                            .iter()
+                            .any(|entry| entry.departing_permanent == Some(link.member))
+                    }))
                 // CR 603.2c: what the owner collected before a departure is an
                 // occurrence its child holds or has handed back to it.
                 && owner_group.collected_before_departure.iter().all(|collected| {
@@ -2268,15 +2855,35 @@ impl ResolutionStack {
         }
     }
 
-    /// CR 730.3 + CR 800.4a: the objects the active batch delivery still holds —
-    /// its paused member and its undelivered tail. For a merged permanent's
-    /// component batch, linked to an announcing owner or not, the absorbed
-    /// components among them are in no zone list until delivered, yet they are
-    /// objects their owner owns.
+    /// CR 730.3 + CR 800.4a: the active batch holds undelivered objects,
+    /// including absorbed components that are in no zone list until delivered.
     pub(crate) fn active_batch_held_objects(&self) -> Vec<ObjectId> {
-        let Some(ResolutionFrame::BatchDelivery(batch)) = self.last() else {
+        let Some(batch) = self.active_batch_delivery().or_else(|| {
+            self.bounded_staged_owner_slot()
+                .and_then(|slot| match self.frames.get(slot) {
+                    Some(ResolutionFrame::BatchDelivery(batch)) => Some(batch.as_ref()),
+                    _ => None,
+                })
+        }) else {
             return Vec::new();
         };
+        if let Some(staged) = &batch.staged {
+            // The legacy requests/remaining projection contains only the
+            // unconsulted suffix. Held decisions and approved members are
+            // still owned by the batch until physical delivery.
+            return staged
+                .members
+                .iter()
+                .filter(|member| {
+                    !matches!(
+                        member.state,
+                        crate::types::game_state::StagedBatchMemberState::Terminal
+                            | crate::types::game_state::StagedBatchMemberState::Abandoned
+                    )
+                })
+                .map(|member| member.identity.object_id)
+                .collect();
+        }
         batch
             .paused_current
             .iter()
@@ -2369,129 +2976,285 @@ impl ResolutionStack {
         }
     }
 
-    /// Access only the active owner or the explicitly linked immediate parent.
-    pub(crate) fn batch_delivery_owner_mut(
-        &mut self,
-        group: crate::types::identifiers::LogicalZoneChangeGroupId,
-    ) -> Result<&mut PendingBatchDeliveries, ResolutionStackError> {
-        let top = self.frames.top().ok_or(ResolutionStackError::Empty)?;
-        let slot = match self.frames.get(top) {
-            Some(ResolutionFrame::BatchDelivery(batch))
-                if batch.logical_zone_change_group.logical_group_id == group =>
-            {
-                top
-            }
-            Some(ResolutionFrame::BatchDelivery(child)) => {
-                let below = self
-                    .frames
-                    .below(top)
-                    .ok_or(ResolutionStackError::NoActiveChild)?;
-                let Some(ResolutionFrame::BatchDelivery(parent)) = self.frames.get(below) else {
-                    return Err(ResolutionStackError::NoActiveChild);
-                };
-                Self::validate_component_parent(
-                    child,
-                    &parent.logical_zone_change_group,
-                    parent.paused_current.as_ref(),
-                )?;
-                if parent.logical_zone_change_group.logical_group_id != group {
-                    return Err(ResolutionStackError::NoActiveChild);
-                }
-                below
-            }
+    /// Resolve batch authority only through the active owner, its linked
+    /// immediate parent, or the exact boundary captured before child production.
+    /// The census rejects ambiguity; it never supplies an address.
+    fn checked_batch_delivery_owner_slot(
+        &self,
+        group: LogicalZoneChangeGroupId,
+        retained: Option<&RetainedBatchOwner>,
+        replacement: Option<&PendingBatchDeliveries>,
+    ) -> Result<FrameSlot, ResolutionStackError> {
+        if retained.is_some_and(|owner| owner.group != group)
+            || replacement
+                .is_some_and(|pending| pending.logical_zone_change_group.logical_group_id != group)
+        {
+            return Err(ResolutionStackError::NoActiveChild);
+        }
+        match self
+            .frames
+            .iter()
+            .filter(|frame| {
+                matches!(
+                    frame,
+                    ResolutionFrame::BatchDelivery(batch)
+                        if batch.logical_zone_change_group.logical_group_id == group
+                )
+            })
+            .count()
+        {
+            0 => return Err(ResolutionStackError::NoBatchDeliveryOwner(group)),
+            1 => {}
             _ => return Err(ResolutionStackError::NoActiveChild),
+        }
+        let top = self.frames.top().ok_or(ResolutionStackError::Empty)?;
+        let slot = match retained.map(|owner| owner.boundary) {
+            Some(BatchOwnerBoundary::BeforeChild(depth)) => {
+                match self.frames.capture_depth().cmp(&depth) {
+                    std::cmp::Ordering::Less => return Err(ResolutionStackError::NoActiveChild),
+                    std::cmp::Ordering::Equal => top,
+                    std::cmp::Ordering::Greater => self
+                        .frames
+                        .slot_at_captured_depth(depth)
+                        .and_then(|child| self.frames.below(child))
+                        .ok_or(ResolutionStackError::NoActiveChild)?,
+                }
+            }
+            Some(BatchOwnerBoundary::InsertedAtChild(depth)) => self
+                .frames
+                .slot_at_captured_depth(depth)
+                .ok_or(ResolutionStackError::NoActiveChild)?,
+            Some(BatchOwnerBoundary::ActiveOrLinked) | None => match self.frames.get(top) {
+                Some(ResolutionFrame::BatchDelivery(batch))
+                    if batch.logical_zone_change_group.logical_group_id == group =>
+                {
+                    top
+                }
+                Some(ResolutionFrame::BatchDelivery(child))
+                    if child.component_delivery_parent.is_some() =>
+                {
+                    self.frames
+                        .below(top)
+                        .ok_or(ResolutionStackError::NoActiveChild)?
+                }
+                _ => return Err(ResolutionStackError::NoActiveChild),
+            },
         };
+        let Some(ResolutionFrame::BatchDelivery(installed)) = self.frames.get(slot) else {
+            return Err(ResolutionStackError::NoActiveChild);
+        };
+        if installed.logical_zone_change_group.logical_group_id != group {
+            return Err(ResolutionStackError::NoActiveChild);
+        }
+        if let Some(ResolutionFrame::BatchDelivery(child)) = self
+            .frames
+            .above(slot)
+            .and_then(|child| self.frames.get(child))
+            .filter(|frame| {
+                matches!(frame, ResolutionFrame::BatchDelivery(child)
+                if child.component_delivery_parent.is_some())
+            })
+        {
+            // A later member's delegated child belongs to the replacement's
+            // current pause, not the installed owner's previous pause.
+            let owner = replacement.unwrap_or(installed);
+            Self::validate_component_parent(
+                child,
+                &owner.logical_zone_change_group,
+                owner.paused_current.as_ref(),
+                owner.staged.as_ref(),
+            )?;
+        }
+        Ok(slot)
+    }
+
+    /// Capture only an active owner, immediately before invoking its producer.
+    pub(crate) fn capture_retained_batch_owner(
+        &self,
+        group: LogicalZoneChangeGroupId,
+    ) -> Result<RetainedBatchOwner, ResolutionStackError> {
+        if self
+            .active_batch_delivery()
+            .is_none_or(|batch| batch.logical_zone_change_group.logical_group_id != group)
+        {
+            return Err(ResolutionStackError::NoActiveChild);
+        }
+        let owner = RetainedBatchOwner {
+            group,
+            boundary: BatchOwnerBoundary::BeforeChild(self.capture_child_boundary()),
+        };
+        self.retained_batch_delivery_owner(&owner)?;
+        Ok(owner)
+    }
+
+    /// Read the installed payload at the producer's checked retained boundary.
+    pub(crate) fn retained_batch_delivery_owner(
+        &self,
+        owner: &RetainedBatchOwner,
+    ) -> Result<&PendingBatchDeliveries, ResolutionStackError> {
+        let slot = self.checked_batch_delivery_owner_slot(owner.group, Some(owner), None)?;
+        let Some(ResolutionFrame::BatchDelivery(batch)) = self.frames.get(slot) else {
+            unreachable!()
+        };
+        Ok(batch)
+    }
+
+    /// Attach output only after parking has installed the current pause.
+    pub(crate) fn retained_batch_delivery_owner_mut(
+        &mut self,
+        owner: &RetainedBatchOwner,
+    ) -> Result<&mut PendingBatchDeliveries, ResolutionStackError> {
+        let slot = self.checked_batch_delivery_owner_slot(owner.group, Some(owner), None)?;
         let Some(ResolutionFrame::BatchDelivery(batch)) = self.frames.get_mut(slot) else {
             unreachable!()
         };
         Ok(batch)
     }
 
-    /// Install a synchronous original owner below its explicitly named child,
-    /// or replace that same owner when its next member delegates a delivery or
-    /// pauses again.
+    /// Access only the active owner or the explicitly linked immediate parent.
+    #[cfg(test)]
+    pub(crate) fn batch_delivery_owner_mut(
+        &mut self,
+        group: LogicalZoneChangeGroupId,
+    ) -> Result<&mut PendingBatchDeliveries, ResolutionStackError> {
+        let slot = self.checked_batch_delivery_owner_slot(group, None, None)?;
+        let Some(ResolutionFrame::BatchDelivery(batch)) = self.frames.get_mut(slot) else {
+            unreachable!()
+        };
+        Ok(batch)
+    }
+
+    /// Install an absent owner or replace its checked active/linked location.
     pub(crate) fn park_batch_owner(
         &mut self,
         pending: PendingBatchDeliveries,
-        member_stack_start: ChildStackDepth,
     ) -> Result<(), ResolutionStackError> {
-        assert!(
-            self.capture_child_boundary() >= member_stack_start,
-            "a paused batch member removed a parent before its batch was parked"
-        );
-        let group = pending.logical_zone_change_group.logical_group_id;
-        let linked = self.active_batch_delivery().is_some_and(|child| {
-            child
-                .component_delivery_parent
-                .as_ref()
-                .is_some_and(|link| link.parent_group_id == group)
-        });
-        if !linked {
-            // An owner this group already parked is replaced in place by its
-            // group identity: the active frame, or a battlefield batch's
-            // pre-entry snapshot owner (CR 614.12) that a member's move left
-            // beneath child frames of its own, which stay above it.
-            if self.batch_delivery_slot_for_group(group).is_some() {
-                return self.replace_batch_delivery_for_group(pending);
-            }
-            if matches!(
-                self.last().map(ResolutionFrame::gate),
-                Some(FrameGate::DirectChoice(_))
-            ) && self.capture_child_boundary() > member_stack_start
-            {
-                self.insert_parent_at_child_boundary(
-                    ResolutionFrame::BatchDelivery(Box::new(pending)),
-                    member_stack_start,
-                )?;
-            } else {
-                self.push_batch_delivery(pending);
-            }
-            return Ok(());
-        }
-        Self::validate_component_parent(
-            self.active_batch_delivery().expect("checked child"),
-            &pending.logical_zone_change_group,
-            pending.paused_current.as_ref(),
-        )?;
-        let existing = self.frames.iter().filter(|frame| matches!(frame, ResolutionFrame::BatchDelivery(batch) if batch.logical_zone_change_group.logical_group_id == group)).count();
-        if existing > 1 {
-            return Err(ResolutionStackError::NoActiveChild);
-        }
-        if existing == 1 {
-            // A resumed owner re-parks over its previous frame, which still
-            // holds the pause it is replacing. The owner is identified by its
-            // group in the frame immediately beneath the new child — never a
-            // buried frame — and the child was validated above against the
-            // pending that replaces it, not against that stale pause.
-            let top = self.frames.top().ok_or(ResolutionStackError::Empty)?;
-            let beneath_child =
-                self.frames
-                    .below(top)
-                    .and_then(|below| match self.frames.get(below) {
-                        Some(ResolutionFrame::BatchDelivery(owner)) => {
-                            Some(owner.logical_zone_change_group.logical_group_id)
-                        }
-                        _ => None,
-                    });
-            if beneath_child != Some(group) {
-                return Err(ResolutionStackError::NoActiveChild);
-            }
-        }
-        let child = self.take_active_batch_delivery()?.expect("checked child");
-        if existing == 1 {
-            self.replace_batch_delivery_for_group(pending)?;
-        } else {
-            self.push_batch_delivery(pending);
-        }
-        self.push_batch_delivery(child);
-        Ok(())
+        self.park_checked_batch_owner(pending, None, None)
+            .map(|_| ())
     }
 
-    /// CR 800.4a: visit the active logical zone-change owners a departing
-    /// player's member may belong to — the active `BatchDelivery` or paused
-    /// `ChangeZone` iteration, or, under an active component child, that child
-    /// and the announcing owner immediately beneath it (either kind). The
-    /// visitor never searches for a buried owner.
+    /// Park a detached staged owner beneath all children raised by its run.
+    pub(crate) fn park_batch_owner_below_children(
+        &mut self,
+        pending: PendingBatchDeliveries,
+        boundary: ChildStackDepth,
+    ) -> Result<(), ResolutionStackError> {
+        let depth = self.capture_child_boundary();
+        self.park_checked_batch_owner(pending, None, (depth > boundary).then_some(boundary))
+            .map(|_| ())
+    }
+
+    /// Park a batch under the whole typed child stack a member raised, or at
+    /// the ordinary active/linked boundary when the stack does not own the prompt.
+    pub(crate) fn park_batch_owner_for_paused_member(
+        &mut self,
+        pending: PendingBatchDeliveries,
+        member_stack_start: ChildStackDepth,
+    ) -> Result<RetainedBatchOwner, ResolutionStackError> {
+        let depth = self.capture_child_boundary();
+        assert!(
+            depth >= member_stack_start,
+            "a paused batch member removed a parent before its batch was parked"
+        );
+        let child_boundary = (depth > member_stack_start
+            && matches!(
+                self.last().map(ResolutionFrame::gate),
+                Some(FrameGate::DirectChoice(_))
+            ))
+        .then_some(member_stack_start);
+        self.park_checked_batch_owner(pending, None, child_boundary)
+    }
+
+    /// Replace exactly the retained owner; failed authority never inserts.
+    pub(crate) fn repark_retained_batch_owner(
+        &mut self,
+        pending: PendingBatchDeliveries,
+        owner: &RetainedBatchOwner,
+    ) -> Result<(), ResolutionStackError> {
+        self.park_checked_batch_owner(pending, Some(owner), None)
+            .map(|_| ())
+    }
+
+    fn park_checked_batch_owner(
+        &mut self,
+        mut pending: PendingBatchDeliveries,
+        retained: Option<&RetainedBatchOwner>,
+        child_boundary: Option<ChildStackDepth>,
+    ) -> Result<RetainedBatchOwner, ResolutionStackError> {
+        let group = pending.logical_zone_change_group.logical_group_id;
+        let boundary = match self.checked_batch_delivery_owner_slot(group, retained, Some(&pending))
+        {
+            Ok(slot) => {
+                // All validation, including the new component pause, precedes
+                // snapshot transfer, replacement, and marker mutation.
+                let Some(ResolutionFrame::BatchDelivery(installed)) = self.frames.get_mut(slot)
+                else {
+                    unreachable!()
+                };
+                pending.pre_entry_battlefield = installed.pre_entry_battlefield.take();
+                self.frames
+                    .replace(slot, ResolutionFrame::BatchDelivery(Box::new(pending)));
+                let candidate = self.frames.below(slot);
+                self.flip_batch_marker_from(group, candidate, BatchMarkerResidency::Parked);
+                retained.map_or(BatchOwnerBoundary::ActiveOrLinked, |owner| owner.boundary)
+            }
+            Err(ResolutionStackError::NoBatchDeliveryOwner(_)) if retained.is_none() => {
+                let linked_child = self.frames.top().filter(|top| {
+                    matches!(
+                        self.frames.get(*top),
+                        Some(ResolutionFrame::BatchDelivery(child))
+                            if child.component_delivery_parent.as_ref()
+                                .is_some_and(|link| link.parent_group_id == group)
+                    )
+                });
+                let child_slot = match child_boundary {
+                    Some(depth) => Some(
+                        self.frames
+                            .slot_at_captured_depth(depth)
+                            .ok_or(ResolutionStackError::NoActiveChild)?,
+                    ),
+                    None => linked_child,
+                };
+                let candidate = if let Some(child_slot) = child_slot {
+                    if let Some(ResolutionFrame::BatchDelivery(child)) =
+                        self.frames.get(child_slot).filter(|frame| {
+                            matches!(frame, ResolutionFrame::BatchDelivery(child)
+                            if child.component_delivery_parent.is_some())
+                        })
+                    {
+                        Self::validate_component_parent(
+                            child,
+                            &pending.logical_zone_change_group,
+                            pending.paused_current.as_ref(),
+                            pending.staged.as_ref(),
+                        )?;
+                    }
+                    let candidate = self.frames.below(child_slot);
+                    self.frames.insert_below(
+                        child_slot,
+                        ResolutionFrame::BatchDelivery(Box::new(pending)),
+                    );
+                    candidate
+                } else {
+                    let candidate = self.frames.top();
+                    self.push_batch_delivery(pending);
+                    candidate
+                };
+                self.flip_batch_marker_from(group, candidate, BatchMarkerResidency::Parked);
+                child_boundary.map_or(
+                    BatchOwnerBoundary::ActiveOrLinked,
+                    BatchOwnerBoundary::InsertedAtChild,
+                )
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(RetainedBatchOwner { group, boundary })
+    }
+
+    /// CR 800.4a: visit each live logical zone-change owner once. A linked
+    /// component child exposes its announcing owner immediately below; a
+    /// replacement child can instead cover a staged owner in that slot.
+    /// Neither case searches deeper in the stack.
     pub(crate) fn visit_active_zone_change_owners_mut(
         &mut self,
         mut visit: impl FnMut(ZoneChangeOwnerMut<'_>),
@@ -2499,29 +3262,30 @@ impl ResolutionStack {
         let Some(top) = self.frames.top() else {
             return;
         };
-        let link = match self.frames.get(top) {
-            Some(ResolutionFrame::BatchDelivery(child)) => child.component_delivery_parent.clone(),
+        let parent_group = match self.frames.get(top) {
+            Some(ResolutionFrame::BatchDelivery(child)) => child
+                .component_delivery_parent
+                .as_ref()
+                .map(|link| link.parent_group_id),
             _ => None,
         };
-        if let Some(link) = link {
-            if let Some(below) = self.frames.below(top) {
-                match self.frames.get_mut(below) {
-                    Some(ResolutionFrame::BatchDelivery(parent))
-                        if parent.logical_zone_change_group.logical_group_id
-                            == link.parent_group_id =>
-                    {
-                        visit(ZoneChangeOwnerMut::Batch(parent.as_mut()));
-                    }
-                    Some(ResolutionFrame::ChangeZone(frame)) => {
-                        if let Some(parent) = frame.pending.as_mut().filter(|pending| {
-                            pending.logical_zone_change_group.logical_group_id
-                                == link.parent_group_id
-                        }) {
-                            visit(ZoneChangeOwnerMut::ChangeZone(parent));
-                        }
-                    }
-                    _ => {}
+        let staged_slot = self.bounded_staged_owner_slot();
+        if let Some(below) = self.frames.below(top) {
+            match self.frames.get_mut(below) {
+                Some(ResolutionFrame::BatchDelivery(parent))
+                    if parent_group == Some(parent.logical_zone_change_group.logical_group_id)
+                        || staged_slot == Some(below) =>
+                {
+                    visit(ZoneChangeOwnerMut::Batch(parent.as_mut()));
                 }
+                Some(ResolutionFrame::ChangeZone(frame)) => {
+                    if let Some(parent) = frame.pending.as_mut().filter(|pending| {
+                        parent_group == Some(pending.logical_zone_change_group.logical_group_id)
+                    }) {
+                        visit(ZoneChangeOwnerMut::ChangeZone(parent));
+                    }
+                }
+                _ => {}
             }
         }
         match self.frames.get_mut(top) {
@@ -2560,8 +3324,78 @@ impl ResolutionStack {
                 .and_then(|below| owners.get(below).copied().flatten())
                 == Some(link.parent_group_id);
             if !owner_present {
-                child.component_delivery_parent = None;
+                child.detach_component_parent();
             }
+        }
+    }
+
+    /// Identify the staged owner of this action in the bounded top window: the
+    /// stack top when it is a staged batch, or the immediate predecessor of a
+    /// top `PostReplacement` delivery child. Never a scan and never a root
+    /// census.
+    pub(crate) fn staged_owner_identity(&self) -> Option<StagedOwnerIdentity> {
+        let slot = self.bounded_staged_owner_slot()?;
+        let Some(ResolutionFrame::BatchDelivery(batch)) = self.frames.get(slot) else {
+            return None;
+        };
+        Some(StagedOwnerIdentity {
+            group: batch.logical_zone_change_group.logical_group_id,
+            component: batch.component_delivery_parent.clone(),
+        })
+    }
+
+    /// The bounded slot holding the staged owner: the top, or the immediate
+    /// predecessor of the top.
+    fn bounded_staged_owner_slot(&self) -> Option<FrameSlot> {
+        let top = self.frames.top()?;
+        [Some(top), self.frames.below(top)]
+            .into_iter()
+            .flatten()
+            .find(|slot| {
+                matches!(
+                    self.frames.get(*slot),
+                    Some(ResolutionFrame::BatchDelivery(batch)) if batch.staged.is_some()
+                )
+            })
+    }
+
+    /// Locate the already identified staged owner in the same bounded window.
+    fn staged_batch_owner_slot(&self, identity: &StagedOwnerIdentity) -> Option<FrameSlot> {
+        let slot = self.bounded_staged_owner_slot()?;
+        match self.frames.get(slot) {
+            Some(ResolutionFrame::BatchDelivery(batch))
+                if batch.logical_zone_change_group.logical_group_id == identity.group
+                    && batch.component_delivery_parent == identity.component =>
+            {
+                Some(slot)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn staged_batch_owner(
+        &self,
+        identity: &StagedOwnerIdentity,
+    ) -> Option<&PendingBatchDeliveries> {
+        match self.frames.get(self.staged_batch_owner_slot(identity)?) {
+            Some(ResolutionFrame::BatchDelivery(batch)) => Some(batch),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn visit_staged_batch_owner_mut(
+        &mut self,
+        identity: &StagedOwnerIdentity,
+        visit: impl FnOnce(&mut PendingBatchDeliveries),
+    ) -> bool {
+        let Some(slot) = self.staged_batch_owner_slot(identity) else {
+            return false;
+        };
+        if let Some(ResolutionFrame::BatchDelivery(batch)) = self.frames.get_mut(slot) {
+            visit(batch);
+            true
+        } else {
+            false
         }
     }
 
@@ -2649,6 +3483,7 @@ impl ResolutionStack {
                 | ResolutionFrame::ConniveReentry(_)
                 | ResolutionFrame::LifeTotalAssignment(_)
                 | ResolutionFrame::SpellResolution(_)
+                | ResolutionFrame::UnlessCompletion(_)
                 | ResolutionFrame::MutateMerge(_)
                 | ResolutionFrame::CipherEncode(_)
                 | ResolutionFrame::EntryAttackSeat(_)
@@ -2656,67 +3491,6 @@ impl ResolutionStack {
             )
             | None => None,
         }
-    }
-
-    fn batch_delivery_slot_for_group(
-        &self,
-        group: crate::types::identifiers::LogicalZoneChangeGroupId,
-    ) -> Option<FrameSlot> {
-        let mut slot = self.frames.top();
-        while let Some(current) = slot {
-            if matches!(
-                self.frames.get(current),
-                Some(ResolutionFrame::BatchDelivery(batch))
-                    if batch.logical_zone_change_group.logical_group_id == group
-            ) {
-                return Some(current);
-            }
-            slot = self.frames.below(current);
-        }
-        None
-    }
-
-    /// The BatchDelivery owner of one logical zone-change group, found by that
-    /// group's identity rather than stack position: a replacement pause can leave
-    /// child frames above its owner, and the owner is still the one frame that
-    /// holds the batch's tail and pre-entry snapshot.
-    pub fn batch_delivery_for_group(
-        &self,
-        group: crate::types::identifiers::LogicalZoneChangeGroupId,
-    ) -> Option<&PendingBatchDeliveries> {
-        let slot = self.batch_delivery_slot_for_group(group)?;
-        match self.frames.get(slot) {
-            Some(ResolutionFrame::BatchDelivery(batch)) => Some(batch),
-            Some(_) | None => None,
-        }
-    }
-
-    /// Mutable form of [`Self::batch_delivery_for_group`].
-    pub fn batch_delivery_for_group_mut(
-        &mut self,
-        group: crate::types::identifiers::LogicalZoneChangeGroupId,
-    ) -> Option<&mut PendingBatchDeliveries> {
-        let slot = self.batch_delivery_slot_for_group(group)?;
-        match self.frames.get_mut(slot) {
-            Some(ResolutionFrame::BatchDelivery(batch)) => Some(batch),
-            Some(_) | None => None,
-        }
-    }
-
-    /// Re-park a batch's owner in place, addressed by its own logical group
-    /// identity (see [`Self::batch_delivery_for_group`]); any child frames above
-    /// it stay exactly where they are.
-    pub fn replace_batch_delivery_for_group(
-        &mut self,
-        pending: PendingBatchDeliveries,
-    ) -> Result<(), ResolutionStackError> {
-        let group = pending.logical_zone_change_group.logical_group_id;
-        let slot = self
-            .batch_delivery_slot_for_group(group)
-            .ok_or(ResolutionStackError::NoBatchDeliveryOwner(group))?;
-        self.frames
-            .replace(slot, ResolutionFrame::BatchDelivery(Box::new(pending)));
-        Ok(())
     }
 
     /// Consume exactly the active BatchDelivery owner after its logical group
@@ -2732,6 +3506,13 @@ impl ResolutionStack {
                 else {
                     unreachable!("checked batch-delivery frame kind must match")
                 };
+                // Taking the owner leaves its bounded marker detached for this run.
+                let top = self.frames.top();
+                self.flip_batch_marker_from(
+                    frame.logical_zone_change_group.logical_group_id,
+                    top,
+                    BatchMarkerResidency::Detached,
+                );
                 Ok(Some(*frame))
             }
             Some(frame) => Err(ResolutionStackError::UnexpectedTop {
@@ -3423,6 +4204,17 @@ impl ResolutionStack {
         }
     }
 
+    /// Only the owner installed by the producer at this boundary may bind its result.
+    pub(crate) fn active_proliferate_at_child_boundary(
+        &self,
+        child_stack_start: ChildStackDepth,
+    ) -> Option<&PendingProliferateActions> {
+        if self.frames.slot_at_captured_depth(child_stack_start) != self.frames.top() {
+            return None;
+        }
+        self.active_proliferate()
+    }
+
     /// Returns the proliferate owner only when it owns the stack top.
     pub fn active_proliferate(&self) -> Option<&PendingProliferateActions> {
         match self.last() {
@@ -3622,6 +4414,7 @@ impl ResolutionStack {
                 | ResolutionFrame::ConniveReentry(_)
                 | ResolutionFrame::LifeTotalAssignment(_)
                 | ResolutionFrame::SpellResolution(_)
+                | ResolutionFrame::UnlessCompletion(_)
                 | ResolutionFrame::MutateMerge(_)
                 | ResolutionFrame::CipherEncode(_)
                 | ResolutionFrame::PostReplacement(_),
@@ -3713,6 +4506,7 @@ impl ResolutionStack {
             | ResolutionFrame::ConniveReentry(_)
             | ResolutionFrame::LifeTotalAssignment(_)
             | ResolutionFrame::SpellResolution(_)
+            | ResolutionFrame::UnlessCompletion(_)
             | ResolutionFrame::MutateMerge(_)
             | ResolutionFrame::CipherEncode(_)
             | ResolutionFrame::EntryAttackSeat(_)
@@ -3826,6 +4620,16 @@ impl ResolutionStack {
     /// Returns the per-player zone-choice owner only when it owns the stack top.
     pub fn active_per_player_zone_choice(&self) -> Option<&PendingPerPlayerZoneChoice> {
         match self.last() {
+            Some(ResolutionFrame::PerPlayerZoneChoice(frame)) => Some(frame),
+            Some(_) | None => None,
+        }
+    }
+
+    /// Mutable counterpart to [`Self::active_per_player_zone_choice`].
+    pub(crate) fn active_per_player_zone_choice_mut(
+        &mut self,
+    ) -> Option<&mut PendingPerPlayerZoneChoice> {
+        match self.frames.last_mut() {
             Some(ResolutionFrame::PerPlayerZoneChoice(frame)) => Some(frame),
             Some(_) | None => None,
         }
@@ -4311,7 +5115,7 @@ impl ResolutionStack {
     }
 
     /// The mutable twin of [`Self::post_replacement_frame`].
-    fn post_replacement_frame_mut(
+    pub(crate) fn post_replacement_frame_mut(
         &mut self,
         id: PostReplacementFrameId,
     ) -> Option<&mut PostReplacementDrainStack> {
@@ -4489,6 +5293,21 @@ impl ResolutionStack {
         self.push_inner(ResolutionFrame::PostReplacement(frame));
     }
 
+    /// Parks and identifies the rider owned by a staged delivery's shuffle capture.
+    pub(crate) fn push_identified_post_replacement(
+        &mut self,
+        mut frame: PostReplacementDrainStack,
+    ) -> PostReplacementFrameId {
+        let candidate =
+            PostReplacementFrameId(self.last_post_replacement_frame_id.saturating_add(1));
+        let id = frame.stamp_frame_id(candidate);
+        if id == candidate {
+            self.last_post_replacement_frame_id = candidate.0;
+        }
+        self.push_post_replacement(frame);
+        id
+    }
+
     /// Re-parks the active general post-replacement frame without clearing its
     /// resident event context.
     pub fn replace_active_post_replacement(
@@ -4530,16 +5349,13 @@ impl ResolutionStack {
         let Some(attachment_child) = self.frames.below(post_replacement) else {
             return false;
         };
-        if !matches!(
+        matches!(
             (self.frames.get(attachment_child), self.frames.get(post_replacement)),
             (
                 Some(ResolutionFrame::AbilityContinuation(child)),
                 Some(ResolutionFrame::PostReplacement(_)),
             ) if child.pending.attachment_choice.is_some()
-        ) {
-            return false;
-        }
-        true
+        )
     }
 
     /// CR 608.2c: The continuation that owns the later instructions of the
@@ -4690,6 +5506,15 @@ impl ResolutionStack {
         &mut self,
         frame: AbilityContinuationFrame,
     ) -> Result<(), ResolutionStackError> {
+        self.insert_outside_active_post_replacement_draw(ResolutionFrame::AbilityContinuation(
+            frame,
+        ))
+    }
+
+    fn insert_outside_active_post_replacement_draw(
+        &mut self,
+        frame: ResolutionFrame,
+    ) -> Result<(), ResolutionStackError> {
         if !self.has_active_post_replacement_draw_pair() {
             return match self.last() {
                 None => Err(ResolutionStackError::NoActiveChild),
@@ -4707,10 +5532,7 @@ impl ResolutionStack {
             .frames
             .below(draw_child)
             .expect("the checked adjacent pair has a parent");
-        self.frames.insert_below(
-            post_replacement,
-            ResolutionFrame::AbilityContinuation(frame),
-        );
+        self.frames.insert_below(post_replacement, frame);
         Ok(())
     }
 
@@ -4751,6 +5573,26 @@ impl ResolutionStack {
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &ResolutionFrame> {
         self.frames.iter()
+    }
+
+    /// CR 104.4b + CR 400.7: preserve pending choice membership when
+    /// canonicalizing the object incarnations of a suspended resolution.
+    pub(crate) fn for_each_choice_result_pin_mut(
+        &mut self,
+        mut visit: impl FnMut(&mut ObjectIncarnationRef),
+    ) {
+        for frame in self.frames.iter_mut() {
+            let ResolutionFrame::PerPlayerZoneChoice(frame) = frame else {
+                continue;
+            };
+            if let Some(result) = &mut frame.choice_result {
+                result
+                    .cohort
+                    .iter_mut()
+                    .chain(&mut result.chosen)
+                    .for_each(&mut visit);
+            }
+        }
     }
 
     /// CR 104.4b: every trigger event a parked frame retains, in every frame
@@ -4803,10 +5645,23 @@ impl ResolutionStack {
                         context.events.iter_mut().for_each(&mut *f);
                     }
                 }
+                ResolutionFrame::RepeatFor(frame) => {
+                    for copy in frame.staged_copies.iter_mut().flatten() {
+                        if let crate::types::game_state::StackEntryKind::TriggeredAbility {
+                            trigger_event: Some(event),
+                            ..
+                        } = &mut copy.entry.kind
+                        {
+                            f(event);
+                        }
+                        if let Some(batch) = &mut copy.trigger_event_batch {
+                            batch.iter_mut().for_each(&mut *f);
+                        }
+                    }
+                }
                 // Exhaustive on purpose: a frame family that starts retaining a
                 // trigger event must be visited here.
-                ResolutionFrame::RepeatFor(_)
-                | ResolutionFrame::RepeatUntil(_)
+                ResolutionFrame::RepeatUntil(_)
                 | ResolutionFrame::RepeatedOptionalPayment(_)
                 | ResolutionFrame::ChangeZone(_)
                 | ResolutionFrame::BatchDelivery(_)
@@ -4825,6 +5680,7 @@ impl ResolutionStack {
                 | ResolutionFrame::ConniveReentry(_)
                 | ResolutionFrame::LifeTotalAssignment(_)
                 | ResolutionFrame::SpellResolution(_)
+                | ResolutionFrame::UnlessCompletion(_)
                 | ResolutionFrame::MutateMerge(_)
                 | ResolutionFrame::CipherEncode(_)
                 | ResolutionFrame::EntryAttackSeat(_)
@@ -4851,12 +5707,17 @@ impl ResolutionStack {
         while self.frames.pop().is_some() {}
     }
 
-    /// Install an outer continuation immediately below the active child.
+    /// Install an outer continuation below the active operation.
     ///
     /// CR 730.3 + CR 608.2c: a merged permanent's component child and the
     /// owner immediately beneath it that announced the departure are one
     /// operation, so an outer continuation goes below that owner; the owner's
     /// own instruction completes before the next instruction begins.
+    ///
+    /// CR 608.2c: a staged ChangeZone population — its awaiting marker, the one
+    /// continuation the delivery spliced above it, and its batch — is one
+    /// operation; a later continuation is that operation's parent, so it goes
+    /// below the marker and drains after the spliced one, in the order written.
     ///
     /// There is deliberately no fallback insertion position: callers that do
     /// not have an active child must first trace the real nesting relationship.
@@ -4868,19 +5729,31 @@ impl ResolutionStack {
             .frames
             .top()
             .ok_or(ResolutionStackError::NoActiveChild)?;
-        let announcing_owner = match self.frames.get(active) {
+        let operation_root = match self.frames.get(active) {
             Some(ResolutionFrame::BatchDelivery(child)) => {
-                child.component_delivery_parent.as_ref().and_then(|link| {
+                let announcing_owner = child.component_delivery_parent.as_ref().and_then(|link| {
                     let below = self.frames.below(active)?;
                     Self::zone_change_owner(self.frames.get(below)?)
                         .is_some_and(|(group, _)| group.logical_group_id == link.parent_group_id)
                         .then_some(below)
+                });
+                // Only a continuation is the population's parent; any other
+                // frame keeps today's placement.
+                announcing_owner.or_else(|| {
+                    matches!(frame, ResolutionFrame::AbilityContinuation(_))
+                        .then(|| {
+                            self.staged_marker_beneath_spliced_continuation(
+                                active,
+                                child.logical_zone_change_group.logical_group_id,
+                            )
+                        })
+                        .flatten()
                 })
             }
             _ => None,
         };
         self.frames
-            .insert_below(announcing_owner.unwrap_or(active), frame);
+            .insert_below(operation_root.unwrap_or(active), frame);
         Ok(())
     }
 
@@ -4985,14 +5858,13 @@ impl ResolutionStack {
         // `promote_ability_continuation_after_post_replacement_draw` lifts it back once the draw
         // completes.
         let frame = match frame {
-            ResolutionFrame::AbilityContinuation(continuation)
+            parent @ (ResolutionFrame::AbilityContinuation(_)
+            | ResolutionFrame::UnlessCompletion(_))
                 if self.has_active_post_replacement_draw_pair()
                     && self.frames.slot_at_captured_depth(child_stack_start)
                         == self.frames.top() =>
             {
-                return self.insert_ability_continuation_outside_active_post_replacement_draw(
-                    continuation,
-                );
+                return self.insert_outside_active_post_replacement_draw(parent);
             }
             frame => frame,
         };
@@ -5086,6 +5958,80 @@ impl ResolutionStack {
             .expect("checked resolution child must be present"))
     }
 
+    /// CR 616.1 + CR 730.3d: a staged-absent batch delivery paused on a
+    /// member, with no terminal for it, while a second batch delivery that is
+    /// not linked to it holds the same member paused. Answering the prompt
+    /// settles only the frame that owns it; nothing in the payload relates the
+    /// other frame to that answer, so its resume can never classify the member.
+    /// The predecessor writer produced this shape for a merged commander under a
+    /// mass library placement (Hallowed Burial over a mutated commander, paused
+    /// at its CR 903.9b choice), and that engine could not finish it either.
+    ///
+    /// A component child linked to its parent is the supported form of the
+    /// same pair (CR 903.9b + CR 903.9c: a merged commander's owner may choose
+    /// the command zone for it, and its other components go to the appropriate
+    /// zone): the child's
+    /// `component_delivery_parent` names the parent's group and the shared
+    /// paused member. The link is checked in both traversal directions, so the
+    /// pair is accepted whichever frame is inspected first.
+    pub(crate) fn unresumable_shared_batch_pause(&self) -> Option<ObjectIncarnationRef> {
+        let paused: Vec<&PendingBatchDeliveries> = self
+            .frames
+            .iter()
+            .filter_map(|frame| match frame {
+                ResolutionFrame::BatchDelivery(batch) if batch.paused_current.is_some() => {
+                    Some(&**batch)
+                }
+                _ => None,
+            })
+            .collect();
+        paused.iter().enumerate().find_map(|(index, stranded)| {
+            let held = stranded.paused_current.as_ref()?;
+            if stranded.staged.is_some() || held.terminal_completion.is_some() {
+                return None;
+            }
+            // `child` is the immediate component child of `parent` for this
+            // shared paused member.
+            let links = |child: &PendingBatchDeliveries, parent: &PendingBatchDeliveries| {
+                child
+                    .component_delivery_parent
+                    .as_ref()
+                    .is_some_and(|link| {
+                        link.parent_group_id == parent.logical_zone_change_group.logical_group_id
+                            && link.member == held.member
+                    })
+            };
+            paused
+                .iter()
+                .enumerate()
+                .any(|(other_index, other)| {
+                    other_index != index
+                        && other
+                            .paused_current
+                            .as_ref()
+                            .is_some_and(|other_held| other_held.member == held.member)
+                        && !links(other, stranded)
+                        && !links(stranded, other)
+                })
+                .then_some(held.member)
+        })
+    }
+
+    /// Validate a public boundary, where no batch owner may remain detached.
+    pub fn validate_at_rest(&self, waiting_for: &WaitingFor) -> Result<(), ResolutionStackError> {
+        self.validate(waiting_for)?;
+        if self.frames.iter().any(|frame| {
+            matches!(frame, ResolutionFrame::ChangeZone(frame)
+                if frame.awaiting_batch.is_some_and(|marker| marker.residency == BatchMarkerResidency::Detached))
+        }) {
+            return Err(ResolutionStackError::InvalidPayload {
+                frame: FrameKind::ChangeZone,
+                message: "a detached batch marker survived a public boundary".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Validate stack-local structural and prompt coherence invariants.
     pub fn validate(&self, waiting_for: &WaitingFor) -> Result<(), ResolutionStackError> {
         let multi_draw_count = self
@@ -5100,11 +6046,109 @@ impl ResolutionStack {
             });
         }
         let has_multi_draw = multi_draw_count == 1;
+        // Structural identity: at most one staged ROOT BatchDelivery owns an
+        // action (a linked staged component child is a distinct frame named by
+        // its own parent boundary). The elimination/reconcile seam selects the
+        // owner by a bounded top/immediate-parent window and matches that exact
+        // identity; enforcing root uniqueness here keeps the topology exact
+        // instead of incidental.
+        let staged_owner_count = self
+            .frames
+            .iter()
+            .filter(|frame| {
+                matches!(
+                    frame,
+                    ResolutionFrame::BatchDelivery(batch)
+                        if batch.staged.is_some() && batch.component_delivery_parent.is_none()
+                )
+            })
+            .count();
+        if staged_owner_count > 1 {
+            return Err(ResolutionStackError::InvalidPayload {
+                frame: FrameKind::BatchDelivery,
+                message: "multiple staged batch owners in one action".to_string(),
+            });
+        }
         let mut discard_ids = HashSet::new();
         let mut post_replacement_ids = HashSet::new();
         let mut direct_choice_count = 0;
         let mut buried_direct_choice = None;
         for (index, frame) in self.frames.iter().enumerate() {
+            if let ResolutionFrame::RepeatFor(repeat) = frame {
+                if repeat.staged_copies.as_ref().is_some_and(|copies| {
+                    repeat.total_iterations != repeat.tracked_members.len()
+                        || repeat.next_iteration > repeat.total_iterations
+                        || copies.len() > repeat.next_iteration
+                        || !matches!(
+                            repeat.ability.effect,
+                            crate::types::ability::Effect::CopySpell { .. }
+                        )
+                }) {
+                    return Err(ResolutionStackError::InvalidPayload {
+                        frame: FrameKind::RepeatFor,
+                        message: "invalid staged spell-copy batch cursor or template".into(),
+                    });
+                }
+                if !repeat.spell_copy_sources.is_empty()
+                    && (repeat.staged_copies.is_none()
+                        || repeat
+                            .spell_copy_sources
+                            .windows(2)
+                            .any(|pair| pair[0].entry.id >= pair[1].entry.id)
+                        || repeat.spell_copy_sources.iter().any(|snapshot| {
+                            let spell = snapshot.entry.id;
+                            !repeat.tracked_members.contains(&spell)
+                                || !snapshot.matches_stack_spell(spell)
+                        }))
+                {
+                    return Err(ResolutionStackError::InvalidPayload {
+                        frame: FrameKind::RepeatFor,
+                        message: "invalid staged spell-copy source snapshot".into(),
+                    });
+                }
+                if let (Some(base_counts), Some(copies)) =
+                    (&repeat.spell_copy_base_counts, &repeat.staged_copies)
+                {
+                    let mut started = HashMap::<ObjectId, usize>::new();
+                    for &spell in &repeat.tracked_members[..repeat.next_iteration] {
+                        *started.entry(spell).or_default() += 1;
+                    }
+                    let mut occurrences = HashMap::<ObjectId, usize>::new();
+                    for &spell in &repeat.tracked_members {
+                        *occurrences.entry(spell).or_default() += 1;
+                    }
+                    // Supported copy-count replacements only add copies.
+                    // Removing each entry also checks that each spell occurs once in base_counts.
+                    if base_counts.iter().any(|&(spell, base)| {
+                        occurrences
+                            .remove(&spell)
+                            .is_none_or(|expanded| base > expanded)
+                    }) || !occurrences.is_empty()
+                    {
+                        return Err(ResolutionStackError::InvalidPayload {
+                            frame: FrameKind::RepeatFor,
+                            message: "invalid staged spell-copy base counts".into(),
+                        });
+                    }
+                    for copy in copies {
+                        let Some(remaining) =
+                            started.get_mut(&copy.original_id).filter(|n| **n > 0)
+                        else {
+                            return Err(ResolutionStackError::InvalidPayload {
+                                frame: FrameKind::RepeatFor,
+                                message: "staged spell copy has no current started iteration"
+                                    .into(),
+                            });
+                        };
+                        *remaining -= 1;
+                    }
+                } else if repeat.spell_copy_base_counts.is_some() {
+                    return Err(ResolutionStackError::InvalidPayload {
+                        frame: FrameKind::RepeatFor,
+                        message: "invalid staged spell-copy base counts".into(),
+                    });
+                }
+            }
             // CR 603.2c: an owner with no linked component child above it has
             // been handed everything it collected before a departure, so each
             // such record names one of its own occurrences. (A linked child's
@@ -5132,6 +6176,16 @@ impl ResolutionStack {
                 }
             }
             if let ResolutionFrame::BatchDelivery(child) = frame {
+                // R4b: the staged lifecycle is inert (`None`) for every
+                // ordinary batch and legacy save; when present it must be
+                // internally coherent before the payload can be saved or
+                // resumed.
+                child.validate_staged().map_err(|message| {
+                    ResolutionStackError::InvalidPayload {
+                        frame: FrameKind::BatchDelivery,
+                        message,
+                    }
+                })?;
                 if let Some(link) = &child.component_delivery_parent {
                     let owner = index
                         .checked_sub(1)
@@ -5143,7 +6197,36 @@ impl ResolutionStack {
                             message: "component delivery has no immediate announcing owner".into(),
                         });
                     };
-                    Self::validate_component_parent(child, owner_group, owner_paused)?;
+                    let owner_batch = index
+                        .checked_sub(1)
+                        .and_then(|i| self.frames.iter().nth(i))
+                        .and_then(|frame| match frame {
+                            ResolutionFrame::BatchDelivery(owner) => Some(owner),
+                            _ => None,
+                        });
+                    Self::validate_component_parent(
+                        child,
+                        owner_group,
+                        owner_paused,
+                        owner_batch.and_then(|owner| owner.staged.as_ref()),
+                    )?;
+                    // Structural: a linked staged component child answers to
+                    // the single staged ROOT, so the staged lookup population is
+                    // exactly {root} ∪ {its linked children} — never a second,
+                    // independent owner. A staged component child answers to
+                    // exactly one owner: either the staged ROOT of this group,
+                    // or the legacy batch whose delivery opened it. A staged
+                    // non-root parent would be a second, independent owner.
+                    if child.staged.is_some()
+                        && owner_batch.is_some_and(|owner| {
+                            owner.staged.is_some() && owner.component_delivery_parent.is_some()
+                        })
+                    {
+                        return Err(ResolutionStackError::InvalidPayload {
+                            frame: FrameKind::BatchDelivery,
+                            message: "a staged component child has no staged original owner".into(),
+                        });
+                    }
                     for id in [
                         link.parent_group_id,
                         child.logical_zone_change_group.logical_group_id,
@@ -5161,6 +6244,127 @@ impl ResolutionStack {
                             return Err(ResolutionStackError::InvalidPayload {
                                 frame: FrameKind::BatchDelivery,
                                 message: "duplicate component delivery group".into(),
+                            });
+                        }
+                    }
+                }
+            }
+            if let ResolutionFrame::ChangeZone(change_zone) = frame {
+                // Structural: an awaiting-batch marker is the parent frame of
+                // one staged batch child and owns no iteration of its own.
+                if let Some(marker) = change_zone.awaiting_batch {
+                    if change_zone.pending.is_some() {
+                        return Err(ResolutionStackError::InvalidPayload {
+                            frame: FrameKind::ChangeZone,
+                            message: "a batch-awaiting ChangeZone frame holds an iteration"
+                                .to_string(),
+                        });
+                    }
+                    // Structural: exactly one marker may await one batch, or
+                    // retirement would leave a frame that fails the next
+                    // validation.
+                    if self
+                        .frames
+                        .iter()
+                        .filter(|frame| {
+                            matches!(
+                                frame,
+                                ResolutionFrame::ChangeZone(other)
+                                    if other.awaiting_batch.is_some_and(|m| m.group_id == marker.group_id)
+                            )
+                        })
+                        .count()
+                        != 1
+                    {
+                        return Err(ResolutionStackError::InvalidPayload {
+                            frame: FrameKind::ChangeZone,
+                            message: "duplicate batch-awaiting ChangeZone markers".to_string(),
+                        });
+                    }
+                    // R4c addendum (a): the marker need not be the batch's
+                    // IMMEDIATE parent. Exactly ONE resolving continuation may
+                    // be spliced between them by the delivery chain itself; the
+                    // retirement authority
+                    // (`take_change_zone_batch_marker_at_top_or_parent`)
+                    // recognises the marker at the top or beneath exactly one
+                    // continuation, so a second one would strand the marker
+                    // after the batch completed. Nothing else may intervene,
+                    // and exactly one matching batch must exist above.
+                    // Everything above that batch is the batch's own delivery
+                    // child stack (a CounterAdditions direct-choice child, a
+                    // nested continuation) and is not "between" the marker and
+                    // it.
+                    // A detached marker has no batch on the
+                    // stack; everything above it is the run's child stack.
+                    if marker.residency == BatchMarkerResidency::Detached {
+                        if self.frames.iter().any(|frame| matches!(frame, ResolutionFrame::BatchDelivery(b) if b.logical_zone_change_group.logical_group_id == marker.group_id)) {
+                            return Err(ResolutionStackError::InvalidPayload {
+                                frame: FrameKind::ChangeZone,
+                                message: "a Detached marker's batch is on the stack".to_string(),
+                            });
+                        }
+                    } else {
+                        let mut matching: Option<&PendingBatchDeliveries> = None;
+                        let mut reached_child_stack = false;
+                        let mut pre_batch_continuations = 0usize;
+                        for above in self.frames.iter().skip(index + 1) {
+                            match above {
+                                ResolutionFrame::BatchDelivery(batch)
+                                    if batch.logical_zone_change_group.logical_group_id
+                                        == marker.group_id =>
+                                {
+                                    if matching.is_some() {
+                                        return Err(ResolutionStackError::InvalidPayload {
+                                        frame: FrameKind::ChangeZone,
+                                        message: "a batch-awaiting ChangeZone marker has duplicate matching batches".to_string(),
+                                    });
+                                    }
+                                    matching = Some(batch);
+                                    reached_child_stack = true;
+                                }
+                                ResolutionFrame::AbilityContinuation(_) => {
+                                    if !reached_child_stack {
+                                        pre_batch_continuations += 1;
+                                        if pre_batch_continuations > 1 {
+                                            return Err(ResolutionStackError::InvalidPayload {
+                                            frame: FrameKind::ChangeZone,
+                                            message: "more than one continuation sits between a batch-awaiting ChangeZone marker and its batch".to_string(),
+                                        });
+                                        }
+                                    }
+                                }
+                                _ if reached_child_stack => {}
+                                frame => {
+                                    return Err(ResolutionStackError::InvalidPayload {
+                                    frame: FrameKind::ChangeZone,
+                                    message: format!(
+                                        "an unrelated {:?} frame sits between a batch-awaiting ChangeZone marker and its batch",
+                                        frame.kind()
+                                    ),
+                                });
+                                }
+                            }
+                        }
+                        let Some(child) = matching else {
+                            return Err(ResolutionStackError::InvalidPayload {
+                                frame: FrameKind::ChangeZone,
+                                message: "a batch-awaiting ChangeZone frame has no batch child"
+                                    .to_string(),
+                            });
+                        };
+                        let matches_completion = matches!(
+                            child.completion.as_ref(),
+                            Some(crate::types::game_state::BatchCompletion::ChangeZonePopulationSettled {
+                                tail,
+                                ..
+                            }) if tail.group_id == marker.group_id
+                        );
+                        if !matches_completion {
+                            return Err(ResolutionStackError::InvalidPayload {
+                                frame: FrameKind::ChangeZone,
+                                message:
+                                    "a batch-awaiting ChangeZone marker has no matching completion"
+                                        .to_string(),
                             });
                         }
                     }
@@ -5319,6 +6523,22 @@ impl ResolutionStack {
                 });
             }
         }
+        // CR 605.3a + CR 608.2d: an offer whose prompt a mana ability owns is
+        // waiting on that ability's own question; once the offer is live again
+        // its owner must have been handed back. A `ManaAbility` owner at the
+        // live offer means a completion path skipped the restoration authority.
+        if let ResolutionFrame::OptionalEffect(OptionalEffectFrame {
+            prompt_owner: OptionalEffectPromptOwner::ManaAbility,
+            ..
+        }) = top
+        {
+            if DirectChoiceGate::OptionalEffect.matches(waiting_for) {
+                return Err(ResolutionStackError::PromptMismatch {
+                    frame: top.kind(),
+                    waiting_for: waiting_for.variant_name(),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -5364,7 +6584,44 @@ impl ResolutionStack {
 /// ChoiceSettled stages. Earlier readers would silently drop those stages on
 /// the existing FinishCopyTargetChoiceEntry tag, so they must refuse this wire.
 /// Version 15 retains as-enters dice instructions and parked entry custody.
-pub const RESOLUTION_STATE_WIRE_VERSION: u64 = 15;
+/// Version 16 makes per-batch token-batch `applied` sets authoritative; v15
+/// payloads migrate the event shared set into key-less appended batches.
+/// Version 17 lets a draw frame hold `this_way_antecedent_ledger`, omitted when
+/// absent; earlier versions decode it as absent.
+/// Version 18 lets `PendingDieRoll` carry `chain_tracked_set_id`, omitted when
+/// absent; v17 and earlier decode it as `None`. Version 18 predates recorded
+/// destruction provenance, so a v18 (or earlier) paused
+/// Battlefield-to-Graveyard replacement without recorded destruction or
+/// sacrifice authority is refused.
+/// Version 19 retains destruction `approved_outer`, optional SBA source,
+/// `DestroyEventsOnlySettled`, `StateBasedDestroyPopulationSettled`, and nested
+/// `PendingReplacement::destroy_provenance`. Version 19 also retains
+/// member-owned armor admissions and inherited request keys. Declared v1-18 and
+/// undeclared raw pauses without recorded destruction or sacrifice authority are
+/// conservatively refused for live Battlefield-to-Graveyard proposals/boundaries.
+/// Version 20 retains occurrence-bound report debt, final-move purpose and
+/// explicit mutate report receipts; older prefix publication is migrated.
+/// Version 21 records the first entry occurrence still due ordinary observation.
+/// Earlier writers observed already delivered entries before parking the owner.
+/// Version 22 retains cleanup's choose-all discard cohort and staged settlement.
+/// Legacy pre-pick counts migrate explicitly; interrupted legacy deliveries keep
+/// their historical continuation without reconstructing missing tail work.
+/// Version 23 retains the CR 303.4f host restriction on parked entries; earlier
+/// writers have none and an older reader would drop it.
+/// Version 24 records coordinated reveal bindings for paused readers.
+/// Version 25 reports `LifeChanged.new_total` as `{total, projection}`; earlier
+/// writers report a bare integer and an older reader cannot decode the object.
+/// A reported or parked life loss may also name its damage source
+/// (`damage_source`); an earlier save decodes with none.
+/// Version 26 serializes `SettledDiscardReceipt` as `{discards, ledger_binding}`;
+/// earlier writers serialize a bare array and decode with `DiscardLedgerBinding::Current`.
+pub const RESOLUTION_STATE_WIRE_VERSION: u64 = 26;
+
+/// The last writer without per-reader coordinated reveal bindings.
+const LEGACY_COORDINATED_REVEAL_RESOLUTION_STATE_WIRE_VERSION: u64 = 23;
+
+/// Last resolution wire version that predates the cleanup discard cohort.
+pub const LEGACY_CLEANUP_RESOLUTION_STATE_WIRE_VERSION: u64 = 21;
 
 /// Historical full-state resolution wire version accepted only for migration.
 ///
@@ -5417,6 +6674,14 @@ const LEGACY_UNSTAGED_COPY_ENTRY_RESOLUTION_STATE_WIRE_VERSION: u64 = 13;
 /// Last writer without an explicit prospective-entrant list on logical-zone owners.
 const LEGACY_UNRECORDED_PROSPECTIVE_ENTRANTS_RESOLUTION_STATE_WIRE_VERSION: u64 = 14;
 
+/// Last writer whose compound token parks carried only the event shared
+/// `applied` set: their appended batches predate the per-batch key, so the
+/// reader copies the event set into each key-less batch.
+const LEGACY_SHARED_TOKEN_BATCH_APPLIED_RESOLUTION_STATE_WIRE_VERSION: u64 = 15;
+
+/// Last writer that published a Mutate report at the offer and stored no participant pins.
+const LEGACY_PRE_TERMINAL_REPORT_RESOLUTION_STATE_WIRE_VERSION: u64 = 19;
+
 /// Bound random-result branches identify their v11 format, not unrelated
 /// features added to later full-state resolution versions.
 const RANDOM_RESULT_BINDING_WIRE_VERSION: u64 =
@@ -5430,6 +6695,138 @@ const LEGACY_UNCARRIED_WITH_ENTRY_EFFECT_RESOLUTION_STATE_WIRE_VERSION: u64 = 12
 /// Stable refusal: old coin saves lack the independently announced bindings;
 /// neither today's board nor the old flat target vector can reconstruct them.
 pub const LEGACY_COIN_BRANCH_BINDINGS_RESTORE_ERROR: &str = "RESTORE_INCOMPATIBLE_COIN_BRANCH_BINDINGS: This saved game contains a coin-flip ability whose announced branch bindings were not preserved. Restore a current save or restart the game.";
+
+/// Missing report authority is not reconstructible from a generic graveyard move.
+pub const DESTRUCTION_PROVENANCE_RESTORE_ERROR: &str = "RESTORE_INCOMPATIBLE_DESTRUCTION_PROVENANCE: This save contains a paused battlefield-to-graveyard replacement whose destruction or sacrifice authority was not recorded. The move cannot be resumed without risking a missing destruction report.";
+
+fn pending_graveyard_moves(pending: &Value) -> impl Iterator<Item = &Value> {
+    [pending.get("proposed"), pending.get("delivery_boundary")]
+        .into_iter()
+        .flatten()
+        .filter_map(|event| event.get("ZoneChange"))
+        .filter(|event| event["from"] == "Battlefield" && event["to"] == "Graveyard")
+}
+
+fn pending_has_recorded_authority(pending: &Value, approved_member: Option<&Value>) -> bool {
+    pending_graveyard_moves(pending).all(|event| {
+        let subject = &event["object_id"];
+        if !subject.is_u64() {
+            return false;
+        }
+        let destroyed = &pending["destroy_provenance"];
+        let sacrificed = &pending["sacrifice_provenance"];
+        (destroyed["object_id"] == *subject && destroyed["source_id"] == event["cause"])
+            || (sacrificed["object_id"] == *subject && sacrificed["player_id"].is_u64())
+            || approved_member.is_some_and(|member| {
+                let outer = &member["approved_outer"]["Destroy"];
+                member["identity"]["object_id"] == *subject
+                    && member["operation"]["Destroy"]["outer"] == "Approved"
+                    && outer["object_id"] == *subject
+                    && outer["source"] == event["cause"]
+            })
+    })
+}
+
+fn live_batch_owners(value: &Value) -> impl Iterator<Item = &Value> {
+    ["resolution_frames", "resolution_stack"]
+        .into_iter()
+        .filter_map(|key| value.get(key))
+        .filter_map(|stack| stack.get("frames").and_then(Value::as_array))
+        .flatten()
+        .filter(|frame| frame["type"] == "BatchDelivery")
+        .filter_map(|frame| frame.get("data"))
+        // The legacy delivery roots come from the v1 census, the one place that names them.
+        .chain(
+            LEGACY_LIVE_ZONE_CHANGED_EVENT_ROOTS
+                .iter()
+                .filter(|key| key.ends_with("_deliveries"))
+                .filter_map(|key| value.get(*key))
+                .filter(|owner| !owner.is_null()),
+        )
+}
+
+/// Only live PendingReplacement carriers are inspected; definitions, history,
+/// an owner's expected move alone and other records' provenance are not debt.
+fn reject_unrecorded_graveyard_replacement(value: &Value) -> Result<(), String> {
+    if let Some(pending) = value
+        .get("pending_replacement")
+        .filter(|pending| !pending.is_null())
+    {
+        let boundary = pending
+            .get("delivery_boundary")
+            .filter(|event| !event.is_null())
+            .unwrap_or(&pending["proposed"]);
+        let approved_member = live_batch_owners(value).find_map(|owner| {
+            let staged = &owner["staged"];
+            let paused = &owner["paused_current"];
+            if paused["expected_event"] != *boundary || paused["member"] != staged["asking"] {
+                return None;
+            }
+            // A redirected outer Destroy can still own a zone-change pause.
+            // Authority below also checks each graveyard move's subject/cause.
+            let subject = boundary
+                .get("ZoneChange")
+                .or_else(|| boundary.get("Destroy"))?
+                .get("object_id")?;
+            staged["members"].as_array()?.iter().find(|member| {
+                member["identity"] == paused["member"]
+                    && member["identity"]["object_id"] == *subject
+            })
+        });
+        if !pending_has_recorded_authority(pending, approved_member) {
+            return Err(DESTRUCTION_PROVENANCE_RESTORE_ERROR.into());
+        }
+    }
+    for owner in live_batch_owners(value) {
+        if let Some(members) = owner["staged"]["members"].as_array() {
+            for member in members {
+                let held = &member["held_decision"];
+                if let Some(pending) = held.get("pending") {
+                    let approval = (held["boundary"]["member"] == member["identity"]
+                        && held["boundary"]["expected_event"]
+                            == *pending
+                                .get("delivery_boundary")
+                                .filter(|event| !event.is_null())
+                                .unwrap_or(&pending["proposed"]))
+                    .then_some(member);
+                    if !pending_has_recorded_authority(pending, approval) {
+                        return Err(DESTRUCTION_PROVENANCE_RESTORE_ERROR.into());
+                    }
+                }
+            }
+        }
+    }
+    for tag in ["ReplacementMayCost", "ReplacementMayCostInnerChoice"] {
+        if let Some(pending) = value["pending_cost_move_resume"][tag].get("outer_replacement") {
+            if !pending_has_recorded_authority(pending, None) {
+                return Err(DESTRUCTION_PROVENANCE_RESTORE_ERROR.into());
+            }
+        }
+    }
+    let deferred = &value["pending_deferred_life_cost_resume"];
+    if deferred["type"] == "PayAmount" {
+        if let Some(pending) = deferred
+            .get("pending_entry")
+            .filter(|pending| !pending.is_null())
+        {
+            if !pending_has_recorded_authority(pending, None) {
+                return Err(DESTRUCTION_PROVENANCE_RESTORE_ERROR.into());
+            }
+        }
+    }
+    if let Some(legs) = value["pending_combat_lifelink"]["replacement"]["resolved"].as_array() {
+        for leg in legs {
+            if leg["type"] == "AwaitingChoice" {
+                if let Some(pending) = leg["data"]["parked"].get("pending") {
+                    if !pending_has_recorded_authority(pending, None) {
+                        return Err(DESTRUCTION_PROVENANCE_RESTORE_ERROR.into());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Stable, machine-recognizable restore refusal for a v1–v6 save paused inside
 /// a multi-object ChangeZone whose unprocessed members' entry modifications
@@ -6188,6 +7585,49 @@ fn migrate_legacy_prospective_entrants(value: &mut Value, version: u64) {
     }
 }
 
+/// Pre-v16 compound token parks recorded only the event shared `applied` set:
+/// the released writer never emitted the per-batch key, stamping every batch
+/// view with the shared set instead. Copy the event-level set into each
+/// appended batch that lacks the key (CR 614.5: the shared set already WAS
+/// every batch's set). Batches carrying the key — including malformed values —
+/// stay untouched so the strict typed decoder validates them.
+fn migrate_legacy_token_batch_applied_sets(value: &mut Value, version: u64) {
+    if version > LEGACY_SHARED_TOKEN_BATCH_APPLIED_RESOLUTION_STATE_WIRE_VERSION {
+        return;
+    }
+    let Some(create_token) = value
+        .get_mut("pending_replacement")
+        .and_then(|pending| pending.get_mut("proposed"))
+        .and_then(|proposed| proposed.get_mut("CreateToken"))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let event_applied = match create_token.get("applied") {
+        None => Vec::new(),
+        Some(Value::Array(keys)) => keys.clone(),
+        // A malformed event set is refused by the strict typed decode; leave
+        // the batches exactly as saved rather than filling from it.
+        Some(_) => return,
+    };
+    let Some(batches) = create_token
+        .get_mut("appended")
+        .and_then(Value::as_array_mut)
+        .filter(|batches| !batches.is_empty())
+    else {
+        return;
+    };
+    for batch in batches {
+        let Some(batch) = batch.as_object_mut() else {
+            continue;
+        };
+        if batch.contains_key("applied") {
+            continue;
+        }
+        batch.insert("applied".to_string(), Value::Array(event_applied.clone()));
+    }
+}
+
 /// Declares the resolution-wire shape of an UNVERSIONED raw `GameState`
 /// payload. The only place in the engine permitted to infer a wire version.
 ///
@@ -6270,21 +7710,6 @@ pub(crate) fn declare_raw_resolution_wire(value: &mut Value) -> Result<(), Strin
     if object.contains_key("resolution_state_version") {
         return Ok(());
     }
-    let unversioned_stack_has_delivery_owner = object
-        .get("resolution_stack")
-        .map(has_draw_sequence_delivery_owner)
-        .transpose()?
-        .unwrap_or(false);
-    let unversioned_stack_has_resolved_change_zone_members = object
-        .get("resolution_stack")
-        .map(carries_resolved_change_zone_members)
-        .transpose()?
-        .unwrap_or(false);
-    let unversioned_random_result_context_version = object
-        .get("resolution_stack")
-        .map(random_result_context_version)
-        .transpose()?
-        .flatten();
     // An undeclared payload carrying BOTH carriers is ambiguous, and inferring
     // from one would move `resolution_stack` onto the `resolution_frames` key
     // and discard the declared `resolution_frames` silently. Refuse instead.
@@ -6347,6 +7772,23 @@ pub(crate) fn declare_raw_resolution_wire(value: &mut Value) -> Result<(), Strin
                 .to_string(),
         );
     }
+    reject_unrecorded_graveyard_replacement(value)?;
+    let object = value.as_object_mut().expect("checked raw object");
+    let unversioned_stack_has_delivery_owner = object
+        .get("resolution_stack")
+        .map(has_draw_sequence_delivery_owner)
+        .transpose()?
+        .unwrap_or(false);
+    let unversioned_stack_has_resolved_change_zone_members = object
+        .get("resolution_stack")
+        .map(carries_resolved_change_zone_members)
+        .transpose()?
+        .unwrap_or(false);
+    let unversioned_random_result_context_version = object
+        .get("resolution_stack")
+        .map(random_result_context_version)
+        .transpose()?
+        .flatten();
     if crate::types::game_state::contains_ambiguous_serialized_exploited_trigger_definition(value) {
         return Err(
             "unversioned raw resolution state contains an Exploited trigger with ambiguous role layout; restore a versioned save"
@@ -6559,6 +8001,61 @@ mod replacement_library_placement_versioned_tests {
     }
 }
 
+/// Pre-v20 writers published at the mutate offer, before saving the choice.
+fn migrate_legacy_merge_reports(value: &mut Value) -> Result<(), String> {
+    // Old writers already emitted the ability's terminal event at the offer.
+    // Neither their executable payment payloads nor their resolution frames
+    // can carry the v20 detached report, even inside a parked cost resume.
+    fn has_detached_unless_report(value: &Value) -> bool {
+        match value {
+            Value::Object(fields) => {
+                (fields
+                    .get("terminal_report")
+                    .is_some_and(|report| !report.is_null())
+                    && (fields.contains_key("effect")
+                        || fields.contains_key("ability")
+                        || fields.contains_key("punishment")))
+                    || (fields.get("type").and_then(Value::as_str) == Some("UnlessCompletion")
+                        && fields.contains_key("data"))
+                    || fields
+                        .get("pending_cost_move_resume")
+                        .is_some_and(|resume| {
+                            resume.get("ChosenDiscardUnlessPayment").is_some()
+                                || resume
+                                    .get("PlayerScopeUnlessSettlement")
+                                    .and_then(|settlement| settlement.get("terminal_report"))
+                                    .is_some_and(|report| !report.is_null())
+                        })
+                    || fields.values().any(has_detached_unless_report)
+            }
+            Value::Array(values) => values.iter().any(has_detached_unless_report),
+            _ => false,
+        }
+    }
+    if has_detached_unless_report(value) {
+        return Err("a pre-v20 unless instruction cannot owe a terminal report".into());
+    }
+    if let Some(frames) = value
+        .pointer_mut("/resolution_frames/frames")
+        .and_then(Value::as_array_mut)
+    {
+        for data in frames
+            .iter_mut()
+            .filter(|frame| frame["type"] == "MutateMerge")
+            .filter_map(|frame| frame.get_mut("data")?.as_object_mut())
+        {
+            if data
+                .get("report")
+                .is_some_and(|report| report != "Published")
+            {
+                return Err("a pre-v20 mutate choice cannot owe a terminal report".into());
+            }
+            data.insert("report".into(), Value::from("Published"));
+        }
+    }
+    Ok(())
+}
+
 impl ResolutionStateWire {
     pub fn from_game_state(state: GameState) -> Self {
         Self { state }
@@ -6575,7 +8072,7 @@ impl ResolutionStateWire {
     fn to_value(&self) -> Result<Value, String> {
         let frames = canonicalize_legacy_resolution_state(&self.state)?;
         frames
-            .validate(&self.state.waiting_for)
+            .validate_at_rest(&self.state.waiting_for)
             .map_err(|error| error.to_string())?;
 
         let mut value = serde_json::to_value(&self.state).map_err(|error| error.to_string())?;
@@ -6618,6 +8115,17 @@ impl ResolutionStateWire {
             | LEGACY_UNCARRIED_WITH_ENTRY_EFFECT_RESOLUTION_STATE_WIRE_VERSION
             | LEGACY_UNSTAGED_COPY_ENTRY_RESOLUTION_STATE_WIRE_VERSION
             | 14
+            | LEGACY_SHARED_TOKEN_BATCH_APPLIED_RESOLUTION_STATE_WIRE_VERSION
+            | 16
+            | 17
+            | 18
+            | LEGACY_PRE_TERMINAL_REPORT_RESOLUTION_STATE_WIRE_VERSION
+            | 20
+            | LEGACY_CLEANUP_RESOLUTION_STATE_WIRE_VERSION
+            | 22
+            | LEGACY_COORDINATED_REVEAL_RESOLUTION_STATE_WIRE_VERSION
+            | 24
+            | 25
             | RESOLUTION_STATE_WIRE_VERSION
                 if version <= latest_supported_version =>
             {
@@ -6664,8 +8172,17 @@ impl ResolutionStateWire {
                         .to_string()
                 })?
         };
+        // v19 is the first version whose writer records destruction provenance.
+        // v18 is main's die-roll-chain version and never recorded it, so a
+        // paused graveyard replacement from any earlier writer is ambiguous.
+        if (1..=18).contains(&version) {
+            reject_unrecorded_graveyard_replacement(&value)?;
+        }
 
         let decode_mode = Self::decode_mode_for_version(version, RESOLUTION_STATE_WIRE_VERSION)?;
+        if version <= LEGACY_PRE_TERMINAL_REPORT_RESOLUTION_STATE_WIRE_VERSION {
+            migrate_legacy_merge_reports(&mut value)?;
+        }
         migrate_legacy_prospective_entrants(&mut value, version);
         if version != LEGACY_RESOLUTION_STATE_WIRE_VERSION {
             validate_draw_sequence_delivery_owner_fields(&value, version, None)?;
@@ -6673,6 +8190,7 @@ impl ResolutionStateWire {
         reject_ambiguous_legacy_paused_draw_result(&value, version)?;
         migrate_legacy_change_zone_member_entries(&mut value, version)?;
         migrate_legacy_change_zone_performers(&mut value, version);
+        migrate_legacy_token_batch_applied_sets(&mut value, version);
         // `ResolutionStateWire` is a public persistence boundary in its own
         // right. Its historic-shape preparation and raw-state materialization
         // both belong to `GameStateDecode`; no wire branch gets a private
@@ -6915,7 +8433,7 @@ impl ResolutionStateWire {
                     legacy.push_vote_ballot(frame);
                 }
                 if let Some(frame) = legacy_per_player_zone_choice.into_frame() {
-                    legacy.push_per_player_zone_choice(frame);
+                    legacy.resolution_stack.push_per_player_zone_choice(frame);
                 }
                 if let Some(frame) = legacy_per_category_zone_choice.into_frame() {
                     legacy.push_per_category_zone_choice(frame);
@@ -6932,8 +8450,18 @@ impl ResolutionStateWire {
                 if let Some(frame) = legacy_proliferate.into_frame() {
                     legacy.push_proliferate_frame(frame);
                 }
-                if let Some(frame) = legacy_mutate_merge.into_frame() {
-                    legacy.push_mutate_merge_frame(frame);
+                if let Some(mut frame) = legacy_mutate_merge.into_frame() {
+                    frame.recover_legacy_pins(&legacy);
+                    frame.validate(&legacy)?;
+                    if frame.spell_pin.is_some() {
+                        legacy.push_mutate_merge_frame(frame);
+                    } else {
+                        // The historical writer retained no spell identity that
+                        // could authorize this already-reported operation.
+                        legacy.set_decoded_journaled_prompt(WaitingFor::Priority {
+                            player: legacy.active_player,
+                        })?;
+                    }
                 }
                 let (tail_frames, next_draw_sequence_frame_id) =
                     legacy_replacement_tails.into_frames()?;
@@ -6954,9 +8482,15 @@ impl ResolutionStateWire {
                 }
                 normalize_legacy_completed_resolution_carrier(&mut legacy);
                 crate::types::game_state::normalize_resolution_cast_offer_allocator(&mut legacy)?;
+                crate::types::game_state::normalize_damage_delivery_owners(&mut legacy)?;
+                let published = legacy.pending_replacement.is_some()
+                    || !matches!(legacy.waiting_for, WaitingFor::Priority { .. });
+                legacy
+                    .resolution_stack
+                    .upgrade_pre_scheduler_staged_owners(published);
                 let frames = canonicalize_legacy_resolution_state(&legacy)?;
                 frames
-                    .validate(&legacy.waiting_for)
+                    .validate_at_rest(&legacy.waiting_for)
                     .map_err(|error| error.to_string())?;
                 crate::types::game_state::validate_trigger_firing_coherence(&legacy)?;
                 crate::types::game_state::validate_owed_spell_final_part_coherence(&legacy)?;
@@ -7006,15 +8540,34 @@ impl ResolutionStateWire {
                             .to_string(),
                     );
                 }
-                let state = GameStateDecode::materialize_prepared(state_value)?;
+                let mut state = GameStateDecode::materialize_prepared(state_value)?;
+                if let Some(frame) = frames.active_mutate_merge_mut() {
+                    if version <= LEGACY_PRE_TERMINAL_REPORT_RESOLUTION_STATE_WIRE_VERSION {
+                        frame.recover_legacy_pins(&state);
+                    }
+                    frame.validate(&state)?;
+                    if frame.report == MergeReport::Published && frame.spell_pin.is_none() {
+                        frames
+                            .take_active_mutate_merge()
+                            .map_err(|error| error.to_string())?;
+                        state.set_decoded_journaled_prompt(WaitingFor::Priority {
+                            player: state.active_player,
+                        })?;
+                    }
+                }
+                frames.upgrade_pre_scheduler_staged_owners(
+                    state.pending_replacement.is_some()
+                        || !matches!(state.waiting_for, WaitingFor::Priority { .. }),
+                );
                 frames
-                    .validate(&state.waiting_for)
+                    .validate_at_rest(&state.waiting_for)
                     .map_err(|error| error.to_string())?;
                 let projected = project_frames_into_legacy_state(&state, &frames)?;
                 let mut projected = projected;
                 crate::types::game_state::normalize_resolution_cast_offer_allocator(
                     &mut projected,
                 )?;
+                crate::types::game_state::normalize_damage_delivery_owners(&mut projected)?;
                 let canonical = canonicalize_legacy_resolution_state(&projected)?;
                 if canonical != frames {
                     return Err(
@@ -7036,7 +8589,26 @@ impl ResolutionStateWire {
             }
         })();
         decoded
-            .and_then(|wire: Self| {
+            .and_then(|mut wire: Self| {
+                let terminal = wire.state.game_end.is_some()
+                    || wire.state.match_phase != crate::types::match_config::MatchPhase::InGame
+                    || matches!(
+                        wire.state.waiting_for,
+                        crate::types::game_state::WaitingFor::GameOver { .. }
+                    );
+                if version <= LEGACY_CLEANUP_RESOLUTION_STATE_WIRE_VERSION && !terminal {
+                    crate::game::turns::restore_legacy_cleanup_choices(&mut wire.state)?;
+                }
+                if version <= LEGACY_COORDINATED_REVEAL_RESOLUTION_STATE_WIRE_VERSION && !terminal {
+                    migrate_legacy_coordinated_reveal(&mut wire.state)?;
+                }
+                crate::game::turns::validate_cleanup_prompt(&wire.state)?;
+                if version > LEGACY_CLEANUP_RESOLUTION_STATE_WIRE_VERSION
+                    || wire.state.pending_cleanup_discards.is_some()
+                {
+                    crate::game::turns::validate_cleanup_ownership(&wire.state)?;
+                }
+                crate::types::game_state::normalize_stale_kicker_stamps(&mut wire.state);
                 crate::types::game_state::validate_restored_event_context_pins(&wire.state)?;
                 Ok(wire)
             })
@@ -7050,6 +8622,128 @@ impl ResolutionStateWire {
                 }
             })
     }
+}
+
+const LEGACY_COORDINATED_REVEAL_RESTORE_ERROR: &str = "RESTORE_INCOMPATIBLE_COORDINATED_REVEAL: This saved game paused during a two-player reveal and does not identify both revealed cards. The remaining life loss cannot be determined.";
+
+fn legacy_reveal_readers(
+    stack: &mut ResolutionStack,
+) -> impl Iterator<Item = &mut ResolvedAbility> {
+    stack.frames.iter_mut().filter_map(|frame| {
+        let ResolutionFrame::AbilityContinuation(frame) = frame else {
+            return None;
+        };
+        let mut node = frame.pending.chain.as_mut();
+        loop {
+            // The released fan-out appends a narrowed LoseLife -> ChangeZone
+            // tail to this frame. An unstarted reveal will bind its own readers.
+            if matches!(node.effect, Effect::RevealTop { .. }) {
+                return None;
+            }
+            if node.context.revealed_cards_by_player.is_none()
+                && matches!(
+                    node.effect,
+                    Effect::LoseLife {
+                        amount: QuantityExpr::Ref {
+                            qty: QuantityRef::ObjectManaValue {
+                                scope: ObjectScope::OtherRevealedCard,
+                            }
+                        },
+                        ..
+                    }
+                )
+            {
+                return Some(node);
+            }
+            node = node.sub_ability.as_deref_mut()?;
+        }
+    })
+}
+
+/// CR 608.2c + CR 701.20b: recover a released reveal reader only while the
+/// exact first move is still parked and both revealed cards are still the tops
+/// of their owners' libraries, in the original APNAP order (CR 101.4 + CR 108.3).
+/// The pending move and queued reader independently identify the two cards.
+/// The global reveal list alone has no such provenance.
+fn migrate_legacy_coordinated_reveal(state: &mut GameState) -> Result<(), String> {
+    if legacy_reveal_readers(&mut state.resolution_stack).count() == 0 {
+        return Ok(());
+    }
+
+    let binding = (|| {
+        let pending = state.pending_replacement.as_ref()?;
+        let ProposedEvent::ZoneChange {
+            object_id,
+            from: Zone::Library,
+            to: Zone::Hand,
+            cause: Some(source),
+            ..
+        } = &pending.proposed
+        else {
+            return None;
+        };
+        let [first, second] = state.last_revealed_ids.as_slice() else {
+            return None;
+        };
+        let other_id = if first == object_id {
+            second
+        } else if second == object_id {
+            first
+        } else {
+            return None;
+        };
+        let first = state.objects.get(object_id)?;
+        let second = state.objects.get(other_id)?;
+        let owners_in_order = crate::game::players::apnap_order(state)
+            .into_iter()
+            .filter(|owner| [first.owner, second.owner].contains(owner));
+        if !owners_in_order.eq([first.owner, second.owner])
+            || [first, second].into_iter().any(|card| {
+                card.zone != Zone::Library || state.library_of(card.owner).front() != Some(&card.id)
+            })
+        {
+            return None;
+        }
+        let cards = [first, second]
+            .into_iter()
+            .map(|card| {
+                let snapshot =
+                    CostPaidObjectSnapshot::capture(card, card.snapshot_public_characteristics());
+                (card.owner, Some(snapshot))
+            })
+            .collect();
+        Some((
+            *source,
+            second.owner,
+            *other_id,
+            second.incarnation,
+            RevealedCardsByPlayer { cards },
+        ))
+    })();
+
+    let refusal = || LEGACY_COORDINATED_REVEAL_RESTORE_ERROR.to_string();
+    let (source, player, card, incarnation, cards) = binding.ok_or_else(refusal)?;
+    let mut readers = legacy_reveal_readers(&mut state.resolution_stack);
+    let reader = readers.next().ok_or_else(refusal)?;
+    if readers.next().is_some()
+        || reader.source_id != source
+        || reader.targets != [TargetRef::Player(player), TargetRef::Object(card)]
+        || reader.scoped_player.is_some_and(|scoped| {
+            scoped != player && Some(scoped) != reader.context.trigger_bound_player
+        })
+        || reader
+            .effect_context_object
+            .as_ref()
+            .is_none_or(|own| own.object_id != card || own.incarnation != incarnation)
+    {
+        return Err(refusal());
+    }
+    // The released phase trigger scoped its whole chain to the turn player.
+    // The narrowed reader instead belongs to its saved player target.
+    reader.scoped_player = Some(player);
+    reader.context.trigger_bound_player = None;
+    reader.context.revealed_cards_by_player = Some(Box::new(cards));
+    Ok(())
 }
 
 /// CR 608.1: a spell or ability resolves once all players have passed in
@@ -7082,6 +8776,8 @@ fn normalize_legacy_completed_resolution_carrier(state: &mut GameState) {
         state.resolving_trigger_firing = None;
         state.resolving_spell_final_part = None;
         state.resolving_stack_object = None;
+        state.resolving_stack_outcome = None;
+        state.resolving_stack_metadata = None;
         state.resolution_source_relatch = None;
     }
 }
@@ -7124,6 +8820,7 @@ fn migrate_legacy_counter_removal_replacement_pause(state: &mut GameState) {
                 | ProposedEvent::MoveCounter { .. }
                 | ProposedEvent::CreateToken { .. }
                 | ProposedEvent::TokenEntry { .. }
+                | ProposedEvent::OutsideGameCardEntry { .. }
                 | ProposedEvent::Discard { .. }
                 | ProposedEvent::Tap { .. }
                 | ProposedEvent::Untap { .. }
@@ -7144,12 +8841,14 @@ fn migrate_legacy_counter_removal_replacement_pause(state: &mut GameState) {
         return;
     }
 
-    let counter_count_before = state
-        .objects
-        .get(&object_id)
-        .and_then(|object| object.counters.get(&counter_type))
-        .copied()
-        .unwrap_or(0);
+    let in_flight = crate::game::effects::counters::begin_in_flight_counter_removal(
+        state,
+        PendingCounterRemoval {
+            object_id,
+            counter_type,
+            count,
+        },
+    );
     let Some(queue) = state.active_counter_removals_mut() else {
         return;
     };
@@ -7175,14 +8874,7 @@ fn migrate_legacy_counter_removal_replacement_pause(state: &mut GameState) {
     queue.applied_total = queue
         .total
         .saturating_sub(remaining_requested.saturating_add(count));
-    queue.in_flight = Some(PendingCounterRemovalInFlight {
-        removal: PendingCounterRemoval {
-            object_id,
-            counter_type,
-            count,
-        },
-        counter_count_before,
-    });
+    queue.in_flight = Some(in_flight);
 }
 
 impl Serialize for ResolutionStateWire {
@@ -7244,8 +8936,12 @@ pub(crate) fn debug_assert_runtime_resolution_invariants(state: &GameState) {
     let frames = canonicalize_legacy_resolution_state(state)
         .unwrap_or_else(|error| panic!("resolution state must canonicalize: {error}"));
     frames
-        .validate(&state.waiting_for)
+        .validate_at_rest(&state.waiting_for)
         .unwrap_or_else(|error| panic!("canonical resolution frames must validate: {error}"));
+    assert!(
+        state.staged_population_parent.is_none(),
+        "public-boundary retirement must clear staged_population_parent before validation"
+    );
     assert!(
         state.pending_taps_for_mana_overrides.is_empty(),
         "inline-mana override entries must not survive a public boundary"
@@ -7254,6 +8950,13 @@ pub(crate) fn debug_assert_runtime_resolution_invariants(state: &GameState) {
         state.current_triggered_mana_override.is_none(),
         "the active inline-mana override must not survive a public boundary"
     );
+}
+
+/// Reads one v1 sidecar struct from the whole v1 state document, borrowed.
+fn read_legacy_sidecar<'de, T: Deserialize<'de>>(value: &'de Value) -> Result<T, String> {
+    #[cfg(feature = "test-support")]
+    crate::game::perf_counters::record_legacy_sidecar_read();
+    T::deserialize(value).map_err(|error| error.to_string())
 }
 
 /// v1-only continuation fields. Runtime state never carries these names after
@@ -7271,7 +8974,7 @@ struct LegacyAbilityContinuationWire {
 
 impl LegacyAbilityContinuationWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Result<Option<AbilityContinuationFrame>, String> {
@@ -7329,7 +9032,7 @@ struct LegacyChangeZoneWire {
 
 impl LegacyChangeZoneWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<ChangeZoneFrame> {
@@ -7337,6 +9040,7 @@ impl LegacyChangeZoneWire {
             .then_some(ChangeZoneFrame {
                 pending: self.pending_change_zone_iteration,
                 devour_eligible_snapshot: self.devour_eligible_snapshot,
+                awaiting_batch: None,
             })
     }
 }
@@ -7351,7 +9055,7 @@ struct LegacyBatchDeliveryWire {
 
 impl LegacyBatchDeliveryWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<PendingBatchDeliveries> {
@@ -7369,7 +9073,7 @@ struct LegacyCounterMovesWire {
 
 impl LegacyCounterMovesWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<PendingCounterMoveQueue> {
@@ -7387,7 +9091,7 @@ struct LegacyCounterRemovalsWire {
 
 impl LegacyCounterRemovalsWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<PendingCounterRemovalQueue> {
@@ -7405,7 +9109,7 @@ struct LegacyCounterAdditionsWire {
 
 impl LegacyCounterAdditionsWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<PendingCounterAdditionQueue> {
@@ -7423,7 +9127,7 @@ struct LegacyCopyTokenWire {
 
 impl LegacyCopyTokenWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<PendingCopyTokenResolution> {
@@ -7441,7 +9145,7 @@ struct LegacyEachPlayerCopyChosenWire {
 
 impl LegacyEachPlayerCopyChosenWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<PendingEachPlayerCopyChosen> {
@@ -7497,7 +9201,7 @@ struct LegacyCoinFlipWire {
 
 impl LegacyCoinFlipWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<PendingCoinFlip> {
@@ -7515,7 +9219,7 @@ struct LegacyProliferateWire {
 
 impl LegacyProliferateWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<PendingProliferateActions> {
@@ -7528,22 +9232,36 @@ impl LegacyProliferateWire {
 #[derive(Deserialize)]
 struct LegacyMutateMergeWire {
     #[serde(default)]
-    pending_mutate_merge: Option<PendingMutateMerge>,
+    pending_mutate_merge: Option<LegacyMutateMerge>,
+}
+
+#[derive(Deserialize)]
+struct LegacyMutateMerge {
+    merging_id: ObjectId,
+    target_id: ObjectId,
+    controller: PlayerId,
 }
 
 impl LegacyMutateMergeWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<PendingMutateMerge> {
-        self.pending_mutate_merge
+        self.pending_mutate_merge.map(|old| PendingMutateMerge {
+            merging_id: old.merging_id,
+            target_id: old.target_id,
+            controller: old.controller,
+            spell_pin: None,
+            host_pin: None,
+            report: MergeReport::Published,
+        })
     }
 }
 
 impl LegacyRepeatedOptionalPaymentWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<RepeatedOptionalPaymentFrame> {
@@ -7570,7 +9288,7 @@ struct LegacyOptionalEffectWire {
 
 impl LegacyOptionalEffectWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Result<Option<OptionalEffectFrame>, String> {
@@ -7586,6 +9304,7 @@ impl LegacyOptionalEffectWire {
             return Ok(None);
         };
         Ok(Some(OptionalEffectFrame {
+            completed_look: Default::default(),
             parked_poll: None,
             ability,
             trigger_event: self.pending_optional_trigger_event,
@@ -7593,16 +9312,19 @@ impl LegacyOptionalEffectWire {
             // (no in-flight reproduction on a legacy-serialized optional frame).
             trigger_events: Vec::new(),
             trigger_match_count: self.pending_optional_trigger_match_count,
+            damage_total: None,
             return_result_occurrence: None,
             // v1 wire predates the replacement-action carrier.
             replacement_action: None,
+            // v1 wire predates the mana-ability wait.
+            prompt_owner: OptionalEffectPromptOwner::Frame,
         }))
     }
 }
 
 impl LegacyPerCategoryZoneChoiceWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<PendingPerCategoryZoneChoice> {
@@ -7612,7 +9334,7 @@ impl LegacyPerCategoryZoneChoiceWire {
 
 impl LegacyPerPlayerZoneChoiceWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<PendingPerPlayerZoneChoice> {
@@ -7622,7 +9344,7 @@ impl LegacyPerPlayerZoneChoiceWire {
 
 impl LegacyVoteBallotWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<PendingVoteBallotIteration> {
@@ -7632,7 +9354,7 @@ impl LegacyVoteBallotWire {
 
 impl LegacyChooseOneOfWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<PendingChooseOneOf> {
@@ -7642,7 +9364,7 @@ impl LegacyChooseOneOfWire {
 
 impl LegacyRepeatUntilWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<PendingRepeatUntil> {
@@ -7652,7 +9374,7 @@ impl LegacyRepeatUntilWire {
 
 impl LegacyRepeatForWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frame(self) -> Option<PendingRepeatIteration> {
@@ -7695,7 +9417,7 @@ struct LegacyReplacementTailsWire {
 
 impl LegacyReplacementTailsWire {
     fn from_value(value: &Value) -> Result<Self, String> {
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        read_legacy_sidecar(value)
     }
 
     fn into_frames(mut self) -> Result<(Vec<ResolutionFrame>, u64), String> {
@@ -7734,11 +9456,13 @@ impl LegacyReplacementTailsWire {
                         // The split-slot wire shape predates the CR 614.1a
                         // substitution amount; no damage substitution existed.
                         event_amount: None,
+                        damage_offered: None,
                         // The pre-fold split-slot wire shape predates the
                         // CR 109.5 controller slot; a migrated drain falls back
                         // to the affected object's controller, exactly as it did
                         // before the field existed.
                         controller: None,
+                        enclosing_discard_receipt: None,
                         parked_entrants: Vec::new(),
                     },
                     ResidentDrainPolicy::Replace,
@@ -7803,6 +9527,9 @@ impl LegacyReplacementTailsWire {
 pub(crate) fn canonicalize_legacy_resolution_state(
     state: &GameState,
 ) -> Result<ResolutionStack, String> {
+    if let Some(frame) = state.active_mutate_merge_frame() {
+        frame.validate(state)?;
+    }
     let mut frames = ResolutionStack::default();
     frames
         .restore_next_draw_sequence_frame_id(state.resolution_stack.next_draw_sequence_frame_id());
@@ -7850,6 +9577,11 @@ fn project_frames_into_legacy_state(
         .restore_last_post_replacement_frame_id(frames.last_post_replacement_frame_id());
     for frame in frames.iter() {
         match frame {
+            ResolutionFrame::UnlessCompletion(report) => {
+                projected
+                    .resolution_stack
+                    .push_inner(ResolutionFrame::UnlessCompletion(report.clone()));
+            }
             ResolutionFrame::AbilityContinuation(frame) => {
                 projected.push_ability_continuation(frame.clone());
             }
@@ -7898,9 +9630,9 @@ fn project_frames_into_legacy_state(
             }
             ResolutionFrame::ChooseOneOf(pending) => projected.push_choose_one_of(pending.clone()),
             ResolutionFrame::VoteBallot(pending) => projected.push_vote_ballot(pending.clone()),
-            ResolutionFrame::PerPlayerZoneChoice(pending) => {
-                projected.push_per_player_zone_choice(pending.clone())
-            }
+            ResolutionFrame::PerPlayerZoneChoice(pending) => projected
+                .resolution_stack
+                .push_per_player_zone_choice(pending.clone()),
             ResolutionFrame::PerCategoryZoneChoice(frame) => {
                 projected.push_per_category_zone_choice(frame.pending.clone())
             }
@@ -8047,6 +9779,7 @@ mod tests {
     use crate::game::ability_utils::build_resolved_from_def;
     use crate::game::engine::apply_as_current;
     use crate::game::merge::MergeSide;
+    use crate::game::object_reads::Reader;
     use crate::game::scenario::{GameRunner, GameScenario, P0};
     use crate::types::ability::{
         AbilityDefinition, AbilityKind, CardSelectionMode, Chooser, CoinFlipRun, CopyChooseScope,
@@ -8055,6 +9788,7 @@ mod tests {
         ReplacementDefinition, SpellContext, TargetFilter, TypedFilter, ZoneOwner,
     };
     use crate::types::actions::GameAction;
+    use crate::types::game_state::replacement_library_placement_wire_tests::state_with_pending;
     use crate::types::game_state::{
         CastingVariant, CopyChosenStage, DrainStatus, DrawSequenceOrigin, ExiledStopInput, GameRng,
         GameState, OfferedBatchCustody, PendingBatchDeliveries, PendingChooseOneOf,
@@ -8074,10 +9808,26 @@ mod tests {
         CardId, LogicalZoneChangeGroupId, ObjectId, ObjectIncarnationRef,
     };
     use crate::types::player::PlayerId;
-    use crate::types::proposed_event::{ProposedEvent, ReplacementId};
+    use crate::types::proposed_event::{AppliedReplacementKey, ProposedEvent, ReplacementId};
     use crate::types::replacements::ReplacementEvent;
     use crate::types::zones::{EtbTapState, Zone};
     use std::collections::VecDeque;
+
+    #[test]
+    fn live_batch_owners_selects_exactly_the_two_legacy_delivery_roots() {
+        let value = Value::Object(
+            LEGACY_LIVE_ZONE_CHANGED_EVENT_ROOTS
+                .iter()
+                .map(|key| ((*key).to_owned(), Value::String((*key).to_owned())))
+                .collect(),
+        );
+        assert_eq!(
+            live_batch_owners(&value)
+                .map(|owner| owner.as_str().expect("legacy root marker"))
+                .collect::<Vec<_>>(),
+            ["pending_batch_deliveries", "pending_mill_deliveries"]
+        );
+    }
 
     fn state_with_recorded_exploit_event() -> (GameState, GameEvent) {
         let mut state = GameState::new_two_player(42);
@@ -8171,6 +9921,7 @@ mod tests {
     #[test]
     fn malformed_unversioned_draw_carrier_preserves_boundary_error() {
         let mut value = serde_json::json!({
+            "next_delayed_trigger_token": 0,
             "resolution_stack": {
                 "frames": [{"type": "MultiDraw", "data": {"draw_sequences": {"frames": "invalid"}}}]
             }
@@ -8317,13 +10068,86 @@ mod tests {
             },
         };
         state.resolving_stack_entry = Some(completed);
+        state.resolving_stack_outcome =
+            Some(crate::types::game_state::StackReportDebt::Instructions {
+                entry: ObjectId(81),
+            });
         state.stack.push_back(next);
 
         normalize_legacy_completed_resolution_carrier(&mut state);
 
         assert!(state.resolving_stack_entry.is_none());
         assert!(state.resolving_trigger_firing.is_none());
+        assert!(state.resolving_spell_final_part.is_none());
+        assert!(state.resolving_stack_outcome.is_none());
+        assert!(state.resolving_stack_object.is_none());
+        assert!(state.resolution_source_relatch.is_none());
         assert_eq!(state.stack.len(), 1);
+    }
+
+    #[test]
+    fn v1_settled_priority_clears_report_debt_without_normalizing_current_debt() {
+        let mut state = GameState::new_two_player(42);
+        state.waiting_for = WaitingFor::Priority { player: P0 };
+        let completed = StackEntry {
+            id: ObjectId(81),
+            source_id: ObjectId(81),
+            controller: P0,
+            kind: StackEntryKind::Spell {
+                card_id: CardId(81),
+                ability: None,
+                casting_variant: CastingVariant::Normal,
+                actual_mana_spent: 0,
+            },
+        };
+        let mut next = completed.clone();
+        next.id = ObjectId(82);
+        state.stack.push_back(next.clone());
+        state.resolving_stack_entry = Some(completed);
+        state.resolving_stack_outcome =
+            Some(crate::types::game_state::StackReportDebt::Instructions {
+                entry: ObjectId(81),
+            });
+        let current = serde_json::to_value(PersistedGameState::capture(state)).unwrap();
+        assert_eq!(
+            current["state"]["resolution_state_version"],
+            RESOLUTION_STATE_WIRE_VERSION
+        );
+        assert!(
+            serde_json::from_value::<PersistedGameState>(current.clone())
+                .map_err(|error| error.to_string())
+                .and_then(|saved| saved.into_game_state().map_err(|error| error.to_string()))
+                .is_err()
+        );
+        let mut v1 = current;
+        v1["state"]["resolution_state_version"] = Value::from(1);
+        v1["state"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resolution_frames");
+        assert_eq!(v1["state"]["resolution_state_version"], 1);
+        assert_eq!(v1["state"]["resolving_stack_entry"]["id"], 81);
+        assert_eq!(
+            v1["state"]["resolving_stack_outcome"]["Instructions"]["entry"],
+            81
+        );
+        let restored = serde_json::from_value::<PersistedGameState>(v1.clone())
+            .unwrap()
+            .into_game_state()
+            .unwrap();
+        assert!(restored.resolving_stack_entry.is_none());
+        assert!(restored.resolving_trigger_firing.is_none());
+        assert!(restored.resolving_spell_final_part.is_none());
+        assert!(restored.resolving_stack_outcome.is_none());
+        assert!(restored.resolving_stack_object.is_none());
+        assert!(restored.resolution_source_relatch.is_none());
+        assert_eq!(restored.stack.back(), Some(&next));
+
+        v1["state"]["resolving_stack_outcome"] = Value::from("Resolved");
+        assert!(serde_json::from_value::<PersistedGameState>(v1)
+            .map_err(|error| error.to_string())
+            .and_then(|saved| saved.into_game_state().map_err(|error| error.to_string()))
+            .is_err());
     }
 
     fn resolved_draw(source_id: u64) -> ResolvedAbility {
@@ -8357,8 +10181,8 @@ mod tests {
             .latch_immediately_before(Vec::new(), Vec::new())
             .expect("empty batch group retains its pre-delivery latch");
         ResolutionFrame::BatchDelivery(Box::new(PendingBatchDeliveries {
-            library_reorder: None,
             component_delivery_parent: None,
+            library_reorder: None,
             logical_zone_change_group,
             paused_current: None,
             remaining: Vec::new(),
@@ -8373,6 +10197,7 @@ mod tests {
             attempted: Vec::new(),
             zone_change_record_start: state.zone_changes_this_turn.len(),
             deferred_events: Vec::new(),
+            staged: None,
             pre_entry_battlefield: None,
         }))
     }
@@ -8424,6 +10249,7 @@ mod tests {
             attempted: Vec::new(),
             zone_change_record_start: 0,
             deferred_events: Vec::new(),
+            staged: None,
             pre_entry_battlefield: None,
         };
         let parent = batch(
@@ -8438,12 +10264,71 @@ mod tests {
                 parent_group_id,
                 member: identity,
                 expected_event: event.clone(),
+                inherited_arrangements: Vec::new(),
             }),
         );
         let mut stack = ResolutionStack::default();
         stack.push_inner(ResolutionFrame::BatchDelivery(Box::new(parent)));
         stack.push_inner(ResolutionFrame::BatchDelivery(Box::new(child)));
         (stack, identity, event)
+    }
+
+    #[test]
+    fn nested_component_groups_restore_independent_entry_ordinals() {
+        use crate::types::{events::GameEvent, game_state::ZoneChangeRecord};
+        let (mut stack, _, _) = component_batch_pair(309);
+        let mut child = stack.take_active_batch_delivery().unwrap().unwrap();
+        let parent = stack.active_batch_delivery_mut().unwrap();
+        let event = |id| GameEvent::ZoneChanged {
+            object_id: ObjectId(id),
+            from: Some(Zone::Hand),
+            to: Zone::Exile,
+            record: Box::new(ZoneChangeRecord::test_minimal(
+                ObjectId(id),
+                Some(Zone::Hand),
+                Zone::Exile,
+            )),
+        };
+        parent
+            .logical_zone_change_group
+            .append_delivery_events(&[event(10)])
+            .unwrap();
+        child
+            .logical_zone_change_group
+            .append_delivery_events(&[event(11), event(12)])
+            .unwrap();
+        stack.push_batch_delivery(child);
+        let mut wire = serde_json::to_value(stack).unwrap();
+        for frame in wire["frames"].as_array_mut().unwrap() {
+            frame["data"]["logical_zone_change_group"]
+                .as_object_mut()
+                .unwrap()
+                .remove("first_unobserved_entry_ordinal")
+                .unwrap();
+        }
+        let mut restored: ResolutionStack = serde_json::from_value(wire).unwrap();
+        restored
+            .validate(&WaitingFor::Priority {
+                player: PlayerId(0),
+            })
+            .unwrap();
+        restored
+            .active_batch_delivery_mut()
+            .unwrap()
+            .logical_zone_change_group
+            .append_delivery_events(&[event(13)])
+            .unwrap();
+        let mut reloaded: ResolutionStack =
+            serde_json::from_slice(&serde_json::to_vec(&restored).unwrap()).unwrap();
+        let child = reloaded.take_active_batch_delivery().unwrap().unwrap();
+        let parent = reloaded.active_batch_delivery().unwrap();
+        for (group, floor, retained) in [
+            (&parent.logical_zone_change_group, 1, 1),
+            (&child.logical_zone_change_group, 2, 3),
+        ] {
+            assert_eq!(group.first_unobserved_entry_ordinal, floor);
+            assert_eq!(group.all_origin_occurrences.len(), retained);
+        }
     }
 
     #[test]
@@ -8549,6 +10434,363 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    /// Synthetic stack-corruption fixtures: no printed card supplies an invalid
+    /// owner edge. The nearest entry analogue is Genesis Ultimatum delivering
+    /// Ascendant Acolyte and Clone; linked departures model a merged commander.
+    fn retained_component_fixture(seed: u64) -> (ResolutionStack, RetainedBatchOwner) {
+        let (mut stack, _, _) = component_batch_pair(seed);
+        let child = stack.take_active_batch_delivery().unwrap().unwrap();
+        let group = stack
+            .active_batch_delivery()
+            .unwrap()
+            .logical_zone_change_group
+            .logical_group_id;
+        let owner = stack.capture_retained_batch_owner(group).unwrap();
+        stack.push_batch_delivery(child);
+        (stack, owner)
+    }
+
+    #[test]
+    fn retained_batch_owner_preserves_ordinary_child_order() {
+        let mut stack = ResolutionStack::default();
+        stack.push_inner(batch_delivery_frame(330));
+        let pending = stack.active_batch_delivery().unwrap().clone();
+        let group = pending.logical_zone_change_group.logical_group_id;
+        stack.batch_delivery_owner_mut(group).unwrap();
+        stack.park_batch_owner(pending.clone()).unwrap();
+        let owner = stack.capture_retained_batch_owner(group).unwrap();
+        stack.push_inner(continuation_frame(331));
+        stack.push_inner(continuation_frame(332));
+        let before = stack.clone();
+        assert!(stack.batch_delivery_owner_mut(group).is_err());
+        assert!(stack.park_batch_owner(pending.clone()).is_err());
+        assert_eq!(stack, before, "a group census cannot select a buried owner");
+        assert_eq!(
+            stack.retained_batch_delivery_owner(&owner).unwrap(),
+            &pending
+        );
+
+        let mut replacement = pending.clone();
+        replacement.attempted.push(ObjectId(42));
+        stack
+            .repark_retained_batch_owner(replacement.clone(), &owner)
+            .unwrap();
+        assert_eq!(
+            stack.retained_batch_delivery_owner(&owner).unwrap(),
+            &replacement
+        );
+        stack
+            .retained_batch_delivery_owner_mut(&owner)
+            .unwrap()
+            .attempted
+            .clear();
+        assert_eq!(
+            stack, before,
+            "both children remain in their original order"
+        );
+    }
+
+    #[test]
+    fn retained_batch_owner_checks_component_edge_beneath_extra_children() {
+        let (mut valid, owner) = retained_component_fixture(333);
+        let pending = valid.retained_batch_delivery_owner(&owner).unwrap().clone();
+        valid.push_inner(continuation_frame(334));
+        let before = valid.clone();
+        valid.retained_batch_delivery_owner_mut(&owner).unwrap();
+        valid.repark_retained_batch_owner(pending, &owner).unwrap();
+        assert_eq!(valid, before);
+
+        for corruption in 0..4 {
+            let (mut stack, owner) = retained_component_fixture(335 + corruption);
+            let pending = stack.retained_batch_delivery_owner(&owner).unwrap().clone();
+            let child = stack.active_batch_delivery_mut().unwrap();
+            let child_group = child.logical_zone_change_group.logical_group_id;
+            let link = child.component_delivery_parent.as_mut().unwrap();
+            match corruption {
+                0 => link.parent_group_id = child_group,
+                1 => link.member.incarnation += 1,
+                2 => {
+                    link.expected_event = ProposedEvent::zone_change(
+                        link.member.object_id,
+                        Zone::Battlefield,
+                        Zone::Graveyard,
+                        None,
+                    )
+                }
+                3 => child
+                    .logical_zone_change_group
+                    .prospective_battlefield_members
+                    .clear(),
+                _ => unreachable!(),
+            }
+            stack.push_inner(continuation_frame(340));
+            let before = stack.clone();
+            assert!(stack.retained_batch_delivery_owner(&owner).is_err());
+            assert!(stack.retained_batch_delivery_owner_mut(&owner).is_err());
+            assert!(stack.repark_retained_batch_owner(pending, &owner).is_err());
+            assert_eq!(
+                stack, before,
+                "invalid buried edge {corruption} cannot mutate"
+            );
+        }
+    }
+
+    #[test]
+    fn retained_batch_owner_rejects_wrong_group_stale_boundary_and_duplicates() {
+        let (mut stack, owner) = retained_component_fixture(341);
+        let pending = stack.retained_batch_delivery_owner(&owner).unwrap().clone();
+        let child = stack.take_active_batch_delivery().unwrap().unwrap();
+        let child_group = child.logical_zone_change_group.logical_group_id;
+        let before = stack.clone();
+        assert!(stack.capture_retained_batch_owner(child_group).is_err());
+        assert!(stack
+            .repark_retained_batch_owner(child.clone(), &owner)
+            .is_err());
+        assert_eq!(stack, before, "a witness cannot authorize another group");
+
+        let mut duplicate = stack.clone();
+        duplicate.push_batch_delivery(pending.clone());
+        let before = duplicate.clone();
+        assert!(duplicate.retained_batch_delivery_owner(&owner).is_err());
+        assert!(duplicate.retained_batch_delivery_owner_mut(&owner).is_err());
+        assert!(duplicate.batch_delivery_owner_mut(owner.group).is_err());
+        assert!(duplicate.park_batch_owner(pending.clone()).is_err());
+        assert!(duplicate
+            .repark_retained_batch_owner(pending.clone(), &owner)
+            .is_err());
+        assert_eq!(
+            duplicate, before,
+            "duplicates reject even an active matching owner"
+        );
+
+        stack.take_active_batch_delivery().unwrap().unwrap();
+        let before = stack.clone();
+        assert!(stack.retained_batch_delivery_owner(&owner).is_err());
+        assert!(stack
+            .repark_retained_batch_owner(pending.clone(), &owner)
+            .is_err());
+        assert_eq!(stack, before, "a missing retained owner never inserts");
+
+        stack.push_inner(continuation_frame(342));
+        stack.push_batch_delivery(pending.clone());
+        let before = stack.clone();
+        assert!(stack.retained_batch_delivery_owner(&owner).is_err());
+        assert!(stack
+            .repark_retained_batch_owner(pending.clone(), &owner)
+            .is_err());
+        assert_eq!(
+            stack, before,
+            "a displaced owner cannot be recovered by scanning"
+        );
+
+        let mut wrong_slot = ResolutionStack::default();
+        wrong_slot.push_batch_delivery(child);
+        wrong_slot.push_batch_delivery(pending.clone());
+        let before = wrong_slot.clone();
+        assert!(wrong_slot.retained_batch_delivery_owner(&owner).is_err());
+        assert!(wrong_slot
+            .repark_retained_batch_owner(pending, &owner)
+            .is_err());
+        assert_eq!(
+            wrong_slot, before,
+            "a different group at the captured slot rejects"
+        );
+    }
+
+    #[test]
+    fn new_batch_owner_inserts_only_an_absent_valid_linked_parent() {
+        let (mut stack, _, _) = component_batch_pair(343);
+        let child = stack.take_active_batch_delivery().unwrap().unwrap();
+        let pending = stack.take_active_batch_delivery().unwrap().unwrap();
+        stack.push_batch_delivery(child.clone());
+        stack.park_batch_owner(pending.clone()).unwrap();
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack.active_batch_delivery().unwrap(), &child);
+        stack
+            .batch_delivery_owner_mut(pending.logical_zone_change_group.logical_group_id)
+            .unwrap();
+
+        let mut invalid = ResolutionStack::default();
+        let mut child = child;
+        child
+            .component_delivery_parent
+            .as_mut()
+            .unwrap()
+            .member
+            .incarnation += 1;
+        invalid.push_batch_delivery(child);
+        let before = invalid.clone();
+        assert!(invalid.park_batch_owner(pending).is_err());
+        assert_eq!(
+            invalid, before,
+            "invalid insertion validates before any mutation"
+        );
+    }
+
+    #[test]
+    fn detached_batch_parking_checks_the_component_child_before_inserting() {
+        let (mut stack, _, _) = component_batch_pair(344);
+        let mut child = stack.take_active_batch_delivery().unwrap().unwrap();
+        let owner = stack.take_active_batch_delivery().unwrap().unwrap();
+        let boundary = stack.capture_child_boundary();
+        stack.push_batch_delivery(child.clone());
+        stack.push_inner(continuation_frame(345));
+        stack
+            .park_batch_owner_below_children(owner.clone(), boundary)
+            .unwrap();
+        stack
+            .validate(&WaitingFor::Priority {
+                player: PlayerId(0),
+            })
+            .unwrap();
+
+        child
+            .component_delivery_parent
+            .as_mut()
+            .unwrap()
+            .member
+            .incarnation += 1;
+        let mut invalid = ResolutionStack::default();
+        invalid.push_batch_delivery(child);
+        invalid.push_inner(continuation_frame(345));
+        let before = invalid.clone();
+        assert!(invalid
+            .park_batch_owner_below_children(owner, boundary)
+            .is_err());
+        assert_eq!(invalid, before, "a wrong child edge cannot park an owner");
+    }
+
+    /// Synthetic two-member handoff: the installed pause still names A while
+    /// the current delivery delegates B, as in a later merged commander member.
+    fn retained_next_member_fixture(
+        seed: u64,
+    ) -> (ResolutionStack, RetainedBatchOwner, PendingBatchDeliveries) {
+        let mut state = GameState::new_two_player(seed);
+        let a = crate::game::zones::create_object(
+            &mut state,
+            CardId(seed),
+            PlayerId(0),
+            "member A".into(),
+            Zone::Battlefield,
+        );
+        let b = crate::game::zones::create_object(
+            &mut state,
+            CardId(seed + 1),
+            PlayerId(0),
+            "member B".into(),
+            Zone::Battlefield,
+        );
+        let a_ref = ObjectIncarnationRef::of(a, state.objects[&a].incarnation);
+        let b_ref = ObjectIncarnationRef::of(b, state.objects[&b].incarnation);
+        let a_event = ProposedEvent::zone_change(a, Zone::Battlefield, Zone::Library, None);
+        let b_event = ProposedEvent::zone_change(b, Zone::Battlefield, Zone::Library, None);
+        let mut group = state.allocate_logical_zone_change_group(
+            &crate::types::game_state::ZoneChangeAnnouncement::all(&[a, b], Zone::Library),
+        );
+        group
+            .latch_immediately_before(Vec::new(), Vec::new())
+            .unwrap();
+        let mut child_group = state.allocate_logical_zone_change_group(
+            &crate::types::game_state::ZoneChangeAnnouncement::all(&[b], Zone::Library),
+        );
+        child_group
+            .latch_immediately_before(Vec::new(), Vec::new())
+            .unwrap();
+
+        let (mut templates, _, _) = component_batch_pair(seed);
+        let mut child = templates.take_active_batch_delivery().unwrap().unwrap();
+        let mut parent = templates.take_active_batch_delivery().unwrap().unwrap();
+        parent.logical_zone_change_group = group;
+        parent.paused_current = Some(PendingZoneChangeDelivery::new(a_ref, a_event));
+        parent.pre_entry_battlefield = Some(HashSet::from([a, b]));
+        let mut replacement = parent.clone();
+        replacement
+            .logical_zone_change_group
+            .record_delivery_completion(a, crate::types::game_state::ZoneMoveCompletion::Moved)
+            .unwrap();
+        replacement.paused_current = Some(PendingZoneChangeDelivery::new(b_ref, b_event.clone()));
+        replacement.pre_entry_battlefield = None;
+        child.logical_zone_change_group = child_group;
+        child.component_delivery_parent = Some(PendingComponentDeliveryParent {
+            parent_group_id: parent.logical_zone_change_group.logical_group_id,
+            member: b_ref,
+            expected_event: b_event,
+            inherited_arrangements: Vec::new(),
+        });
+        let mut stack = ResolutionStack::default();
+        stack.push_batch_delivery(parent);
+        let owner = stack
+            .capture_retained_batch_owner(replacement.logical_zone_change_group.logical_group_id)
+            .unwrap();
+        stack.push_batch_delivery(child);
+        (stack, owner, replacement)
+    }
+
+    #[test]
+    fn retained_repark_validates_new_member_before_preserving_snapshot() {
+        let (mut stack, owner, replacement) = retained_next_member_fixture(344);
+        let snapshot = match stack
+            .frames
+            .get(stack.frames.below(stack.frames.top().unwrap()).unwrap())
+        {
+            Some(ResolutionFrame::BatchDelivery(parent)) => parent.pre_entry_battlefield.clone(),
+            _ => unreachable!(),
+        };
+        assert!(snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.len() == 2));
+        let child = stack.active_batch_delivery().unwrap().clone();
+        stack.push_inner(continuation_frame(345));
+        let before = stack.clone();
+        assert!(
+            stack.retained_batch_delivery_owner(&owner).is_err(),
+            "ordinary reads validate installed pause A, not delegated member B"
+        );
+        assert_eq!(stack, before);
+        stack
+            .repark_retained_batch_owner(replacement.clone(), &owner)
+            .unwrap();
+        let installed = stack.retained_batch_delivery_owner(&owner).unwrap();
+        let mut expected = replacement;
+        expected.pre_entry_battlefield = snapshot;
+        assert_eq!(
+            installed, &expected,
+            "the new pause keeps the original snapshot"
+        );
+        assert_eq!(
+            stack.frames.iter().nth(1),
+            Some(&ResolutionFrame::BatchDelivery(Box::new(child)))
+        );
+        assert_eq!(
+            stack.last(),
+            before.last(),
+            "the extra child remains on top"
+        );
+        stack.retained_batch_delivery_owner_mut(&owner).unwrap();
+    }
+
+    #[test]
+    fn retained_repark_invalid_new_member_leaves_snapshot_and_stack_unchanged() {
+        let (mut stack, owner, replacement) = retained_next_member_fixture(346);
+        stack
+            .active_batch_delivery_mut()
+            .unwrap()
+            .component_delivery_parent
+            .as_mut()
+            .unwrap()
+            .member
+            .incarnation += 1;
+        stack.push_inner(continuation_frame(347));
+        let before = stack.clone();
+        assert!(stack
+            .repark_retained_batch_owner(replacement, &owner)
+            .is_err());
+        assert_eq!(
+            stack, before,
+            "invalid B cannot transfer the snapshot or replace A"
+        );
     }
 
     /// A `BatchDelivery` owner parked on the resumed member's pre-choice key.
@@ -8917,13 +11159,467 @@ mod tests {
                 moved_count: None,
                 face_down_profile: None,
                 with_entry_effect: None,
+                host_restriction: None,
                 library_placement: None,
                 library_shuffle: crate::types::ability::LibraryShuffleMode::PerObject,
                 enter_attached_to: None,
                 effect_kind: EffectKind::ChangeZone,
             }),
             devour_eligible_snapshot: None,
+            awaiting_batch: None,
         }))
+    }
+
+    /// R4c addendum (a): a marker frame plus a matching staged ChangeZone
+    /// batch, built with the same seed so both name the same logical group.
+    fn marker_and_batch(
+        seed: u64,
+    ) -> (
+        ResolutionFrame,
+        ResolutionFrame,
+        crate::types::identifiers::LogicalZoneChangeGroupId,
+    ) {
+        let ResolutionFrame::ChangeZone(original) = change_zone_frame(seed) else {
+            unreachable!()
+        };
+        let group_id = original
+            .pending
+            .as_ref()
+            .expect("base frame carries an iteration")
+            .logical_zone_change_group
+            .logical_group_id;
+        let marker = ResolutionFrame::ChangeZone(Box::new(ChangeZoneFrame {
+            pending: None,
+            devour_eligible_snapshot: None,
+            awaiting_batch: Some(ChangeZoneBatchMarker {
+                group_id,
+                residency: Default::default(),
+            }),
+        }));
+        let ResolutionFrame::BatchDelivery(mut batch) = batch_delivery_frame(seed) else {
+            unreachable!()
+        };
+        assert_eq!(
+            batch.logical_zone_change_group.logical_group_id, group_id,
+            "fixture premise: same seed names the same group"
+        );
+        batch.completion = Some(
+            crate::types::game_state::BatchCompletion::ChangeZonePopulationSettled {
+                tail: Box::new(crate::types::game_state::ChangeZoneBatchTail {
+                    group_id,
+                    effect_kind: EffectKind::ChangeZone,
+                    source_id: ObjectId(1),
+                    controller: PlayerId(0),
+                    destination: Zone::Graveyard,
+                    count: crate::types::game_state::ChangeZoneCountPolicy::MassAllMembers,
+                    pending_return_result_producer: None,
+                    own_exile_links: crate::types::game_state::OwnExileLinkSettlement::Retain,
+                    entry_collector: Default::default(),
+                    arrangement:
+                        crate::types::game_state::ChangeZoneArrangementPlan::OrdinaryDelivery,
+                }),
+                settled: None,
+            },
+        );
+        (marker, ResolutionFrame::BatchDelivery(batch), group_id)
+    }
+
+    fn marker_stack(marker: ResolutionFrame) -> ResolutionStack {
+        let mut stack = ResolutionStack::default();
+        stack.push_inner(marker);
+        stack
+    }
+
+    fn priority() -> WaitingFor {
+        WaitingFor::Priority {
+            player: PlayerId(0),
+        }
+    }
+
+    /// CR 605.3a + CR 608.2d: an optional offer's frame owns its prompt only
+    /// while no mana ability activated at the offer is asking its own
+    /// question. A `ManaAbility` owner waits on that child prompt (any prompt
+    /// validates beneath it) and is refused at the live offer, so a completion
+    /// path that forgot to hand the prompt back fails loudly; the default
+    /// `Frame` owner stays off the wire.
+    #[test]
+    fn optional_effect_prompt_owner_decides_who_owns_the_offer_prompt() {
+        let stack_with = |prompt_owner| {
+            let mut stack = ResolutionStack::default();
+            stack.push_optional_effect(OptionalEffectFrame {
+                ability: Box::new(resolved_draw(7)),
+                trigger_event: None,
+                trigger_events: Vec::new(),
+                trigger_match_count: None,
+                damage_total: None,
+                return_result_occurrence: None,
+                replacement_action: None,
+                completed_look: Default::default(),
+                parked_poll: None,
+                prompt_owner,
+            });
+            stack
+        };
+        let offer = WaitingFor::OptionalEffectChoice {
+            player: PlayerId(0),
+            decision_subject_id: None,
+            source_id: ObjectId(7),
+            source_display_name: Default::default(),
+            description: None,
+            may_trigger_key: None,
+            same_card_may_trigger_choice_available: false,
+        };
+        // Stand-in for the mana ability's own question: any prompt other than
+        // the offer.
+        let child = WaitingFor::Priority {
+            player: PlayerId(0),
+        };
+
+        let owned = stack_with(OptionalEffectPromptOwner::Frame);
+        owned
+            .validate(&offer)
+            .expect("the frame owns its live offer");
+        assert!(
+            matches!(
+                owned.validate(&child),
+                Err(ResolutionStackError::PromptMismatch { .. })
+            ),
+            "a frame-owned offer refuses any other prompt"
+        );
+
+        let waiting = stack_with(OptionalEffectPromptOwner::ManaAbility);
+        waiting
+            .validate(&child)
+            .expect("the offer waits on the mana ability's own question");
+        assert!(
+            matches!(
+                waiting.validate(&offer),
+                Err(ResolutionStackError::PromptMismatch { .. })
+            ),
+            "a live offer still marked as owned by a mana ability is refused"
+        );
+
+        let frame_wire = serde_json::to_value(&owned).expect("frame-owned stack serializes");
+        assert!(
+            !frame_wire.to_string().contains("prompt_owner"),
+            "the default owner stays off the wire: {frame_wire}"
+        );
+        let waiting_wire = serde_json::to_value(&waiting).expect("waiting stack serializes");
+        let restored: ResolutionStack =
+            serde_json::from_value(waiting_wire).expect("waiting stack decodes");
+        assert_eq!(restored, waiting, "a mana-ability owner survives a save");
+    }
+
+    #[test]
+    fn batch_marker_residency_tolerated_mid_action_rejected_at_rest() {
+        let (mut marker, batch, _) = marker_and_batch(331);
+        let parked_wire = serde_json::to_value(&marker).expect("parked marker serializes");
+        assert!(parked_wire["data"]["awaiting_batch"]
+            .get("residency")
+            .is_none());
+        let ResolutionFrame::ChangeZone(frame) = &mut marker else {
+            unreachable!()
+        };
+        frame.awaiting_batch.as_mut().unwrap().residency = BatchMarkerResidency::Detached;
+        let mut stack = marker_stack(marker.clone());
+        stack.push_inner(ResolutionFrame::OptionalEffect(OptionalEffectFrame {
+            ability: Box::new(resolved_draw(6)),
+            trigger_event: None,
+            trigger_events: Vec::new(),
+            trigger_match_count: None,
+            damage_total: None,
+            return_result_occurrence: None,
+            replacement_action: None,
+            completed_look: Default::default(),
+            parked_poll: None,
+            prompt_owner: OptionalEffectPromptOwner::Frame,
+        }));
+        let waiting = WaitingFor::OpponentMayChoice {
+            player: PlayerId(1),
+            source_id: ObjectId(6),
+            source_display_name: Default::default(),
+            decision_subject_id: None,
+            description: None,
+            remaining: Vec::new(),
+        };
+        stack
+            .validate(&waiting)
+            .expect("a detached run may own a direct-choice child");
+        assert!(stack.validate_at_rest(&waiting).is_err());
+        let mut state = GameState::new_two_player(331);
+        *state.resolution_stack = stack;
+        state.waiting_for = waiting;
+        assert!(ResolutionStateWire::from_game_state(state.clone())
+            .to_value()
+            .is_err());
+        let mut wire = ResolutionStateWire::from_game_state(GameState::new_two_player(331))
+            .to_value()
+            .expect("idle state serializes");
+        wire["resolution_frames"] = serde_json::to_value(&state.resolution_stack).unwrap();
+        wire["waiting_for"] = serde_json::to_value(&state.waiting_for).unwrap();
+        assert!(ResolutionStateWire::from_value(wire).is_err());
+
+        let mut invalid = marker_stack(marker);
+        invalid.push_inner(batch);
+        assert!(
+            invalid.validate(&priority()).is_err(),
+            "detached cannot retain its same-group owner"
+        );
+        let (marker, _, _) = marker_and_batch(332);
+        assert!(
+            marker_stack(marker).validate(&priority()).is_err(),
+            "parked requires its owner"
+        );
+    }
+
+    #[test]
+    fn batch_awaiting_marker_accepts_a_continuation_between_it_and_its_batch() {
+        let (marker, batch, _) = marker_and_batch(311);
+        let mut stack = marker_stack(marker);
+        stack.push_inner(continuation_frame(311));
+        stack.push_inner(batch);
+        assert!(
+            stack.validate(&priority()).is_ok(),
+            "the delivery chain's own continuation may sit between marker and batch"
+        );
+    }
+
+    #[test]
+    fn batch_awaiting_marker_rejects_a_second_pre_batch_continuation() {
+        let (marker, batch, seed) = marker_and_batch(317);
+        let mut stack = marker_stack(marker);
+        stack.push_inner(continuation_frame(seed.0));
+        stack.push_inner(continuation_frame(seed.0 + 1));
+        stack.push_inner(batch);
+        assert!(
+            stack.validate(&priority()).is_err(),
+            "the marker retirement authority only reaches one continuation above the batch; a second would strand the marker"
+        );
+    }
+
+    /// Bottom-to-top projection of a stack: each continuation by its chain's
+    /// source, every other frame by its kind.
+    fn frame_labels(stack: &ResolutionStack) -> Vec<String> {
+        stack
+            .iter()
+            .map(|frame| match frame {
+                ResolutionFrame::AbilityContinuation(continuation) => {
+                    format!("continuation {}", continuation.pending.chain.source_id.0)
+                }
+                other => format!("{:?}", other.kind()),
+            })
+            .collect()
+    }
+
+    /// CR 608.2c: once a staged population's spliced slot holds the
+    /// delivery's own continuation, a later parent continuation goes below the
+    /// marker, and the spliced continuation drains first once the batch settles.
+    #[test]
+    fn staged_population_parent_continuation_goes_below_an_occupied_marker() {
+        let (marker, batch, group_id) = marker_and_batch(320);
+        let spliced = group_id.0;
+        let later = group_id.0 + 1;
+        let mut stack = marker_stack(marker);
+        stack.push_inner(continuation_frame(spliced));
+        stack.push_inner(batch);
+
+        stack
+            .insert_parent_of_active(continuation_frame(later))
+            .expect("the staged population accepts its parent continuation");
+
+        assert_eq!(stack.validate(&priority()), Ok(()));
+        assert_eq!(
+            frame_labels(&stack),
+            [
+                format!("continuation {later}"),
+                "ChangeZone".to_string(),
+                format!("continuation {spliced}"),
+                "BatchDelivery".to_string(),
+            ]
+        );
+        assert!(stack.frames.pop().is_some(), "the batch settles");
+        assert!(stack.take_change_zone_batch_marker_at_top_or_parent(group_id));
+        assert_eq!(
+            frame_labels(&stack),
+            [
+                format!("continuation {later}"),
+                format!("continuation {spliced}"),
+            ],
+            "the spliced continuation is on top and drains first"
+        );
+    }
+
+    /// CR 608.2c: with the spliced slot still free, a parent continuation
+    /// keeps today's placement directly below the batch.
+    #[test]
+    fn staged_population_parent_continuation_fills_a_free_spliced_slot() {
+        let (marker, batch, group_id) = marker_and_batch(321);
+        let mut stack = marker_stack(marker);
+        stack.push_inner(batch);
+
+        stack
+            .insert_parent_of_active(continuation_frame(group_id.0))
+            .expect("the batch accepts its parent continuation");
+
+        assert_eq!(stack.validate(&priority()), Ok(()));
+        assert_eq!(
+            frame_labels(&stack),
+            [
+                "ChangeZone".to_string(),
+                format!("continuation {}", group_id.0),
+                "BatchDelivery".to_string(),
+            ]
+        );
+    }
+
+    /// CR 608.2c: only a continuation is placed below the marker; any other
+    /// parent frame keeps today's placement, which the marker block rejects.
+    #[test]
+    fn staged_population_parent_rule_is_continuation_only() {
+        let (marker, batch, group_id) = marker_and_batch(322);
+        let mut stack = marker_stack(marker);
+        stack.push_inner(continuation_frame(group_id.0));
+        stack.push_inner(batch);
+
+        stack
+            .insert_parent_of_active(ResolutionFrame::PostReplacement(
+                PostReplacementDrainStack::default(),
+            ))
+            .expect("the active batch accepts an immediate parent");
+
+        assert!(
+            stack.validate(&priority()).is_err(),
+            "a non-continuation parent still lands between marker and batch"
+        );
+    }
+
+    #[test]
+    fn batch_awaiting_marker_accepts_continuations_above_the_batch() {
+        let (marker, batch, seed) = marker_and_batch(318);
+        let mut stack = marker_stack(marker);
+        stack.push_inner(continuation_frame(seed.0));
+        stack.push_inner(batch);
+        stack.push_inner(continuation_frame(seed.0 + 1));
+        assert!(
+            stack.validate(&priority()).is_ok(),
+            "frames above the batch are its own delivery child stack, not 'between'"
+        );
+    }
+
+    /// CR 608.2c: an awaiting-batch marker is retained state. Two
+    /// stacks that differ only in marker presence or group must not compare
+    /// equal; only a Devour-only sidecar stays excluded from `GameState`
+    /// equality.
+    #[test]
+    fn game_state_eq_includes_awaiting_batch_markers() {
+        let (marker, _batch, seed) = marker_and_batch(319);
+        let bare = ResolutionStack::default();
+        let with_marker = marker_stack(marker);
+        assert!(
+            !bare.game_state_eq(&with_marker),
+            "a retained marker is not equal to no marker"
+        );
+        assert!(!with_marker.game_state_eq(&bare));
+
+        let other_group = ResolutionFrame::ChangeZone(Box::new(ChangeZoneFrame {
+            pending: None,
+            devour_eligible_snapshot: None,
+            awaiting_batch: Some(ChangeZoneBatchMarker {
+                group_id: crate::types::identifiers::LogicalZoneChangeGroupId(seed.0 + 1),
+                residency: Default::default(),
+            }),
+        }));
+        assert!(
+            !marker_stack(other_group).game_state_eq(&with_marker),
+            "markers of different groups are different states"
+        );
+
+        // The legacy Devour-only sidecar keeps its exclusion.
+        let mut sidecar = ResolutionStack::default();
+        sidecar.push_inner(ResolutionFrame::ChangeZone(Box::new(ChangeZoneFrame {
+            pending: None,
+            devour_eligible_snapshot: Some(HashSet::from([ObjectId(1)])),
+            awaiting_batch: None,
+        })));
+        assert!(
+            bare.game_state_eq(&sidecar),
+            "a Devour-only sidecar remains excluded from equality"
+        );
+    }
+
+    #[test]
+    fn batch_awaiting_marker_accepts_the_immediate_batch() {
+        let (marker, batch, _) = marker_and_batch(312);
+        let mut stack = marker_stack(marker);
+        stack.push_inner(batch);
+        assert!(stack.validate(&priority()).is_ok());
+    }
+
+    #[test]
+    fn batch_awaiting_marker_rejects_an_unrelated_intervening_frame() {
+        let (marker, batch, seed) = marker_and_batch(313);
+        let mut stack = marker_stack(marker);
+        stack.push_inner(change_zone_frame(seed.0 + 1));
+        stack.push_inner(batch);
+        assert!(
+            stack.validate(&priority()).is_err(),
+            "only delivery-chain frames may sit between marker and batch"
+        );
+    }
+
+    #[test]
+    fn batch_awaiting_marker_rejects_a_wrong_group() {
+        let (marker, _batch, seed) = marker_and_batch(314);
+        let mut stack = marker_stack(marker);
+        stack.push_inner(batch_delivery_frame(seed.0 + 1));
+        assert!(
+            stack.validate(&priority()).is_err(),
+            "a batch of another group cannot satisfy the marker"
+        );
+    }
+
+    #[test]
+    fn batch_awaiting_marker_rejects_duplicate_matching_batches() {
+        let (marker, batch, _) = marker_and_batch(315);
+        let mut stack = marker_stack(marker);
+        stack.push_inner(batch.clone());
+        stack.push_inner(batch);
+        assert!(
+            stack.validate(&priority()).is_err(),
+            "duplicate matching batches are ambiguous"
+        );
+    }
+
+    #[test]
+    fn batch_awaiting_marker_rejects_a_mismatched_completion() {
+        let (marker, mut batch, seed) = marker_and_batch(316);
+        let ResolutionFrame::BatchDelivery(owner) = &mut batch else {
+            unreachable!()
+        };
+        owner.completion = Some(
+            crate::types::game_state::BatchCompletion::ChangeZonePopulationSettled {
+                tail: Box::new(crate::types::game_state::ChangeZoneBatchTail {
+                    group_id: crate::types::identifiers::LogicalZoneChangeGroupId(seed.0 + 1),
+                    effect_kind: EffectKind::ChangeZone,
+                    source_id: ObjectId(1),
+                    controller: PlayerId(0),
+                    destination: Zone::Graveyard,
+                    count: crate::types::game_state::ChangeZoneCountPolicy::MassAllMembers,
+                    pending_return_result_producer: None,
+                    own_exile_links: crate::types::game_state::OwnExileLinkSettlement::Retain,
+                    entry_collector: Default::default(),
+                    arrangement:
+                        crate::types::game_state::ChangeZoneArrangementPlan::OrdinaryDelivery,
+                }),
+                settled: None,
+            },
+        );
+        let mut stack = marker_stack(marker);
+        stack.push_inner(batch);
+        assert!(
+            stack.validate(&priority()).is_err(),
+            "the completion must name the marker's group"
+        );
     }
 
     /// Constructed older carrier shapes pin the versioned ingress contract;
@@ -8981,7 +11677,6 @@ mod tests {
             assert_eq!(pending.duration, duration, "v{version}");
         }
     }
-
     fn paused_post_replacement_frame() -> ResolutionFrame {
         let mut drains = PostReplacementDrainStack::default();
         let installed = drains.install(
@@ -9123,10 +11818,46 @@ mod tests {
 
     fn restore_v1_mutate_merge_fixture(state: GameState, pending: PendingMutateMerge) -> GameState {
         assert!(state.resolution_stack.is_empty());
+        let mut typed = state.clone();
+        typed.push_mutate_merge_frame(pending.clone());
+        let typed = serde_json::to_value(ResolutionStateWire::from_game_state(typed)).unwrap();
         let mut v1 = serde_json::to_value(state).expect("legacy fixture serializes");
         v1["pending_mutate_merge"] =
             serde_json::to_value(pending).expect("legacy mutate-merge serializes");
         v1["resolution_state_version"] = Value::from(LEGACY_RESOLUTION_STATE_WIRE_VERSION);
+
+        for save in [&v1, &typed] {
+            for allocator in ["next_command_ordinal", "next_settlement_node_ordinal"] {
+                let mut exhausted = save.clone();
+                exhausted["resolved_rules_journal"][allocator] = u64::MAX.into();
+                let error = serde_json::from_value::<ResolutionStateWire>(exhausted).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("persisted resolved-rules journal is exhausted"),
+                    "{error}"
+                );
+            }
+        }
+        let mut retired = serde_json::from_value::<ResolutionStateWire>(typed)
+            .unwrap()
+            .into_game_state();
+        assert_eq!(
+            retired.waiting_for,
+            WaitingFor::Priority {
+                player: retired.active_player
+            }
+        );
+        assert!(retired.active_mutate_merge_frame().is_none());
+        let before = retired.clone();
+        apply_as_current(
+            &mut retired,
+            GameAction::ChooseMutateMergeSide {
+                side: MergeSide::Top,
+            },
+        )
+        .expect_err("the pinless typed choice is stale");
+        assert_eq!(retired, before);
 
         let wire: ResolutionStateWire =
             serde_json::from_value(v1).expect("v1 mutate-merge fixture converts through the wire");
@@ -9581,18 +12312,22 @@ mod tests {
 
         let mut optional_effect = ResolutionStack::default();
         optional_effect.push_inner(ResolutionFrame::OptionalEffect(OptionalEffectFrame {
+            completed_look: Default::default(),
             parked_poll: None,
             ability: Box::new(resolved_draw(6)),
             trigger_event: None,
             trigger_events: Vec::new(),
             trigger_match_count: None,
+            damage_total: None,
             return_result_occurrence: None,
             replacement_action: None,
+            prompt_owner: OptionalEffectPromptOwner::Frame,
         }));
         optional_effect
             .validate(&WaitingFor::OpponentMayChoice {
                 player: PlayerId(1),
                 source_id: ObjectId(6),
+                source_display_name: Default::default(),
                 decision_subject_id: None,
                 description: None,
                 remaining: Vec::new(),
@@ -9603,6 +12338,7 @@ mod tests {
             optional_effect.validate(&WaitingFor::OpponentMayChoice {
                 player: PlayerId(1),
                 source_id: ObjectId(6),
+                source_display_name: Default::default(),
                 decision_subject_id: None,
                 description: None,
                 remaining: Vec::new(),
@@ -9672,13 +12408,16 @@ mod tests {
         optional_state.waiting_for = waiting_for;
         let mut optional_frames = ResolutionStack::default();
         optional_frames.push_inner(ResolutionFrame::OptionalEffect(OptionalEffectFrame {
+            completed_look: Default::default(),
             parked_poll: None,
             ability: Box::new(resolved_draw(10)),
             trigger_event: None,
             trigger_events: Vec::new(),
             trigger_match_count: None,
+            damage_total: None,
             return_result_occurrence: None,
             replacement_action: None,
+            prompt_owner: OptionalEffectPromptOwner::Frame,
         }));
         let optional_payload = v2_fixture_with_frames(optional_state, optional_frames);
         let restored: ResolutionStateWire = serde_json::from_value(optional_payload)
@@ -9760,13 +12499,16 @@ mod tests {
 
     fn opponent_may_owner_frame() -> ResolutionFrame {
         ResolutionFrame::OptionalEffect(OptionalEffectFrame {
+            completed_look: Default::default(),
             parked_poll: None,
             ability: Box::new(resolved_draw(7)),
             trigger_event: None,
             trigger_events: Vec::new(),
             trigger_match_count: None,
+            damage_total: None,
             return_result_occurrence: None,
             replacement_action: None,
+            prompt_owner: OptionalEffectPromptOwner::Frame,
         })
     }
 
@@ -9774,6 +12516,7 @@ mod tests {
         WaitingFor::OpponentMayChoice {
             player: PlayerId(1),
             source_id: ObjectId(7),
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             remaining: Vec::new(),
@@ -10121,6 +12864,7 @@ mod tests {
             event: None,
             events: Vec::new(),
             match_count: Some(2),
+            damage_total: None,
             die_result: None,
         };
         let restored = restore_v1_ability_fixture(
@@ -10330,18 +13074,22 @@ mod tests {
     fn validation_admits_the_live_direct_choice_owner_above_a_paused_drain_pair() {
         let optional_effect_frame = || {
             ResolutionFrame::OptionalEffect(OptionalEffectFrame {
+                completed_look: Default::default(),
                 parked_poll: None,
                 ability: Box::new(resolved_draw(81)),
                 trigger_event: None,
                 trigger_events: Vec::new(),
                 trigger_match_count: None,
+                damage_total: None,
                 return_result_occurrence: None,
                 replacement_action: None,
+                prompt_owner: OptionalEffectPromptOwner::Frame,
             })
         };
         let opponent_may = WaitingFor::OpponentMayChoice {
             player: PlayerId(1),
             source_id: ObjectId(81),
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             remaining: Vec::new(),
@@ -10427,6 +13175,7 @@ mod tests {
         repeated.waiting_for = WaitingFor::OptionalEffectChoice {
             player: PlayerId(0),
             source_id: ObjectId(100),
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             may_trigger_key: None,
@@ -10455,6 +13204,7 @@ mod tests {
         optional.waiting_for = WaitingFor::OptionalEffectChoice {
             player: PlayerId(0),
             source_id: ObjectId(102),
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             may_trigger_key: None,
@@ -10463,13 +13213,16 @@ mod tests {
         let mut optional = restore_v1_optional_effect_fixture(
             optional,
             OptionalEffectFrame {
+                completed_look: Default::default(),
                 parked_poll: None,
                 ability: Box::new(resolved_draw(102)),
                 trigger_event: None,
                 trigger_events: Vec::new(),
                 trigger_match_count: None,
+                damage_total: None,
                 return_result_occurrence: None,
                 replacement_action: None,
+                prompt_owner: OptionalEffectPromptOwner::Frame,
             },
         );
         apply_as_current(
@@ -10520,6 +13273,7 @@ mod tests {
             PendingProliferateActions {
                 actor: PlayerId(0),
                 source_id: ObjectId(104),
+                referent_set: None,
                 remaining: 0,
             },
         );
@@ -10548,15 +13302,21 @@ mod tests {
                 merging_id,
                 target_id,
                 controller: PlayerId(0),
+                spell_pin: None,
+                host_pin: None,
+                report: MergeReport::Published,
             },
         );
+        assert!(matches!(mutate.waiting_for, WaitingFor::Priority { .. }));
+        let before = mutate.clone();
         apply_as_current(
             &mut mutate,
             GameAction::ChooseMutateMergeSide {
                 side: MergeSide::Top,
             },
         )
-        .expect("mutate fixture resumes through the real merge-choice action");
+        .expect_err("a pinless legacy choice was retired on restore");
+        assert_eq!(mutate, before);
         assert!(mutate.active_mutate_merge_frame().is_none());
         assert_eq!(
             mutate
@@ -10564,8 +13324,9 @@ mod tests {
                 .get(&target_id)
                 .expect("merged target remains in the object map")
                 .merged_components,
-            vec![merging_id, target_id]
+            Vec::<ObjectId>::new()
         );
+        assert!(mutate.objects[&merging_id].merged_components.is_empty());
         assert_reserializes_current_only(mutate);
     }
 
@@ -10661,6 +13422,10 @@ mod tests {
                 next_iteration: 0,
                 total_iterations: 0,
                 order_fixed: None,
+                staged_copies: None,
+                spell_copy_sources: Default::default(),
+                spell_copy_base_counts: None,
+                created_tokens: None,
             },
         ));
         assert!(repeat_for.active_repeat_for().is_none());
@@ -10723,6 +13488,7 @@ mod tests {
                 total: 0,
                 applied_total: 0,
                 in_flight: None,
+                result_producer: None,
             },
         ));
         assert!(counter_removals.active_counter_removals().is_none());
@@ -10748,8 +13514,8 @@ mod tests {
             .latch_immediately_before(Vec::new(), Vec::new())
             .expect("empty batch group retains its pre-delivery latch");
         let pending = PendingBatchDeliveries {
-            library_reorder: None,
             component_delivery_parent: None,
+            library_reorder: None,
             logical_zone_change_group,
             paused_current: None,
             remaining: Vec::new(),
@@ -10764,6 +13530,7 @@ mod tests {
             attempted: Vec::new(),
             zone_change_record_start: batch.zone_changes_this_turn.len(),
             deferred_events: Vec::new(),
+            staged: None,
             pre_entry_battlefield: None,
         };
         let mut batch = restore_v1_batch_delivery_fixture(batch, pending.clone());
@@ -10964,17 +13731,21 @@ mod tests {
         let mut per_player = restore_v1_per_player_zone_choice_fixture(
             per_player,
             PendingPerPlayerZoneChoice {
+                completed_players: Vec::new(),
+                deferred_substitutes: Default::default(),
+                prior_choices: Default::default(),
                 ability: Box::new(choose_from_zone),
                 remaining_players: Vec::new(),
                 accumulated: false,
                 current: None,
                 nominee: None,
                 tracked_pool: None,
+                choice_result: None,
             },
         );
         crate::game::effects::choose_from_zone::drain_active_per_player_zone_choice(
             &mut per_player,
-            &[],
+            None,
             &mut Vec::new(),
         );
         assert!(per_player.active_per_player_zone_choice().is_none());
@@ -11721,6 +14492,7 @@ mod tests {
             convoked_creatures: Vec::new(),
         };
         spell.pending_replacement = Some(crate::types::game_state::PendingReplacement {
+            damage_delivery_owner: None,
             settled_damage_guards: Vec::new(),
             proposed: ProposedEvent::Destroy {
                 object_id: bear,
@@ -11728,7 +14500,9 @@ mod tests {
                 cant_regenerate: false,
                 applied: HashSet::new(),
             },
+            token_substitute: None,
             sacrifice_provenance: None,
+            destroy_provenance: None,
             candidates: vec![ReplacementId {
                 source: bear,
                 index: 0,
@@ -11743,6 +14517,7 @@ mod tests {
             exile_tracking: ZoneDeliveryExileTracking::None,
             excess_recipient: None,
             lifelink_bonus: 0,
+            source_incarnation: None,
             may_cost_paid: false,
             may_cost_remaining: None,
             delivery_boundary: None,
@@ -11873,6 +14648,7 @@ mod tests {
             serde_json::to_value(PendingProliferateActions {
                 actor: PlayerId(0),
                 source_id: ObjectId(151),
+                referent_set: None,
                 remaining: 0,
             })
             .expect("legacy proliferate serializes");
@@ -11884,6 +14660,7 @@ mod tests {
         buried_optional.waiting_for = WaitingFor::OptionalEffectChoice {
             player: PlayerId(0),
             source_id: ObjectId(151),
+            source_display_name: Default::default(),
             decision_subject_id: None,
             description: None,
             may_trigger_key: None,
@@ -11891,13 +14668,16 @@ mod tests {
         };
         let mut buried_optional_frames = ResolutionStack::default();
         buried_optional_frames.push_inner(ResolutionFrame::OptionalEffect(OptionalEffectFrame {
+            completed_look: Default::default(),
             parked_poll: None,
             ability: Box::new(resolved_draw(151)),
             trigger_event: None,
             trigger_events: Vec::new(),
             trigger_match_count: None,
+            damage_total: None,
             return_result_occurrence: None,
             replacement_action: None,
+            prompt_owner: OptionalEffectPromptOwner::Frame,
         }));
         buried_optional_frames.push_inner(continuation_frame(151));
         assert!(
@@ -11912,6 +14692,7 @@ mod tests {
             event: None,
             events: Vec::new(),
             match_count: None,
+            damage_total: None,
             die_result: None,
         };
         let mut orphan_choose_context =
@@ -12222,7 +15003,10 @@ mod tests {
     fn current_logical_zone_owners_require_prospective_entrants() {
         for batch in [false, true] {
             let mut wire = logical_zone_owner_wire(batch);
-            assert_eq!(wire["resolution_state_version"], Value::from(15));
+            assert_eq!(
+                wire["resolution_state_version"],
+                Value::from(RESOLUTION_STATE_WIRE_VERSION)
+            );
             serde_json::from_value::<ResolutionStateWire>(wire.clone())
                 .expect("reach: the complete current owner restores");
             logical_zone_owner_group(&mut wire, batch).remove("prospective_entrants");
@@ -12247,6 +15031,1183 @@ mod tests {
                 assert!(serde_json::from_value::<ResolutionStateWire>(wire).is_err());
             }
         }
+    }
+
+    /// A decode-valid `TokenSpec` payload for migration fixtures: only the
+    /// required keys, since every consumer here reads `applied` sets.
+    fn legacy_token_spec_json(name: &str) -> Value {
+        serde_json::json!({
+            "characteristics": {
+                "display_name": name,
+                "power": 1,
+                "toughness": 1,
+                "core_types": ["Creature"],
+                "subtypes": [name],
+                "supertypes": [],
+                "colors": ["White"],
+                "keywords": [],
+            },
+            "script_name": name,
+            "static_abilities": [],
+            "enter_with_counters": [],
+            "tapped": false,
+            "enters_attacking": false,
+            "sacrifice_at": null,
+            "source_id": 7,
+            "controller": 0,
+        })
+    }
+
+    fn legacy_applied_key_json(source: u64, index: u64) -> Value {
+        serde_json::to_value(AppliedReplacementKey::object(ObjectId(source), index))
+            .expect("an applied key serializes")
+    }
+
+    /// A legacy compound `CreateToken` proposal: the event shared set plus one
+    /// appended payload per `batches` entry (`(name, owner, applied)`, where a
+    /// `None` applied omits the key exactly as the released writer did).
+    fn legacy_compound_proposed_json(
+        event_applied: Option<Value>,
+        batches: Vec<(&str, u8, Option<Value>)>,
+    ) -> Value {
+        let mut create_token = serde_json::Map::new();
+        create_token.insert("owner".to_string(), Value::from(0));
+        create_token.insert("spec".to_string(), legacy_token_spec_json("Soldier"));
+        create_token.insert("count".to_string(), Value::from(2));
+        if let Some(applied) = event_applied {
+            create_token.insert("applied".to_string(), applied);
+        }
+        let appended = batches
+            .into_iter()
+            .map(|(name, owner, applied)| {
+                let mut batch = serde_json::Map::new();
+                batch.insert("owner".to_string(), Value::from(owner));
+                batch.insert("spec".to_string(), legacy_token_spec_json(name));
+                batch.insert("count".to_string(), Value::from(2));
+                if let Some(applied) = applied {
+                    batch.insert("applied".to_string(), applied);
+                }
+                Value::Object(batch)
+            })
+            .collect::<Vec<_>>();
+        create_token.insert("appended".to_string(), Value::Array(appended));
+        let mut proposed = serde_json::Map::new();
+        proposed.insert("CreateToken".to_string(), Value::Object(create_token));
+        Value::Object(proposed)
+    }
+
+    /// A current wire parked on a replacement choice whose proposal is
+    /// `proposed`, stamped with `version`. Prompt and candidates come from the
+    /// shared pending fixture; only the proposal is replaced.
+    fn legacy_compound_wire(proposed: Value, version: u64) -> Value {
+        let mut wire =
+            serde_json::to_value(ResolutionStateWire::from_game_state(state_with_pending()))
+                .expect("a parked replacement serializes");
+        wire["pending_replacement"]["proposed"] = proposed;
+        wire["resolution_state_version"] = Value::from(version);
+        wire
+    }
+
+    fn restored_pending_create_token(restored: &ResolutionStateWire) -> Value {
+        serde_json::to_value(restored).expect("the restored park writes")["pending_replacement"]
+            ["proposed"]["CreateToken"]
+            .clone()
+    }
+
+    #[test]
+    fn legacy_compound_token_batches_inherit_the_event_shared_applied_set() {
+        let event_applied = Value::Array(vec![legacy_applied_key_json(9, 0)]);
+        let wire = legacy_compound_wire(
+            legacy_compound_proposed_json(Some(event_applied.clone()), vec![("Squirrel", 0, None)]),
+            LEGACY_SHARED_TOKEN_BATCH_APPLIED_RESOLUTION_STATE_WIRE_VERSION,
+        );
+        let restored = serde_json::from_value::<ResolutionStateWire>(wire)
+            .expect("a v15 compound park restores");
+        assert_eq!(
+            restored_pending_create_token(&restored)["appended"][0]["applied"],
+            event_applied,
+            "the key-less batch inherits the event shared set (CR 614.5)"
+        );
+    }
+
+    #[test]
+    fn compound_token_batches_with_an_applied_key_are_untouched() {
+        // Multi-authority hostile: the first batch carries its own set
+        // (current-writer authority) while its sibling omits the key (legacy
+        // authority) — each keeps/fills independently.
+        let event_applied = Value::Array(vec![legacy_applied_key_json(9, 0)]);
+        let own_set = Value::Array(vec![legacy_applied_key_json(11, 3)]);
+        let wire = legacy_compound_wire(
+            legacy_compound_proposed_json(
+                Some(event_applied.clone()),
+                vec![("Squirrel", 0, Some(own_set.clone())), ("Food", 0, None)],
+            ),
+            LEGACY_SHARED_TOKEN_BATCH_APPLIED_RESOLUTION_STATE_WIRE_VERSION,
+        );
+        let restored = serde_json::from_value::<ResolutionStateWire>(wire)
+            .expect("a v15 mixed compound park restores");
+        let create_token = restored_pending_create_token(&restored);
+        assert_eq!(
+            create_token["appended"][0]["applied"], own_set,
+            "a present key keeps its own set"
+        );
+        assert_eq!(
+            create_token["appended"][1]["applied"], event_applied,
+            "the key-less sibling still inherits the event set"
+        );
+    }
+
+    #[test]
+    fn legacy_compound_token_batch_migration_is_idempotent() {
+        let event_applied = Value::Array(vec![legacy_applied_key_json(9, 0)]);
+        let mut value = serde_json::json!({
+            "pending_replacement": {
+                "proposed": legacy_compound_proposed_json(
+                    Some(event_applied),
+                    vec![("Squirrel", 0, None)],
+                ),
+            },
+        });
+        migrate_legacy_token_batch_applied_sets(
+            &mut value,
+            LEGACY_SHARED_TOKEN_BATCH_APPLIED_RESOLUTION_STATE_WIRE_VERSION,
+        );
+        let once = value.clone();
+        assert!(
+            once["pending_replacement"]["proposed"]["CreateToken"]["appended"][0]
+                .get("applied")
+                .is_some(),
+            "reach: the first run fills the key-less batch"
+        );
+        migrate_legacy_token_batch_applied_sets(
+            &mut value,
+            LEGACY_SHARED_TOKEN_BATCH_APPLIED_RESOLUTION_STATE_WIRE_VERSION,
+        );
+        assert_eq!(value, once, "the second run is a fixed point");
+    }
+
+    #[test]
+    fn legacy_compound_token_batches_fill_empty_when_the_event_set_is_absent() {
+        // The migration itself never refuses: an absent event set fills empty.
+        // (The strict typed decode still requires the event key; this row pins
+        // the migration's half only.)
+        let mut value = serde_json::json!({
+            "pending_replacement": {
+                "proposed": legacy_compound_proposed_json(None, vec![("Squirrel", 0, None)]),
+            },
+        });
+        migrate_legacy_token_batch_applied_sets(
+            &mut value,
+            LEGACY_SHARED_TOKEN_BATCH_APPLIED_RESOLUTION_STATE_WIRE_VERSION,
+        );
+        assert_eq!(
+            value["pending_replacement"]["proposed"]["CreateToken"]["appended"][0]["applied"],
+            serde_json::json!([]),
+        );
+    }
+
+    #[test]
+    fn legacy_compound_token_batches_do_not_default_malformed_applied_keys() {
+        for malformed in [Value::Null, Value::Bool(false)] {
+            let event_applied = Value::Array(vec![legacy_applied_key_json(9, 0)]);
+            let wire = legacy_compound_wire(
+                legacy_compound_proposed_json(
+                    Some(event_applied),
+                    vec![("Squirrel", 0, Some(malformed))],
+                ),
+                LEGACY_SHARED_TOKEN_BATCH_APPLIED_RESOLUTION_STATE_WIRE_VERSION,
+            );
+            // A fill would make this decode; the error proves the present key
+            // — however malformed — was left for the strict decoder to refuse.
+            assert!(
+                serde_json::from_value::<ResolutionStateWire>(wire).is_err(),
+                "a malformed present key is refused, not defaulted"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_token_batch_migration_skips_non_compound_parks() {
+        let event_applied = Value::Array(vec![legacy_applied_key_json(9, 0)]);
+        // A non-compound CreateToken (empty appended) restores without batches.
+        let wire = legacy_compound_wire(
+            legacy_compound_proposed_json(Some(event_applied.clone()), vec![]),
+            LEGACY_SHARED_TOKEN_BATCH_APPLIED_RESOLUTION_STATE_WIRE_VERSION,
+        );
+        let create_token = restored_pending_create_token(
+            &serde_json::from_value::<ResolutionStateWire>(wire)
+                .expect("a v15 non-compound park restores"),
+        );
+        assert!(
+            create_token
+                .get("appended")
+                .is_none_or(|batches| { batches.as_array().is_some_and(Vec::is_empty) }),
+            "no batches are invented"
+        );
+        // A missing appended key decodes through its serde default.
+        let mut proposed =
+            legacy_compound_proposed_json(Some(event_applied.clone()), vec![("Squirrel", 0, None)]);
+        proposed["CreateToken"]
+            .as_object_mut()
+            .expect("a CreateToken object")
+            .remove("appended");
+        let wire = legacy_compound_wire(
+            proposed,
+            LEGACY_SHARED_TOKEN_BATCH_APPLIED_RESOLUTION_STATE_WIRE_VERSION,
+        );
+        serde_json::from_value::<ResolutionStateWire>(wire)
+            .expect("a v15 park without appended restores");
+        // A non-CreateToken proposal is not a compound park.
+        let wire = legacy_compound_wire(
+            serde_json::json!({"Destroy": {
+                "object_id": 7,
+                "source": null,
+                "cant_regenerate": false,
+                "applied": [],
+            }}),
+            LEGACY_SHARED_TOKEN_BATCH_APPLIED_RESOLUTION_STATE_WIRE_VERSION,
+        );
+        serde_json::from_value::<ResolutionStateWire>(wire).expect("a v15 Destroy park restores");
+        // A null or absent pending_replacement has no root to visit.
+        for null_pending in [true, false] {
+            let mut wire = legacy_compound_wire(
+                legacy_compound_proposed_json(Some(event_applied.clone()), vec![]),
+                LEGACY_SHARED_TOKEN_BATCH_APPLIED_RESOLUTION_STATE_WIRE_VERSION,
+            );
+            if null_pending {
+                wire["pending_replacement"] = Value::Null;
+            } else {
+                wire.as_object_mut()
+                    .expect("a wire object")
+                    .remove("pending_replacement");
+            }
+            serde_json::from_value::<ResolutionStateWire>(wire)
+                .expect("a v15 wire without a park restores");
+        }
+    }
+
+    #[test]
+    fn current_wire_version_and_supported_predecessors() {
+        let wire = serde_json::to_value(ResolutionStateWire::from_game_state(
+            GameState::new_two_player(42),
+        ))
+        .expect("wire serializes");
+        assert_eq!(RESOLUTION_STATE_WIRE_VERSION, 26);
+        assert_eq!(
+            wire["resolution_state_version"],
+            Value::from(RESOLUTION_STATE_WIRE_VERSION)
+        );
+        for version in [
+            16,
+            17,
+            18,
+            19,
+            20,
+            LEGACY_CLEANUP_RESOLUTION_STATE_WIRE_VERSION,
+            22,
+            LEGACY_COORDINATED_REVEAL_RESOLUTION_STATE_WIRE_VERSION,
+            24,
+            25,
+        ] {
+            let mut predecessor = wire.clone();
+            predecessor["resolution_state_version"] = Value::from(version);
+            serde_json::from_value::<ResolutionStateWire>(predecessor)
+                .expect("a supported predecessor still decodes");
+        }
+        let mut future = wire;
+        future["resolution_state_version"] = Value::from(RESOLUTION_STATE_WIRE_VERSION + 1);
+        let error = serde_json::from_value::<ResolutionStateWire>(future)
+            .expect_err("an unknown version is refused")
+            .to_string();
+        assert!(
+            error.contains("unsupported resolution_state_version"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn current_wire_round_trips_and_reports_the_approved_destruction() {
+        use crate::game::scenario::{GameScenario, P0, P1};
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(crate::types::phase::Phase::PreCombatMain);
+        let host = scenario.add_creature(P0, "Grizzly Bears", 2, 2).id();
+        let aura = scenario.add_enchantment_from_oracle(P0, "Hyena Umbra",
+            "Enchant creature\nEnchanted creature gets +1/+1 and has first strike.\nUmbra armor (If enchanted creature would be destroyed, instead remove all damage from it and destroy this Aura.)")
+            .with_subtypes(vec!["Aura"]).id();
+        scenario.add_enchantment_from_oracle(P1, "Rest in Peace",
+            "When this enchantment enters, exile all graveyards.\nIf a card or token would be put into a graveyard from anywhere, exile it instead.");
+        scenario.add_enchantment_from_oracle(P1, "Leyline of the Void",
+            "If this card is in your opening hand, you may begin the game with it on the battlefield.\nIf a card would be put into an opponent's graveyard from anywhere, exile it instead.");
+        let day = scenario
+            .add_spell_to_hand_from_oracle(P0, "Day of Judgment", false, "Destroy all creatures.")
+            .id();
+        let mut runner = scenario.build();
+        crate::game::effects::attach::attach_to(runner.state_mut(), aura, host);
+        crate::game::layers::flush_layers(runner.state_mut());
+        runner.cast(day).resolve();
+        assert!(matches!(
+            runner.state().waiting_for,
+            WaitingFor::ReplacementChoice { .. }
+        ));
+        // CR 701.8a + CR 614.5: current children own exact outer approval.
+        let approval = |state: &GameState| {
+            state
+                .active_batch_delivery()
+                .unwrap()
+                .staged
+                .as_ref()
+                .unwrap()
+                .members
+                .iter()
+                .find(|member| member.identity.object_id == aura)
+                .unwrap()
+                .approved_outer
+                .clone()
+                .unwrap()
+        };
+        let expected = approval(runner.state());
+        assert!(
+            matches!(&expected, ProposedEvent::Destroy { object_id, source, applied, .. }
+            if *object_id == aura && *source == Some(day)
+                && applied.contains(&crate::types::proposed_event::AppliedReplacementKey::object(aura, u64::MAX - 2)))
+        );
+        let wire =
+            serde_json::to_value(ResolutionStateWire::from_game_state(runner.state().clone()))
+                .expect("wire serializes");
+        assert_eq!(
+            wire["resolution_state_version"],
+            Value::from(RESOLUTION_STATE_WIRE_VERSION)
+        );
+        let current = serde_json::from_value::<ResolutionStateWire>(wire.clone())
+            .expect("current pause decodes")
+            .into_game_state();
+        assert_eq!(approval(&current), expected);
+        let mut restored = crate::game::scenario::GameRunner::from_state(current);
+        let mut events = Vec::new();
+        for _ in 0..16 {
+            let action = match &restored.state().waiting_for {
+                WaitingFor::ReplacementChoice { .. } => {
+                    crate::types::actions::GameAction::ChooseReplacement { index: 0 }
+                }
+                WaitingFor::Priority { .. }
+                    if restored.state().stack.is_empty()
+                        && restored.state().resolution_stack.is_empty() =>
+                {
+                    break
+                }
+                WaitingFor::Priority { .. } => crate::types::actions::GameAction::PassPriority,
+                other => panic!("unexpected current restore prompt {other:?}"),
+            };
+            events.extend(restored.act(action).unwrap().events);
+        }
+        assert!(restored.state().stack.is_empty() && restored.state().resolution_stack.is_empty());
+        assert_eq!(events.iter().filter(|event| matches!(event, GameEvent::CreatureDestroyed { object_id, source_id: Some(source) } if *object_id == aura && *source == day)).count(), 1);
+        assert!(restored.state().pending_replacement.is_none());
+        assert_eq!(
+            restored.state().objects[&host].zone,
+            crate::types::zones::Zone::Battlefield
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, GameEvent::ZoneChanged {
+                    object_id,
+                    from: Some(crate::types::zones::Zone::Battlefield),
+                    to: crate::types::zones::Zone::Exile,
+                    ..
+                } if *object_id == aura))
+                .count(),
+            1
+        );
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            GameEvent::CreatureDestroyed { object_id, .. } if *object_id == host
+        )));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, GameEvent::EffectResolved {
+                    kind: EffectKind::DestroyAll,
+                    source_id,
+                    ..
+                } if *source_id == day))
+                .count(),
+            1
+        );
+        let mut future = wire;
+        future["resolution_state_version"] = Value::from(RESOLUTION_STATE_WIRE_VERSION + 1);
+        let error = serde_json::from_value::<ResolutionStateWire>(future)
+            .expect_err("an unknown version is refused")
+            .to_string();
+        assert!(
+            error.contains("unsupported resolution_state_version"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn released_v17_armor_pause_is_refused_at_every_persistence_ingress() {
+        let wire: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/pr11565_v013800_aura_inner_pause_wire.json"
+        ))
+        .unwrap();
+        assert_eq!(wire["resolution_state_version"], 17);
+        assert_eq!(
+            wire["pending_replacement"]["proposed"]["ZoneChange"]["object_id"],
+            3
+        );
+        assert!(wire["pending_replacement"]
+            .get("destroy_provenance")
+            .is_none());
+        assert!(wire["pending_replacement"]["sacrifice_provenance"].is_null());
+        assert_eq!(
+            ResolutionStateWire::from_value(wire.clone()).unwrap_err(),
+            DESTRUCTION_PROVENANCE_RESTORE_ERROR
+        );
+        for payload in [
+            wire,
+            serde_json::from_str(include_str!(
+                "../../tests/fixtures/pr11565_v013800_aura_inner_pause_raw.json"
+            ))
+            .unwrap(),
+            serde_json::from_str(include_str!(
+                "../../tests/fixtures/pr11565_v013800_aura_inner_pause_envelope.json"
+            ))
+            .unwrap(),
+        ] {
+            let error =
+                serde_json::from_value::<crate::types::game_state::PersistedGameState>(payload)
+                    .unwrap_err()
+                    .to_string();
+            assert!(
+                error.contains(DESTRUCTION_PROVENANCE_RESTORE_ERROR),
+                "{error}"
+            );
+        }
+        let idle = serde_json::from_str::<ResolutionStateWire>(include_str!(
+            "../../tests/fixtures/pr11565_v013800_idle_wire.json"
+        ))
+        .unwrap();
+        assert!(idle.into_game_state().pending_replacement.is_none());
+    }
+
+    /// Main's v18 writer added `PendingDieRoll::chain_tracked_set_id` but had
+    /// not yet recorded destruction provenance, so its paused
+    /// Battlefield-to-Graveyard replacement is ambiguous and refused.
+    #[test]
+    fn main_v18_armor_pause_is_refused_at_every_persistence_ingress() {
+        use crate::types::game_state::PersistedGameState;
+        let wire: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/pr11565_main_v18_aura_inner_pause_wire.json"
+        ))
+        .unwrap();
+        assert_eq!(wire["resolution_state_version"], 18);
+        assert_eq!(
+            wire["pending_replacement"]["proposed"]["ZoneChange"]["object_id"],
+            3
+        );
+        assert!(wire["pending_replacement"]["destroy_provenance"].is_null());
+        assert!(wire["pending_replacement"]["sacrifice_provenance"].is_null());
+        assert_eq!(
+            ResolutionStateWire::from_value(wire.clone()).unwrap_err(),
+            DESTRUCTION_PROVENANCE_RESTORE_ERROR
+        );
+        for payload in [
+            wire,
+            serde_json::from_str(include_str!(
+                "../../tests/fixtures/pr11565_main_v18_aura_inner_pause_raw.json"
+            ))
+            .unwrap(),
+            serde_json::from_str(include_str!(
+                "../../tests/fixtures/pr11565_main_v18_aura_inner_pause_envelope.json"
+            ))
+            .unwrap(),
+        ] {
+            let error = serde_json::from_value::<PersistedGameState>(payload)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(DESTRUCTION_PROVENANCE_RESTORE_ERROR),
+                "{error}"
+            );
+        }
+        let idle = serde_json::from_str::<ResolutionStateWire>(include_str!(
+            "../../tests/fixtures/pr11565_main_v18_idle_wire.json"
+        ))
+        .unwrap();
+        assert!(idle.into_game_state().pending_replacement.is_none());
+    }
+
+    #[test]
+    fn graveyard_pause_eligibility_is_record_local_and_checks_its_own_boundary() {
+        let pending = serde_json::json!({
+            "proposed": {"ZoneChange": {"object_id": 3, "from": "Battlefield", "to": "Graveyard", "cause": 6}}
+        });
+        let refuse = |pending: Value| {
+            assert_eq!(
+                reject_unrecorded_graveyard_replacement(
+                    &serde_json::json!({"pending_replacement": pending})
+                )
+                .unwrap_err(),
+                DESTRUCTION_PROVENANCE_RESTORE_ERROR
+            );
+        };
+        refuse(pending.clone());
+        for authority in [
+            Value::Null,
+            serde_json::json!({"object_id": 4, "player_id": 0}),
+        ] {
+            let mut wrong = pending.clone();
+            wrong["sacrifice_provenance"] = authority;
+            refuse(wrong);
+        }
+        let mut sacrifice = pending.clone();
+        sacrifice["sacrifice_provenance"] = serde_json::json!({"object_id": 3, "player_id": 0});
+        reject_unrecorded_graveyard_replacement(
+            &serde_json::json!({"pending_replacement": sacrifice.clone()}),
+        )
+        .unwrap();
+        for (from, to) in [
+            ("Battlefield", "Library"),
+            ("Battlefield", "Hand"),
+            ("Battlefield", "Exile"),
+            ("Graveyard", "Exile"),
+            ("Library", "Graveyard"),
+        ] {
+            let mut control = pending.clone();
+            control["proposed"]["ZoneChange"]["from"] = from.into();
+            control["proposed"]["ZoneChange"]["to"] = to.into();
+            reject_unrecorded_graveyard_replacement(
+                &serde_json::json!({"pending_replacement": control.clone()}),
+            )
+            .unwrap();
+            control["delivery_boundary"] = pending["proposed"].clone();
+            refuse(control);
+        }
+        for carrier in ["ReplacementMayCost", "ReplacementMayCostInnerChoice"] {
+            let mut value = serde_json::json!({"pending_replacement": sacrifice});
+            value["pending_cost_move_resume"] =
+                serde_json::json!({(carrier): {"outer_replacement": pending}});
+            assert_eq!(
+                reject_unrecorded_graveyard_replacement(&value).unwrap_err(),
+                DESTRUCTION_PROVENANCE_RESTORE_ERROR
+            );
+            value["pending_cost_move_resume"][carrier]["outer_replacement"]
+                ["sacrifice_provenance"] = serde_json::json!({"object_id": 3, "player_id": 0});
+            reject_unrecorded_graveyard_replacement(&value).unwrap();
+        }
+        for mut value in [
+            serde_json::json!({"pending_batch_deliveries": {"staged": {"members": [{"held_decision": {"pending": pending}}]}}}),
+            serde_json::json!({"pending_deferred_life_cost_resume": {"type": "PayAmount", "pending_entry": pending}}),
+            serde_json::json!({"pending_combat_lifelink": {"replacement": {"resolved": [{"type": "AwaitingChoice", "data": {"parked": {"pending": pending}}}]}}}),
+        ] {
+            assert_eq!(
+                reject_unrecorded_graveyard_replacement(&value).unwrap_err(),
+                DESTRUCTION_PROVENANCE_RESTORE_ERROR
+            );
+            let local = if value.get("pending_batch_deliveries").is_some() {
+                &mut value["pending_batch_deliveries"]["staged"]["members"][0]["held_decision"]
+                    ["pending"]
+            } else if value.get("pending_deferred_life_cost_resume").is_some() {
+                &mut value["pending_deferred_life_cost_resume"]["pending_entry"]
+            } else {
+                &mut value["pending_combat_lifelink"]["replacement"]["resolved"][0]["data"]
+                    ["parked"]["pending"]
+            };
+            local["sacrifice_provenance"] = serde_json::json!({"object_id": 3, "player_id": 0});
+            reject_unrecorded_graveyard_replacement(&value).unwrap();
+            value["pending_replacement"] = pending.clone();
+            assert_eq!(
+                reject_unrecorded_graveyard_replacement(&value).unwrap_err(),
+                DESTRUCTION_PROVENANCE_RESTORE_ERROR
+            );
+        }
+    }
+
+    #[test]
+    fn current_declared_pause_and_sacrifice_raw_ingress_keep_distinct_contracts() {
+        use crate::types::game_state::{
+            PendingReplacement, PendingSacrificeProvenance, PersistedGameState,
+        };
+        let captured: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/pr11565_main_v18_aura_inner_pause_wire.json"
+        ))
+        .unwrap();
+        let idle = serde_json::from_str::<ResolutionStateWire>(include_str!(
+            "../../tests/fixtures/pr11565_main_v18_idle_wire.json"
+        ))
+        .unwrap()
+        .into_game_state();
+        let mut state = idle;
+        let mut pending: PendingReplacement =
+            serde_json::from_value(captured["pending_replacement"].clone()).unwrap();
+        pending.destroy_provenance = None;
+        state.pending_replacement = Some(pending);
+        state.waiting_for = serde_json::from_value(captured["waiting_for"].clone()).unwrap();
+        // An empty raw stack is omitted by serde. Retain an unrelated
+        // continuation so this control exercises typed-carrier inference.
+        state.resolution_stack.push_inner(continuation_frame(6));
+        let wire = ResolutionStateWire::from_game_state(state.clone())
+            .to_value()
+            .unwrap();
+        let decoded = ResolutionStateWire::from_value(wire)
+            .unwrap()
+            .into_game_state();
+        assert_eq!(decoded.pending_replacement, state.pending_replacement);
+        assert_eq!(decoded.resolution_stack, state.resolution_stack);
+        let raw = serde_json::to_value(&state).unwrap();
+        assert!(raw.get("resolution_stack").is_some());
+        assert!(serde_json::from_value::<PersistedGameState>(raw)
+            .unwrap_err()
+            .to_string()
+            .contains(DESTRUCTION_PROVENANCE_RESTORE_ERROR));
+        state
+            .pending_replacement
+            .as_mut()
+            .unwrap()
+            .sacrifice_provenance = Some(PendingSacrificeProvenance {
+            object_id: ObjectId(3),
+            player_id: PlayerId(0),
+        });
+        let raw = serde_json::to_value(&state).unwrap();
+        let decoded = serde_json::from_value::<PersistedGameState>(raw)
+            .unwrap()
+            .into_game_state()
+            .unwrap();
+        assert_eq!(decoded.pending_replacement, state.pending_replacement);
+        assert_eq!(decoded.resolution_stack, state.resolution_stack);
+        let mut legacy = ResolutionStateWire::from_game_state(state.clone())
+            .to_value()
+            .unwrap();
+        legacy["resolution_state_version"] = 17.into();
+        assert_eq!(
+            ResolutionStateWire::from_value(legacy)
+                .unwrap()
+                .into_game_state()
+                .pending_replacement,
+            state.pending_replacement
+        );
+    }
+
+    /// Codec eligibility controls, not claimed historical-writer output.
+    #[test]
+    fn v1_battlefield_graveyard_replacement_requires_recorded_authority() {
+        use crate::types::game_state::{
+            PendingReplacement, PendingSacrificeProvenance, ZoneChangeAnnouncement,
+        };
+        use crate::types::zones::Zone;
+        let capture: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/pr11565_main_v18_aura_inner_pause_wire.json"
+        ))
+        .unwrap();
+        let idle = serde_json::from_str::<ResolutionStateWire>(include_str!(
+            "../../tests/fixtures/pr11565_main_v18_idle_wire.json"
+        ))
+        .unwrap()
+        .into_game_state();
+        for carrier in [
+            None,
+            Some("pending_batch_deliveries"),
+            Some("pending_mill_deliveries"),
+            Some("pending_change_zone_iteration"),
+        ] {
+            let mut state = idle.clone();
+            let mut pending: PendingReplacement =
+                serde_json::from_value(capture["pending_replacement"].clone()).unwrap();
+            pending.destroy_provenance = None;
+            state.waiting_for = serde_json::from_value(capture["waiting_for"].clone()).unwrap();
+            let subject = ObjectId(3);
+            let identity = ObjectIncarnationRef::from_object(&state.objects[&subject]);
+            let expected = pending.delivery_boundary_event().clone();
+            let group = crate::game::triggers::allocate_logical_zone_change_group(
+                &mut state,
+                &ZoneChangeAnnouncement::all(&[subject], Zone::Graveyard),
+            );
+            state.pending_replacement = Some(pending);
+            let mut wire = v1_wire_value(state.clone());
+            assert!(
+                wire.get("resolution_stack").is_none() && wire.get("resolution_frames").is_none()
+            );
+            if let Some(carrier) = carrier {
+                if carrier == "pending_change_zone_iteration" {
+                    let ResolutionFrame::ChangeZone(mut frame) = change_zone_frame(6) else {
+                        unreachable!()
+                    };
+                    let owner = frame.pending.as_mut().unwrap();
+                    owner.source_id = ObjectId(6);
+                    owner.origin = Some(Zone::Battlefield);
+                    owner.destination = Zone::Graveyard;
+                    owner.logical_zone_change_group = group;
+                    owner.paused_current =
+                        Some(PendingZoneChangeDelivery::new(identity, expected.clone()));
+                    wire[carrier] = serde_json::to_value(owner).unwrap();
+                } else {
+                    let ResolutionFrame::BatchDelivery(mut owner) =
+                        paused_batch_delivery_frame(6, identity, &expected)
+                    else {
+                        unreachable!()
+                    };
+                    owner.logical_zone_change_group = group;
+                    owner.destination = Zone::Graveyard;
+                    owner.source_id = Some(ObjectId(6));
+                    owner.attempted = vec![subject];
+                    owner.remaining.clear();
+                    owner.requests.clear();
+                    wire[carrier] = serde_json::to_value(owner).unwrap();
+                }
+            }
+            assert_eq!(
+                ResolutionStateWire::from_value(wire.clone()).unwrap_err(),
+                DESTRUCTION_PROVENANCE_RESTORE_ERROR
+            );
+            let provenance = PendingSacrificeProvenance {
+                object_id: subject,
+                player_id: PlayerId(0),
+            };
+            wire["pending_replacement"]["sacrifice_provenance"] =
+                serde_json::to_value(provenance).unwrap();
+            let restored = ResolutionStateWire::from_value(wire.clone())
+                .unwrap()
+                .into_game_state();
+            let pending = restored.pending_replacement.as_ref().unwrap();
+            assert_eq!(pending.sacrifice_provenance, Some(provenance));
+            assert_eq!(pending.delivery_boundary_event(), &expected);
+            assert_eq!(
+                pending.proposed,
+                state.pending_replacement.as_ref().unwrap().proposed
+            );
+            // One authorized record never exempts an unrelated held record.
+            let unrecorded = capture["pending_replacement"].clone();
+            let mut unrecorded = unrecorded;
+            unrecorded
+                .as_object_mut()
+                .unwrap()
+                .remove("destroy_provenance");
+            wire["pending_batch_deliveries"] = serde_json::json!({"staged": {"members": [{
+                "held_decision": {"pending": unrecorded}
+            }]}});
+            assert_eq!(
+                ResolutionStateWire::from_value(wire).unwrap_err(),
+                DESTRUCTION_PROVENANCE_RESTORE_ERROR
+            );
+        }
+    }
+
+    #[test]
+    fn decode_mode_for_version_admits_recent_predecessors_as_v4_and_refuses_the_next_version() {
+        for version in [17, 18, 19, 20, 21, 22, 23, 24, 25] {
+            assert!(matches!(
+                ResolutionStateWire::decode_mode_for_version(
+                    version,
+                    RESOLUTION_STATE_WIRE_VERSION
+                ),
+                Ok(GameStateDecodeMode::ResolutionWireV4)
+            ));
+        }
+        assert!(ResolutionStateWire::decode_mode_for_version(18, 17).is_err());
+        assert!(ResolutionStateWire::decode_mode_for_version(20, 19).is_err());
+        assert!(ResolutionStateWire::decode_mode_for_version(21, 20).is_err());
+        assert!(ResolutionStateWire::decode_mode_for_version(22, 21).is_err());
+        assert!(ResolutionStateWire::decode_mode_for_version(23, 22).is_err());
+        assert!(ResolutionStateWire::decode_mode_for_version(24, 23).is_err());
+        assert!(ResolutionStateWire::decode_mode_for_version(25, 24).is_err());
+        assert!(ResolutionStateWire::decode_mode_for_version(26, 25).is_err());
+        let error = ResolutionStateWire::decode_mode_for_version(
+            RESOLUTION_STATE_WIRE_VERSION + 1,
+            RESOLUTION_STATE_WIRE_VERSION,
+        )
+        .expect_err("the next version is refused");
+        assert!(
+            error.contains("unsupported resolution_state_version"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pending_die_roll_tracked_set_round_trips_current_and_v18_and_defaults_none_on_v17() {
+        let mut state = GameState::new_two_player(42);
+        state.push_die_roll_frame(PendingDieRoll {
+            source_id: ObjectId(7),
+            controller: PlayerId(0),
+            roller: PlayerId(0),
+            quantity_controller: None,
+            scoped_player: None,
+            targets: vec![],
+            sides: 1,
+            results: vec![1, 1],
+            ignore_rules: vec![crate::types::ability::DieRollIgnoreRule::Lowest],
+            results_table: vec![],
+            modifier: None,
+            die_result: None,
+            next_index: 0,
+            running_total: 0,
+            rolled_any: false,
+            forced_ignored: vec![],
+            chain_root_targets: vec![],
+            trigger_context: None,
+            illegal_target_slots: vec![],
+            chain_root_target_pins: vec![],
+            declared_capture: None,
+            local_target_pins: vec![],
+            keyed_target_incarnations: vec![],
+            declared_player: None,
+            chain_tracked_set_id: Some(TrackedSetId(7)),
+        });
+        state.waiting_for = WaitingFor::DieKeepChoice {
+            player: PlayerId(0),
+            results: vec![1, 1],
+            ignorable_indices: vec![0, 1],
+            ignore_count: 1,
+        };
+
+        let wire = serde_json::to_value(ResolutionStateWire::from_game_state(state))
+            .expect("current wire serializes");
+        assert_eq!(
+            wire["resolution_state_version"],
+            Value::from(RESOLUTION_STATE_WIRE_VERSION)
+        );
+
+        let restored_current = serde_json::from_value::<ResolutionStateWire>(wire.clone())
+            .expect("current wire restores");
+        let current_state = restored_current.into_game_state();
+        assert_eq!(
+            current_state
+                .resolution_stack
+                .active_die_roll()
+                .expect("parked die roll survives current round-trip")
+                .chain_tracked_set_id,
+            Some(TrackedSetId(7))
+        );
+
+        // Main's v18 writer already emitted `chain_tracked_set_id`; a declared
+        // v18 payload keeps it.
+        let mut v18_wire = wire.clone();
+        v18_wire["resolution_state_version"] = Value::from(18);
+        let restored_v18 =
+            serde_json::from_value::<ResolutionStateWire>(v18_wire).expect("v18 wire restores");
+        assert_eq!(
+            restored_v18
+                .into_game_state()
+                .resolution_stack
+                .active_die_roll()
+                .expect("parked die roll survives v18 decode")
+                .chain_tracked_set_id,
+            Some(TrackedSetId(7))
+        );
+
+        let mut v17_wire = wire;
+        v17_wire["resolution_state_version"] = Value::from(17);
+        let mut stripped = false;
+        if let Some(frames) = v17_wire
+            .get_mut("resolution_frames")
+            .and_then(|rf| rf.get_mut("frames"))
+            .and_then(Value::as_array_mut)
+        {
+            for frame in frames {
+                if frame.get("type").and_then(Value::as_str) == Some("DieRoll") {
+                    if let Some(data) = frame.get_mut("data").and_then(Value::as_object_mut) {
+                        if data.remove("chain_tracked_set_id").is_some() {
+                            stripped = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            stripped,
+            "current wire must serialize chain_tracked_set_id on DieRoll frame"
+        );
+        let restored_v17 =
+            serde_json::from_value::<ResolutionStateWire>(v17_wire).expect("v17 wire restores");
+        let v17_state = restored_v17.into_game_state();
+        assert_eq!(
+            v17_state
+                .resolution_stack
+                .active_die_roll()
+                .expect("parked die roll survives v17 decode")
+                .chain_tracked_set_id,
+            None
+        );
+    }
+
+    #[test]
+    fn current_compound_parks_with_empty_batch_sets_are_not_rewritten() {
+        // The discriminator protects current data: a current (v16 or later) payload whose batches
+        // genuinely omit the key (empty sets) keeps them absent.
+        let event_applied = Value::Array(vec![legacy_applied_key_json(9, 0)]);
+        let wire = legacy_compound_wire(
+            legacy_compound_proposed_json(Some(event_applied), vec![("Squirrel", 0, None)]),
+            RESOLUTION_STATE_WIRE_VERSION,
+        );
+        let restored = serde_json::from_value::<ResolutionStateWire>(wire)
+            .expect("a current compound park restores");
+        assert!(
+            restored_pending_create_token(&restored)["appended"][0]
+                .get("applied")
+                .is_none(),
+            "the v16 gate leaves genuinely-empty batch sets absent"
+        );
+    }
+
+    /// A canonical `ZoneChange` event payload: built from the typed
+    /// constructor so the writer's re-emitted default keys are already
+    /// present and byte-identity assertions hold.
+    fn legacy_zone_change_json(object_id: u64) -> Value {
+        serde_json::to_value(ProposedEvent::zone_change(
+            ObjectId(object_id),
+            Zone::Battlefield,
+            Zone::Graveyard,
+            None,
+        ))
+        .expect("a zone change serializes")
+    }
+
+    #[test]
+    fn sibling_proposal_carriers_pass_the_token_batch_migration_byte_identical() {
+        // Boundedness: the walk visits exactly `pending_replacement.proposed`.
+        // Every other carrier of a ProposedEvent/PendingReplacement below (the
+        // plan's carrier census) is byte-identical after a v15 decode, while
+        // the compound root itself is migrated (the paired positive control).
+        // PendingReplacement WRAPPERS are asserted at their `proposed` subtree:
+        // the writer emits defaulted keys (`is_optional: false`) the legacy
+        // fixture omits, a pre-existing normalization unrelated to this fix.
+        let event_applied = Value::Array(vec![legacy_applied_key_json(9, 0)]);
+        let mut wire = legacy_compound_wire(
+            legacy_compound_proposed_json(Some(event_applied.clone()), vec![("Squirrel", 0, None)]),
+            LEGACY_SHARED_TOKEN_BATCH_APPLIED_RESOLUTION_STATE_WIRE_VERSION,
+        );
+        // Post-accept substitute parks carry the compound event at the delivery
+        // boundary too; the migration must not touch it.
+        wire["pending_replacement"]["delivery_boundary"] =
+            serde_json::json!({"Draw": {"player_id": 0, "count": 1, "applied": []}});
+        // DeferredLifeCostResume::PayAmount.pending_entry: entry proposals only.
+        wire["pending_deferred_life_cost_resume"] = serde_json::json!({
+            "type": "PayAmount",
+            "player": 0,
+            "total": 2,
+            "resume_at_resolution_depth": 0,
+            "pending_entry": {
+                "proposed": {"Draw": {"player_id": 0, "count": 1, "applied": []}},
+                "candidates": [],
+                "depth": 0,
+            },
+        });
+        // ReplacementMayCost re-park outer: a recorded sacrifice move. The
+        // legacy ingress requires its own authority independently of the
+        // token-batch migration whose boundedness this fixture exercises.
+        wire["pending_cost_move_resume"] = serde_json::json!({
+            "ReplacementMayCostInnerChoice": {
+                "outer_replacement": {
+                    "proposed": legacy_zone_change_json(7),
+                    "sacrifice_provenance": serde_json::to_value(
+                        crate::types::game_state::PendingSacrificeProvenance {
+                            object_id: ObjectId(7),
+                            player_id: PlayerId(0),
+                        },
+                    ).unwrap(),
+                    "candidates": [],
+                    "depth": 0,
+                },
+            },
+        });
+        // Combat batch: an Unstarted Damage leg plus a Phase C survivor leg.
+        let combat_ctx = serde_json::json!({
+            "source_id": 7,
+            "controller": 0,
+            "source_is_creature": true,
+            "has_deathtouch": false,
+            "has_lifelink": false,
+            "has_wither": false,
+            "has_infect": false,
+            "combat_damage_poison": 0,
+        });
+        wire["pending_combat_lifelink"] = serde_json::json!({
+            "remaining": [],
+            "batch_events": [],
+            "damage_to_players": [],
+            "prevention_tally": [],
+            "sub_step": "Regular",
+            "replacement": {
+                "entries": [
+                    {
+                        "context": combat_ctx,
+                        "source_is_commander": false,
+                        "target": {"Player": 1},
+                        "lifelink_controller": null,
+                    },
+                ],
+                "resolved": [
+                    {"type": "Unstarted", "data": {
+                        "Damage": {
+                            "source_id": 7,
+                            "target": {"Player": 1},
+                            "amount": 2,
+                            "is_combat": true,
+                            "applied": [],
+                        },
+                    }},
+                ],
+            },
+            "phase_c_remnant": {
+                "remaining": [
+                    {
+                        "ctx": combat_ctx,
+                        "source_is_commander": false,
+                        "target": {"Player": 1},
+                        "survivor": {"Damage": {
+                            "source_id": 7,
+                            "target": {"Player": 1},
+                            "amount": 2,
+                            "is_combat": true,
+                            "applied": [],
+                        }},
+                    },
+                ],
+                "lifelink_by_source": [],
+                "combat_damage_to_players": [],
+                "source_incarnations": [],
+            },
+        });
+        // A BatchDelivery frame carrying a paused zone-change delivery plus two
+        // staged members: a consulting member holding a replacement decision
+        // and an approved member carrying its approved event. A consulting
+        // member cannot carry an approval, and the pause captures the asking
+        // member, so the held decision (with its own boundary) and the
+        // approval live on separate members.
+        let mut frame = serde_json::to_value(batch_delivery_frame(55)).expect("a frame serializes");
+        frame["data"]["paused_current"] = serde_json::json!({
+            "member": {"object_id": 8, "incarnation": 1},
+            "expected_event": legacy_zone_change_json(8),
+            "delivery_events": [],
+            "terminal_completion": null,
+            "count": "NeedsCount",
+        });
+        frame["data"]["attempted"] = serde_json::json!([7, 8]);
+        frame["data"]["staged"] = serde_json::json!({
+            "stage": "Approving",
+            "members": [
+                {
+                    "announcement_index": 0,
+                    "request": {
+                        "object_id": 7,
+                        "destination": "Graveyard",
+                        "cause": {"type": "state_based_action"},
+                    },
+                    "identity": {"object_id": 7, "incarnation": 1},
+                    "owner": 0,
+                    "state": "InnerConsulting",
+                    "held_decision": {
+                        "pending": {
+                            "proposed": {"Draw": {"player_id": 0, "count": 1, "applied": []}},
+                            "candidates": [],
+                            "depth": 0,
+                        },
+                        "chooser": 0,
+                        "prompt": "Replacement",
+                        "boundary": {
+                            "member": {"object_id": 7, "incarnation": 1},
+                            "expected_event": legacy_zone_change_json(7),
+                            "delivery_events": [],
+                            "terminal_completion": null,
+                            "count": "NeedsCount",
+                        },
+                    },
+                },
+                {
+                    "announcement_index": 1,
+                    "request": {
+                        "object_id": 8,
+                        "destination": "Graveyard",
+                        "cause": {"type": "state_based_action"},
+                    },
+                    "identity": {"object_id": 8, "incarnation": 1},
+                    "owner": 0,
+                    "state": "Approved",
+                    "approved_event": legacy_zone_change_json(8),
+                },
+            ],
+            "cursor": 2,
+            "asking": {"object_id": 8, "incarnation": 1},
+            "arrangements": [],
+            "arrangement_cursor": 0,
+        });
+        wire["resolution_frames"]["frames"]
+            .as_array_mut()
+            .expect("a typed frame stack")
+            .push(frame);
+
+        let boundary = wire["pending_replacement"]["delivery_boundary"].clone();
+        let pending_entry =
+            wire["pending_deferred_life_cost_resume"]["pending_entry"]["proposed"].clone();
+        let outer = wire["pending_cost_move_resume"]["ReplacementMayCostInnerChoice"]
+            ["outer_replacement"]["proposed"]
+            .clone();
+        let sacrifice = wire["pending_cost_move_resume"]["ReplacementMayCostInnerChoice"]
+            ["outer_replacement"]["sacrifice_provenance"]
+            .clone();
+        let combat_replacement = wire["pending_combat_lifelink"]["replacement"].clone();
+        let combat_remnant = wire["pending_combat_lifelink"]["phase_c_remnant"].clone();
+        let paused = wire["resolution_frames"]["frames"][0]["data"]["paused_current"].clone();
+        let staged_members =
+            wire["resolution_frames"]["frames"][0]["data"]["staged"]["members"].clone();
+        let approved = staged_members[1]["approved_event"].clone();
+        let held = staged_members[0]["held_decision"]["pending"]["proposed"].clone();
+        let held_boundary = staged_members[0]["held_decision"]["boundary"].clone();
+
+        let restored = serde_json::from_value::<ResolutionStateWire>(wire)
+            .expect("a v15 wire with sibling carriers restores");
+        let rewritten = serde_json::to_value(restored).expect("the restored wire writes");
+        assert_eq!(
+            rewritten["pending_replacement"]["proposed"]["CreateToken"]["appended"][0]["applied"],
+            event_applied,
+            "reach: the compound root itself is migrated"
+        );
+        assert_eq!(
+            rewritten["pending_replacement"]["delivery_boundary"], boundary,
+            "delivery_boundary is untouched"
+        );
+        assert_eq!(
+            rewritten["pending_deferred_life_cost_resume"]["pending_entry"]["proposed"],
+            pending_entry,
+            "PayAmount.pending_entry is untouched"
+        );
+        assert_eq!(
+            rewritten["pending_cost_move_resume"]["ReplacementMayCostInnerChoice"]
+                ["outer_replacement"]["proposed"],
+            outer,
+            "the MayCost outer is untouched"
+        );
+        assert_eq!(
+            rewritten["pending_cost_move_resume"]["ReplacementMayCostInnerChoice"]
+                ["outer_replacement"]["sacrifice_provenance"],
+            sacrifice,
+            "the MayCost outer keeps its independent sacrifice authority"
+        );
+        assert_eq!(
+            rewritten["pending_combat_lifelink"]["replacement"], combat_replacement,
+            "the combat Unstarted leg is untouched"
+        );
+        assert_eq!(
+            rewritten["pending_combat_lifelink"]["phase_c_remnant"], combat_remnant,
+            "the Phase C survivor leg is untouched"
+        );
+        let frame = &rewritten["resolution_frames"]["frames"][0]["data"];
+        assert_eq!(
+            frame["paused_current"], paused,
+            "paused_current is untouched"
+        );
+        assert_eq!(
+            frame["staged"]["members"][1]["approved_event"], approved,
+            "the staged approved_event is untouched"
+        );
+        assert_eq!(
+            frame["staged"]["members"][0]["held_decision"]["pending"]["proposed"], held,
+            "the staged held_decision is untouched"
+        );
+        assert_eq!(
+            frame["staged"]["members"][0]["held_decision"]["boundary"], held_boundary,
+            "the held decision's boundary is untouched"
+        );
     }
 
     #[test]
@@ -12443,6 +16404,7 @@ mod tests {
                 event: None,
                 events: vec![],
                 match_count: None,
+                damage_total: None,
                 die_result: None,
             })
             .unwrap(),
@@ -12469,6 +16431,7 @@ mod tests {
                 event: None,
                 events: vec![],
                 match_count: None,
+                damage_total: None,
                 die_result: None,
             }),
         );
@@ -12536,6 +16499,7 @@ mod tests {
             local_target_pins: vec![],
             keyed_target_incarnations: vec![],
             declared_player: None,
+            chain_tracked_set_id: None,
         });
         state.waiting_for = WaitingFor::DieKeepChoice {
             player: PlayerId(0),
@@ -12600,12 +16564,14 @@ mod tests {
                     event: None,
                     events: vec![],
                     match_count: None,
+                    damage_total: None,
                     die_result: None,
                 }),
                 Some(ResolvingTriggerContext {
                     event: None,
                     events: vec![],
                     match_count: Some(7),
+                    damage_total: None,
                     die_result: Some(13),
                 }),
             ] {
@@ -12939,7 +16905,7 @@ mod tests {
         }
         assert_eq!(
             runner.state().objects[&a]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -12947,7 +16913,7 @@ mod tests {
         );
         assert_eq!(
             runner.state().objects[&b]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),

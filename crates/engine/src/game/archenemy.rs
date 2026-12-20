@@ -48,12 +48,42 @@
 //! The two-scheme-deck Supervillain Rumble option (CR 904.12) is deferred: this
 //! module models the single-archenemy game (CR 904.2a).
 
+use serde::{Deserialize, Serialize};
+
+use crate::game::static_abilities::{
+    check_static_ability, transient_grants_static_mode_to_object, StaticCheckContext,
+};
 use crate::types::ability::ChosenAttribute;
+use crate::types::card::PrintedCardRef;
+use crate::types::card_printing::SharedPrinting;
 use crate::types::card_type::{CoreType, Supertype};
+use crate::types::display_only::DisplayOnly;
 use crate::types::events::GameEvent;
 use crate::types::game_state::{GameState, WaitingFor};
 use crate::types::identifiers::ObjectId;
+use crate::types::player::PlayerId;
+use crate::types::statics::StaticMode;
 use crate::types::triggers::TriggerMode;
+
+/// One set-in-motion of a scheme this game, recorded by value when it happens
+/// (CR 701.32b / CR 904.9), including a scheme that was already face up.
+///
+/// The identity is snapshotted rather than referenced by `ObjectId` because a
+/// non-ongoing scheme returns face down to the bottom of the scheme deck
+/// (CR 904.10), where viewer filtering redacts the object. The card was face up
+/// to every player when it was set in motion, so the record carries only public
+/// information and no hidden scheme-deck identity or position.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemeHistoryEntry {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printed_ref: Option<PrintedCardRef>,
+    /// Display-only: a printing has no effect on game play (CR 203.1 + CR 206.1).
+    #[serde(default, skip_serializing_if = "DisplayOnly::is_none")]
+    pub printing: DisplayOnly<Option<SharedPrinting>>,
+    /// The turn on which the scheme was set in motion.
+    pub turn_number: u32,
+}
 
 /// CR 314: True when the object is a scheme card.
 pub fn is_scheme_object(state: &GameState, id: ObjectId) -> bool {
@@ -84,6 +114,25 @@ pub fn active_schemes(state: &GameState) -> Vec<ObjectId> {
         .collect()
 }
 
+/// CR 101.2 + CR 701.32a: True when an active `CantSetSchemeInMotion`
+/// prohibition (All in Good Time) covers `scheme_id`. Consults both
+/// permanent-sourced statics and spell-applied transient grants, mirroring
+/// the life-lock helpers.
+pub(crate) fn scheme_setting_in_motion_prohibited(state: &GameState, scheme_id: ObjectId) -> bool {
+    check_static_ability(
+        state,
+        StaticMode::CantSetSchemeInMotion,
+        &StaticCheckContext {
+            target_id: Some(scheme_id),
+            ..Default::default()
+        },
+    ) || transient_grants_static_mode_to_object(
+        state,
+        scheme_id,
+        &StaticMode::CantSetSchemeInMotion,
+    )
+}
+
 /// CR 904.9 / CR 701.32b: Set the top scheme of the archenemy's scheme deck in
 /// motion — move it off the top of the scheme deck and turn it face up in the
 /// command zone.
@@ -107,6 +156,14 @@ pub fn set_in_motion(state: &mut GameState, events: &mut Vec<GameEvent>) {
     let Some(archenemy) = crate::game::topology::archenemy(state).or(state.archenemy) else {
         return;
     };
+    // CR 101.2 + CR 701.32a + CR 904.9: a "can't be set in motion"
+    // prohibition skips the turn-based action entirely — the scheme stays on
+    // top of the scheme deck and no event fires.
+    if let Some(&scheme_id) = state.scheme_deck.front() {
+        if scheme_setting_in_motion_prohibited(state, scheme_id) {
+            return;
+        }
+    }
     // CR 701.32b: move the scheme off the top of the scheme deck.
     let Some(scheme_id) = state.scheme_deck.pop_front() else {
         return;
@@ -117,6 +174,7 @@ pub fn set_in_motion(state: &mut GameState, events: &mut Vec<GameEvent>) {
         obj.face_down = false;
         obj.controller = archenemy;
     }
+    record_set_in_motion(state, scheme_id);
     // CR 314.2 / CR 904.9: the scheme stays in the command zone, now face up.
     // allow-raw-zone: scheme-deck promotion stays in command zone (CR 314.2 + CR 904.4).
     state.command_zone.push_back(scheme_id);
@@ -131,6 +189,59 @@ pub fn set_in_motion(state: &mut GameState, events: &mut Vec<GameEvent>) {
         scheme_id,
     };
     events.push(event);
+}
+
+/// CR 701.32b: snapshot the public display identity of `scheme_id` and the
+/// current turn into `GameState::scheme_history`. Called for every
+/// set-in-motion, including "set that scheme in motion again" on a scheme that
+/// is already face up, which CR 701.32b counts as setting it in motion.
+fn record_set_in_motion(state: &mut GameState, scheme_id: ObjectId) {
+    let Some(obj) = state.objects.get(&scheme_id) else {
+        return;
+    };
+    let entry = SchemeHistoryEntry {
+        name: obj.name.clone(),
+        printed_ref: obj.printed_ref.clone(),
+        printing: obj.printing.clone(),
+        turn_number: state.turn_number,
+    };
+    state.scheme_history.push_back(entry);
+}
+
+/// CR 701.32b / CR 904.9: re-fire a face-up scheme's "when you set this scheme
+/// in motion" abilities (My Laughter Echoes: "set that scheme in motion
+/// again"). The scheme is already face up in the command zone — the
+/// turn-based action's zone move already happened — so this only emits a fresh
+/// `SchemeSetInMotion` event, which the post-action scan collects exactly like
+/// the original (including "as" choices via
+/// `resolve_pending_as_set_in_motion_choices`). No-op unless the scheme is
+/// face up in the command zone: the only reachable state, since the CR 904.10
+/// SBA waits while scheme triggers are on the stack and this effect only
+/// resolves inside one.
+pub fn set_in_motion_again(
+    state: &mut GameState,
+    scheme_id: ObjectId,
+    player_id: PlayerId,
+    events: &mut Vec<GameEvent>,
+) {
+    let face_up_in_command = state.command_zone.contains(&scheme_id)
+        && state
+            .objects
+            .get(&scheme_id)
+            .is_some_and(|obj| !obj.face_down);
+    if !face_up_in_command {
+        return;
+    }
+    // CR 101.2 + CR 701.32a: re-setting a scheme in motion is still setting
+    // it in motion — the prohibition suppresses the re-fire too.
+    if scheme_setting_in_motion_prohibited(state, scheme_id) {
+        return;
+    }
+    record_set_in_motion(state, scheme_id);
+    events.push(GameEvent::SchemeSetInMotion {
+        player_id,
+        scheme_id,
+    });
 }
 
 /// CR 904.9 + CR 603.1: resolve "as you set this scheme in motion" choices

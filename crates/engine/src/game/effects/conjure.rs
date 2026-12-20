@@ -1,3 +1,4 @@
+use crate::game::game_object::GameObject;
 use crate::game::layers::compute_current_copiable_values;
 use crate::game::printed_cards::{apply_card_face_to_object, install_copiable_values_as_base};
 use crate::game::quantity::resolve_quantity_with_targets;
@@ -27,6 +28,41 @@ enum ConjuredIdentity {
     /// copiable values, applied to the conjured card so it has real
     /// characteristics. Boxed to keep the enum small (clippy::large_enum_variant).
     Duplicate(Box<CopiableValues>),
+}
+
+impl ConjuredIdentity {
+    fn named(state: &GameState, name: &str) -> Self {
+        Self::Named {
+            name: name.to_owned(),
+            face: state
+                .card_face_registry
+                .get(&name.to_lowercase())
+                .cloned()
+                .map(Box::new),
+        }
+    }
+
+    fn install(&self, object: &mut GameObject) {
+        object.is_token = false;
+        match self {
+            Self::Named {
+                face: Some(face), ..
+            } => apply_card_face_to_object(object, face),
+            Self::Named { face: None, .. } => {}
+            Self::Duplicate(values) => install_copiable_values_as_base(object, values),
+        }
+    }
+}
+
+pub(crate) fn named_battlefield_entrant(
+    state: &mut GameState,
+    owner: PlayerId,
+    name: &str,
+) -> GameObject {
+    let mut card =
+        zones::new_detached_object(state, CardId(0), owner, name.to_owned(), Zone::Battlefield);
+    ConjuredIdentity::named(state, name).install(&mut card);
+    card
 }
 
 /// Digital-only keyword action (no CR entry): Conjure creates a card from outside
@@ -115,14 +151,7 @@ pub fn resolve(
         //   here because the registry only preloads statically-named conjures.
         // An unresolved reference conjures nothing.
         let identity = match &conjure_card.source {
-            ConjureSource::Named { name } => ConjuredIdentity::Named {
-                name: name.clone(),
-                face: state
-                    .card_face_registry
-                    .get(&name.to_lowercase())
-                    .cloned()
-                    .map(Box::new),
-            },
+            ConjureSource::Named { name } => ConjuredIdentity::named(state, name),
             ConjureSource::Duplicate { duplicate_of } => {
                 match resolve_duplicate_reference(state, ability, duplicate_of)
                     .and_then(|id| compute_current_copiable_values(state, id))
@@ -159,21 +188,7 @@ pub fn resolve(
                     (destination == Zone::Battlefield).then(|| state.next_timestamp());
 
                 if let Some(obj) = state.objects.get_mut(&obj_id) {
-                    // Conjured cards are real cards, not tokens.
-                    obj.is_token = false;
-
-                    // Apply full card characteristics: the printed face for a named
-                    // conjure, or the referenced card's copiable values (CR 707.2) for
-                    // a duplicate conjure.
-                    match &identity {
-                        ConjuredIdentity::Named {
-                            face: Some(face), ..
-                        } => apply_card_face_to_object(obj, face),
-                        ConjuredIdentity::Named { face: None, .. } => {}
-                        ConjuredIdentity::Duplicate(values) => {
-                            install_copiable_values_as_base(obj, values)
-                        }
-                    }
+                    identity.install(obj);
 
                     if destination == Zone::Battlefield {
                         // CR 302.6: A creature entering the battlefield has summoning
@@ -299,9 +314,15 @@ fn resolve_duplicate_reference(
     ability: &ResolvedAbility,
     reference: &TargetFilter,
 ) -> Option<ObjectId> {
-    crate::game::effects::resolved_effect_object_ids(state, ability, reference)
-        .into_iter()
-        .next()
+    // CR 608.2h: only the referent's name is read.
+    crate::game::effects::resolved_effect_object_ids_with(
+        state,
+        ability,
+        reference,
+        crate::game::targeting::ReferentRead::Inform,
+    )
+    .into_iter()
+    .next()
 }
 
 /// Place every just-conjured copy for one recipient into `owner`'s library at the
@@ -402,6 +423,7 @@ fn place_conjured_in_library(
 mod tests {
     use super::*;
     use crate::database::synthesis::KeywordTriggerInstaller;
+    use crate::game::object_reads::Reader;
     use crate::game::triggers::process_triggers;
     use crate::types::ability::{
         AbilityDefinition, AbilityKind, ConjureCard, Effect, LibraryPosition, QuantityExpr,
@@ -635,10 +657,10 @@ mod tests {
             let obj = state.objects.get_mut(&referenced).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
             obj.base_card_types = obj.card_types.clone();
-            obj.base_power = Some(2);
-            obj.base_toughness = Some(2);
-            obj.power = Some(2);
-            obj.toughness = Some(2);
+            obj.set_copiable_base_power(Some(2));
+            obj.set_copiable_base_toughness(Some(2));
+            obj.set_power(Some(2));
+            obj.set_toughness(Some(2));
             std::sync::Arc::make_mut(&mut obj.base_trigger_definitions).push(
                 crate::types::ability::TriggerDefinition::new(TriggerMode::Attacks),
             );
@@ -683,11 +705,11 @@ mod tests {
             conjured.card_types.core_types
         );
         assert_eq!(
-            conjured.power,
+            conjured.power(Reader::Outside),
             Some(2),
             "conjured duplicate must copy the referenced card's power"
         );
-        assert_eq!(conjured.toughness, Some(2));
+        assert_eq!(conjured.toughness(Reader::Outside), Some(2));
         assert!(
             !conjured.is_token,
             "conjured cards are real cards, not tokens"

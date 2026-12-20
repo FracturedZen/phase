@@ -8,6 +8,7 @@ import { STORAGE_KEY_PREFIX } from "../../../../constants/storage.ts";
 import { usePreferencesStore, type ArtChainEntry, type CardArtOverride } from "../../../../stores/preferencesStore.ts";
 import type { DeckEntry } from "../../../deckParser.ts";
 import { CARD_BACK_URL, MANA_SYMBOL_SHARDS, loadPrintingsData, loadScryfallData, type PrintingEntry } from "../../../scryfall.ts";
+import { printingsFixtureResponse } from "../../../__tests__/printingsFixture.ts";
 import { encodeCandidateKey } from "../../candidateKeys.ts";
 import { assetKey, packId } from "../../types.ts";
 import type { AssetKey, CatalogRoot, CuratedDrift, InstallSelector, OperationId, ProgressEvent, ResolutionResponse } from "../../types.ts";
@@ -214,7 +215,8 @@ const fetchStub = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit): P
   requested.push(source);
   if (source === BULK_INDEX_URL) return jsonResponse({ data: [BULK_RECORD] });
   if (source === "/scryfall-data.json") return jsonResponse(CARDS);
-  if (source === "/scryfall-printings.json") return jsonResponse(PRINTINGS);
+  const printings = printingsFixtureResponse(PRINTINGS, source);
+  if (printings) return printings;
   if (source === "/decks.json") return jsonResponse({
     fixture: { code: "TST", name: "Fixture precon", type: "Commander", coveragePct: 100, mainBoard: [] },
   });
@@ -1246,6 +1248,36 @@ describe("curated delta install", () => {
       // no-source render context still resolves through `newest`.
       for (const key of exactKeys(withoutDeck)) expect(exactKeys(withDeck)).toContain(key);
       expect(exactKeys(withDeck)).toHaveLength(exactKeys(withoutDeck).length + exactKeys(lea).length);
+    });
+
+    it("plans three different printings of one card from a single saved deck", async () => {
+      const forest = "b34bb2dc-c1af-4d77-b0b3-a0fb342a5fc6";
+      const sources = [
+        { ...printing("3279314f-d639-4489-b2ab-3621bb3ca64b", "one", "2023-02-10"), collector_number: "276" },
+        { ...printing("69557258-2441-4ca5-993a-8d7afb51ad3d", "dmu", "2022-09-09"), collector_number: "277" },
+        { ...printing("9adadff6-a73a-4f4d-a33a-eda89c5cabe2", "neo", "2022-02-18"), collector_number: "292" },
+      ];
+      const [cards, printings] = await Promise.all([loadScryfallData(), loadPrintingsData()]);
+      if (!cards || !printings) throw new Error("card or printing data unavailable");
+      cards.forest = cardEntry(forest, "Forest", "forest");
+      printings[forest] = sources;
+
+      try {
+        const deckName = "Split Forests";
+        saveDeck(deckName, sources.map((source) => ({
+          count: 1, name: "Forest",
+          sourcePrinting: { setCode: source.set, collectorNumber: source.collector_number },
+        })));
+        usePreferencesStore.setState({ artChain: SOURCE_THEN_NEWEST(), artOverrides: {} });
+        const keys = exactKeys(await planCuratedPack());
+        for (const source of sources) {
+          expect(keys).toContain(`asset:v1:exact_printing:${source.id}-0-full_card-normal`);
+        }
+      } finally {
+        delete cards.forest;
+        delete printings[forest];
+        localStorage.removeItem(STORAGE_KEY_PREFIX + "Split Forests");
+      }
     });
 
     it("resolves an accented deck name through the app's folded-name index", async () => {
