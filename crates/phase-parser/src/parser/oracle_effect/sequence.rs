@@ -9609,9 +9609,7 @@ fn parse_dig_kept_destination(lower: &str) -> (Option<Zone>, bool, bool) {
         || nom_primitives::scan_contains(lower, "to the battlefield")
     {
         Some(Zone::Battlefield)
-    } else if contains_possessive(lower, "into", "hand")
-        || contains_possessive(lower, "to", "hand")
-        || nom_primitives::scan_contains(lower, "into your hand")
+    } else if nom_primitives::scan_contains(lower, "into your hand")
         || nom_primitives::scan_contains(lower, "into their hand")
         || nom_primitives::scan_contains(lower, "to your hand")
         || nom_primitives::scan_contains(lower, "to their hand")
@@ -9750,16 +9748,14 @@ fn parse_dig_destination_tail(input: &str) -> Option<(Option<Zone>, bool, bool)>
         return Some((Some(Zone::Battlefield), tapped, attacking));
     }
 
-    if contains_possessive(input, "into", "hand")
-        || contains_possessive(input, "to", "hand")
-        || alt((
-            tag::<_, _, OracleError<'_>>("into your hand"),
-            tag("into their hand"),
-            tag("to your hand"),
-            tag("to their hand"),
-        ))
-        .parse(input)
-        .is_ok()
+    if alt((
+        tag::<_, _, OracleError<'_>>("into your hand"),
+        tag("into their hand"),
+        tag("to your hand"),
+        tag("to their hand"),
+    ))
+    .parse(input)
+    .is_ok()
     {
         return Some((Some(Zone::Hand), false, false));
     }
@@ -11772,18 +11768,19 @@ pub(super) fn parse_followup_continuation_ast_with_search_destination(
         // continuation which, in `apply_clause_continuation`, pushes a
         // `TrackedSetFiltered`-targeted sub-ability when the source is a `Mill`.
         Effect::Dig { .. } | Effect::Mill { .. }
-            if (!lower.starts_with("if you don't") && !lower.starts_with("if you dont"))
-                && (nom_primitives::scan_contains(&lower, "from among them")
-                    || nom_primitives::scan_contains(&lower, "from among those cards")
-                    || nom_primitives::scan_contains(&lower, "from among the milled cards")
-                    || nom_primitives::scan_contains(&lower, "milled this way")
-                    || nom_primitives::scan_contains(&lower, "of them")
-                    || nom_primitives::scan_contains(&lower, "of those cards")
-                    || nom_primitives::scan_contains(&lower, "of those"))
+            if (nom_primitives::scan_contains(&lower, "from among them")
+                || nom_primitives::scan_contains(&lower, "from among those cards")
+                || nom_primitives::scan_contains(&lower, "from among the milled cards")
+                || nom_primitives::scan_contains(&lower, "milled this way")
+                || nom_primitives::scan_contains(&lower, "of them")
+                || nom_primitives::scan_contains(&lower, "of those cards")
+                || nom_primitives::scan_contains(&lower, "of those"))
                 && (nom_primitives::scan_contains(&lower, "onto the battlefield")
                     || nom_primitives::scan_contains(&lower, "to the battlefield")
-                    || contains_possessive(&lower, "into", "hand")
-                    || contains_possessive(&lower, "to", "hand")
+                    || nom_primitives::scan_contains(&lower, "into your hand")
+                    || nom_primitives::scan_contains(&lower, "into their hand")
+                    || nom_primitives::scan_contains(&lower, "to your hand")
+                    || nom_primitives::scan_contains(&lower, "to their hand")
                     || ((contains_possessive(&lower, "into", "graveyard")
                         || contains_possessive(&lower, "to", "graveyard")
                         || nom_primitives::scan_contains(&lower, "on the bottom")
