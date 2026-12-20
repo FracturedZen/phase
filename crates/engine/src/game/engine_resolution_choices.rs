@@ -2818,19 +2818,28 @@ pub(crate) fn route_rest_split_then(
 /// * `player == library_owner` (every printed card today — a dig of "your
 ///   library") — one [`DigRestSplitScope::PartitionAndOrder`] prompt, exactly
 ///   as before.
-/// * `player != library_owner` (a dig of "target player's library") — the two
-///   decisions belong to two different players and must be asked separately.
-///   CR 608.2d gives the partition to the chooser and CR 401.4 gives each 2+
-///   card pile's arrangement to the LIBRARY'S OWNER, so a genuine partition
-///   parks [`DigRestSplitScope::PartitionOnly`] for the chooser first, and a
+/// * `player != library_owner` with `rest_order == DigRestOrder::PlayerChoice`
+///   ("in any order", e.g. Cruel Fate, Sealed Fate, Dimir Machinations, Psychic
+///   Surgery) — CR 101.1 + CR 608.2c: the card's explicit "in any order"
+///   instruction gives the spell/ability's controller (`player`) BOTH the
+///   partition and the ordering choice, overriding CR 401.4's default owner
+///   arrangement, so one [`DigRestSplitScope::PartitionAndOrder`] prompt is
+///   parked for `player`.
+/// * `player != library_owner` without `PlayerChoice` — the two decisions
+///   belong to two different players and must be asked separately. CR 608.2d
+///   gives the partition to the chooser and CR 401.4 gives each 2+ card pile's
+///   arrangement to the LIBRARY'S OWNER, so a genuine partition parks
+///   [`DigRestSplitScope::PartitionOnly`] for the chooser first, and a
 ///   degenerate one (`top_count == 0` or `== pile.len()`, where the partition
 ///   was never a decision) skips straight to the owner's
 ///   [`DigRestSplitScope::OrderOnly`] prompt.
+#[allow(clippy::too_many_arguments)]
 fn split_rest_pile_or_park(
     state: &mut GameState,
     player: crate::types::player::PlayerId,
     pile: &[ObjectId],
     top_count: usize,
+    rest_order: DigRestOrder,
     source_id: Option<ObjectId>,
     completion: crate::types::game_state::BatchCompletion,
     events: &mut Vec<GameEvent>,
@@ -2847,11 +2856,12 @@ fn split_rest_pile_or_park(
         .first()
         .and_then(|id| state.objects.get(id))
         .map_or(player, |obj| obj.owner);
-    // CR 608.2d + CR 401.4: one prompt only while one player owns both
-    // decisions. Otherwise the partition is the chooser's and the arrangement
-    // is the owner's, and a degenerate partition is no decision at all — so
-    // there is nothing to ask the chooser and the owner is asked directly.
-    let scope = if player == library_owner {
+    // CR 101.1 + CR 608.2c + CR 608.2d + CR 401.4: one prompt when the chooser
+    // owns the library OR the instruction explicitly grants "in any order"
+    // (`DigRestOrder::PlayerChoice`) to the controller. Otherwise the partition
+    // is the chooser's and the arrangement is the owner's, and a degenerate
+    // partition skips straight to the owner.
+    let scope = if player == library_owner || rest_order == DigRestOrder::PlayerChoice {
         DigRestSplitScope::PartitionAndOrder
     } else if top_count == 0 || top_count == pile.len() {
         DigRestSplitScope::OrderOnly
@@ -6636,6 +6646,7 @@ pub(super) fn handle_resolution_choice(
                             player,
                             &ordered_unkept,
                             top_count,
+                            rest_order,
                             dig_source_id,
                             completion,
                             events,
@@ -13217,6 +13228,7 @@ pub(crate) fn run_batch_completion(
                         player,
                         &ordered_rest_cards,
                         top_count,
+                        rest_order,
                         source_id,
                         completion,
                         events,

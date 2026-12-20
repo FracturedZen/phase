@@ -8606,14 +8606,13 @@ pub(super) fn is_mass_put_all(
 ///   own arrangement (`split_rest_pile_or_park`). CR 401.4 gives the owner that
 ///   arrangement, but the card's "in a random order" overrides it (CR 101.1),
 ///   so no arrangement may be offered.
-/// - A remainder in a library the controller may not own:
-///   `split_rest_pile_or_park` hands its CR 401.4 arrangement to that
-///   library's owner, but a card's "in any order" is an instruction its
-///   controller follows (CR 608.2c; Sealed Fate ruling: "The controller of
-///   this spell decides the order of the cards on the library."), so no
-///   arrangement may be offered to the owner.
+/// - A remainder in a library the controller may not own is now supported by
+///   `split_rest_pile_or_park`: when `order == DigRestOrder::PlayerChoice`
+///   ("in any order"), CR 101.1 + CR 608.2c give the controller (`player`) the
+///   arrangement (`DigRestSplitScope::PartitionAndOrder`); otherwise CR 401.4
+///   gives the arrangement to the library's owner (`OrderOnly` / `PartitionOnly`).
 pub(super) fn unsupported_rest_split(
-    library: &TargetFilter,
+    _library: &TargetFilter,
     has_split: bool,
     order: DigRestOrder,
     keep_count: Option<u32>,
@@ -8621,8 +8620,7 @@ pub(super) fn unsupported_rest_split(
     kept_destination: Option<Zone>,
 ) -> bool {
     has_split
-        && (*library != TargetFilter::Controller
-            || order == DigRestOrder::Random
+        && (order == DigRestOrder::Random
             || kept_destination == Some(Zone::Library)
             || is_mass_put_all(keep_count, up_to, kept_destination))
 }

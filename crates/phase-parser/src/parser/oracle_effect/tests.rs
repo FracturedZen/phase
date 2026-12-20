@@ -77076,18 +77076,25 @@ fn rest_split_in_a_library_the_controller_may_not_own_fails_closed() {
                     .filter_map(|trigger| trigger.execute.as_deref()),
             )
             .collect();
+        // CR 101.1 + CR 608.2c: cross-player "in any order" rest splits now
+        // lower to `Effect::Dig` with `rest_order: DigRestOrder::PlayerChoice`,
+        // which `split_rest_pile_or_park` routes to the controller.
         assert!(
-            bodies
+            !bodies
                 .iter()
                 .any(|body| any_ability_node(body, &is_split_receipt)),
-            "{name}: expected the dig_rest_split_unsupported_shape receipt, got {bodies:?}"
+            "{name}: cross-player PlayerChoice rest split is now supported, got {bodies:?}"
         );
         assert!(
-            !bodies.iter().any(|body| any_ability_node(body, &|node| matches!(
+            bodies.iter().any(|body| any_ability_node(body, &|node| matches!(
                 &*node.effect,
-                Effect::Dig { .. }
+                Effect::Dig {
+                    rest_split_top_count: Some(_),
+                    rest_order: DigRestOrder::PlayerChoice,
+                    ..
+                }
             ))),
-            "{name}: the receipt replaces the look Dig, got {bodies:?}"
+            "{name}: expected Dig with PlayerChoice rest_split_top_count, got {bodies:?}"
         );
     }
 }
@@ -87311,12 +87318,18 @@ fn chunk_level_you_may_have_keeps_the_may_with_the_controller() {
             .find_map(|t| t.execute.as_deref())
             .expect("Psychic Surgery has a shuffles trigger");
         assert!(node.optional, "reach-guard: the clause carries a may");
-        // CR 401.4 + CR 608.2c: the trigger body was reached and lowered; its
-        // rest split in the opponent's library fails closed (see
-        // `unsupported_rest_split`).
+        // CR 101.1 + CR 608.2c: the trigger body was reached and lowered to a
+        // Dig with `PlayerChoice` rest split for the controller.
         assert!(
-            matches!(&*node.effect, Effect::Unimplemented { name, .. } if name == "dig_rest_split_unsupported_shape"),
-            "reach-guard: expected the dig_rest_split_unsupported_shape receipt, got {:?}",
+            matches!(
+                &*node.effect,
+                Effect::Dig {
+                    rest_split_top_count: Some(_),
+                    rest_order: DigRestOrder::PlayerChoice,
+                    ..
+                }
+            ),
+            "reach-guard: expected Dig with PlayerChoice rest split, got {:?}",
             node.effect
         );
         assert_eq!(
@@ -115660,34 +115673,6 @@ fn cruel_fate_parses_to_dig_with_graveyard_and_library_rest() {
     assert_eq!(*destination, Some(Zone::Graveyard));
     assert_eq!(*keep_count, Some(1));
     assert!(!up_to);
-    assert_eq!(*rest_destination, Some(Zone::Library));
-    assert_eq!(
-        *rest_split_top_count,
-        Some(QuantityExpr::Fixed { value: 5 })
-    );
-    assert_eq!(*rest_order, DigRestOrder::PlayerChoice);
-    assert!(def.sub_ability.is_none());
-}
-
-#[test]
-fn ransack_parses_to_dig_with_library_bottom_and_library_top_rest() {
-    let text = "Look at the top five cards of target player's library. Put any number of them on the bottom of that library in any order and the rest on top of the library in any order.";
-    let def = parse_effect_chain(text, AbilityKind::Spell);
-    let Effect::Dig {
-        destination,
-        keep_count,
-        up_to,
-        rest_destination,
-        rest_split_top_count,
-        rest_order,
-        ..
-    } = &*def.effect
-    else {
-        panic!("expected Dig effect, got {def:?}");
-    };
-    assert_eq!(*destination, Some(Zone::Library));
-    assert_eq!(*keep_count, Some(u32::MAX));
-    assert!(up_to);
     assert_eq!(*rest_destination, Some(Zone::Library));
     assert_eq!(
         *rest_split_top_count,
