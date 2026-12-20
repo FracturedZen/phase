@@ -699,6 +699,85 @@ mod tests {
         .cost(cost)
     }
 
+    #[test]
+    fn migrated_printed_evasion_does_not_enter_the_bare_timing_gate() {
+        use engine::parser::oracle::parse_oracle_text;
+        let bare = whirler_ability();
+        let Effect::GenericEffect {
+            static_abilities, ..
+        } = bare.effect.as_ref()
+        else {
+            panic!("expected existing bare timing fixture");
+        };
+        assert!(bare_cant_be_blocked(&static_abilities[0]));
+        for (name, oracle, card_type) in [
+            (
+                "Surge Engine",
+                r#"Defender
+{U}: This creature loses defender and gains "This creature can't be blocked."
+{2}{U}: This creature becomes blue and has base power and toughness 5/4. Activate only if this creature doesn't have defender.
+{4}{U}{U}: Draw three cards. Activate only if this creature is blue and only once."#,
+                "Creature",
+            ),
+            (
+                "Vronos, Masked Inquisitor",
+                r#"[+1]: Up to two other target planeswalkers you control phase out at the beginning of the next end step. (Treat them and anything attached to them as though they don't exist until your next turn.)
+[−2]: For each opponent, return up to one target nonland permanent that player controls to its owner's hand.
+[−7]: Target artifact you control becomes a 9/9 Construct artifact creature and gains vigilance, indestructible, and "This creature can't be blocked.""#,
+                "Planeswalker",
+            ),
+            (
+                "Wilson, Subtle Bear",
+                r#"Reach, trample
+Ward {2}
+Wilson, Subtle Bear can't be blocked.
+{1}{G}{U}, Exile Wilson from your graveyard: Target creature you control perpetually gains "This creature can't be blocked." Activate only as a sorcery."#,
+                "Creature",
+            ),
+            (
+                "Ogre Marauder",
+                r#"Whenever this creature attacks, it gains "this creature can't be blocked" until end of turn unless defending player sacrifices a creature of their choice."#,
+                "Creature",
+            ),
+        ] {
+            let parsed = parse_oracle_text(oracle, name, &[], &[card_type.into()], &[]);
+            let mut found = false;
+            let mut check = |effect: &Effect| {
+                if let Effect::GenericEffect {
+                    static_abilities, ..
+                } = effect
+                {
+                    for outer in static_abilities {
+                        if outer.modifications.iter().any(|modification| {
+                            matches!(
+                                modification,
+                                ContinuousModification::GrantStaticAbility { definition }
+                                    if definition.mode == StaticMode::CantBeBlocked
+                            ) || matches!(
+                                modification,
+                                ContinuousModification::AddStaticMode {
+                                    mode: StaticMode::CantBeBlocked
+                                }
+                            )
+                        }) {
+                            found = true;
+                            assert_eq!(outer.mode, StaticMode::Continuous, "{name}");
+                            assert!(!bare_cant_be_blocked(outer), "{name}");
+                        }
+                    }
+                }
+                std::ops::ControlFlow::Continue(())
+            };
+            for ability in &parsed.abilities {
+                let _ = engine::types::ability_visit::visit_ability_def(ability, &mut check);
+            }
+            for trigger in &parsed.triggers {
+                let _ = engine::types::ability_visit::visit_trigger(trigger, &mut check);
+            }
+            assert!(found, "{name}: parsed evasion payload");
+        }
+    }
+
     fn whirler_ability() -> AbilityDefinition {
         cant_be_blocked_ability(
             TargetFilter::ParentTarget,
@@ -708,6 +787,7 @@ mod tests {
                 filter: TargetFilter::Typed(
                     TypedFilter::new(TypeFilter::Artifact).controller(ControllerRef::You),
                 ),
+                direction: engine::types::ability::TapStateChange::Tap,
             },
         )
     }
@@ -775,6 +855,7 @@ mod tests {
                 current_slot: 0,
                 selected_slots: Vec::new(),
                 current_legal_targets: legal_targets,
+                repair: None,
             },
         };
     }
@@ -2096,6 +2177,7 @@ mod tests {
                 current_slot: 0,
                 selected_slots: Vec::new(),
                 current_legal_targets: targets,
+                repair: None,
             },
         };
         let candidate = CandidateAction {
@@ -2217,8 +2299,8 @@ mod tests {
         obj.mana_cost = ManaCost::generic(mana_value);
         if let Some((power, toughness)) = pt {
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.power = Some(power);
-            obj.toughness = Some(toughness);
+            obj.set_power(Some(power));
+            obj.set_toughness(Some(toughness));
         }
         let ability = ResolvedAbility::new(effect, targets, source_id, controller);
         let id = source_id;
@@ -2554,8 +2636,8 @@ mod tests {
             .card_types
             .core_types
             .push(engine::types::card_type::CoreType::Creature);
-        victim_obj.power = Some(3);
-        victim_obj.toughness = Some(3);
+        victim_obj.set_power(Some(3));
+        victim_obj.set_toughness(Some(3));
 
         // A two-mode spell on the stack: gain life, or destroy a creature.
         let spell_id = create_object(
@@ -2709,8 +2791,8 @@ mod tests {
         let abilities = parsed(oracle_text, name, "Creature");
         let id = creature(state, controller, name);
         let obj = state.objects.get_mut(&id).unwrap();
-        obj.power = Some(1);
-        obj.toughness = Some(1);
+        obj.set_power(Some(1));
+        obj.set_toughness(Some(1));
         obj.summoning_sick = false;
         obj.abilities = std::sync::Arc::new(abilities);
         id

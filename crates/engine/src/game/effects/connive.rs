@@ -24,6 +24,20 @@ pub fn resolve(
     ability: &ResolvedAbility,
     events: &mut Vec<GameEvent>,
 ) -> Result<(), EffectError> {
+    let object_target = ability.targets.iter().find_map(|target| {
+        if let TargetRef::Object(id) = target {
+            Some(*id)
+        } else {
+            None
+        }
+    });
+    // CR 115.6 + CR 608.2b: an independent conniver slot that was declined
+    // or emptied as illegal names no creature, not the resolving source.
+    if object_target.is_none() && super::sub_has_independent_object_target_slot(ability) {
+        return Ok(());
+    }
+    let conniver_id = object_target.unwrap_or(ability.source_id);
+
     // CR 701.50d + CR 107.3i: Dynamic connive counts (e.g. creatures that died
     // this turn) resolve at ability resolution via the shared quantity pipeline.
     let count = match &ability.effect {
@@ -33,18 +47,6 @@ pub fn resolve(
         _ => 1,
     };
 
-    // Determine conniving creature: first object target, or source
-    let conniver_id = ability
-        .targets
-        .iter()
-        .find_map(|t| {
-            if let TargetRef::Object(id) = t {
-                Some(*id)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(ability.source_id);
     // CR 701.50b + CR 400.7: "~ connives" whose source left the battlefield
     // before resolution (and may have returned as a new object). The connive
     // uses the DEPARTED permanent's last known information — the subject is
@@ -111,7 +113,7 @@ pub(crate) fn propose_connive(
             Ok(())
         }
         ReplacementResult::NeedsChoice(player) => {
-            state.waiting_for = replacement::replacement_choice_waiting_for(player, state);
+            state.set_waiting_for(replacement::replacement_choice_waiting_for(player, state));
             Ok(())
         }
     }
@@ -198,7 +200,7 @@ pub(crate) fn apply_connive_tail(
     } else {
         // Player must choose which cards to discard
         let source_id = conniver.object_id();
-        state.waiting_for = WaitingFor::ConniveDiscard {
+        state.set_waiting_for(WaitingFor::ConniveDiscard {
             player: controller,
             conniver,
             // CR 701.50b: metadata only (the discard handler ignores this field);
@@ -206,7 +208,7 @@ pub(crate) fn apply_connive_tail(
             source_id,
             cards: hand_cards,
             count: discard_count,
-        };
+        });
         // Don't emit EffectResolved yet — it will be emitted when the choice is made
         return;
     }
@@ -238,8 +240,10 @@ pub(crate) fn discard_all_and_count_nonlands(
                 state, card_id, player, None, events,
             )
         {
-            state.waiting_for =
-                crate::game::replacement::replacement_choice_waiting_for(choice_player, state);
+            state.set_waiting_for(crate::game::replacement::replacement_choice_waiting_for(
+                choice_player,
+                state,
+            ));
             return None;
         }
         if is_nonland {
@@ -287,6 +291,7 @@ pub(crate) fn add_connive_counters(
             counter_type: CounterType::Plus1Plus1,
             // CR 614.16: connive's counter is placed by a resolving ability.
             cause: CounterCause::ResolvingEffect,
+            ability_tag: None,
         },
         count,
         applied: HashSet::new(),
@@ -317,6 +322,7 @@ pub(crate) fn add_connive_counters(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::object_reads::Reader;
     use crate::game::zones::create_object;
     use crate::types::ability::{QuantityExpr, TargetFilter};
     use crate::types::card_type::CoreType;
@@ -447,7 +453,7 @@ mod tests {
         // Should have added a +1/+1 counter (nonland discarded)
         let obj = state.objects.get(&conniver).unwrap();
         assert_eq!(
-            obj.counters
+            obj.counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -483,7 +489,7 @@ mod tests {
         // No counter (land discarded)
         let obj = state.objects.get(&conniver).unwrap();
         assert_eq!(
-            obj.counters
+            obj.counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -551,7 +557,7 @@ mod tests {
         // No counter — conniver not on battlefield
         let obj = state.objects.get(&conniver).unwrap();
         assert_eq!(
-            obj.counters
+            obj.counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -767,7 +773,7 @@ mod tests {
         // CR 701.50a: a nonland was discarded → +1/+1 counter on the conniver.
         assert_eq!(
             state.objects[&conniver]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -883,7 +889,7 @@ mod tests {
         // CR 701.50a: exactly one nonland discarded → exactly one +1/+1 counter.
         assert_eq!(
             state.objects[&conniver]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -1356,7 +1362,7 @@ mod tests {
         );
         assert_eq!(
             state.objects[&opp_conniver]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -1470,7 +1476,7 @@ mod tests {
         // The connive has NOT run yet: no +1/+1 counter, no Connive completion.
         assert_eq!(
             state.objects[&conniver]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -1557,7 +1563,7 @@ mod tests {
         // CR 701.50a: a nonland was discarded -> EXACTLY ONE +1/+1 counter.
         assert_eq!(
             state.objects[&conniver]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -1663,7 +1669,7 @@ mod tests {
 
         assert_eq!(
             state.objects[&conniver]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -1887,7 +1893,7 @@ mod tests {
         // No counter.
         assert_eq!(
             state.objects[&conniver]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),

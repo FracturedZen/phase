@@ -30,6 +30,7 @@
 //! emitted `DieRolled` results, never a hard-coded total.
 
 use engine::game::combat::AttackTarget;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::ability::{
     AbilityDefinition, ChoiceType, Effect, PostReplacementContinuation, TargetRef,
@@ -42,7 +43,7 @@ use engine::types::game_state::{
 };
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::{Keyword, KeywordKind};
-use engine::types::mana::{ManaCost, ManaCostShard, ManaType, ManaUnit};
+use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::replacements::ReplacementEvent;
@@ -501,7 +502,7 @@ fn roll_resolved_for(events: &[GameEvent], source: ObjectId) -> usize {
 
 fn plus_counters(state: &GameState, id: ObjectId) -> u32 {
     state.objects[&id]
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Plus1Plus1)
         .copied()
         .unwrap_or(0)
@@ -2431,12 +2432,16 @@ fn an_answered_devour_completes_the_entry_for_a_third_player() {
 /// V9. CR 305.1: a land play a replacement kept off the battlefield reaches the
 /// take completed, so "When you play another land" fires as it always has. Not
 /// determined by the cards; preserved from base and labelled in `engine_replacement`.
+/// A Forest gives P0 the two untapped lands Lotus Vale's cost needs, so the
+/// replacement is offered (CR 118.3: an unpayable cost is never offered) and
+/// declined.
 #[test]
 fn a_replaced_land_play_stays_collectable() {
     let mut scenario = board(7);
     let city = scenario
         .add_land_from_oracle(P0, "City of Traitors", CITY_OF_TRAITORS)
         .id();
+    let forest = scenario.add_basic_land(P0, ManaColor::Green);
     let vale = {
         let mut builder = scenario.add_land_to_hand(P0, "Lotus Vale");
         builder.from_oracle_text(LOTUS_VALE);
@@ -2477,6 +2482,7 @@ fn a_replaced_land_play_stays_collectable() {
     settle(&mut runner, &mut events, DEFAULT_ANSWERS);
     assert_eq!(zone(runner.state(), vale), Zone::Graveyard);
     assert_eq!(zone(runner.state(), city), Zone::Graveyard);
+    assert_eq!(zone(runner.state(), forest), Zone::Battlefield);
 }
 
 /// CR 305.1 + CR 603.2: answering a shock land's entry choice completes its
@@ -3061,7 +3067,11 @@ fn assert_counter_prompt(state: &GameState) {
 }
 
 fn counters_of(state: &GameState, id: ObjectId, kind: &CounterType) -> u32 {
-    state.objects[&id].counters.get(kind).copied().unwrap_or(0)
+    state.objects[&id]
+        .counters(Reader::Outside)
+        .get(kind)
+        .copied()
+        .unwrap_or(0)
 }
 
 fn vigilance_counter() -> CounterType {
@@ -4000,10 +4010,7 @@ fn rolled_so_far(state: &GameState, events: &[GameEvent]) -> Vec<u32> {
     let mut rolls = die_results(events);
     for frame in state.resolution_stack.iter() {
         if let ResolutionFrame::BatchDelivery(batch) = frame {
-            let owner = state
-                .batch_delivery_for_group(batch.logical_zone_change_group.logical_group_id)
-                .expect("retained batch has its logical owner");
-            rolls.extend(die_results(&owner.deferred_events));
+            rolls.extend(die_results(&batch.deferred_events));
         }
     }
     rolls
@@ -4753,11 +4760,17 @@ fn an_owner_asks_the_attack_target_with_its_frame_in_place() {
             player,
             object_id,
             valid_targets,
+            purpose,
         } = &state.waiting_for
         else {
             unreachable!("checked by the driver");
         };
         assert_eq!((*player, *object_id), (P0, jammer), "{what}");
+        assert_eq!(
+            *purpose,
+            engine::types::game_state::AttackTargetChoicePurpose::EnterAttacking,
+            "{what}"
+        );
         assert!(valid_targets.len() >= 2, "{what}: {valid_targets:?}");
         assert!(
             stack_frames(state).contains(&FrameKind::ChangeZone),
@@ -5096,11 +5109,17 @@ fn a_seat_frame_asks_the_attack_target_after_the_entry() {
             player,
             object_id,
             valid_targets,
+            purpose,
         } = &state.waiting_for
         else {
             unreachable!("checked by the driver");
         };
         assert_eq!((*player, *object_id), (P0, jammer), "{what}");
+        assert_eq!(
+            *purpose,
+            engine::types::game_state::AttackTargetChoicePurpose::EnterAttacking,
+            "{what}"
+        );
         assert!(
             valid_targets.contains(&AttackTarget::Player(P2)),
             "{what}: {valid_targets:?}"
@@ -5576,7 +5595,13 @@ fn a_batch_held_copy_entry_is_collected_once_and_attacks() {
     assert_eq!(life(state, P0), p0_before + 1, "Warden once");
     assert_eq!(zone(state, clone), Zone::Battlefield);
     let copied = &state.objects[&clone];
-    assert_eq!((copied.power, copied.toughness), (Some(2), Some(2)));
+    assert_eq!(
+        (
+            copied.power(Reader::Outside),
+            copied.toughness(Reader::Outside)
+        ),
+        (Some(2), Some(2))
+    );
     assert_eq!(
         attacks_of(state, clone),
         vec![(P1, AttackTarget::Player(P1))]
@@ -7333,11 +7358,10 @@ fn a_mass_return_co_entrant_does_not_see_the_roll() {
     }
 }
 
-/// R21b (review 5 F2, the parked mass owner). R21's board with Grumgully, the
-/// Generous resident, the Dwarf delivered first + CR 616.1 + CR 603.6a +
-/// CR 614.12a: Hammer Jammer's entry asks its replacement order, so the mass
-/// owner is parked on its `ChangeZone` frame when the roll is made. The Dwarf is
-/// already on the battlefield and still does not see the roll.
+/// R21b (review 5 F2): Grumgully, the Generous gives Hammer Jammer an entry
+/// replacement order choice (CR 616.1). The staged return pauses before moving
+/// either card. Brazen Dwarf still cannot see the roll during their simultaneous
+/// entry (CR 603.6a, 603.6d, 614.12a).
 #[test]
 fn a_parked_mass_return_co_entrant_does_not_see_the_roll() {
     reset_triggers_seen();
@@ -7346,15 +7370,15 @@ fn a_parked_mass_return_co_entrant_does_not_see_the_roll() {
     let mut events = Vec::new();
     cast_and_pass(&mut board.runner, board.spell, None, None, &mut events);
     let state = board.runner.state();
-    assert_eq!(stack_frames(state), vec![FrameKind::ChangeZone]);
     assert_eq!(paused_owner_member(state), Some(board.jammer));
-    assert_eq!(zone(state, board.newcomer), Zone::Battlefield);
+    assert_eq!(zone(state, board.newcomer), Zone::Graveyard);
     assert!(
         die_results(&events).is_empty(),
         "the roll follows the prompt"
     );
     order_entry(&mut board.runner, "Hammer Jammer", &mut events);
     settle(&mut board.runner, &mut events, DEFAULT_ANSWERS);
+    assert!(battlefield_entry_index(&events, board.newcomer).unwrap() < first_roll_index(&events));
     assert_co_entry_settled(&board, &events, p1_before, 1, "R21b");
 }
 
@@ -7388,12 +7412,11 @@ fn a_targeted_co_entrant_does_not_see_the_roll() {
     }
 }
 
-/// R22b (review 5 F2, the parked targeted owner). R22's board with Grumgully,
-/// the Generous resident, the Dwarf targeted first + CR 616.1 + CR 603.6a +
-/// CR 614.12a: Hammer Jammer's entry asks its replacement order, so the targeted
-/// owner is parked on its `ChangeZone` frame, beneath the spell's continuation,
-/// when the roll is made. The Dwarf is already on the battlefield and still does
-/// not see the roll.
+/// R22b (review 5 F2): Grumgully, the Generous gives Hammer Jammer an entry
+/// replacement order choice (CR 616.1). The targeted batch pauses before
+/// delivering either target. The staged return and its chained instruction
+/// must settle without the co-entering Dwarf seeing the roll (CR 603.6a,
+/// 603.6d, 614.12a).
 #[test]
 fn a_parked_targeted_co_entrant_does_not_see_the_roll() {
     reset_triggers_seen();
@@ -7403,18 +7426,15 @@ fn a_parked_targeted_co_entrant_does_not_see_the_roll() {
     let mut events = Vec::new();
     cast_ever_after(&mut board, &targets, &mut events);
     let state = board.runner.state();
-    assert_eq!(
-        stack_frames(state),
-        vec![FrameKind::AbilityContinuation, FrameKind::ChangeZone]
-    );
     assert_eq!(paused_owner_member(state), Some(board.jammer));
-    assert_eq!(zone(state, board.newcomer), Zone::Battlefield);
+    assert_eq!(zone(state, board.newcomer), Zone::Graveyard);
     assert!(
         die_results(&events).is_empty(),
         "the roll follows the prompt"
     );
     order_entry(&mut board.runner, "Hammer Jammer", &mut events);
     settle(&mut board.runner, &mut events, DEFAULT_ANSWERS);
+    assert!(battlefield_entry_index(&events, board.newcomer).unwrap() < first_roll_index(&events));
     assert_co_entry_settled(&board, &events, p1_before, 1, "R22b");
 }
 
@@ -7584,15 +7604,17 @@ fn seed_creature_types(runner: &mut GameRunner) {
     ];
 }
 
-/// Answer the entry prompts that come before Hammer Jammer's roll, in delivery
-/// order: an entry's replacement ordering (the entrant's own replacement first,
-/// then Grumgully's) and Roaming Throne's creature type (Dwarf). Returns how many
-/// ordering prompts were answered.
+/// Answer the staged decision order, each entrant's own replacement before
+/// Grumgully's, and Roaming Throne's creature type (Dwarf). Returns the number
+/// of per-entrant replacement choices answered.
 fn answer_pre_roll_entry_prompts(runner: &mut GameRunner, events: &mut Vec<GameEvent>) -> usize {
     let mut ordering_prompts = 0;
     for _ in 0..8 {
         let state = runner.state();
         let action = match &state.waiting_for {
+            WaitingFor::ReplacementDecisionOrder { objects, .. } => GameAction::SelectCards {
+                cards: vec![objects[0]],
+            },
             WaitingFor::NamedChoice {
                 choice_type: ChoiceType::CreatureType { .. },
                 ..
@@ -7751,6 +7773,18 @@ fn run_throne_co_entry(owner: ThroneOwner, case: ThroneCoEntry) {
         ),
         ThroneOwner::Rise => {
             cast_and_pass(&mut board.runner, board.spell, None, None, &mut events);
+            if matches!(case, ThroneCoEntry::Ordered) {
+                let state = board.runner.state();
+                assert_eq!(
+                    state.waiting_for,
+                    WaitingFor::ReplacementDecisionOrder {
+                        player: P0,
+                        objects: vec![board.throne, board.jammer],
+                    }
+                );
+                assert_eq!(zone(state, board.throne), Zone::Graveyard);
+                assert_eq!(zone(state, board.jammer), Zone::Graveyard);
+            }
         }
     }
     assert_eq!(
@@ -7834,9 +7868,8 @@ fn a_mass_return_co_entrant_doubler_does_not_double_the_roll() {
     run_throne_co_entry(ThroneOwner::Rise, ThroneCoEntry::Inline);
 }
 
-/// R23c-ordered. R23c behind Grumgully, the Generous's ordering prompts
-/// (CR 616.1): the mass owner is parked on its `ChangeZone` frame when the roll
-/// is made.
+/// R23c-ordered. Before either creature enters, Rise parks the co-entrants'
+/// replacement decisions for the affected player to order (CR 101.4c, 616.1).
 #[test]
 fn a_parked_mass_return_co_entrant_doubler_does_not_double_the_roll() {
     run_throne_co_entry(ThroneOwner::Rise, ThroneCoEntry::Ordered);
@@ -10072,7 +10105,13 @@ fn a_saw_in_half_copy_under_humility_rolls_nothing_and_records_nothing() {
             "reach: Humility removed it"
         );
         assert_eq!(plus_counters(state, *token), 0);
-        assert_eq!((object.power, object.toughness), (Some(1), Some(1)));
+        assert_eq!(
+            (
+                object.power(Reader::Outside),
+                object.toughness(Reader::Outside)
+            ),
+            (Some(1), Some(1))
+        );
     }
     assert!(recorded_unsupported(state).is_empty());
     assert_finished(state, &[], "S1h");
@@ -10426,7 +10465,10 @@ fn an_as_enters_roll_does_not_apply_without_the_ability_on_the_battlefield() {
                     assert_eq!(zone(state, jammer), Zone::Battlefield, "{what}");
                     let jammer_object = &state.objects[&jammer];
                     assert_eq!(
-                        (jammer_object.power, jammer_object.toughness),
+                        (
+                            jammer_object.power(Reader::Outside),
+                            jammer_object.toughness(Reader::Outside)
+                        ),
                         (Some(1), Some(1)),
                         "{what}"
                     );
@@ -10492,7 +10534,10 @@ fn an_as_enters_roll_does_not_apply_under_a_resident_humility_on_any_entry() {
         assert_eq!(zone(state, entrant), Zone::Battlefield, "{what}: reach");
         let object = &state.objects[&entrant];
         assert_eq!(
-            (object.power, object.toughness),
+            (
+                object.power(Reader::Outside),
+                object.toughness(Reader::Outside)
+            ),
             (Some(1), Some(1)),
             "{what}"
         );
@@ -10527,7 +10572,10 @@ fn a_stolen_identity_copy_under_humility_enters_without_rolling() {
             assert!(rolls.is_empty());
             assert_eq!(plus_counters(state, token), 0);
             assert_eq!(
-                (state.objects[&token].power, state.objects[&token].toughness),
+                (
+                    state.objects[&token].power(Reader::Outside),
+                    state.objects[&token].toughness(Reader::Outside)
+                ),
                 (Some(1), Some(1))
             );
         } else {

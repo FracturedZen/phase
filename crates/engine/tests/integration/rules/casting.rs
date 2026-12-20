@@ -1,9 +1,10 @@
 #![allow(unused_imports)]
 use super::*;
+use engine::game::object_reads::Reader;
 use std::sync::Arc;
 
 use engine::types::ability::{
-    AbilityCost, AbilityDefinition, AbilityKind, AdditionalCost, Effect, QuantityExpr,
+    AbilityCost, AbilityDefinition, AbilityKind, AdditionalCost, BlightCount, Effect, QuantityExpr,
     TargetFilter, TargetRef,
 };
 use engine::types::game_state::{CastOfferKind, CastingVariant, StackEntryKind};
@@ -59,7 +60,10 @@ fn optional_cost_paid_sets_flag() {
             excess: None,
         })
         .with_additional_cost(AdditionalCost::Optional {
-            cost: AbilityCost::Blight { count: 1 },
+            cost: AbilityCost::Blight {
+                count: BlightCount::Fixed(1),
+            },
+            printed_additional_cost_ordinal: None,
             repeatability: engine::types::ability::AdditionalCostRepeatability::Once,
         })
         .id();
@@ -121,7 +125,7 @@ fn optional_cost_paid_sets_flag() {
     use engine::types::counter::CounterType;
     assert_eq!(
         runner.state().objects[&blight_target_id]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Minus1Minus1)
             .copied()
             .unwrap_or(0),
@@ -152,7 +156,10 @@ fn optional_cost_skipped_clears_flag() {
             excess: None,
         })
         .with_additional_cost(AdditionalCost::Optional {
-            cost: AbilityCost::Blight { count: 1 },
+            cost: AbilityCost::Blight {
+                count: BlightCount::Fixed(1),
+            },
+            printed_additional_cost_ordinal: None,
             repeatability: engine::types::ability::AdditionalCostRepeatability::Once,
         })
         .id();
@@ -228,6 +235,7 @@ fn bargain_additional_cost_paid_reduces_self_spell_cost() {
                 cost: AbilityCost::PayLife {
                     amount: QuantityExpr::Fixed { value: 1 },
                 },
+                printed_additional_cost_ordinal: None,
                 repeatability: engine::types::ability::AdditionalCostRepeatability::Once,
             })
             .with_static_definition(reduce_static)
@@ -347,7 +355,10 @@ fn cancel_cast_at_optional_cost_choice() {
             excess: None,
         })
         .with_additional_cost(AdditionalCost::Optional {
-            cost: AbilityCost::Blight { count: 1 },
+            cost: AbilityCost::Blight {
+                count: BlightCount::Fixed(1),
+            },
+            printed_additional_cost_ordinal: None,
             repeatability: engine::types::ability::AdditionalCostRepeatability::Once,
         })
         .id();
@@ -1139,7 +1150,7 @@ fn pitch_full_casting_flow() {
     );
 }
 
-/// CR 601.2i: `CancelCast` from `ExileForCost` (Hand) rolls the cast back —
+/// CR 601.2 + CR 733.1: `CancelCast` from `ExileForCost` (Hand) rolls the cast back —
 /// no cards exiled, spell back in hand, priority restored.
 #[test]
 fn pitch_cancel_returns_to_priority() {
@@ -1580,7 +1591,10 @@ fn optional_blight_with_no_creatures_skips_prompt() {
             excess: None,
         })
         .with_additional_cost(AdditionalCost::Optional {
-            cost: AbilityCost::Blight { count: 1 },
+            cost: AbilityCost::Blight {
+                count: BlightCount::Fixed(1),
+            },
+            printed_additional_cost_ordinal: None,
             repeatability: engine::types::ability::AdditionalCostRepeatability::Once,
         })
         .id();
@@ -1635,7 +1649,9 @@ fn required_blight_with_no_creatures_rejects_cast() {
             damage_source: None,
             excess: None,
         })
-        .with_additional_cost(AdditionalCost::Required(AbilityCost::Blight { count: 1 }))
+        .with_additional_cost(AdditionalCost::Required(AbilityCost::Blight {
+            count: BlightCount::Fixed(1),
+        }))
         .id();
 
     let mut runner = scenario.build();
@@ -1689,7 +1705,9 @@ fn cast_choice_bolt_with_unpayable_blight(
             excess: None,
         })
         .with_additional_cost(AdditionalCost::Choice(vec![
-            AbilityCost::Blight { count: 1 },
+            AbilityCost::Blight {
+                count: BlightCount::Fixed(1),
+            },
             fallback,
         ]))
         .id();

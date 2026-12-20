@@ -2,7 +2,7 @@
 //! processes decode its indices instead of re-parsing the export. A file is served only under its
 //! key (fixture hash, binary size and mtime) and checksum; any failure falls back to the load.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
 use std::hash::Hasher;
@@ -16,13 +16,14 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use super::{
-    BracketLists, BracketSignals, CardDatabase, CardLegalities, FaceIndex, FaceSlot,
+    BracketLists, BracketSignals, CardDatabase, CardLegalities, FaceHeader, FaceIndex, FaceSlot,
     LegalityFormat, LegalityStatus, RawFace, Ruling,
 };
-use crate::types::card::LayoutKind;
+use crate::types::card::{LayoutKind, Rarity};
 use crate::types::card_type::{CardType, CoreType, Supertype};
+use crate::types::mana::{ManaColor, ManaCost};
 
-const MAGIC: &[u8; 8] = b"PHFXC\0\0\x01";
+const MAGIC: &[u8; 8] = b"PHFXC\0\0\x02";
 /// Magic, fixture hash, binary length, binary mtime (ns), index length, records length, checksum.
 const HEADER_LEN: usize = 8 + 8 + 8 + 16 + 8 + 8 + 8;
 
@@ -40,6 +41,20 @@ impl CardDatabase {
             .and_then(|binary| Location::beside(&binary, &bytes));
         load(&bytes, decompress, location.as_ref())
     }
+
+    /// Test loader for a fixture made of named parts (the integration card shards), through the
+    /// same cache. The cache key hashes each part's name, length and bytes; `text` assembles the
+    /// export JSON only when no cache file is served.
+    pub fn from_parts_cached<'a>(
+        parts: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+        text: impl FnOnce() -> io::Result<String>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let hash = parts_hash(parts);
+        let location = std::env::current_exe()
+            .ok()
+            .and_then(|binary| Location::beside_hash(&binary, hash));
+        load(&[], |_| text(), location.as_ref())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,6 +62,19 @@ pub(super) struct Key {
     pub(super) fixture_hash: u64,
     pub(super) binary_len: u64,
     pub(super) binary_mtime_ns: u128,
+}
+
+/// Hash of named parts. Each name and body is length-framed, so moving a byte between two parts
+/// changes the hash.
+fn parts_hash<'a>(parts: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    for (name, bytes) in parts {
+        hasher.write_u64(name.len() as u64);
+        hasher.write(name.as_bytes());
+        hasher.write_u64(bytes.len() as u64);
+        hasher.write(bytes);
+    }
+    hasher.finish()
 }
 
 pub(super) fn fixture_hash(bytes: &[u8]) -> u64 {
@@ -65,6 +93,11 @@ struct Location {
 impl Location {
     /// The cache file for `fixture` beside `binary`, keyed by the binary's size and mtime.
     fn beside(binary: &Path, fixture: &[u8]) -> Option<Self> {
+        Self::beside_hash(binary, fixture_hash(fixture))
+    }
+
+    /// [`Self::beside`] for a fixture whose hash the caller already computed.
+    fn beside_hash(binary: &Path, fixture_hash: u64) -> Option<Self> {
         let metadata = fs::metadata(binary).ok()?;
         let binary_mtime_ns = metadata
             .modified()
@@ -77,7 +110,7 @@ impl Location {
         Some(Self {
             path: path.into(),
             key: Key {
-                fixture_hash: fixture_hash(fixture),
+                fixture_hash,
                 binary_len: metadata.len(),
                 binary_mtime_ns,
             },
@@ -326,6 +359,10 @@ struct AtomTables {
     formats: Atoms,
     statuses: Atoms,
     bracket_signals: Atoms,
+    mana_costs: Atoms,
+    color_overrides: Atoms,
+    color_identities: Atoms,
+    rarity_sets: Atoms,
 }
 
 fn encode(key: Key, db: &CardDatabase) -> Option<Vec<u8>> {
@@ -345,6 +382,8 @@ fn encode(key: Key, db: &CardDatabase) -> Option<Vec<u8>> {
         bracket_signals_by_name,
         creature_type_vocabulary,
         valid_subtypes: _,
+        card_names: _,
+        damage_readers: _,
     } = db;
     // An export load leaves these three at these values; decode restores them.
     if !cards.is_empty() || !errors.is_empty() || *bracket_lists != BracketLists::bundled_revision()
@@ -363,11 +402,20 @@ fn encode(key: Key, db: &CardDatabase) -> Option<Vec<u8>> {
         let RawFace {
             text,
             record,
-            name,
-            card_type,
-            scryfall_oracle_id,
+            header,
             face: _,
+            may_read_damage: _,
         } = &**raw;
+        let FaceHeader {
+            name,
+            mana_cost,
+            card_type,
+            oracle_text,
+            color_override,
+            color_identity,
+            scryfall_oracle_id,
+            rarities,
+        } = header;
         let CardType {
             supertypes,
             core_types,
@@ -385,6 +433,11 @@ fn encode(key: Key, db: &CardDatabase) -> Option<Vec<u8>> {
             out.len(atoms.core_types.id(core_type)?)?;
         }
         out.strs(subtypes)?;
+        out.len(atoms.mana_costs.id(mana_cost)?)?;
+        out.opt_str(oracle_text.as_deref())?;
+        out.len(atoms.color_overrides.id(color_override)?)?;
+        out.len(atoms.color_identities.id(color_identity)?)?;
+        out.len(atoms.rarity_sets.id(rarities)?)?;
         let record = text.get(record.clone())?;
         out.0
             .extend_from_slice(&u64::try_from(records.len()).ok()?.to_le_bytes());
@@ -470,6 +523,10 @@ fn encode(key: Key, db: &CardDatabase) -> Option<Vec<u8>> {
         formats,
         statuses,
         bracket_signals,
+        mana_costs,
+        color_overrides,
+        color_identities,
+        rarity_sets,
     } = &atoms;
     let mut index = Writer(Vec::new());
     for table in [
@@ -479,6 +536,10 @@ fn encode(key: Key, db: &CardDatabase) -> Option<Vec<u8>> {
         formats,
         statuses,
         bracket_signals,
+        mana_costs,
+        color_overrides,
+        color_identities,
+        rarity_sets,
     ] {
         index.strs(&table.texts)?;
     }
@@ -530,6 +591,10 @@ fn decode(index: &[u8], text: Arc<String>) -> Option<CardDatabase> {
     let format_atoms: Vec<LegalityFormat> = read_atoms(&mut input)?;
     let status_atoms: Vec<LegalityStatus> = read_atoms(&mut input)?;
     let bracket_signal_atoms: Vec<BracketSignals> = read_atoms(&mut input)?;
+    let mana_cost_atoms: Vec<ManaCost> = read_atoms(&mut input)?;
+    let color_override_atoms: Vec<Option<Vec<ManaColor>>> = read_atoms(&mut input)?;
+    let color_identity_atoms: Vec<Vec<ManaColor>> = read_atoms(&mut input)?;
+    let rarity_set_atoms: Vec<BTreeSet<Rarity>> = read_atoms(&mut input)?;
 
     let faces = input.count()?;
     let mut face_index = HashMap::new();
@@ -544,6 +609,11 @@ fn decode(index: &[u8], text: Arc<String>) -> Option<CardDatabase> {
             .map(|_| input.atom(&core_type_atoms).copied())
             .collect::<Option<Vec<_>>>()?;
         let subtypes = input.strings()?;
+        let mana_cost = input.atom(&mana_cost_atoms)?.clone();
+        let oracle_text = input.opt_string()?;
+        let color_override = input.atom(&color_override_atoms)?.clone();
+        let color_identity = input.atom(&color_identity_atoms)?.clone();
+        let rarities = input.atom(&rarity_set_atoms)?.clone();
         let start = usize::try_from(input.u64()?).ok()?;
         let record = start..start.checked_add(input.len()?)?;
         text.get(record.clone())?;
@@ -552,13 +622,21 @@ fn decode(index: &[u8], text: Arc<String>) -> Option<CardDatabase> {
             FaceSlot::Raw(Box::new(RawFace {
                 text: Arc::clone(&text),
                 record,
-                name,
-                card_type: CardType {
-                    supertypes,
-                    core_types,
-                    subtypes,
+                header: FaceHeader {
+                    name,
+                    mana_cost,
+                    card_type: CardType {
+                        supertypes,
+                        core_types,
+                        subtypes,
+                    },
+                    oracle_text,
+                    color_override,
+                    color_identity,
+                    scryfall_oracle_id,
+                    rarities,
                 },
-                scryfall_oracle_id,
+                may_read_damage: true,
                 face: OnceLock::new(),
             })),
         );
@@ -640,6 +718,8 @@ fn decode(index: &[u8], text: Arc<String>) -> Option<CardDatabase> {
         bracket_signals_by_name,
         creature_type_vocabulary,
         valid_subtypes: OnceLock::new(),
+        card_names: OnceLock::new(),
+        damage_readers: Default::default(),
     })
 }
 
@@ -677,7 +757,10 @@ mod tests {
     }
 
     fn loaded(fixture: &[u8], location: &Location) -> Vec<String> {
-        load(fixture, as_text, Some(location)).unwrap().card_names()
+        load(fixture, as_text, Some(location))
+            .unwrap()
+            .card_names()
+            .to_vec()
     }
 
     fn lazy(fixture: &[u8]) -> CardDatabase {
@@ -699,7 +782,7 @@ mod tests {
         let at = location(dir.path(), &fixture, 7, 11);
         assert_eq!(loaded(&fixture, &at), ["Lightning Bolt"]);
         let served = read(&at.path, at.key).expect("the miss published a cache");
-        assert_eq!(served.card_names(), ["Lightning Bolt"]);
+        assert_eq!(served.card_names().to_vec(), ["Lightning Bolt"]);
         assert_eq!(served.face_index.typed_face_count(), 0);
         assert!(staged_files(dir.path()).is_empty());
     }
@@ -757,9 +840,9 @@ mod tests {
             .unwrap();
         let mut flipped_index_byte = intact.clone();
         flipped_index_byte[HEADER_LEN + name_at] = b'X';
-        // Six empty atom tables, then a face count as large as the bytes after it.
+        // Ten empty atom tables, then a face count as large as the bytes after it.
         let filler = 8_000_000usize;
-        let mut index = [0u8; 24].to_vec();
+        let mut index = [0u8; 40].to_vec();
         index.extend_from_slice(&(filler as u32).to_le_bytes());
         index.resize(index.len() + filler, 0xFF);
         let count_beyond_entries = assemble(at.key, &index, &[]);
@@ -815,7 +898,7 @@ mod tests {
 
         first.publish().unwrap();
         assert_eq!(
-            read(&at.path, at.key).unwrap().card_names(),
+            read(&at.path, at.key).unwrap().card_names().to_vec(),
             ["Lightning Bolt"]
         );
         assert!(staged_files(dir.path()).is_empty(), "staged files left");
@@ -847,5 +930,26 @@ mod tests {
             }
         );
         assert!(Location::beside(&dir.path().join("absent"), &fixture).is_none());
+    }
+
+    #[test]
+    fn the_parts_hash_follows_every_name_byte_and_boundary() {
+        let base = parts_hash([("a.jsonl", &b"xy"[..]), ("b.jsonl", &b"z"[..])]);
+        assert_eq!(
+            base,
+            parts_hash([("a.jsonl", &b"xy"[..]), ("b.jsonl", &b"z"[..])])
+        );
+        assert_ne!(
+            base,
+            parts_hash([("a.jsonl", &b"xy"[..]), ("b.jsonl", &b"Z"[..])])
+        );
+        assert_ne!(
+            base,
+            parts_hash([("a.jsonl", &b"x"[..]), ("b.jsonl", &b"yz"[..])])
+        );
+        assert_ne!(
+            base,
+            parts_hash([("c.jsonl", &b"xy"[..]), ("b.jsonl", &b"z"[..])])
+        );
     }
 }

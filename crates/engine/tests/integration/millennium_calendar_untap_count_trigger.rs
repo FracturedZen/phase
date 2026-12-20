@@ -33,6 +33,7 @@
 //!   - CR 122.1: a counter is a marker placed on an object.
 
 use engine::game::combat::AttackTarget;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::ability::{
     AbilityDefinition, AbilityKind, ControllerRef, Effect, QuantityExpr, TargetFilter,
@@ -54,7 +55,7 @@ const MILLENNIUM_CALENDAR: &str = "Whenever you untap one or more permanents dur
 
 fn time_counters(runner: &GameRunner, id: ObjectId) -> u32 {
     runner.state().objects[&id]
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Time)
         .copied()
         .unwrap_or(0)
@@ -873,7 +874,7 @@ fn unwindowed_singular_untap_trigger_fires_exactly_once() {
 /// exactly one firing for two untaps (0 = the finding, 2 = double-fire).
 ///
 /// Fixture honesty: no printed card exhibits constrained+unwindowed+Untaps.
-/// Measured over the 7407-card `integration_cards.json.gz` fixture, exactly
+/// Measured over the 7407-card `integration_cards/` fixture, exactly
 /// five cards parse to `TriggerMode::Untaps` — Arbiter of the Ideal, Daring
 /// Thief, Felhide Spiritbinder, Fishing Pole, Ghostly Pilferer — all singular
 /// "becomes untapped" subjects, all `constraint: null`, all `condition:

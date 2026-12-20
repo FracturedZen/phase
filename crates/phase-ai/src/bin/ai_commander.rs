@@ -1775,6 +1775,9 @@ mod tests {
         );
 
         state.waiting_for = WaitingFor::NamedChoice {
+            substituted_quality: None,
+            purpose: None,
+            prior_quality_choices: vec![],
             decision_subject_id: None,
             free_entry: None,
             player: PlayerId(1),
@@ -1914,6 +1917,9 @@ mod tests {
                     controller: PlayerId(0),
                     object_id: cast_obj,
                     cast_mana_value: None,
+                    cast_mana_spent: None,
+                    cast_incarnation: None,
+                    linked_exile: Vec::new(),
                 }],
                 log_entries: Vec::new(),
             },
@@ -2003,6 +2009,9 @@ mod tests {
                     controller: PlayerId(3),
                     object_id,
                     cast_mana_value: None,
+                    cast_mana_spent: None,
+                    cast_incarnation: None,
+                    linked_exile: Vec::new(),
                 },
                 GameEvent::CardDrawn {
                     player_id: PlayerId(2),
@@ -2015,6 +2024,9 @@ mod tests {
                     controller: PlayerId(0),
                     object_id,
                     cast_mana_value: None,
+                    cast_mana_spent: None,
+                    cast_incarnation: None,
+                    linked_exile: Vec::new(),
                 },
                 GameEvent::CardDrawn {
                     player_id: PlayerId(1),

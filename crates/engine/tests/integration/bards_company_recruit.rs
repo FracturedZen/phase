@@ -1,6 +1,7 @@
 //! Bard's Company — the generated card-data trigger must run through the public
 //! cast/resolve pipeline and inspect the actual discarded card's hand-time type.
 
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::actions::GameAction;
@@ -58,12 +59,20 @@ fn human_soldiers(runner: &GameRunner) -> Vec<&engine::game::game_object::GameOb
         .filter(|object| {
             object.is_token
                 && object.zone == Zone::Battlefield
-                && object.base_power == Some(1)
-                && object.base_toughness == Some(1)
+                && object.copiable_base_power(Reader::Outside) == Some(1)
+                && object.copiable_base_toughness(Reader::Outside) == Some(1)
                 && object.color == vec![ManaColor::White]
                 && object.card_types.core_types.contains(&CoreType::Creature)
-                && object.card_types.subtypes.contains(&"Human".to_string())
-                && object.card_types.subtypes.contains(&"Soldier".to_string())
+                && object
+                    .card_types
+                    .subtypes
+                    .iter()
+                    .any(|i: &String| i == "Human")
+                && object
+                    .card_types
+                    .subtypes
+                    .iter()
+                    .any(|i: &String| i == "Soldier")
         })
         .collect()
 }
@@ -78,7 +87,7 @@ fn bards_company_recruit_creates_a_human_soldier_only_for_nonland_discards() {
     // serialized Recruit parser change.
     if db.get_face_by_name(BARDS_COMPANY).is_none() {
         eprintln!(
-            "skipping: Bard's Company is not in integration_cards.json.gz — add it once the authoritative card export includes it"
+            "skipping: Bard's Company is not in integration_cards/ — add it once the authoritative card export includes it"
         );
         return;
     }

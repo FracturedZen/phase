@@ -1,11 +1,31 @@
+import "fake-indexeddb/auto";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { clear as idbClear, createStore, get as idbGet, set as idbSet } from "idb-keyval";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "i18next";
 import { SETUP_CONFIRMATION_TIMEOUT_MS } from "../../services/setupConfirmation";
+import deDraft from "../../i18n/locales/de/draft.json";
+import deMultiplayer from "../../i18n/locales/de/multiplayer.json";
 
 import { EMPTY_DRAFT_POOL_GROUPS } from "../draft-adapter";
-import { ServerDraftAdapter, type ServerDraftAdapterEvent } from "../server-draft-adapter";
+import {
+  REPLACE_WAITS_FOR_THE_SEATS_GAME,
+  ServerDraftAdapter,
+  nativeDraftAttachmentEnded,
+  nativeDraftReadingsOf,
+  nativeDraftServerNowMs,
+  type DraftCommandRefusal,
+  type DraftCommandResult,
+  type NativeDraftReadings,
+  type ServerDraftAdapterEvent,
+} from "../server-draft-adapter";
+import { Draft27IncompatibilityError } from "../draft-compatibility";
+import { repoRoot } from "./rustEnumVariants";
 import { PROTOCOL_VERSION } from "../ws-adapter";
 import { AdapterError, AdapterErrorCode } from "../types";
-import type { DraftPlayerView } from "../draft-adapter";
+import type { DraftPlayerView, DraftPlayerViewFields, FifoPlayerView, FifoPromptId } from "../draft-adapter";
 import type { GameAction, GameLogEntry, GameState, LegalActionsResult, ObjectAction, SubmitResult } from "../types";
 import { STATE_CODEC_DECODE_TIMEOUT_MS, StateCodecRuntime, type StateCodecSession } from "../state-codec-runtime";
 import { STATE_CODEC_SOCKET_TIMEOUT_MS } from "../../services/stateCodecSocket";
@@ -21,24 +41,71 @@ import type {
 import { usePreferencesStore } from "../../stores/preferencesStore";
 import type { PrintingEntry } from "../../services/scryfall";
 import type * as Scryfall from "../../services/scryfall";
+import { getDraftStore, type PendingNativeDraftCommand } from "../../services/draftPersistence";
+import type * as DraftPersistence from "../../services/draftPersistence";
+import {
+  commitFullTerminalDelivery,
+  isValidFinalView,
+  loadFullTerminalDelivery,
+} from "../../services/fullTerminalResult";
+import { gameStateFactory } from "../../test/factories/gameStateFactory";
 
 const artIO = vi.hoisted(() => ({
   face: vi.fn(),
   catalog: vi.fn(),
   bounds: vi.fn(),
+  resolveFinishes: vi.fn(),
   // Present on the fake shared engine only while the default-wiring test runs.
   openCodec: null as null | (() => Promise<unknown>),
 }));
+// The draft engine's workspace policy is prepared before any attachment; a
+// test can hold that preparation open to exercise cancellation.
+const workspacePolicyGate = vi.hoisted(() => ({
+  prepared: true,
+  pending: null as Promise<void> | null,
+}));
+vi.mock("../draft-adapter", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../draft-adapter")>(),
+  workspacePolicyPrepared: () => workspacePolicyGate.prepared,
+  prepareWorkspacePolicy: () => workspacePolicyGate.pending ?? Promise.resolve(),
+}));
+
 vi.mock("../wasm-adapter", () => ({
   getSharedAdapter: () => ({
     getCardFaceData: artIO.face,
     checkDeckPrintingsBounds: artIO.bounds,
+    resolveDeckPrintingFinishes: artIO.resolveFinishes,
     ...(artIO.openCodec ? { openStateCodecSession: artIO.openCodec } : {}),
   }),
 }));
 vi.mock("../../services/scryfall", async (original) => ({
   ...await original<typeof Scryfall>(), getCardPrintings: artIO.catalog,
 }));
+
+// The pending-command store is real (fake-indexeddb); its save and load are
+// instruments that call the real exports unless a row gates or answers them.
+// Rows read stored records through the real exports, never through these.
+const commandStore = vi.hoisted(() => ({
+  save: vi.fn(),
+  load: vi.fn(),
+  real: null as null | typeof DraftPersistence,
+}));
+vi.mock("../../services/draftPersistence", async (original) => ({
+  ...await original<typeof DraftPersistence>(),
+  savePendingNativeDraftCommand: commandStore.save,
+  loadPendingNativeDraftCommand: commandStore.load,
+}));
+
+beforeEach(async () => {
+  const real = await vi.importActual<typeof DraftPersistence>("../../services/draftPersistence");
+  commandStore.real = real;
+  commandStore.save.mockReset().mockImplementation(real.savePendingNativeDraftCommand);
+  commandStore.load.mockReset().mockImplementation(real.loadPendingNativeDraftCommand);
+});
+
+afterEach(async () => {
+  await idbClear(getDraftStore());
+});
 
 const ART_A: PrintingEntry = {
   id: "a", set: "lea", set_name: "Alpha", collector_number: "001", released_at: "1993-01-01",
@@ -95,6 +162,7 @@ vi.mock("../../services/openPhaseSocket", async (importOriginal) => {
 
 class MockWebSocket extends EventTarget {
   static OPEN = 1;
+  static CLOSING = 2;
   static CLOSED = 3;
   static last: MockWebSocket | null = null;
   readyState = MockWebSocket.OPEN;
@@ -163,6 +231,83 @@ function receive(ws: MockWebSocket, type: string, data: unknown): void {
   ws.dispatchSynthetic("message", JSON.stringify({ type, data }));
 }
 
+type DraftCommandType = "CreateDraftWithSettings" | "JoinDraftWithPassword" | "ReconnectDraft" | "DraftAction";
+
+interface WrittenFrame {
+  type?: unknown;
+  data?: { request_id?: unknown; [key: string]: unknown };
+}
+
+/** Every frame the adapter wrote on `ws`: through `send`, and through a held receipt when the transport has one. */
+function writtenFrames(ws: MockWebSocket): WrittenFrame[] {
+  const receipt = ws.sendReceipt as unknown as { mock?: { calls: unknown[][] } } | undefined;
+  return [...ws.send.mock.calls, ...(receipt?.mock?.calls ?? [])]
+    .map(([raw]) => raw)
+    .filter((raw): raw is string => typeof raw === "string")
+    .map((raw) => JSON.parse(raw) as WrittenFrame);
+}
+
+/** The id of the latest `type` command written on `ws`, read from the frame itself. */
+function sentRequestId(ws: MockWebSocket, type: DraftCommandType): number {
+  const ids = writtenFrames(ws)
+    .filter((frame) => frame.type === type)
+    .map((frame) => frame.data?.request_id)
+    .filter((id): id is number => typeof id === "number");
+  if (ids.length === 0) throw new Error(`No ${type} carrying a request id was written`);
+  return Math.max(...ids);
+}
+
+/** Answers the latest `type` command written on `ws` (or the one `requestId` names) with its accepted result. */
+function acceptCommand(
+  ws: MockWebSocket,
+  type: DraftCommandType,
+  result: DraftCommandResult,
+  requestId = sentRequestId(ws, type),
+): void {
+  receive(ws, "DraftCommandAccepted", { request_id: requestId, result });
+}
+
+/** Answers the latest `type` command written on `ws` (or the one `requestId` names) with its refusal. */
+function refuseCommand(
+  ws: MockWebSocket,
+  type: DraftCommandType,
+  refusal: DraftCommandRefusal,
+  requestId = sentRequestId(ws, type),
+): void {
+  receive(ws, "DraftCommandRefused", { request_id: requestId, refusal });
+}
+
+/** Refuses the latest `type` command written on `ws` with the server's reason. */
+function answerRejected(ws: MockWebSocket, type: DraftCommandType, reason: string): void {
+  refuseCommand(ws, type, { type: "Rejected", data: { reason } });
+}
+
+const SEAT = { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 };
+
+/** Answers the latest create on `ws` with its seat. */
+function answerCreated(ws: MockWebSocket, seat: { draft_code: string; player_token: string; seat_index: number } = SEAT): void {
+  acceptCommand(ws, "CreateDraftWithSettings", { type: "Created", data: seat });
+}
+
+/** Answers the latest join on `ws` with its seat and view. */
+function answerJoined(
+  ws: MockWebSocket,
+  view: DraftPlayerView,
+  seat: { draft_code: string; player_token: string; seat_index: number } = SEAT,
+): void {
+  acceptCommand(ws, "JoinDraftWithPassword", { type: "Joined", data: { ...seat, view } });
+}
+
+/** Answers the latest reconnect on `ws` (or the one `requestId` names) with its view. */
+function answerReconnected(ws: MockWebSocket, view: DraftPlayerView, requestId?: number): void {
+  acceptCommand(ws, "ReconnectDraft", { type: "Reconnected", data: { view } }, requestId);
+}
+
+/** Answers the latest draft action on `ws` as applied, with the actor's view. */
+function answerApplied(ws: MockWebSocket, view: DraftPlayerView): void {
+  acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: null, view } });
+}
+
 /**
  * Starts observing `promise` immediately and returns a reader that yields the
  * rejection reason — or the string `"never settled"` if the promise is still
@@ -217,7 +362,7 @@ async function receiveDraftView(
   expect(committed).toEqual(view);
 }
 
-function createMockDraftView(overrides: Partial<DraftPlayerView> = {}): DraftPlayerView {
+function createMockDraftView(overrides: Partial<DraftPlayerViewFields> = {}): DraftPlayerView {
   return {
     status: "Drafting",
     kind: "Premier",
@@ -337,6 +482,7 @@ function enterAcceptedFullMatch(adapter: ServerDraftAdapter, ws: MockWebSocket):
     player_token: "match-draft-token",
     your_player: 0,
     opponent_name: "Bob",
+    opponent_player: 1,
   });
   const startedState = matchState("accepted-full-start");
   receive(ws, "GameStarted", {
@@ -395,6 +541,8 @@ async function exerciseOverlappingSubmissionOwnership(
 describe("ServerDraftAdapter", () => {
   let adapter: ServerDraftAdapter;
   let ws: MockWebSocket;
+  /** The answered create's id: no pending command owns it afterwards. */
+  let createRequestId: number;
 
   beforeEach(async () => {
     MockWebSocket.last = null;
@@ -410,14 +558,9 @@ describe("ServerDraftAdapter", () => {
       podSize: 8,
     });
     ws = await completeHandshake();
-    // Simulate DraftCreated to resolve the create promise.
-    ws.dispatchSynthetic(
-      "message",
-      JSON.stringify({
-        type: "DraftCreated",
-        data: { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 },
-      }),
-    );
+    // The create settles on its own correlated result.
+    createRequestId = sentRequestId(ws, "CreateDraftWithSettings");
+    answerCreated(ws, { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
     await createPromise;
   });
 
@@ -463,13 +606,7 @@ describe("ServerDraftAdapter", () => {
       },
     });
     expect(JSON.stringify(create)).not.toContain("assignments");
-    chaosWs.dispatchSynthetic(
-      "message",
-      JSON.stringify({
-        type: "DraftCreated",
-        data: { draft_code: "CHAOS1", player_token: "tok", seat_index: 0 },
-      }),
-    );
+    answerCreated(chaosWs, { draft_code: "CHAOS1", player_token: "tok", seat_index: 0 });
     await createPromise;
   });
 
@@ -548,6 +685,7 @@ describe("ServerDraftAdapter", () => {
           player_token: "gametok",
           your_player: 0,
           opponent_name: "Bob",
+          opponent_player: 1,
         },
       }),
     );
@@ -568,6 +706,7 @@ describe("ServerDraftAdapter", () => {
       player_token: "match-draft-token",
       your_player: 0,
       opponent_name: "Bob",
+      opponent_player: 1,
     };
     ws.send.mockClear();
 
@@ -579,6 +718,7 @@ describe("ServerDraftAdapter", () => {
         data: {
           draft_code: "ABCD12",
           player_token: "match-draft-token",
+          request_id: sentRequestId(ws, "ReconnectDraft"),
         },
       }),
     );
@@ -771,6 +911,7 @@ describe("ServerDraftAdapter", () => {
           player_token: "gametok",
           your_player: 0,
           opponent_name: "Bob",
+          opponent_player: 1,
         },
       }),
     );
@@ -802,6 +943,43 @@ describe("ServerDraftAdapter", () => {
     await expect(next).rejects.toMatchObject({ code: "ACTION_REJECTED" });
   });
 
+  it("settles a game submission whose frame cannot be written before announcing the failure, even when the error listener throws", async () => {
+    enterAcceptedFullMatch(adapter, ws);
+    const pending: boolean[] = [];
+    adapter.onEvent((event) => { if (event.type === "actionPendingChanged") pending.push(event.pending); });
+    const messages: string[] = [];
+    const sentinel = new Error("listener sentinel");
+    const off = adapter.onEvent((event) => {
+      if (event.type !== "error") return;
+      messages.push(event.message);
+      throw sentinel;
+    });
+    ws.send.mockImplementationOnce(() => { throw new Error("socket send sentinel"); });
+
+    const read = trackRejection(adapter.submitAction({ type: "PassPriority" }, 0));
+    const failed = await read();
+    expect(failed).toBeInstanceOf(AdapterError);
+    expect(failed).toMatchObject({ code: "WS_CLOSED", message: "Failed to send action" });
+    // Reach: the frame reached the transport, which threw, and the listener saw that failure.
+    expect(submissionTypes(ws)).toEqual(["Action"]);
+    expect(messages).toEqual(["Failed to send message: socket send sentinel"]);
+    expect(pending).toEqual([true, false]);
+
+    off();
+    const next = trackRejection(adapter.submitInteraction(interactionSubmission("after-listener-failure"), 0));
+    expect(submissionTypes(ws)).toEqual(["Action", "Interaction"]);
+    expect(await next()).toBe("never settled");
+    receive(ws, "ActionRejected", {
+      rejection: {
+        code: "invalid_action",
+        disposition: "invalid",
+        message: "Action rejected",
+        related_object_ids: [],
+      },
+    });
+    expect(await next()).toMatchObject({ code: "ACTION_REJECTED" });
+  });
+
   it("returns to between_rounds after GameOver", () => {
     // Enter match phase first.
     ws.dispatchSynthetic(
@@ -816,6 +994,7 @@ describe("ServerDraftAdapter", () => {
           player_token: "gametok",
           your_player: 0,
           opponent_name: "Bob",
+          opponent_player: 1,
         },
       }),
     );
@@ -851,6 +1030,7 @@ describe("ServerDraftAdapter", () => {
           player_token: "gametok",
           your_player: 0,
           opponent_name: "Bob",
+          opponent_player: 1,
         },
       }),
     );
@@ -908,6 +1088,7 @@ describe("ServerDraftAdapter", () => {
           player_token: "gametok",
           your_player: 0,
           opponent_name: "Bob",
+          opponent_player: 1,
         },
       }),
     );
@@ -944,6 +1125,7 @@ describe("ServerDraftAdapter", () => {
           player_token: "gametok",
           your_player: 0,
           opponent_name: "Bob",
+          opponent_player: 1,
         },
       }),
     );
@@ -990,6 +1172,7 @@ describe("ServerDraftAdapter", () => {
       player_token: "gametok",
       your_player: 0,
       opponent_name: "Bob",
+      opponent_player: 1,
     });
     receive(ws, "GameStarted", {
       state: matchState("stale-start"),
@@ -1044,6 +1227,7 @@ describe("ServerDraftAdapter", () => {
           player_token: "gametok",
           your_player: 0,
           opponent_name: "Bob",
+          opponent_player: 1,
         },
       }),
     );
@@ -1072,7 +1256,7 @@ describe("ServerDraftAdapter", () => {
       current_pack: [card], required_pick_count: 1,
     }));
     ws.send.mockClear();
-    const pickPromise = adapter.submitPick("card-001");
+    const pickPromise = adapter.submitPick(["card-001"]);
 
     // Verify the sent message.
     expect(ws.send).toHaveBeenCalledWith(
@@ -1081,18 +1265,13 @@ describe("ServerDraftAdapter", () => {
         data: {
           draft_code: "ABCD12",
           action: { type: "Pick", data: { seat: 0, card_instance_ids: ["card-001"] } },
+          request_id: sentRequestId(ws, "DraftAction"),
         },
       }),
     );
 
-    // Resolve the pending pick with a DraftStateUpdate.
-    ws.dispatchSynthetic(
-      "message",
-      JSON.stringify({
-        type: "DraftStateUpdate",
-        data: { view: createMockDraftView({ pick_number: 1, pool: [card] }) },
-      }),
-    );
+    // Resolve the pending pick with its own result.
+    answerApplied(ws, createMockDraftView({ pick_number: 1, pool: [card] }));
 
     const result = await pickPromise;
     expect(result.pick_number).toBe(1);
@@ -1104,13 +1283,9 @@ describe("ServerDraftAdapter", () => {
     // `JSON.stringify` equality is what makes this discriminate — it reds if
     // `commanders` is OMITTED, MISNAMED (`commander`, `commanderNames`), or
     // MISORDERED relative to `main_deck`. The key order deliberately mirrors
-    // the Rust struct's field order (`seat`, `main_deck`, `commanders`); serde
-    // does not care, but pinning it makes a future reorder visible.
-    //
-    // Reach limitation, stated rather than softened: this row asserts the
-    // payload is EMITTED. It does not, and cannot, prove that any production
-    // path calls the emitter — measured, none does (D5). The row exists so the
-    // seam cannot rot silently.
+    // the Rust struct's field order (`seat`, `main_deck`, `commanders`), and
+    // the frame's `request_id` follows `action`; serde does not care, but
+    // pinning it makes a future reorder visible.
     ws.send.mockClear();
     const deckPromise = adapter.submitDeck(
       ["Plains", "Island"],
@@ -1131,17 +1306,12 @@ describe("ServerDraftAdapter", () => {
               commanders: ["Kenrith, the Returned King"],
             },
           },
+          request_id: sentRequestId(ws, "DraftAction"),
         },
       }),
     );
 
-    ws.dispatchSynthetic(
-      "message",
-      JSON.stringify({
-        type: "DraftStateUpdate",
-        data: { view: createMockDraftView({ pick_number: 2 }) },
-      }),
-    );
+    answerApplied(ws, createMockDraftView({ pick_number: 2 }));
 
     const result = await deckPromise;
     expect(result.pick_number).toBe(2);
@@ -1159,9 +1329,9 @@ describe("ServerDraftAdapter", () => {
     it("emits exact main-only owner bytes and clears art on an empty-preference resubmission", async () => {
       const pending = adapter.submitDeck(["Plains", "Island"], ["Plains"]);
       await drainArt();
-      expect(ws.send.mock.calls).toEqual([['{"type":"DraftAction","data":{"draft_code":"ABCD12","action":{"type":"SubmitDeck","data":{"seat":0,"main_deck":["Plains","Island"],"commanders":["Plains"],"printings":[{"section":"main_deck","name":"Plains","count":1,"printing":{"set_code":"lea","collector_number":"001"}},{"section":"main_deck","name":"Island","count":1,"printing":{"set_code":"leb","collector_number":"002"}}]}}}}']]);
+      expect(ws.send.mock.calls).toEqual([[`{"type":"DraftAction","data":{"draft_code":"ABCD12","action":{"type":"SubmitDeck","data":{"seat":0,"main_deck":["Plains","Island"],"commanders":["Plains"],"printings":[{"section":"main_deck","name":"Plains","count":1,"printing":{"set_code":"lea","collector_number":"001"}},{"section":"main_deck","name":"Island","count":1,"printing":{"set_code":"leb","collector_number":"002"}}]}},"request_id":${sentRequestId(ws, "DraftAction")}}}`]]);
       expect(artIO.bounds).toHaveBeenCalledWith(MAIN_ART);
-      receive(ws, "DraftStateUpdate", { view: createMockDraftView({ status: "Deckbuilding" }) });
+      answerApplied(ws, createMockDraftView({ status: "Deckbuilding" }));
       await pending;
       usePreferencesStore.setState({ artChain: [], artOverrides: {} });
       artIO.face.mockClear();
@@ -1169,11 +1339,41 @@ describe("ServerDraftAdapter", () => {
       ws.send.mockClear();
       const replacement = adapter.submitDeck(["Plains"], []);
       await drainArt();
-      expect(ws.send.mock.calls).toEqual([['{"type":"DraftAction","data":{"draft_code":"ABCD12","action":{"type":"SubmitDeck","data":{"seat":0,"main_deck":["Plains"],"commanders":[]}}}}']]);
+      expect(ws.send.mock.calls).toEqual([[`{"type":"DraftAction","data":{"draft_code":"ABCD12","action":{"type":"SubmitDeck","data":{"seat":0,"main_deck":["Plains"],"commanders":[]}},"request_id":${sentRequestId(ws, "DraftAction")}}}`]]);
       expect(artIO.face).not.toHaveBeenCalled();
       expect(artIO.bounds).not.toHaveBeenCalled();
-      receive(ws, "DraftStateUpdate", { view: createMockDraftView({ pick_number: 8 }) });
+      answerApplied(ws, createMockDraftView({ pick_number: 8 }));
       await expect(replacement).resolves.toMatchObject({ pick_number: 8 });
+    });
+
+    it("sends the selected foil-only FIN printing as art-only in native SubmitDeck", async () => {
+      const name = "Squall, SeeD Mercenary";
+      const surge = {
+        ...ART_A,
+        id: "51df7137-8bfc-4140-b436-88834bd78b73", set: "fin", collector_number: "547",
+        games: ["paper", "mtgo"], finishes: ["foil"], promo_types: ["surgefoil"],
+      };
+      artIO.catalog.mockResolvedValue([surge]);
+      artIO.resolveFinishes.mockClear();
+      usePreferencesStore.setState({
+        artOverrides: { [name]: { scryfallId: surge.id, setCode: "fin", collectorNumber: "547" } },
+      });
+      const pending = adapter.submitDeck([name], []);
+      await drainArt();
+      const frame = JSON.parse(ws.send.mock.calls[0][0]);
+      expect(frame.data.action).toEqual({
+        type: "SubmitDeck",
+        data: {
+          seat: 0, main_deck: [name], commanders: [],
+          printings: [{
+            section: "main_deck", name, count: 1,
+            printing: { set_code: "fin", collector_number: "547" },
+          }],
+        },
+      });
+      expect(artIO.resolveFinishes).not.toHaveBeenCalled();
+      answerApplied(ws, createMockDraftView({ pick_number: 9 }));
+      await expect(pending).resolves.toMatchObject({ pick_number: 9 });
     });
 
     it("binds one deep preference snapshot and both name arrays before metadata awaits", async () => {
@@ -1196,7 +1396,7 @@ describe("ServerDraftAdapter", () => {
       expect(JSON.parse(ws.send.mock.calls[0][0]).data.action.data).toEqual({
         seat: 0, main_deck: ["Plains", "Island"], commanders: ["Plains"], printings: MAIN_ART,
       });
-      receive(ws, "DraftStateUpdate", { view: createMockDraftView() });
+      answerApplied(ws, createMockDraftView());
       await pending;
       const next = adapter.submitDeck(["Plains", "Island"], commanders);
       await drainArt();
@@ -1207,8 +1407,60 @@ describe("ServerDraftAdapter", () => {
           { ...MAIN_ART[1], printing: MAIN_ART[0].printing },
         ],
       });
-      receive(ws, "DraftStateUpdate", { view: createMockDraftView() });
+      answerApplied(ws, createMockDraftView());
       await next;
+    });
+
+    it("nativeSubmitSendsCapturedCopiesAndArtOnItsOwnRequest", async () => {
+      const metadata = heldArt<PrintingEntry[]>();
+      const plains: PrintingEntry = {
+        id: "d595ba72-3334-48f4-9ea9-a43f5e824aa8", set: "isd", set_name: "Innistrad",
+        collector_number: "250", released_at: "2011-09-30", border_color: "black",
+        frame_effects: [], full_art: false, faces: [], finishes: ["nonfoil", "foil"],
+      };
+      usePreferencesStore.setState({
+        artOverrides: { Plains: { scryfallId: plains.id, setCode: plains.set, collectorNumber: plains.collector_number } },
+      });
+      artIO.catalog.mockImplementation(async (name: string) => name === "Plains" ? metadata.promise : []);
+      const main = ["Walking Corpse", "Plains", "Walking Corpse"];
+      const commanders: string[] = [];
+      const copies = ["isd-foil", null, "isd-nonfoil"];
+      const settled = vi.fn();
+      const pending = adapter.submitDeck(main, commanders, undefined, copies).then(settled);
+      await drainArt();
+      expect(artIO.catalog).toHaveBeenCalledWith("Plains");
+      expect(ws.send).not.toHaveBeenCalled();
+      main[0] = "Island";
+      commanders.push("Kenrith, the Returned King");
+      copies.reverse();
+      metadata.resolve([plains]);
+      await drainArt();
+      expect(JSON.parse(ws.send.mock.calls[0][0]).data.action).toEqual({
+        type: "SubmitDeck",
+        data: {
+          seat: 0, main_deck: ["Walking Corpse", "Plains", "Walking Corpse"], commanders: [],
+          copy_selection: ["isd-foil", null, "isd-nonfoil"],
+          printings: [{
+            section: "main_deck", name: "Plains", count: 1,
+            printing: { set_code: "isd", collector_number: "250" },
+          }],
+        },
+      });
+      acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: null, view: createMockDraftView() } },
+        sentRequestId(ws, "DraftAction") + 1);
+      await drainArt();
+      expect(settled).not.toHaveBeenCalled();
+      const accepted = createMockDraftView({ pick_number: 12 });
+      answerApplied(ws, accepted);
+      await pending;
+      expect(settled).toHaveBeenCalledExactlyOnceWith(accepted);
+
+      usePreferencesStore.setState({ artChain: [], artOverrides: {} });
+      const explicitEmpty = adapter.submitDeck([], [], undefined, []);
+      await drainArt();
+      expect(JSON.parse(ws.send.mock.lastCall![0]).data.action.data.copy_selection).toEqual([]);
+      answerApplied(ws, accepted);
+      await expect(explicitEmpty).resolves.toEqual(accepted);
     });
 
     it.each(["lookup", "bounds"])("omits the WHOLE sidecar at the shared deadline with held %s and never sends late art", async (stage) => {
@@ -1231,8 +1483,8 @@ describe("ServerDraftAdapter", () => {
       expect(ws.send).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
       const frames = ws.send.mock.calls.filter(([raw]) => JSON.parse(raw).type === "DraftAction");
-      expect(frames).toEqual([['{"type":"DraftAction","data":{"draft_code":"ABCD12","action":{"type":"SubmitDeck","data":{"seat":0,"main_deck":["Plains","Island"],"commanders":[]}}}}']]);
-      receive(ws, "DraftStateUpdate", { view: createMockDraftView({ pick_number: 9 }) });
+      expect(frames).toEqual([[`{"type":"DraftAction","data":{"draft_code":"ABCD12","action":{"type":"SubmitDeck","data":{"seat":0,"main_deck":["Plains","Island"],"commanders":[]}},"request_id":${sentRequestId(ws, "DraftAction")}}}`]]);
+      answerApplied(ws, createMockDraftView({ pick_number: 9 }));
       await expect(pending).resolves.toMatchObject({ pick_number: 9 });
       metadata.resolve([ART_B, ART_A]);
       bounds.resolve(undefined);
@@ -1252,7 +1504,7 @@ describe("ServerDraftAdapter", () => {
       bounds.resolve(undefined);
       await drainArt();
       expect(JSON.parse(ws.send.mock.calls[0][0]).data.action.data.printings).toEqual(MAIN_ART);
-      receive(ws, "DraftStateUpdate", { view: createMockDraftView() });
+      answerApplied(ws, createMockDraftView());
       await pending;
     });
 
@@ -1264,39 +1516,55 @@ describe("ServerDraftAdapter", () => {
         seat: 0, main_deck: ["Plains", "Island"], commanders: [],
       });
       expect(artIO.bounds).toHaveBeenCalledWith(MAIN_ART);
-      receive(ws, "DraftStateUpdate", { view: createMockDraftView() });
+      answerApplied(ws, createMockDraftView());
       await pending;
       const next = adapter.submitDeck(["Plains", "Island"], []);
       await drainArt();
       expect(JSON.parse(ws.send.mock.calls[1][0]).data.action.data.printings).toEqual(MAIN_ART);
-      receive(ws, "DraftStateUpdate", { view: createMockDraftView() });
+      answerApplied(ws, createMockDraftView());
       await next;
     });
 
-    it.each(["DraftStateUpdate", "DraftJoined"])("keeps preparation ownership through unsolicited %s and refuses every competing action", async (type) => {
+    it.each(["DraftStateUpdate", "unowned Joined result"])("keeps preparation ownership through an unsolicited %s and refuses every competing action", async (type) => {
       const metadata = heldArt<PrintingEntry[]>();
       artIO.catalog.mockReturnValue(metadata.promise);
       const settled = vi.fn();
       const pending = adapter.submitDeck(["Plains", "Island"], []).then(settled, settled);
       await drainArt();
+      const before = adapter.currentDraftView;
       const view = createMockDraftView({ status: "Deckbuilding", pick_number: 17 });
-      receive(ws, type, { draft_code: "ABCD12", player_token: "tok123", seat_index: 0, view });
+      if (type === "DraftStateUpdate") {
+        receive(ws, type, { view });
+      } else {
+        // No pending command owns this id: the create's was answered, and the
+        // deck owns none until its frame is written.
+        receive(ws, "DraftCommandAccepted", {
+          request_id: createRequestId,
+          result: { type: "Joined", data: { draft_code: "ABCD12", player_token: "tok123", seat_index: 0, view } },
+        });
+      }
       await drainArt();
-      expect(adapter.currentDraftView).toEqual(view);
-      expect(adapter.currentPhase).toBe("deckbuilding");
+      if (type === "DraftStateUpdate") {
+        expect(adapter.currentDraftView).toEqual(view);
+        expect(adapter.currentPhase).toBe("deckbuilding");
+      } else {
+        // An unowned result installs nothing.
+        expect(adapter.currentDraftView).toBe(before);
+        expect(adapter.currentPhase).toBe("lobby");
+      }
       expect(settled).not.toHaveBeenCalled();
       const competing = vi.fn();
       void adapter.submitDeck(["Island"], []).then(competing, competing);
       await drainArt();
       expect(competing).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("still in flight") }));
-      await expect(adapter.submitPick("card")).rejects.toThrow("still in flight");
+      await expect(adapter.submitPick(["card"])).rejects.toThrow("still in flight");
       await expect(adapter.submitSharedStackDecision(0, "Take")).rejects.toThrow("still in flight");
       await expect(adapter.joinDraft("OTHER1", "Bob")).rejects.toThrow("still in flight");
       expect(ws.send).not.toHaveBeenCalled();
       metadata.resolve([ART_B, ART_A]);
       await drainArt();
       expect(JSON.parse(ws.send.mock.calls[0][0]).data.action.data.printings).toEqual(MAIN_ART);
-      receive(ws, "DraftStateUpdate", { view: createMockDraftView({ pick_number: 18 }) });
+      answerApplied(ws, createMockDraftView({ pick_number: 18 }));
       await pending;
       expect(settled).toHaveBeenCalledWith(expect.objectContaining({ pick_number: 18 }));
     });
@@ -1312,16 +1580,19 @@ describe("ServerDraftAdapter", () => {
       const readOutcome = trackRejection(pending);
       await drainArt();
       expect(ws.send).not.toHaveBeenCalled();
-      // Nothing has been sent, so this rejection can only answer an EARLIER
-      // action; it must not abort a submission the server never saw.
-      receive(ws, "DraftActionRejected", { reason: "PileNotActive" });
+      // Nothing has been sent, so this refusal can only answer an EARLIER
+      // command; no pending command owns it, so it settles and announces nothing.
+      receive(ws, "DraftCommandRefused", {
+        request_id: createRequestId,
+        refusal: { type: "Rejected", data: { reason: "PileNotActive" } },
+      });
       expect(await readOutcome()).toBe("never settled");
-      expect(rejectedEvents).toEqual(["PileNotActive"]);
+      expect(rejectedEvents).toEqual([]);
       expect(ws.send).not.toHaveBeenCalled();
       metadata.resolve([ART_B, ART_A]);
       await drainArt();
       expect(JSON.parse(ws.send.mock.calls[0][0]).data.action.data.printings).toEqual(MAIN_ART);
-      receive(ws, "DraftStateUpdate", { view: createMockDraftView({ pick_number: 20 }) });
+      answerApplied(ws, createMockDraftView({ pick_number: 20 }));
       await expect(pending).resolves.toMatchObject({ pick_number: 20 });
     });
 
@@ -1329,11 +1600,11 @@ describe("ServerDraftAdapter", () => {
       const pending = adapter.submitDeck(["Plains", "Island"], []);
       await drainArt();
       expect(ws.send.mock.calls).toHaveLength(1);
-      receive(ws, "DraftActionRejected", { reason: "DeckInvalid" });
+      answerRejected(ws, "DraftAction", "DeckInvalid");
       await expect(pending).rejects.toThrow("DeckInvalid");
     });
 
-    it.each(["draft_code", "player_token", "seat_index", "socket", "closed"])("revalidates %s after preparation rather than sending stale names", async (changed) => {
+    it.each(["player_token", "socket", "closed"])("revalidates %s after preparation rather than sending stale names", async (changed) => {
       const metadata = heldArt<PrintingEntry[]>();
       artIO.catalog.mockReturnValue(metadata.promise);
       const pending = adapter.submitDeck(["Plains"], []);
@@ -1344,29 +1615,37 @@ describe("ServerDraftAdapter", () => {
       if (changed === "socket") {
         const reconnecting = adapter.reconnectDraft();
         live = await completeHandshake();
-        // A reconnect settles on the authoritative draft update (upstream #10457).
-        receive(live, "DraftStateUpdate", { view: createMockDraftView() });
+        // A reconnect settles on its own correlated result.
+        answerReconnected(live, createMockDraftView());
         await reconnecting;
         live.send.mockClear();
       } else if (changed === "closed") {
         ws.readyState = 3;
       } else {
-        receive(ws, "DraftJoined", {
-          draft_code: "ABCD12", player_token: "tok123", seat_index: 0,
-          [changed]: changed === "seat_index" ? 1 : "REPLACED",
-          view: createMockDraftView(),
+        // A new match's transition replaces the seat's token on the same
+        // socket (and writes the match's own reattach there).
+        receive(ws, "DraftMatchStart", {
+          match_id: "r1-t0", round: 1, game_code: FULL_KEY.game_code, full_key: FULL_KEY,
+          player_token: "REPLACED", your_player: 0, opponent_name: "Bob", opponent_player: 1,
         });
       }
       metadata.resolve([ART_B, ART_A]);
       await drainArt();
       expect(rejected).toHaveBeenCalledWith(expect.objectContaining({ message: "Draft session changed during deck preparation" }));
-      expect(ws.send).not.toHaveBeenCalled();
-      expect(live.send).not.toHaveBeenCalled();
+      const draftActions = (socket: MockWebSocket) => writtenFrames(socket).filter((frame) => frame.type === "DraftAction");
+      if (changed === "player_token") {
+        // The match transition wrote its own ReconnectDraft on `ws`; no deck left.
+        expect(draftActions(ws)).toEqual([]);
+      } else {
+        expect(ws.send).not.toHaveBeenCalled();
+        expect(live.send).not.toHaveBeenCalled();
+      }
       ws.readyState = MockWebSocket.OPEN;
       const next = adapter.submitDeck(["Plains"], []);
       await drainArt();
-      expect(JSON.parse(live.send.mock.calls[0][0]).data.action.data.printings).toEqual([MAIN_ART[0]]);
-      receive(live, "DraftStateUpdate", { view: createMockDraftView() });
+      const [submitted] = draftActions(live);
+      expect((submitted?.data?.action as { data: { printings: unknown } }).data.printings).toEqual([MAIN_ART[0]]);
+      answerApplied(live, createMockDraftView());
       await next;
     });
 
@@ -1391,7 +1670,7 @@ describe("ServerDraftAdapter", () => {
         if (cancel === "close") {
           const reconnected = adapter.reconnectDraft();
           live = await completeHandshake();
-          receive(live, "DraftStateUpdate", { view: createMockDraftView() });
+          answerReconnected(live, createMockDraftView());
           await reconnected;
         }
         successor = adapter.submitSharedStackDecision(0, "Take");
@@ -1403,10 +1682,13 @@ describe("ServerDraftAdapter", () => {
       await drainArt();
       expect(live.send.mock.calls).toEqual(before);
       expect(successorSettled).not.toHaveBeenCalled();
-      receive(live, cancel === "dispose" ? "DraftJoined" : "DraftStateUpdate", {
-        draft_code: "NEXT12", player_token: "next-token", seat_index: 1,
-        view: createMockDraftView({ pick_number: 19 }),
-      });
+      if (cancel === "dispose") {
+        answerJoined(live, createMockDraftView({ pick_number: 19 }), {
+          draft_code: "NEXT12", player_token: "next-token", seat_index: 1,
+        });
+      } else {
+        answerApplied(live, createMockDraftView({ pick_number: 19 }));
+      }
       await drainArt();
       expect(successorSettled).toHaveBeenCalledWith(expect.objectContaining({ pick_number: 19 }));
       await expect(successor).resolves.toMatchObject({ pick_number: 19 });
@@ -1422,7 +1704,7 @@ describe("ServerDraftAdapter", () => {
       const next = adapter.submitDeck(["Plains"], []);
       await drainArt();
       expect(JSON.parse(ws.send.mock.lastCall![0]).data.action.data.printings).toEqual([MAIN_ART[0]]);
-      receive(ws, "DraftStateUpdate", { view: createMockDraftView() });
+      answerApplied(ws, createMockDraftView());
       await next;
     });
   });
@@ -1430,9 +1712,9 @@ describe("ServerDraftAdapter", () => {
   /**
    * ONE SLOT, ONE ACTION. `draftResolve`/`draftReject` is a single pair, and
    * every submit path used to assign straight into it. A second action
-   * overwrote the first's callbacks; the next `DraftStateUpdate` then resolved
-   * only the survivor and nulled both, so the first caller's promise never
-   * settled at all -- a permanently pending `await`, not a lost result.
+   * overwrote the first's callbacks; the next answer then resolved only the
+   * survivor and nulled both, so the first caller's promise never settled at
+   * all -- a permanently pending `await`, not a lost result.
    *
    * REVERT-FAILING: drop the `claimDraftAction` guard back to bare assignment
    * and the first leg reds (the second action is accepted) and the last leg
@@ -1443,7 +1725,7 @@ describe("ServerDraftAdapter", () => {
     await receiveDraftView(adapter, ws, createMockDraftView({
       current_pack: [card], required_pick_count: 1,
     }));
-    const pickPromise = adapter.submitPick("card-inflight");
+    const pickPromise = adapter.submitPick(["card-inflight"]);
 
     // The intruder is refused IMMEDIATELY and by name, rather than silently
     // taking the slot.
@@ -1458,13 +1740,7 @@ describe("ServerDraftAdapter", () => {
     expect(draftActions).toHaveLength(1);
 
     // THE POINT. The first action is untouched by the refusal and still settles.
-    ws.dispatchSynthetic(
-      "message",
-      JSON.stringify({
-        type: "DraftStateUpdate",
-        data: { view: createMockDraftView({ pick_number: 7, pool: [card] }) },
-      }),
-    );
+    answerApplied(ws, createMockDraftView({ pick_number: 7, pool: [card] }));
     await expect(pickPromise).resolves.toMatchObject({ pick_number: 7 });
   });
 
@@ -1478,15 +1754,12 @@ describe("ServerDraftAdapter", () => {
    * draft action is still in flight" -- a permanent wedge, where the unguarded
    * behaviour merely stranded one promise.
    *
-   * `DraftActionRejected` is the live rejection route (a refused pick, a refused
-   * shared-stack decision), so it is the one that has to release.
+   * The action's `DraftCommandRefused` is the live rejection route (a refused
+   * pick, a refused shared-stack decision), so it is the one that has to release.
    */
   it("releases the action slot when the server rejects the action", async () => {
-    const rejected = adapter.submitPick("card-refused");
-    ws.dispatchSynthetic(
-      "message",
-      JSON.stringify({ type: "DraftActionRejected", data: { reason: "PileNotActive" } }),
-    );
+    const rejected = adapter.submitPick(["card-refused"]);
+    answerRejected(ws, "DraftAction", "PileNotActive");
     await expect(rejected).rejects.toThrow("PileNotActive");
 
     const card = cutoverCard("card-after-refusal");
@@ -1494,15 +1767,97 @@ describe("ServerDraftAdapter", () => {
       current_pack: [card], required_pick_count: 1,
     }));
     // THE CLAIM: the next action is accepted, not refused as "still in flight".
-    const next = adapter.submitPick("card-after-refusal");
-    ws.dispatchSynthetic(
-      "message",
-      JSON.stringify({
-        type: "DraftStateUpdate",
-        data: { view: createMockDraftView({ pick_number: 9, pool: [card] }) },
-      }),
-    );
+    const next = adapter.submitPick(["card-after-refusal"]);
+    answerApplied(ws, createMockDraftView({ pick_number: 9, pool: [card] }));
     await expect(next).resolves.toMatchObject({ pick_number: 9 });
+  });
+
+  it.each([
+    ["Pick", "the transport throws"],
+    ["Pick", "the socket is not open"],
+    ["SharedStackDecision", "the transport throws"],
+    ["SharedStackDecision", "the socket is not open"],
+  ] as const)(
+    "settles a %s whose frame cannot be written because %s before announcing the failure, even when the error listener throws",
+    async (command, failure) => {
+      const submit = (n: number) => (command === "Pick"
+        ? adapter.submitPick([`send-failure-${n}`])
+        : adapter.submitSharedStackDecision(n, "Take"));
+      const draftActions = () => ws.send.mock.calls
+        .filter(([raw]) => typeof raw === "string" && raw.includes('"DraftAction"')).length;
+      const log: string[] = [];
+      const messages: string[] = [];
+      const sentinel = new Error("listener sentinel");
+      const off = adapter.onEvent((event) => {
+        if (event.type !== "error") return;
+        messages.push(event.message);
+        log.push("error");
+        throw sentinel;
+      });
+      if (failure === "the transport throws") {
+        ws.send.mockImplementationOnce(() => { throw new Error("socket send sentinel"); });
+      } else {
+        ws.readyState = MockWebSocket.CLOSED;
+      }
+      const writtenBefore = draftActions();
+
+      const first = submit(1);
+      void first.catch((error: unknown) => { log.push(`rejected:${(error as Error).message}`); });
+      const read = trackRejection(first);
+      const failed = await read();
+      expect(failed).toBeInstanceOf(AdapterError);
+      expect(failed).toMatchObject({ code: "WS_CLOSED", message: "Failed to send draft action" });
+      expect(log).toEqual(["error", "rejected:Failed to send draft action"]);
+      // Reach: the write failed in this leg's own branch.
+      if (failure === "the transport throws") {
+        expect(messages).toEqual(["Failed to send message: socket send sentinel"]);
+        expect(draftActions()).toBe(writtenBefore + 1);
+      } else {
+        expect(messages).toEqual(["Cannot send message: WebSocket is not open."]);
+        expect(draftActions()).toBe(writtenBefore);
+      }
+
+      off();
+      ws.readyState = MockWebSocket.OPEN;
+      const writtenAfterFailure = draftActions();
+      const next = trackRejection(submit(2));
+      expect(draftActions()).toBe(writtenAfterFailure + 1);
+      expect(await next()).toBe("never settled");
+    },
+  );
+
+  it("settles a deck whose frame cannot be written with its own failure before announcing it, even when the error listener throws", async () => {
+    const draftActions = () => ws.send.mock.calls
+      .filter(([raw]) => typeof raw === "string" && raw.includes('"DraftAction"')).length;
+    const log: string[] = [];
+    const messages: string[] = [];
+    const sentinel = new Error("listener sentinel");
+    const off = adapter.onEvent((event) => {
+      if (event.type !== "error") return;
+      messages.push(event.message);
+      log.push("error");
+      throw sentinel;
+    });
+    ws.send.mockImplementationOnce(() => { throw new Error("socket send sentinel"); });
+    const writtenBefore = draftActions();
+
+    const first = adapter.submitDeck(["Plains"], []);
+    void first.catch((error: unknown) => { log.push(`rejected:${(error as Error).message}`); });
+    const read = trackRejection(first);
+    await drainArt();
+    const failed = await read();
+    expect(failed).toBeInstanceOf(AdapterError);
+    expect(failed).toMatchObject({ code: "WS_CLOSED", message: "Failed to send draft action" });
+    expect(log).toEqual(["error", "rejected:Failed to send draft action"]);
+    // Reach: the frame reached the transport, which threw.
+    expect(messages).toEqual(["Failed to send message: socket send sentinel"]);
+    expect(draftActions()).toBe(writtenBefore + 1);
+
+    off();
+    const next = trackRejection(adapter.submitDeck(["Plains"], []));
+    await drainArt();
+    expect(draftActions()).toBe(writtenBefore + 2);
+    expect(await next()).toBe("never settled");
   });
 
   it("DraftStateUpdate preserves workspace presentation metadata", async () => {
@@ -1574,13 +1929,14 @@ describe("ServerDraftAdapter", () => {
           player_token: "gametok",
           your_player: 0,
           opponent_name: "Bob",
+          opponent_player: 1,
         },
       }),
     );
     receive(ws, "GameStarted", { state: matchState("dispose-ready"), your_player: 0, full_key: FULL_KEY });
 
     const submit = trackRejection(adapter.submitAction({ type: "PassPriority" }, 0));
-    const pick = trackRejection(adapter.submitPick("card-1"));
+    const pick = trackRejection(adapter.submitPick(["card-1"]));
     const reconnect = trackRejection(adapter.reconnectDraft());
 
     adapter.dispose();
@@ -1658,6 +2014,7 @@ describe("ServerDraftAdapter", () => {
             player_token: "gametok",
             your_player: 0,
             opponent_name: "Bob",
+            opponent_player: 1,
           },
         }),
       );
@@ -1916,7 +2273,7 @@ describe("ServerDraftAdapter game-command correlation", () => {
       podSize: 2,
     });
     const socket = await completeHandshake(hello);
-    receive(socket, "DraftCreated", { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
+    answerCreated(socket, { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
     await created;
     enterAcceptedFullMatch(seat, socket);
     return { seat, socket };
@@ -2005,7 +2362,7 @@ describe("ServerDraftAdapter game-command correlation", () => {
         expect(events).not.toHaveBeenCalledWith({ type: "actionPendingChanged", pending: false });
 
         socket.dispatchSynthetic("message", JSON.stringify({ type: "ActionNoOp", command_id: id }));
-        await expect(outcome()).resolves.toEqual({ resolvedWith: { events: [], log_entries: [] } });
+        await expect(outcome()).resolves.toEqual({ resolvedWith: { events: [], log_entries: [], delivery: "no-op" } });
         expect(events).toHaveBeenCalledWith({ type: "actionPendingChanged", pending: false });
       } finally {
         seat.dispose();
@@ -2028,9 +2385,61 @@ describe("ServerDraftAdapter game-command correlation", () => {
         withheld(id + 1);
         expect(await outcome()).toBe("never settled");
         withheld(id);
-        await expect(outcome()).resolves.toEqual({ resolvedWith: { events: [], log_entries: [] } });
+        await expect(outcome()).resolves.toEqual({ resolvedWith: { events: [], log_entries: [], delivery: "withheld" } });
         expect(events).toHaveBeenCalledWith({ type: "actionPendingChanged", pending: false });
         expect(events).toHaveBeenCalledWith({ type: "error", message: "too large to deliver" });
+      } finally {
+        seat.dispose();
+      }
+    });
+
+    it.each([
+      { board: 8, notice: 6, withheld: false },
+      { board: 6, notice: 6, withheld: false },
+      { board: 5, notice: 6, withheld: true },
+    ])("answers a withheld notice at $notice as withheld=$withheld when the delivered board is at $board", async ({ board, notice, withheld }) => {
+      const { seat, socket } = await seatInMatch(CORRELATED_HELLO);
+      try {
+        socket.dispatchSynthetic("message", JSON.stringify({
+          type: "StateUpdate",
+          data: { state: matchState(`board-${board}`), events: [], state_revision: board, full_key: FULL_KEY },
+        }));
+        const outcome = trackRejection(seat.submitAction(keep, 0));
+        const id = sentCommandId(socket);
+        socket.dispatchSynthetic("message", JSON.stringify({
+          type: "StateWithheld",
+          command_id: id,
+          data: { full_key: FULL_KEY, state_revision: notice, withheld: { type: "StateUpdate" }, reason: "too large to deliver" },
+        }));
+        await expect(outcome()).resolves.toEqual({ resolvedWith: withheld
+          ? { events: [], log_entries: [], delivery: "withheld" }
+          : { events: [], log_entries: [] } });
+      } finally {
+        seat.dispose();
+      }
+    });
+
+    it.each([
+      { reply: 6, plain: false },
+      { reply: 8, plain: true },
+    ])("answers a command with its own reply at $reply as plain=$plain when the delivered board is at 8", async ({ reply, plain }) => {
+      const { seat, socket } = await seatInMatch(CORRELATED_HELLO);
+      try {
+        socket.dispatchSynthetic("message", JSON.stringify({
+          type: "StateUpdate",
+          data: { state: matchState("board-8"), events: [], state_revision: 8, full_key: FULL_KEY },
+        }));
+        const outcome = trackRejection(seat.submitAction(keep, 0));
+        const id = sentCommandId(socket);
+        socket.dispatchSynthetic("message", JSON.stringify({
+          type: "StateUpdate",
+          command_id: id,
+          data: { state: matchState(`reply-${reply}`), events: [], state_revision: reply, full_key: FULL_KEY },
+        }));
+        // A reply older than the delivered board is dropped, so the board a caller reads is a newer one.
+        await expect(outcome()).resolves.toEqual({ resolvedWith: plain
+          ? { events: [], log_entries: undefined }
+          : { events: [], log_entries: undefined, delivery: "advanced" } });
       } finally {
         seat.dispose();
       }
@@ -2070,8 +2479,9 @@ describe("ServerDraftAdapter game-command correlation", () => {
         await closed;
         const reconnected = seat.reconnectDraft();
         const replacement = await completeHandshake(CORRELATED_HELLO);
+        const reconnectId = sentRequestId(replacement, "ReconnectDraft");
         enterAcceptedFullMatch(seat, replacement);
-        receive(replacement, "DraftStateUpdate", { view: createMockDraftView({ status: "MatchInProgress" }) });
+        answerReconnected(replacement, createMockDraftView({ status: "MatchInProgress" }), reconnectId);
         await reconnected;
         const next = trackRejection(seat.submitAction(keep, 0));
         expect(sentCommandId(replacement)).not.toEqual(oldId);
@@ -2214,15 +2624,15 @@ describe("draft attachment settlement", () => {
 
   function reply(ws: MockWebSocket, kind: "create" | "reconnect"): void {
     expect(ws.onmessage).toBeTypeOf("function");
-    if (kind === "create") receive(ws, "DraftCreated", credentials);
-    else receive(ws, "DraftStateUpdate", { view: createMockDraftView() });
+    if (kind === "create") answerCreated(ws, credentials);
+    else answerReconnected(ws, createMockDraftView());
   }
 
   beforeEach(async () => {
     adapter = new ServerDraftAdapter("ws://localhost:9374/ws", { stateCodecSessionProvider: null });
     const created = adapter.createDraft(settings);
     established = await completeHandshake();
-    receive(established, "DraftCreated", credentials);
+    answerCreated(established, credentials);
     await created;
   });
 
@@ -2237,7 +2647,7 @@ describe("draft attachment settlement", () => {
     const ws = await completeHandshake();
     expect(frames(ws)).toContain("ReconnectDraft");
     const view = createMockDraftView({ status: "Deckbuilding" });
-    receive(ws, "DraftStateUpdate", { view });
+    answerReconnected(ws, view);
     expect(await read()).toEqual({ resolvedWith: undefined });
     expect(adapter.currentDraftView).toEqual(view);
     expect(adapter.currentPhase).toBe("deckbuilding");
@@ -2246,9 +2656,10 @@ describe("draft attachment settlement", () => {
   it("2 waits through match progress until the reconnect draft update", async () => {
     const read = start("reconnect");
     const ws = await completeHandshake();
+    const reconnectId = sentRequestId(ws, "ReconnectDraft");
     enterAcceptedFullMatch(adapter, ws);
     expect(await read()).toBe("never settled");
-    receive(ws, "DraftStateUpdate", { view: createMockDraftView({ status: "MatchInProgress" }) });
+    answerReconnected(ws, createMockDraftView({ status: "MatchInProgress" }), reconnectId);
     expect(await read()).toEqual({ resolvedWith: undefined });
     expect(adapter.currentPhase).toBe("match");
   });
@@ -2257,12 +2668,16 @@ describe("draft attachment settlement", () => {
     const events = vi.fn();
     adapter.onEvent(events);
     const read = start("reconnect");
+    // Synthetic: the handshake helper adopts this socket on a stand-in
+    // DraftMatchStart, which the server sends only to a seat's installed socket.
     const ws = await completeHandshake();
-    receive(ws, "DraftActionRejected", { reason: "seat already reattached" });
+    answerRejected(ws, "ReconnectDraft", "Invalid player token");
     const rejected = await read();
     expect(rejected).toMatchObject({
-      code: "ACTION_REJECTED", message: "seat already reattached", recoverable: true,
+      code: "ACTION_REJECTED", message: "Invalid player token", recoverable: true,
     });
+    // Synthetic: a refused reattach installs no sender, so the server routes
+    // this socket no fan-out; this one shows that a later view still lands.
     const view = createMockDraftView({ status: "Deckbuilding" });
     receive(ws, "DraftStateUpdate", { view });
     expect(await read()).toBe(rejected);
@@ -2272,23 +2687,32 @@ describe("draft attachment settlement", () => {
     expect(ws.close).not.toHaveBeenCalled();
   });
 
-  it.each(["create", "reconnect"] as const)("%s C2/5 rejects LobbyOnly Error and retains the error event", async (kind) => {
+  it.each(["create", "reconnect"] as const)("%s C2/5 rejects a correlated LobbyOnly refusal and announces it", async (kind) => {
     const events = vi.fn();
     adapter.onEvent(events);
     const read = start(kind);
-    const ws = await completeHandshake(lobbyHello);
-    expect(frames(ws)).toContain(kind === "create" ? "CreateDraftWithSettings" : "ReconnectDraft");
-    receive(ws, "Error", { message: "Drafts unavailable in LobbyOnly mode" });
+    // A server that refuses drafts by mode still says `Full` here: one whose
+    // hello says `LobbyOnly` is sent no draft command at all.
+    const ws = await completeHandshake();
+    const setupType = kind === "create" ? "CreateDraftWithSettings" : "ReconnectDraft";
+    expect(frames(ws)).toContain(setupType);
+    answerRejected(ws, setupType, "Drafts unavailable in LobbyOnly mode");
     expect(await read()).toMatchObject({
-      code: "WS_ERROR", message: "Drafts unavailable in LobbyOnly mode",
+      code: "ACTION_REJECTED", message: "Drafts unavailable in LobbyOnly mode", recoverable: true,
     });
-    expect(events).toHaveBeenCalledWith({ type: "error", message: "Drafts unavailable in LobbyOnly mode" });
+    expect(events).toHaveBeenCalledWith({ type: "draftActionRejected", reason: "Drafts unavailable in LobbyOnly mode" });
+    if (kind === "reconnect") {
+      // Adopted on the handshake helper's stand-in `DraftMatchStart`, before the
+      // refusal; adoption on the refusal itself is the "adopts on the reattach's own refusal" row's.
+      expect(established.close).toHaveBeenCalled();
+      expect(ws.close).not.toHaveBeenCalled();
+    }
   });
 
-  it("C1 rejects create on DraftActionRejected", async () => {
+  it("C1 rejects create on its own refusal", async () => {
     const read = start("create");
     const ws = await completeHandshake();
-    receive(ws, "DraftActionRejected", { reason: "invalid pod" });
+    answerRejected(ws, "CreateDraftWithSettings", "invalid pod");
     expect(await read()).toMatchObject({ code: "ACTION_REJECTED", message: "invalid pod", recoverable: true });
   });
 
@@ -2303,8 +2727,13 @@ describe("draft attachment settlement", () => {
     expect(a.close).not.toHaveBeenCalled();
     const b = await completeHandshake();
     expect(a.close).toHaveBeenCalledOnce();
-    receive(b, nextKind === "create" ? "DraftStateUpdate" : "DraftCreated",
-      nextKind === "create" ? { view: createMockDraftView() } : credentials);
+    // The other kind's result for this id settles nothing.
+    receive(b, "DraftCommandAccepted", {
+      request_id: sentRequestId(b, nextKind === "create" ? "CreateDraftWithSettings" : "ReconnectDraft"),
+      result: nextKind === "create"
+        ? { type: "Reconnected", data: { view: createMockDraftView() } }
+        : { type: "Created", data: credentials },
+    });
     expect(await next()).toBe("never settled");
     reply(b, nextKind);
     expect(await next()).toEqual({ resolvedWith: undefined });
@@ -2316,14 +2745,16 @@ describe("draft attachment settlement", () => {
     expect(await start("reconnect")()).toMatchObject({ code: "WS_ERROR", message: "No draft session to reconnect to" });
     expect(MockWebSocket.last).toBe(candidate);
     expect(await created()).toBe("never settled");
-    receive(candidate, "DraftCreated", { draft_code: "NEXT12", player_token: "next-token", seat_index: 1 });
+    answerCreated(candidate, { draft_code: "NEXT12", player_token: "next-token", seat_index: 1 });
     expect(await created()).toEqual({ resolvedWith: undefined });
     const reconnected = start("reconnect");
     const replacement = await completeHandshake();
     expect(replacement.send).toHaveBeenCalledWith(JSON.stringify({
-      type: "ReconnectDraft", data: { draft_code: "NEXT12", player_token: "next-token" },
+      type: "ReconnectDraft", data: {
+        draft_code: "NEXT12", player_token: "next-token", request_id: sentRequestId(replacement, "ReconnectDraft"),
+      },
     }));
-    receive(replacement, "DraftStateUpdate", { view: createMockDraftView({ status: "Lobby" }) });
+    answerReconnected(replacement, createMockDraftView({ status: "Lobby" }));
     expect(await reconnected()).toEqual({ resolvedWith: undefined });
   });
 
@@ -2357,13 +2788,16 @@ describe("draft attachment settlement", () => {
     expect(await next()).toEqual({ resolvedWith: undefined });
   });
 
-  it.each(["DraftStateUpdate", "DraftActionRejected"] as const)(
+  it.each(["DraftStateUpdate", "DraftCommandRefused"] as const)(
     "8a stale %s does not settle the current reconnect",
     async (type) => {
       const read = start("reconnect");
       const b = await completeHandshake();
       const staleView = createMockDraftView({ pick_number: 9 });
-      receive(established, type, type === "DraftStateUpdate" ? { view: staleView } : { reason: "old failure" });
+      receive(established, type, type === "DraftStateUpdate" ? { view: staleView } : {
+        request_id: sentRequestId(b, "ReconnectDraft"),
+        refusal: { type: "Rejected", data: { reason: "old failure" } },
+      });
       expect(await read()).toBe("never settled");
       if (type === "DraftStateUpdate") expect(adapter.currentDraftView).toBeNull();
       reply(b, "reconnect");
@@ -2444,13 +2878,14 @@ describe("draft attachment settlement", () => {
       const started = { ...matchState("B-own-bootstrap"), turn_number: 42 };
       try {
         await completeHandshake(CORRELATED_HELLO);
+        const reconnectId = sentRequestId(candidate, "ReconnectDraft");
         expect(hello).toHaveLength(4);
         for (const read of hello) expect(await read()).toMatchObject({ code: "ACTION_NOT_SENT" });
         expect(premature).toEqual([]);
         expect(pending).not.toHaveBeenCalled();
         receive(candidate, "DraftMatchStart", {
           match_id: nextMatch, round: 2, game_code: nextKey.game_code, full_key: nextKey,
-          player_token: "match-draft-token", your_player: nextPlayer, opponent_name: "B opponent",
+          player_token: "match-draft-token", your_player: nextPlayer, opponent_name: "B opponent", opponent_player: nextPlayer === 0 ? 1 : 0,
         });
         const beforeBootstrap = trackRejection(adapter.submitAction({ type: "PassPriority" }, nextPlayer));
         expect(await beforeBootstrap()).toMatchObject({ code: "ACTION_NOT_SENT" });
@@ -2461,7 +2896,7 @@ describe("draft attachment settlement", () => {
         expect(premature).toEqual([]);
         ownBootstrapSent = true;
         receive(candidate, "GameStarted", { state: started, your_player: nextPlayer, full_key: nextKey });
-        receive(candidate, "DraftStateUpdate", { view: createMockDraftView({ status: "MatchInProgress" }) });
+        answerReconnected(candidate, createMockDraftView({ status: "MatchInProgress" }), reconnectId);
         expect(await initialized()).toEqual({ resolvedWith: undefined });
         expect(bootstrap).toHaveLength(4);
         expect(await bootstrap[0]()).toMatchObject({ resolvedWith: { events: [{ marker: "B-owned-completion" }] } });
@@ -2490,7 +2925,7 @@ describe("draft attachment settlement", () => {
       changed = true;
       receive(established, "DraftMatchStart", {
         match_id: "r2-t0", round: 2, game_code: nextKey.game_code, full_key: nextKey,
-        player_token: "match-draft-token", your_player: 1, opponent_name: "Next opponent",
+        player_token: "match-draft-token", your_player: 1, opponent_name: "Next opponent", opponent_player: 0,
       });
       // The same synchronous callback completes the replacement bootstrap too:
       // readiness alone must not bless the command already captured for match A.
@@ -2515,7 +2950,7 @@ describe("draft attachment settlement", () => {
     const firstId = lastSubmissionCommandId(established);
     receive(established, "DraftMatchStart", {
       match_id: "r3-t0", round: 3, game_code: nextKey.game_code, full_key: nextKey,
-      player_token: "match-draft-token", your_player: 0, opponent_name: "Next opponent",
+      player_token: "match-draft-token", your_player: 0, opponent_name: "Next opponent", opponent_player: 1,
     });
     // The outgoing match's slot is released before B's bootstrap commits.
     expect(await first()).toMatchObject({
@@ -2552,7 +2987,7 @@ describe("draft attachment settlement", () => {
     });
     receive(established, "DraftMatchStart", {
       match_id: "r4-t0", round: 4, game_code: nextKey.game_code, full_key: nextKey,
-      player_token: "match-draft-token", your_player: 0, opponent_name: "Next opponent",
+      player_token: "match-draft-token", your_player: 0, opponent_name: "Next opponent", opponent_player: 1,
     });
     off();
     expect(await pending()).toMatchObject({ code: "REQUEST_FAILED" });
@@ -2575,7 +3010,7 @@ describe("draft attachment settlement", () => {
     try {
       expect(() => receive(established, "DraftMatchStart", {
         match_id: "r5-t0", round: 5, game_code: nextKey.game_code, full_key: nextKey,
-        player_token: "match-draft-token", your_player: 0, opponent_name: "Next opponent",
+        player_token: "match-draft-token", your_player: 0, opponent_name: "Next opponent", opponent_player: 1,
       })).toThrow("pending listener failed");
     } finally {
       off();
@@ -2588,7 +3023,7 @@ describe("draft attachment settlement", () => {
     expect(setups()).toBe(1);
     receive(established, "DraftMatchStart", {
       match_id: "r5-t0", round: 5, game_code: nextKey.game_code, full_key: nextKey,
-      player_token: "match-draft-token", your_player: 0, opponent_name: "Next opponent",
+      player_token: "match-draft-token", your_player: 0, opponent_name: "Next opponent", opponent_player: 1,
     });
     expect(setups()).toBe(1);
     // The next match's first command succeeds through the new authority.
@@ -2609,7 +3044,7 @@ describe("draft attachment settlement", () => {
     const card = cutoverCard("already-owned-guard");
     await receiveDraftView(adapter, established, createMockDraftView({ pool: [card] }));
     const before = established.send.mock.calls.length;
-    await expect(adapter.submitPick(card.instance_id)).rejects.toMatchObject({
+    await expect(adapter.submitPick([card.instance_id])).rejects.toMatchObject({
       code: "PHASE_ERROR",
       message: "That card is already in your draft pool",
     });
@@ -2632,7 +3067,7 @@ describe("draft attachment settlement", () => {
       expect(() => receive(established, "DraftMatchStart", {
         match_id: "r6-t0", round: 6, game_code: "GAME06",
         full_key: { game_code: "GAME06", generation: 12 },
-        player_token: "match-draft-token", your_player: 0, opponent_name: "Next opponent",
+        player_token: "match-draft-token", your_player: 0, opponent_name: "Next opponent", opponent_player: 1,
       })).toThrow("matchStarting listener failed");
     } finally {
       off();
@@ -2656,7 +3091,7 @@ describe("draft attachment settlement", () => {
       expect(() => receive(established, "DraftMatchStart", {
         match_id: "r7-t0", round: 7, game_code: "GAME07",
         full_key: { game_code: "GAME07", generation: 13 },
-        player_token: "match-draft-token", your_player: 0, opponent_name: "Next opponent",
+        player_token: "match-draft-token", your_player: 0, opponent_name: "Next opponent", opponent_player: 1,
       })).toThrow("error listener failed");
     } finally {
       off();
@@ -2686,7 +3121,10 @@ describe("draft attachment settlement", () => {
       candidate.send.mockImplementation((raw: string) => {
         const frame = JSON.parse(raw) as {
           type: string;
-          data?: { draft_code: string; action: { type: string; data: { seat: number; card_instance_ids: string[] } } };
+          data?: {
+            draft_code: string; request_id: number;
+            action: { type: string; data: { seat: number; card_instance_ids: string[] } };
+          };
         };
         wire.push(frame.type);
         if (frame.type === "ClientHello") return;
@@ -2694,19 +3132,23 @@ describe("draft attachment settlement", () => {
           authenticated = true;
           // Both views were captured before the pick. They are older
           // admissions even when their callbacks synchronously cause a reply.
-          receive(candidate, "DraftStateUpdate", { view: initial });
+          answerReconnected(candidate, initial, frame.data!.request_id);
           receive(candidate, "DraftStateUpdate", { view: older });
           return;
         }
         if (!authenticated) throw new Error(`Strict peer rejected ${frame.type} before ReconnectDraft`);
-        expect(frame).toEqual({
+        expect(raw).toBe(JSON.stringify({
           type: "DraftAction", data: {
             draft_code: "ABCD12",
             action: { type: "Pick", data: { seat: 0, card_instance_ids: [card.instance_id] } },
+            request_id: frame.data!.request_id,
           },
+        }));
+        // The pick's own result, then the pod's update that every seat receives.
+        receive(candidate, "DraftCommandAccepted", {
+          request_id: frame.data!.request_id,
+          result: { type: "Applied", data: { prompt_id: null, view: selected } },
         });
-        // No request-level draft ack: the exact selected instance in the
-        // authoritative pool is the completion witness, through the real handler.
         receive(candidate, "DraftStateUpdate", { view: selected });
       });
       const settled = vi.fn();
@@ -2715,7 +3157,7 @@ describe("draft attachment settlement", () => {
       const off = adapter.onEvent((event) => {
         if (event.type === "draftViewUpdated") presented.push(event.view);
         if (picked || event.type !== trigger) return;
-        const promise = adapter.submitPick(card.instance_id);
+        const promise = adapter.submitPick([card.instance_id]);
         picked = trackRejection(promise);
         void promise.then(settled, settled);
       });
@@ -2770,9 +3212,14 @@ describe("draft attachment settlement", () => {
           receive(candidate, "DraftTimerSync", { remaining_ms: 1234 });
           wire.push(frame.type);
           authenticated = true;
-          if (kind === "create") receive(candidate, "DraftCreated", nextCredentials);
-          else if (kind === "join") receive(candidate, "DraftJoined", { ...nextCredentials, view: nextView });
-          else receive(candidate, "DraftStateUpdate", { view: createMockDraftView({ status: "MatchInProgress" }) });
+          const requestId = frame.data!.request_id!;
+          if (kind === "create") {
+            acceptCommand(candidate, setupType, { type: "Created", data: nextCredentials }, requestId);
+          } else if (kind === "join") {
+            acceptCommand(candidate, setupType, { type: "Joined", data: { ...nextCredentials, view: nextView } }, requestId);
+          } else {
+            answerReconnected(candidate, createMockDraftView({ status: "MatchInProgress" }), requestId);
+          }
           return;
         }
         wire.push(frame.type);
@@ -2791,9 +3238,10 @@ describe("draft attachment settlement", () => {
         } else if (frame.type === "PreviewInteraction") {
           receive(candidate, "InteractionPreview", { preview: { requestId: frame.data?.request?.requestId } });
         } else if (frame.type === "DraftAction") {
-          queueMicrotask(() => receive(candidate, "DraftActionRejected", {
-            reason: `invalid transition from ${kind === "reconnect" ? "MatchInProgress" : "Lobby"}: SharedStackDecision`,
-          }));
+          queueMicrotask(() => refuseCommand(candidate, "DraftAction", {
+            type: "Rejected",
+            data: { reason: `invalid transition from ${kind === "reconnect" ? "MatchInProgress" : "Lobby"}: SharedStackDecision` },
+          }, frame.data!.request_id!));
         }
       });
       let helloAction: (() => Promise<unknown>) | undefined;
@@ -2832,8 +3280,8 @@ describe("draft attachment settlement", () => {
           enterAcceptedFullMatch(adapter, candidate);
           await expect(adapter.submitAction({ type: "PassPriority" }, 0)).resolves.toMatchObject({ events: [{ marker: "hello-command" }] });
           await expect(adapter.previewManaPayment({ type: "PassPriority" }, 0)).resolves.toEqual([7]);
-          // The uncorrelated draft protocol reports views, not request ACKs.
-          // Stage the refusal after B's initial view, not against that bootstrap.
+          // The decision is answered by its own refusal, staged after B's
+          // initial view, not against that bootstrap.
           await expect(adapter.submitSharedStackDecision(0, "Take")).rejects.toMatchObject({ code: "ACTION_REJECTED" });
         } else {
           for (const read of [helloAction, helloMana, helloInteraction, helloDraft, timerMana]) {
@@ -2853,7 +3301,11 @@ describe("draft attachment settlement", () => {
           }
           expect(candidate.send).toHaveBeenCalledWith(JSON.stringify({
             type: "DraftAction",
-            data: { draft_code: "NEXT12", action: { type: "SharedStackDecision", data: { seat: 1, pile: 0, decision: "Take" } } },
+            data: {
+              draft_code: "NEXT12",
+              action: { type: "SharedStackDecision", data: { seat: 1, pile: 0, decision: "Take" } },
+              request_id: sentRequestId(candidate, "DraftAction"),
+            },
           }));
         }
         expect(await initialized()).toMatchObject({ resolvedWith: kind === "join" ? nextView : undefined });
@@ -2894,7 +3346,7 @@ describe("draft attachment settlement", () => {
     expect(submissionTypes(candidate)).toEqual([]);
     expect(submissionTypes(established)).toEqual(["Action"]);
     expect(candidate.close).not.toHaveBeenCalled();
-    receive(candidate, "DraftStateUpdate", { view: createMockDraftView({ status: "MatchInProgress" }) });
+    answerReconnected(candidate, createMockDraftView({ status: "MatchInProgress" }));
     expect(await initialized()).toEqual({ resolvedWith: undefined });
   });
 
@@ -2909,23 +3361,25 @@ describe("draft attachment settlement", () => {
     const candidate = MockWebSocket.last!;
     const wire: string[] = [];
     candidate.send.mockImplementation((raw: string) => {
-      const frame: { type: string } = JSON.parse(raw);
+      const frame: { type: string; data?: { request_id?: number } } = JSON.parse(raw);
       wire.push(frame.type);
       if (frame.type === "ReconnectDraft") {
         // Both frames are admitted before the candidate is published.
-        receive(candidate, "DraftStateUpdate", { view: selectable });
+        answerReconnected(candidate, selectable, frame.data!.request_id!);
         receive(candidate, "DraftStateUpdate", { view: ambientOlder });
       } else if (frame.type === "DraftAction") {
         // The strict peer answers inside the send. That reply must queue behind
         // the admission already buffered, not overtake it.
-        receive(candidate, "DraftStateUpdate", { view: selected });
+        acceptCommand(candidate, "DraftAction", {
+          type: "Applied", data: { prompt_id: null, view: selected },
+        }, frame.data!.request_id!);
       }
     });
     let pick: (() => Promise<unknown>) | undefined;
     const off = adapter.onEvent((event) => {
       if (event.type !== "draftViewUpdated" || pick !== undefined) return;
       if (!event.view.current_pack?.some((entry) => entry.instance_id === card.instance_id)) return;
-      pick = trackRejection(adapter.submitPick(card.instance_id));
+      pick = trackRejection(adapter.submitPick([card.instance_id]));
     });
     try {
       await completeHandshake();
@@ -2945,7 +3399,7 @@ describe("draft attachment settlement", () => {
     await receiveDraftView(adapter, established, createMockDraftView({
       current_pack: [card], required_pick_count: 1,
     }));
-    const pick = trackRejection(adapter.submitPick(card.instance_id));
+    const pick = trackRejection(adapter.submitPick([card.instance_id]));
     const hello = vi.fn();
     const off = adapter.onEvent((event) => { if (event.type === "serverHello") hello(); });
     const initialized = start("reconnect");
@@ -2962,7 +3416,7 @@ describe("draft attachment settlement", () => {
       expect(hello).not.toHaveBeenCalled();
       expect(candidate.close).toHaveBeenCalledOnce();
       expect(await pick()).toBe("never settled");
-      receive(established, "DraftStateUpdate", { view: createMockDraftView({ pool: [card] }) });
+      answerApplied(established, createMockDraftView({ pool: [card] }));
       expect(await pick()).toMatchObject({ resolvedWith: { pool: [card] } });
     } finally {
       off();
@@ -2999,7 +3453,7 @@ describe("draft attachment settlement", () => {
     const ws = await completeHandshake();
     expect(await read()).toBe(sentinel);
     expect(ws.close).toHaveBeenCalled();
-    expect(await trackRejection(adapter.submitPick("after-listener-failure"))()).toMatchObject({ code: "WS_CLOSED" });
+    expect(await trackRejection(adapter.submitPick(["after-listener-failure"]))()).toMatchObject({ code: "WS_CLOSED" });
   });
 
   it("11 reentrant hello replacement closes A and rejects only its initializer", async () => {
@@ -3029,7 +3483,7 @@ describe("draft attachment settlement", () => {
     expect(await first()).toMatchObject({ message: expect.stringMatching(/supersed/i) });
     expect(a.close).toHaveBeenCalled();
     const view = createMockDraftView();
-    receive(b, "DraftJoined", { ...credentials, view });
+    answerJoined(b, view, credentials);
     expect(await join()).toEqual({ resolvedWith: view });
   });
 
@@ -3041,12 +3495,12 @@ describe("draft attachment settlement", () => {
     const b = await completeHandshake();
     expect(j.close).not.toHaveBeenCalled();
     if (outcome === "failure") {
-      receive(b, "Error", { message: "create failed" });
-      expect(await read()).toMatchObject({ code: "WS_ERROR", message: "create failed" });
+      answerRejected(b, "CreateDraftWithSettings", "create failed");
+      expect(await read()).toMatchObject({ code: "ACTION_REJECTED", message: "create failed" });
       expect(await join()).toBe("never settled");
     }
     const view = createMockDraftView({ pick_number: 3 });
-    receive(j, "DraftJoined", { ...credentials, view });
+    answerJoined(j, view, credentials);
     expect(await join()).toEqual({ resolvedWith: view });
     if (outcome === "success") {
       expect(await read()).toBe("never settled");
@@ -3085,29 +3539,65 @@ describe("draft attachment settlement", () => {
     expect(await created!()).toEqual({ resolvedWith: undefined });
   });
 
-  it("J6 preserves a join whose pair was settled by another socket before its handshake resumes", async () => {
+  it.each(["close", "error"] as const)(
+    "J6 keeps a dialing join pending through the established socket's %s and settles it on its own result",
+    async (failure) => {
+      const events = vi.fn();
+      adapter.onEvent(events);
+      const settle = vi.spyOn(
+        adapter as unknown as { settleDraftAction: (result: unknown, onlySocket?: unknown) => boolean },
+        "settleDraftAction",
+      );
+      const join = trackRejection(adapter.joinDraft("NEXT12", "Alice"));
+      const j = MockWebSocket.last!;
+      // The join holds the draft pair while its handshake is still open, so no
+      // hello has been accepted and no setup frame can have gone out yet.
+      expect(await join()).toBe("never settled");
+      expect(frames(j)).toEqual([]);
+      expect(events.mock.calls.filter(([event]) => event.type === "serverHello")).toHaveLength(0);
+
+      // The join's reply can arrive only on its own candidate, so the
+      // established socket's failure does not settle it.
+      if (failure === "close") established.dispatchEvent(new Event("close"));
+      else established.onerror?.();
+      expect(settle).toHaveBeenCalledExactlyOnceWith(expect.any(Error), established);
+      expect(settle.mock.results.map((result) => result.value)).toEqual([false]);
+      expect(await join()).toBe("never settled");
+
+      const resumed = await completeHandshake();
+      expect(resumed).toBe(j);
+      expect(frames(j).filter((type) => type === "JoinDraftWithPassword")).toHaveLength(1);
+      const view = createMockDraftView({ pick_number: 2 });
+      answerJoined(j, view, { draft_code: "NEXT12", player_token: "next-token", seat_index: 1 });
+      expect(await join()).toEqual({ resolvedWith: view });
+      expect(adapter.credential).toEqual({ draftCode: "NEXT12", playerToken: "next-token", seatIndex: 1 });
+    },
+  );
+
+  it("abandons a join's candidate whose own error settled the join while its setup receipt was pending", async () => {
     const events = vi.fn();
     adapter.onEvent(events);
     const join = trackRejection(adapter.joinDraft("NEXT12", "Alice"));
     const j = MockWebSocket.last!;
-    // The join holds the draft pair while its handshake is still open, so no
-    // hello has been accepted and no setup frame can have gone out yet.
-    expect(await join()).toBe("never settled");
-    expect(frames(j)).toEqual([]);
+    expect(j).not.toBe(established);
+    let releaseReceipt!: () => void;
+    j.sendReceipt = vi.fn(() => new Promise<void>((resolve) => { releaseReceipt = resolve; }));
+    j.dispatchSynthetic("message", SERVER_HELLO);
+    await vi.waitFor(() => expect(j.sendReceipt).toHaveBeenCalledOnce());
+    // Reach: the held receipt carries the join's setup frame.
+    expect(writtenFrames(j).map((frame) => frame.type)).toContain("JoinDraftWithPassword");
+
+    // The handshake bound the claim to the candidate, so its own error settles the join.
+    j.onerror!();
+    expect(await join()).toMatchObject({ code: "WS_ERROR", message: "WebSocket connection failed" });
+
+    releaseReceipt();
+    for (let turn = 0; turn < 3; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(j.close).toHaveBeenCalledOnce();
+    expect(established.close).not.toHaveBeenCalled();
     expect(events.mock.calls.filter(([event]) => event.type === "serverHello")).toHaveLength(0);
-
-    // Draft replies are uncorrelated: the established socket's authoritative
-    // update settles the pending join promise before J resumes its handshake.
-    const view = createMockDraftView({ pick_number: 7 });
-    receive(established, "DraftStateUpdate", { view });
-    expect(await join()).toEqual({ resolvedWith: view });
-
-    // The pair is released, but the join attachment still owes its setup
-    // frame: continuation rests on attachment identity + signal, not on the
-    // pair still being installed.
-    const resumed = await completeHandshake();
-    expect(resumed).toBe(j);
-    expect(frames(j)).toContain("JoinDraftWithPassword");
+    expect(adapter.credential).toEqual({ draftCode: "ABCD12", playerToken: "tok123", seatIndex: 0 });
   });
 
   it.each(["create", "reconnect", "join"] as const)("L1 dispose fences queued %s continuation", async (kind) => {
@@ -3220,7 +3710,7 @@ describe("draft attachment settlement", () => {
     // create init must already be settled by then: the base adapter emitted
     // `waitingForPlayers` BEFORE resolving the create, so this row is
     // base-failing (the promise never settles there), not parent-failing.
-    expect(() => receive(b, "DraftCreated", credentials)).toThrow(sentinel);
+    expect(() => answerCreated(b, credentials)).toThrow(sentinel);
     expect(listenerThrew).toBe(true);
     expect(await create()).toEqual({ resolvedWith: undefined });
   });
@@ -3228,7 +3718,7 @@ describe("draft attachment settlement", () => {
   it("H5 established socket close without a pending init emits disconnected once", () => {
     const events = vi.fn();
     adapter.onEvent(events);
-    // beforeEach awaited the real DraftCreated create, so no init is pending
+    // beforeEach awaited the real create's result, so no init is pending
     // and `established` is the installed socket holding the draft token.
     // Dispatch the close event only: production listens through the `onclose`
     // property, and this test environment (happy-dom) routes a dispatched
@@ -3243,7 +3733,7 @@ describe("draft attachment settlement", () => {
     await receiveDraftView(adapter, established, createMockDraftView({
       current_pack: [card], required_pick_count: 1,
     }));
-    const pick = trackRejection(adapter.submitPick("card-1"));
+    const pick = trackRejection(adapter.submitPick(["card-1"]));
     expect(frames(established)).toContain("DraftAction");
     const read = start("reconnect");
     const failed = MockWebSocket.last!;
@@ -3252,7 +3742,7 @@ describe("draft attachment settlement", () => {
     expect(await read()).toMatchObject({ code: "WS_ERROR" });
     expect(await pick()).toBe("never settled");
     const view = createMockDraftView({ pick_number: 4, pool: [card] });
-    receive(established, "DraftStateUpdate", { view });
+    answerApplied(established, view);
     expect(await pick()).toEqual({ resolvedWith: view });
   });
 
@@ -3261,7 +3751,7 @@ describe("draft attachment settlement", () => {
     await receiveDraftView(adapter, established, createMockDraftView({
       current_pack: [card], required_pick_count: 1,
     }));
-    const pick = trackRejection(adapter.submitPick("card-1"));
+    const pick = trackRejection(adapter.submitPick(["card-1"]));
     const read = start("reconnect");
     const failed = MockWebSocket.last!;
     let installedHandlers = false;
@@ -3279,7 +3769,7 @@ describe("draft attachment settlement", () => {
     expect(await read()).toMatchObject({ code: "WS_CLOSED", message: "Failed to send setup frame" });
     expect(failed.close).toHaveBeenCalled();
     const view = createMockDraftView({ pick_number: 5, pool: [card] });
-    receive(established, "DraftStateUpdate", { view });
+    answerApplied(established, view);
     expect(await pick()).toEqual({ resolvedWith: view });
   });
 
@@ -3288,7 +3778,7 @@ describe("draft attachment settlement", () => {
     await receiveDraftView(adapter, established, createMockDraftView({
       current_pack: [card], required_pick_count: 1,
     }));
-    const pick = trackRejection(adapter.submitPick("card-1"));
+    const pick = trackRejection(adapter.submitPick(["card-1"]));
     expect(frames(established)).toContain("DraftAction");
     const reconnect = start("reconnect");
     const failed = MockWebSocket.last!;
@@ -3317,7 +3807,7 @@ describe("draft attachment settlement", () => {
     expect(await reconnect()).toBe(listenerSentinel);
     expect(failed.close).toHaveBeenCalled();
     const view = createMockDraftView({ pick_number: 6, pool: [card] });
-    receive(established, "DraftStateUpdate", { view });
+    answerApplied(established, view);
     expect(await pick()).toEqual({ resolvedWith: view });
   });
 
@@ -3328,6 +3818,567 @@ describe("draft attachment settlement", () => {
       code: "WS_ERROR", message: "No draft session to reconnect to", recoverable: false,
     });
     expect(MockWebSocket.last).toBe(last);
+  });
+
+  describe("correlated command results", () => {
+    const OTHER1 = { draft_code: "OTHER1", player_token: "other-token", seat_index: 5 };
+    const NEXT = { draft_code: "NEXT12", player_token: "next-token", seat_index: 1 };
+
+    /** A view the shared classifier refuses. */
+    function reviewView(): DraftPlayerView {
+      return { ...createMockDraftView(), status: "Review" } as unknown as DraftPlayerView;
+    }
+
+    function recorded(target: ServerDraftAdapter = adapter): ServerDraftAdapterEvent[] {
+      const seen: ServerDraftAdapterEvent[] = [];
+      target.onEvent((event) => seen.push(event));
+      return seen;
+    }
+
+    const types = (seen: ServerDraftAdapterEvent[]) => seen.map((event) => event.type);
+
+    /** The raw setup frame `type` written on `ws`, which ends with its `request_id`. */
+    function rawFrame(ws: MockWebSocket, type: DraftCommandType): string {
+      const raw = ws.send.mock.calls.map(([frame]) => String(frame))
+        .filter((frame) => (JSON.parse(frame) as { type?: string }).type === type).pop();
+      if (raw === undefined) throw new Error(`No ${type} was written`);
+      return raw;
+    }
+
+    /** Pends a pick of a card the current view offers on `socket`. */
+    async function pendingPick(socket: MockWebSocket, instanceId: string) {
+      const card = cutoverCard(instanceId);
+      await receiveDraftView(adapter, socket, createMockDraftView({ current_pack: [card], required_pick_count: 1 }));
+      const pick = adapter.submitPick([card.instance_id]);
+      return { card, pick, read: trackRejection(pick), id: sentRequestId(socket, "DraftAction") };
+    }
+
+    it("settles a create only on its own Created result; unowned frames change nothing", async () => {
+      const seen = recorded();
+      const creating = adapter.createDraft(settings);
+      const read = trackRejection(creating);
+      const ws = await completeHandshake();
+      const n = sentRequestId(ws, "CreateDraftWithSettings");
+      expect(rawFrame(ws, "CreateDraftWithSettings").endsWith(`,"request_id":${n}}}`)).toBe(true);
+      receive(ws, "DraftStateUpdate", { view: createMockDraftView() });
+      receive(ws, "DraftStateUpdate", { view: reviewView() });
+      receive(ws, "DraftCommandAccepted", { request_id: n + 1, result: { type: "Created", data: OTHER1 } });
+      receive(ws, "DraftCommandAccepted", {
+        request_id: n, result: { type: "Reconnected", data: { view: createMockDraftView() } },
+      });
+      receive(ws, "DraftCommandRefused", { request_id: n + 1, refusal: { type: "Rejected", data: { reason: "r" } } });
+      receive(ws, "Error", { message: "unrelated" });
+      expect(await read()).toBe("never settled");
+      expect(adapter.credential).toBeNull();
+      expect(types(seen)).not.toContain("draftActionRejected");
+      expect(types(seen)).toContain("incompatible");
+      expect(types(seen)).toContain("error");
+      // The awaiting caller sees the event first and a complete credential.
+      const log: string[] = [];
+      adapter.onEvent((event) => { if (event.type === "waitingForPlayers") log.push("waitingForPlayers"); });
+      void creating.then(() => log.push(`continuation:seat=${adapter.credential?.seatIndex}`));
+      answerCreated(ws, { draft_code: "NEXT12", player_token: "next-token", seat_index: 0 });
+      expect(await read()).toEqual({ resolvedWith: undefined });
+      expect(log).toEqual(["waitingForPlayers", "continuation:seat=0"]);
+      expect(adapter.credential).toEqual({ draftCode: "NEXT12", playerToken: "next-token", seatIndex: 0 });
+    });
+
+    it("installs nothing from a superseded create's late result; the successor settles on its own", async () => {
+      const first = start("create");
+      const a = await completeHandshake();
+      const firstId = sentRequestId(a, "CreateDraftWithSettings");
+      const second = start("create");
+      expect(await first()).toMatchObject({ code: "WS_CLOSED", message: expect.stringMatching(/supersed/i) });
+      // A's late answer arrives while A is still current and B is still dialing.
+      receive(a, "DraftCommandAccepted", { request_id: firstId, result: { type: "Created", data: OTHER1 } });
+      expect(adapter.credential).toBeNull();
+      const b = await completeHandshake();
+      answerCreated(b, NEXT);
+      expect(await second()).toEqual({ resolvedWith: undefined });
+      expect(adapter.credential).toEqual({ draftCode: "NEXT12", playerToken: "next-token", seatIndex: 1 });
+    });
+
+    it("does not settle a create from its id on another socket", async () => {
+      const { read: pick } = await pendingPick(established, "create-other-socket");
+      const read = start("create");
+      const b = await completeHandshake();
+      // A owns the pending pick, so it stays open.
+      expect(established.close).not.toHaveBeenCalled();
+      const n = sentRequestId(b, "CreateDraftWithSettings");
+      receive(established, "DraftCommandAccepted", { request_id: n, result: { type: "Created", data: OTHER1 } });
+      expect(await read()).toBe("never settled");
+      expect(adapter.credential).toBeNull();
+      answerCreated(b, NEXT);
+      expect(await read()).toEqual({ resolvedWith: undefined });
+      expect(adapter.credential).toEqual({ draftCode: "NEXT12", playerToken: "next-token", seatIndex: 1 });
+      expect(await pick()).toBe("never settled");
+    });
+
+    it("settles an action whose result carries a refused view before announcing it, even when a listener throws", async () => {
+      const { pick, read } = await pendingPick(established, "refused-view");
+      const log: string[] = [];
+      const sentinel = new Error("incompatible listener sentinel");
+      let thrown = 0;
+      adapter.onEvent((event) => { if (event.type === "incompatible") log.push("incompatible"); });
+      adapter.onEvent((event) => {
+        if (event.type !== "incompatible") return;
+        thrown++;
+        throw sentinel;
+      });
+      void pick.catch((error: unknown) => { log.push(`rejected:${(error as { code?: string }).code}`); });
+
+      expect(() => answerApplied(established, reviewView())).toThrow(sentinel);
+      const refusal = await read();
+      expect(refusal).toBeInstanceOf(Draft27IncompatibilityError);
+      expect(refusal).toMatchObject({ code: "review_status" });
+      expect(thrown).toBe(1);
+      expect(log).toEqual(["incompatible", "rejected:review_status"]);
+
+      const draftActions = () => frames(established).filter((type) => type === "DraftAction").length;
+      const writtenBefore = draftActions();
+      const next = await pendingPick(established, "after-refused-view");
+      expect(draftActions()).toBe(writtenBefore + 1);
+      expect(await next.read()).toBe("never settled");
+    });
+
+    it("settles a join only on its own Joined result, which announces nothing itself", async () => {
+      const seen = recorded();
+      const read = trackRejection(adapter.joinDraft("NEXT12", "Alice"));
+      const j = await completeHandshake();
+      const id = sentRequestId(j, "JoinDraftWithPassword");
+      expect(rawFrame(j, "JoinDraftWithPassword").endsWith(`,"request_id":${id}}}`)).toBe(true);
+      receive(j, "DraftStateUpdate", { view: createMockDraftView({ pick_number: 1 }) });
+      expect(await read()).toBe("never settled");
+      expect(adapter.credential).toBeNull();
+      receive(j, "DraftStateUpdate", { view: reviewView() });
+      receive(j, "Error", { message: "unrelated" });
+      receive(j, "DraftCommandAccepted", {
+        request_id: id + 1, result: { type: "Joined", data: { ...OTHER1, view: createMockDraftView() } },
+      });
+      receive(j, "DraftCommandAccepted", {
+        request_id: id, result: { type: "Applied", data: { prompt_id: null, view: createMockDraftView() } },
+      });
+      expect(await read()).toBe("never settled");
+      expect(adapter.credential).toBeNull();
+      const view = createMockDraftView({ status: "Lobby", pick_number: 2 });
+      const before = seen.filter((event) => event.type === "draftViewUpdated").length;
+      answerJoined(j, view, NEXT);
+      expect(await read()).toEqual({ resolvedWith: view });
+      expect(adapter.credential).toEqual({ draftCode: "NEXT12", playerToken: "next-token", seatIndex: 1 });
+      expect(seen.filter((event) => event.type === "draftViewUpdated")).toHaveLength(before);
+    });
+
+    it("rejects a protected pod's join on its PasswordRequired refusal with the translated text", async () => {
+      const read = trackRejection(adapter.joinDraft("NEXT12", "Alice"));
+      const j = await completeHandshake();
+      expect(rawFrame(j, "JoinDraftWithPassword").endsWith(`,"request_id":${sentRequestId(j, "JoinDraftWithPassword")}}}`))
+        .toBe(true);
+      // The lobby's own game-room frame answers no draft command.
+      receive(j, "PasswordRequired", { game_code: "NEXT12" });
+      expect(await read()).toBe("never settled");
+      refuseCommand(j, "JoinDraftWithPassword", { type: "PasswordRequired" });
+      const refused = await read();
+      expect(refused).toBeInstanceOf(AdapterError);
+      expect(refused).toMatchObject({ code: "PASSWORD_REQUIRED", message: "Password Required", recoverable: true });
+
+      i18n.addResourceBundle("de", "multiplayer", deMultiplayer, true, true);
+      await i18n.changeLanguage("de");
+      try {
+        const translated = trackRejection(adapter.joinDraft("NEXT12", "Alice"));
+        const k = await completeHandshake();
+        refuseCommand(k, "JoinDraftWithPassword", { type: "PasswordRequired" });
+        expect(await translated()).toMatchObject({
+          code: "PASSWORD_REQUIRED", message: "Passwort erforderlich", recoverable: true,
+        });
+      } finally {
+        await i18n.changeLanguage("en");
+      }
+    });
+
+    it("rejects a join on a wrong password's refusal with the server's reason", async () => {
+      const read = trackRejection(adapter.joinDraft("NEXT12", "Alice", "guess"));
+      const j = await completeHandshake();
+      expect(rawFrame(j, "JoinDraftWithPassword").endsWith(`,"request_id":${sentRequestId(j, "JoinDraftWithPassword")}}}`))
+        .toBe(true);
+      answerRejected(j, "JoinDraftWithPassword", "Wrong password");
+      expect(await read()).toMatchObject({ code: "ACTION_REJECTED", message: "Wrong password", recoverable: true });
+    });
+
+    it("settles a reconnect only on its own Reconnected result, announcing its view before the caller resumes", async () => {
+      const reconnecting = adapter.reconnectDraft();
+      const read = trackRejection(reconnecting);
+      const ws = await completeHandshake();
+      const n = sentRequestId(ws, "ReconnectDraft");
+      receive(ws, "DraftStateUpdate", { view: createMockDraftView({ pick_number: 1 }) });
+      expect(await read()).toBe("never settled");
+      const log: string[] = [];
+      adapter.onEvent((event) => {
+        if (event.type === "draftViewUpdated") log.push(`event:view=${event.view.pick_number === 42}`);
+      });
+      void reconnecting.then(() => log.push(`continuation:installed=${adapter.currentDraftView?.pick_number === 42}`));
+      answerReconnected(ws, createMockDraftView({ pick_number: 42 }), n);
+      log.push("after-dispatch");
+      expect(await read()).toEqual({ resolvedWith: undefined });
+      expect(log).toEqual(["event:view=true", "after-dispatch", "continuation:installed=true"]);
+    });
+
+    it("leaves a reconnect pending through refused views, errors and results of another kind or id", async () => {
+      const seen = recorded();
+      const read = start("reconnect");
+      const ws = await completeHandshake();
+      const n = sentRequestId(ws, "ReconnectDraft");
+      const held = adapter.credential;
+      receive(ws, "DraftStateUpdate", { view: reviewView() });
+      expect(types(seen)).toContain("incompatible");
+      expect(await read()).toBe("never settled");
+      receive(ws, "Error", { message: "unrelated" });
+      expect(seen).toContainEqual({ type: "error", message: "unrelated" });
+      expect(await read()).toBe("never settled");
+      receive(ws, "DraftCommandAccepted", { request_id: n, result: { type: "Created", data: OTHER1 } });
+      expect(await read()).toBe("never settled");
+      expect(adapter.credential).toEqual(held);
+      receive(ws, "DraftCommandAccepted", {
+        request_id: n + 1, result: { type: "Reconnected", data: { view: createMockDraftView({ pick_number: 77 }) } },
+      });
+      expect(await read()).toBe("never settled");
+      expect(adapter.currentDraftView?.pick_number).not.toBe(77);
+      answerReconnected(ws, createMockDraftView({ pick_number: 3 }), n);
+      expect(await read()).toEqual({ resolvedWith: undefined });
+      expect(adapter.currentDraftView?.pick_number).toBe(3);
+    });
+
+    it("does not settle a reconnect from its id on another socket", async () => {
+      const { pick, read: pickRead } = await pendingPick(established, "reconnect-other-socket");
+      const read = start("reconnect");
+      const b = await completeHandshake();
+      expect(established.close).not.toHaveBeenCalled();
+      const n = sentRequestId(b, "ReconnectDraft");
+      receive(established, "DraftCommandAccepted", {
+        request_id: n, result: { type: "Reconnected", data: { view: createMockDraftView({ pick_number: 88 }) } },
+      });
+      expect(await read()).toBe("never settled");
+      expect(adapter.currentDraftView?.pick_number).not.toBe(88);
+      answerReconnected(b, createMockDraftView({ pick_number: 4 }), n);
+      expect(await read()).toEqual({ resolvedWith: undefined });
+      expect(await pickRead()).toBe("never settled");
+      const picked = createMockDraftView({ pick_number: 5 });
+      answerApplied(established, picked);
+      await expect(pick).resolves.toEqual(picked);
+    });
+
+    it("settles a pick only on its own Applied result; the pod's update that follows announces it once", async () => {
+      const seen = recorded();
+      const { card, pick, read, id } = await pendingPick(established, "own-applied");
+      expect(rawFrame(established, "DraftAction").endsWith(`,"request_id":${id}}}`)).toBe(true);
+      receive(established, "DraftStateUpdate", { view: createMockDraftView({ pool: [card] }) });
+      expect(await read()).toBe("never settled");
+      receive(established, "DraftStateUpdate", { view: reviewView() });
+      expect(types(seen)).toContain("incompatible");
+      receive(established, "Error", { message: "unrelated" });
+      receive(established, "DraftCommandAccepted", {
+        request_id: id, result: { type: "Joined", data: { draft_code: "ABCD12", player_token: "other", seat_index: 5, view: createMockDraftView() } },
+      });
+      receive(established, "DraftCommandAccepted", {
+        request_id: id + 1, result: { type: "Applied", data: { prompt_id: null, view: createMockDraftView() } },
+      });
+      expect(await read()).toBe("never settled");
+      expect(adapter.credential).toEqual({ draftCode: "ABCD12", playerToken: "tok123", seatIndex: 0 });
+      const after = createMockDraftView({ pick_number: 9, pool: [card] });
+      const log: string[] = [];
+      adapter.onEvent((event) => { if (event.type === "draftViewUpdated") log.push("event"); });
+      void pick.then(() => log.push("continuation"));
+      answerApplied(established, after);
+      expect(await read()).toEqual({ resolvedWith: after });
+      expect(log).toEqual(["continuation"]);
+      expect(adapter.currentDraftView).toEqual(after);
+      receive(established, "DraftStateUpdate", { view: after });
+      expect(log).toEqual(["continuation", "event"]);
+    });
+
+    it("rejects a pick on its own refusal and announces the reason once", async () => {
+      const seen = recorded();
+      const { read } = await pendingPick(established, "own-refusal");
+      answerRejected(established, "DraftAction", "Not your turn");
+      expect(await read()).toMatchObject({ code: "ACTION_REJECTED", message: "Not your turn", recoverable: true });
+      expect(seen.filter((event) => event.type === "draftActionRejected")).toEqual([
+        { type: "draftActionRejected", reason: "Not your turn" },
+      ]);
+    });
+
+    it("refuses a pick's Applied result that carries a refused view, installing nothing", async () => {
+      const seen = recorded();
+      const { read } = await pendingPick(established, "refused-applied");
+      const held = adapter.currentDraftView;
+      answerApplied(established, reviewView());
+      const refusal = await read();
+      expect(refusal).toBeInstanceOf(Draft27IncompatibilityError);
+      expect(refusal).toMatchObject({ code: "review_status" });
+      expect(types(seen)).toContain("incompatible");
+      expect(adapter.currentDraftView).toBe(held);
+    });
+
+    it.each(["shared-stack decision", "deck"] as const)(
+      "settles a %s only on its own Applied result",
+      async (kind) => {
+        const action = kind === "deck" ? adapter.submitDeck(["Plains"], []) : adapter.submitSharedStackDecision(0, "Take");
+        const read = trackRejection(action);
+        await drainArt();
+        const id = sentRequestId(established, "DraftAction");
+        receive(established, "DraftStateUpdate", { view: createMockDraftView({ pick_number: 1 }) });
+        expect(await read()).toBe("never settled");
+        receive(established, "DraftStateUpdate", { view: reviewView() });
+        receive(established, "Error", { message: "unrelated" });
+        receive(established, "DraftCommandAccepted", {
+          request_id: id, result: { type: "Joined", data: { ...OTHER1, view: createMockDraftView() } },
+        });
+        receive(established, "DraftCommandAccepted", {
+          request_id: id + 1, result: { type: "Applied", data: { prompt_id: null, view: createMockDraftView() } },
+        });
+        expect(await read()).toBe("never settled");
+        expect(adapter.credential).toEqual({ draftCode: "ABCD12", playerToken: "tok123", seatIndex: 0 });
+        const after = createMockDraftView({ pick_number: 6 });
+        answerApplied(established, after);
+        expect(await read()).toEqual({ resolvedWith: after });
+      },
+    );
+
+    const nextMatch = {
+      match_id: "r2-t0", round: 2, game_code: "GAME02", full_key: { game_code: "GAME02", generation: 1 },
+      player_token: "match-draft-token", your_player: 0, opponent_name: "Bob", opponent_player: 1,
+    };
+
+    it("treats a match transition's reattach as its own command", async () => {
+      const { pick, read: pickRead, id: pickId } = await pendingPick(established, "reattach-own-command");
+      receive(established, "DraftMatchStart", nextMatch);
+      const m = sentRequestId(established, "ReconnectDraft");
+      expect(m).not.toBe(pickId);
+      const u = createMockDraftView({ pick_number: 11 });
+      receive(established, "DraftStateUpdate", { view: u });
+      receive(established, "DraftStateUpdate", { view: reviewView() });
+      receive(established, "Error", { message: "unrelated" });
+      receive(established, "DraftCommandAccepted", {
+        request_id: m, result: { type: "Applied", data: { prompt_id: null, view: createMockDraftView({ pick_number: 12 }) } },
+      });
+      receive(established, "DraftCommandAccepted", {
+        request_id: m + 1, result: { type: "Reconnected", data: { view: createMockDraftView({ pick_number: 13 }) } },
+      });
+      expect(adapter.currentDraftView).toEqual(u);
+      const seen = recorded();
+      const v = createMockDraftView({ pick_number: 14 });
+      answerReconnected(established, v, m);
+      expect(adapter.currentDraftView).toEqual(v);
+      expect(seen.filter((event) => event.type === "draftViewUpdated")).toHaveLength(1);
+      expect(await pickRead()).toBe("never settled");
+      const picked = createMockDraftView({ pick_number: 15 });
+      answerApplied(established, picked);
+      await expect(pick).resolves.toEqual(picked);
+    });
+
+    it("announces a match reattach's refusal without settling the pending pick", async () => {
+      const { pick, read: pickRead } = await pendingPick(established, "reattach-refused");
+      const seen = recorded();
+      receive(established, "DraftMatchStart", nextMatch);
+      // The seat-authority refusal of the reattach, which the server answers
+      // on this socket when another socket took the seat after this one saw
+      // the transition.
+      const reason = "This socket's draft session identity is no longer current";
+      answerRejected(established, "ReconnectDraft", reason);
+      expect(seen.filter((event) => event.type === "draftActionRejected")).toEqual([
+        { type: "draftActionRejected", reason },
+      ]);
+      expect(await pickRead()).toBe("never settled");
+      // Synthetic: the server answers this socket's frames in the order they
+      // were written, so the pick's own answer comes before the reattach's.
+      // This one stands in for it, to show the refusal left the pick owed.
+      const picked = createMockDraftView({ pick_number: 16 });
+      answerApplied(established, picked);
+      await expect(pick).resolves.toEqual(picked);
+    });
+
+    it("answers a retired socket's pick only there", async () => {
+      const { card, pick, read, id } = await pendingPick(established, "retired-pick");
+      const reconnecting = start("reconnect");
+      const b = await completeHandshake();
+      const v = createMockDraftView({ pick_number: 21 });
+      answerReconnected(b, v);
+      expect(await reconnecting()).toEqual({ resolvedWith: undefined });
+      const seen = recorded();
+      receive(b, "DraftCommandAccepted", {
+        request_id: id, result: { type: "Applied", data: { prompt_id: null, view: createMockDraftView({ pick_number: 22 }) } },
+      });
+      expect(adapter.currentDraftView).toEqual(v);
+      expect(types(seen)).not.toContain("draftViewUpdated");
+      expect(await read()).toBe("never settled");
+      receive(established, "DraftStateUpdate", { view: createMockDraftView({ pool: [card] }) });
+      expect(await read()).toBe("never settled");
+      const picked = createMockDraftView({ pick_number: 23, pool: [card] });
+      answerApplied(established, picked);
+      await expect(pick).resolves.toEqual(picked);
+      expect(adapter.currentDraftView).toEqual(v);
+    });
+
+    it("answers a match reattach only on the socket it was written on", async () => {
+      await pendingPick(established, "retired-reattach");
+      const reconnecting = start("reconnect");
+      const b = await completeHandshake();
+      answerReconnected(b, createMockDraftView({ pick_number: 31 }));
+      expect(await reconnecting()).toEqual({ resolvedWith: undefined });
+      receive(b, "DraftMatchStart", nextMatch);
+      const m = sentRequestId(b, "ReconnectDraft");
+      // The retired socket still owns the pick, so it is open to deliver this.
+      expect(established.close).not.toHaveBeenCalled();
+      receive(established, "DraftCommandAccepted", {
+        request_id: m, result: { type: "Reconnected", data: { view: createMockDraftView({ pick_number: 32 }) } },
+      });
+      expect(adapter.currentDraftView?.pick_number).toBe(31);
+      const v2 = createMockDraftView({ pick_number: 33 });
+      answerReconnected(b, v2, m);
+      expect(adapter.currentDraftView).toEqual(v2);
+    });
+
+    it("mints ids from 1, distinct and increasing per adapter, across socket replacement", async () => {
+      MockWebSocket.last = null;
+      const session = new ServerDraftAdapter("ws://localhost:9374/ws", { stateCodecSessionProvider: null });
+      try {
+        const creating = session.createDraft(settings);
+        const first = await completeHandshake();
+        answerCreated(first, SEAT);
+        await creating;
+        const card = cutoverCard("minted-1");
+        await receiveDraftView(session, first, createMockDraftView({ current_pack: [card], required_pick_count: 1 }));
+        const pick = session.submitPick([card.instance_id]);
+        answerApplied(first, createMockDraftView({ pool: [card] }));
+        await pick;
+        receive(first, "DraftMatchStart", nextMatch);
+        MockWebSocket.last = null;
+        const reconnecting = session.reconnectDraft();
+        await vi.waitFor(() => expect(MockWebSocket.last).not.toBeNull());
+        const second = MockWebSocket.last!;
+        second.dispatchSynthetic("message", SERVER_HELLO);
+        await vi.waitFor(() => expect(frames(second)).toContain("ReconnectDraft"));
+        const nextCard = cutoverCard("minted-2");
+        answerReconnected(second, createMockDraftView({ current_pack: [nextCard], required_pick_count: 1 }));
+        await reconnecting;
+        void session.submitPick([nextCard.instance_id]).catch(() => undefined);
+        const ids = [first, second].flatMap((socket) => writtenFrames(socket)
+          .filter((frame) => typeof frame.data?.request_id === "number")
+          .map((frame) => [frame.type, frame.data!.request_id]));
+        expect(ids).toEqual([
+          ["CreateDraftWithSettings", 1], ["DraftAction", 2], ["ReconnectDraft", 3],
+          ["ReconnectDraft", 4], ["DraftAction", 5],
+        ]);
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it("serializes a FIFO policy intent before request_id, and omits it when absent", async () => {
+      void adapter.createDraft({
+        ...settings,
+        fifoPolicy: { selection: { burns_per_pick: 1, discard_threshold: 2 }, review_seconds: 30 },
+      }).catch(() => undefined);
+      const ws = await completeHandshake();
+      const id = sentRequestId(ws, "CreateDraftWithSettings");
+      expect(rawFrame(ws, "CreateDraftWithSettings").endsWith(
+        `"fifo_policy":{"selection":{"burns_per_pick":1,"discard_threshold":2},"review_seconds":30},"request_id":${id}}}`,
+      )).toBe(true);
+      void adapter.createDraft(settings).catch(() => undefined);
+      const plain = await completeHandshake();
+      const plainFrame = rawFrame(plain, "CreateDraftWithSettings");
+      expect(plainFrame).not.toContain("fifo_policy");
+      expect(plainFrame.endsWith(`"pod_size":8,"request_id":${sentRequestId(plain, "CreateDraftWithSettings")}}}`)).toBe(true);
+    });
+
+    describe("a server that hosts no drafts", () => {
+      const noModeHello = JSON.stringify({
+        ...JSON.parse(SERVER_HELLO),
+        data: { ...JSON.parse(SERVER_HELLO).data, mode: undefined },
+      });
+
+      function freshAdapter(): ServerDraftAdapter {
+        MockWebSocket.last = null;
+        return new ServerDraftAdapter("ws://localhost:9374/ws", { stateCodecSessionProvider: null });
+      }
+
+      it.each([
+        ["LobbyOnly", lobbyHello],
+        ["no mode", noModeHello],
+      ] as const)("refuses a create before its setup frame on a %s hello", async (_label, hello) => {
+        const fresh = freshAdapter();
+        const seen = recorded(fresh);
+        try {
+          const read = trackRejection(fresh.createDraft(settings));
+          const candidate = await completeHandshake(hello);
+          expect(frames(candidate)).toEqual(["ClientHello"]);
+          const refused = await read();
+          expect(refused).toBeInstanceOf(AdapterError);
+          expect(refused).toMatchObject({ code: "WS_ERROR", message: "Connection Error", recoverable: false });
+          expect(candidate.close).toHaveBeenCalled();
+          receive(candidate, "Error", { message: "unknown tag: CreateDraftWithSettings" });
+          expect(types(seen)).not.toContain("error");
+          expect(fresh.credential).toBeNull();
+        } finally {
+          fresh.dispose();
+        }
+      });
+
+      it("refuses it in the player's language", async () => {
+        const fresh = freshAdapter();
+        i18n.addResourceBundle("de", "draft", deDraft, true, true);
+        await i18n.changeLanguage("de");
+        try {
+          const read = trackRejection(fresh.createDraft(settings));
+          const candidate = await completeHandshake(lobbyHello);
+          expect(frames(candidate)).toEqual(["ClientHello"]);
+          expect(await read()).toMatchObject({ code: "WS_ERROR", message: "Verbindungsfehler", recoverable: false });
+        } finally {
+          await i18n.changeLanguage("en");
+          fresh.dispose();
+        }
+      });
+
+      it("refuses a join before its setup frame and frees the action slot", async () => {
+        const fresh = freshAdapter();
+        try {
+          const read = trackRejection(fresh.joinDraft("NEXT12", "Alice"));
+          const candidate = await completeHandshake(lobbyHello);
+          expect(frames(candidate)).toEqual(["ClientHello"]);
+          expect(await read()).toMatchObject({ code: "WS_ERROR", message: "Connection Error", recoverable: false });
+          expect(candidate.close).toHaveBeenCalled();
+          const next = trackRejection(fresh.joinDraft("NEXT12", "Alice"));
+          const host = await completeHandshake();
+          expect(frames(host)).toEqual(["ClientHello", "JoinDraftWithPassword"]);
+          expect(await next()).toBe("never settled");
+        } finally {
+          fresh.dispose();
+        }
+      });
+
+      it("refuses an explicit reconnect before its setup frame and keeps the incumbent", async () => {
+        const held = adapter.credential;
+        const read = start("reconnect");
+        const candidate = await completeHandshake(lobbyHello);
+        expect(frames(candidate)).toEqual(["ClientHello"]);
+        expect(await read()).toMatchObject({ code: "WS_ERROR", message: "Connection Error", recoverable: false });
+        expect(candidate.close).toHaveBeenCalled();
+        expect(established.close).not.toHaveBeenCalled();
+        expect(adapter.credential).toEqual(held);
+        void adapter.submitPick(["after-host-refusal"]).catch(() => undefined);
+        expect(frames(established)).toContain("DraftAction");
+      });
+
+      it("writes the setup frame on a Full hello", async () => {
+        const fresh = freshAdapter();
+        try {
+          const read = trackRejection(fresh.createDraft(settings));
+          const candidate = await completeHandshake();
+          expect(frames(candidate)).toEqual(["ClientHello", "CreateDraftWithSettings"]);
+          expect(await read()).toBe("never settled");
+        } finally {
+          fresh.dispose();
+        }
+      });
+    });
   });
 });
 
@@ -3351,7 +4402,7 @@ describe("draft attachment open failures", () => {
     adapter = new ServerDraftAdapter("ws://localhost:9374/ws", { stateCodecSessionProvider: null });
     const created = adapter.createDraft(settings);
     const established = await completeHandshake();
-    receive(established, "DraftCreated", credentials);
+    answerCreated(established, credentials);
     await created;
     // Forget the setup connection: only the injected failure may open now.
     openedUrls.length = 0;
@@ -3376,9 +4427,10 @@ describe("draft attachment open failures", () => {
   }
 
   // `openPhaseSocket` forwards ordinary rejections from LAN authorization
-  // unwrapped, so both shapes reach `attachSocket` before a socket exists.
+  // unwrapped, so both shapes reach `attachSocket` before a socket exists. The
+  // player sees an `Error`'s own message, never its `String` form.
   const failures = [
-    { label: "an Error", error: new Error("LAN approval denied"), message: "Error: LAN approval denied" },
+    { label: "an Error", error: new Error("LAN approval denied"), message: "LAN approval denied" },
     { label: "a non-Error value", error: "denied", message: "denied" },
   ];
 
@@ -3465,11 +4517,13 @@ async function startCodecDraft(session: StateCodecSession, correlated = true) {
     expect.stringContaining('"type":"CreateDraftWithSettings"'),
   ));
   ws.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-  receive(ws, "DraftCreated", { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
+  // The answered create's id: no pending command owns it afterwards.
+  const createRequestId = sentRequestId(ws, "CreateDraftWithSettings");
+  answerCreated(ws, { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
   await createPromise;
   // Private transport identity is observed only to discriminate retired-wrapper races.
   const attached = adapter as unknown as { ws: unknown };
-  return { adapter, ws, session, provider, transport: attached.ws };
+  return { adapter, ws, session, provider, transport: attached.ws, createRequestId };
 }
 
 /**
@@ -3490,6 +4544,7 @@ async function enterCodecMatch(
     player_token: "match-draft-token",
     your_player: 0,
     opponent_name: "Bob",
+    opponent_player: 1,
   });
   ws.dispatchSynthetic("message", draftFrame("Full", {
     type: "GameStarted",
@@ -3525,6 +4580,7 @@ async function enterPlainMatch(
     player_token: "match-draft-token",
     your_player: 0,
     opponent_name: "Bob",
+    opponent_player: 1,
   });
   receive(ws, "GameStarted", {
     state: matchState("plain-start"), your_player: 0, full_key: FULL_KEY,
@@ -3633,6 +4689,7 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       player_token: "match-draft-token",
       your_player: 0,
       opponent_name: "Bob",
+      opponent_player: 1,
     };
     const startedState = matchState("codec-start");
     const gameStarted = { type: "GameStarted", data: {
@@ -3675,7 +4732,7 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
     await vi.waitFor(() =>
       expect((snapshot as unknown as { ws: unknown }).ws).not.toBeNull(),
     );
-    receive(ws, "DraftCreated", { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
+    answerCreated(ws, { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
     await createPromise;
     receive(ws, "DraftMatchStart", matchStart);
     ws.dispatchSynthetic("message", JSON.stringify(gameStarted));
@@ -3745,6 +4802,7 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       player_token: "match-draft-token",
       your_player: 0,
       opponent_name: "Carol",
+      opponent_player: 1,
     });
     const startedB = { type: "GameStarted", data: { state: matchState("b-start"), your_player: 0, full_key: FULL_KEY } };
     ws.dispatchSynthetic("message", draftFrame("Full", startedB));
@@ -4079,15 +5137,21 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       return { value: () => current };
     }
 
-    /** Incumbent A is in a match with one pending command; candidate B has sent ReconnectDraft. */
-    async function sentCandidate() {
+    /**
+     * Incumbent A is in a match with one pending command (unless `withCommand`
+     * is false); candidate B has sent ReconnectDraft.
+     */
+    async function sentCandidate({ withCommand = true } = {}) {
       const session = draftCodecSession(decodeEnvelope);
       const candidateSession = draftCodecSession(decodeEnvelope);
       const { adapter, ws, provider } = await startCodecDraft(session.session);
       const events: unknown[] = [];
       adapter.onEvent((event) => events.push(event));
       await enterCodecMatch(ws, events);
-      const command = watch(adapter.submitAction({ type: "PassPriority" } as GameAction, 0));
+      // Without a command, `command` watches nothing the adapter owns.
+      const command = watch(withCommand
+        ? adapter.submitAction({ type: "PassPriority" } as GameAction, 0)
+        : new Promise<never>(() => undefined));
       provider.mockResolvedValueOnce(candidateSession.session);
       const reconnecting = watch(adapter.reconnectDraft());
       await drainArt();
@@ -4106,15 +5170,15 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       const { adapter, ws, candidate, command, reconnecting } = await sentCandidate();
       try {
         // Synthetic: for a seat in a match this server answers a reattach with
-        // DraftMatchStart, GameStarted and DraftStateUpdate (main.rs:2795-2815);
-        // a lone DraftStateUpdate is the pre-match answer (:2644).
+        // DraftMatchStart, GameStarted and then the reattach's own result; the
+        // result alone is the pre-match answer.
         // A slow but valid bootstrap: twice the 5 s handshake bound, inside this one.
         expect(SETUP_CONFIRMATION_TIMEOUT_MS).toBeGreaterThan(10_000);
         await vi.advanceTimersByTimeAsync(10_000);
         expect(ws.close).not.toHaveBeenCalled();
         expect(candidate.close).not.toHaveBeenCalled();
         expect(reconnecting.value()).toBe("never settled");
-        receive(candidate, "DraftStateUpdate", { view: createMockDraftView() });
+        answerReconnected(candidate, createMockDraftView());
         await vi.waitFor(() => expect(reconnecting.value()).toEqual({ resolvedWith: undefined }));
         // The incumbent still owns its pending command's reply, so it is kept
         // as a retired socket rather than closed (the adoption contract).
@@ -4171,7 +5235,7 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
         ));
         expect(offeredCodec(replacement)).toBe(false);
         expect(provider).toHaveBeenCalledTimes(2);
-        receive(replacement, "DraftStateUpdate", { view: createMockDraftView() });
+        answerReconnected(replacement, createMockDraftView());
         await vi.waitFor(() => expect(next.value()).toEqual({ resolvedWith: undefined }));
       } finally {
         adapter.dispose();
@@ -4279,7 +5343,7 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
           expect.stringContaining('"type":"ReconnectDraft"'),
         ));
         expect(offeredCodec(replacement)).toBe(false);
-        receive(replacement, "DraftStateUpdate", { view: createMockDraftView() });
+        answerReconnected(replacement, createMockDraftView());
         await vi.waitFor(() => expect(next.value()).toEqual({ resolvedWith: undefined }));
       } finally {
         adapter.dispose();
@@ -4333,26 +5397,56 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       vi.useFakeTimers();
       const { adapter, ws, candidate, reconnecting } = await sentCandidate();
       try {
-        // The answer below is a lone DraftStateUpdate, synthetic for a seat in
-        // a match (see the previous test); the gate is what this test pins.
+        // The answer below is the reattach's result alone, synthetic for a seat
+        // in a match (see the previous test); the gate is what this test pins.
         const sentBefore = ws.send.mock.calls.length;
         const notSent = {
           code: "ACTION_NOT_SENT",
           message: "The connection is being re-established; this action was not sent.",
         };
         await expect(adapter.submitAction({ type: "PassPriority" } as GameAction, 0)).rejects.toMatchObject(notSent);
-        await expect(adapter.submitPick("not-yet-picked")).rejects.toMatchObject(notSent);
+        await expect(adapter.submitPick(["not-yet-picked"])).rejects.toMatchObject(notSent);
         await expect(adapter.submitSharedStackDecision(0, "Take")).rejects.toMatchObject(notSent);
         await expect(adapter.submitDeck([], [])).rejects.toMatchObject(notSent);
         expect(ws.send.mock.calls.slice(sentBefore)).toEqual([]);
         // After the server answers, the adopted candidate takes requests again.
-        receive(candidate, "DraftStateUpdate", { view: createMockDraftView() });
+        answerReconnected(candidate, createMockDraftView());
         await vi.waitFor(() => expect(reconnecting.value()).toEqual({ resolvedWith: undefined }));
-        const afterAdoption = adapter.submitPick("picked-after-adoption").catch((error: unknown) => error);
+        const afterAdoption = adapter.submitPick(["picked-after-adoption"]).catch((error: unknown) => error);
         await vi.waitFor(() => expect(candidate.send).toHaveBeenCalledWith(
           expect.stringContaining('"type":"DraftAction"'),
         ));
         void afterAdoption;
+      } finally {
+        adapter.dispose();
+        vi.useRealTimers();
+      }
+    });
+
+    it("concedes nothing while the reattach is unconfirmed, and on the adopted socket once it accepts the match", async () => {
+      vi.useFakeTimers();
+      const { adapter, ws, candidate, reconnecting } = await sentCandidate({ withCommand: false });
+      const events: unknown[] = [];
+      adapter.onEvent((event) => events.push(event));
+      const conceded = (socket: MockWebSocket) => writtenFrames(socket).filter((frame) => frame.type === "ConcedeMatch");
+      try {
+        adapter.sendMatchConcede();
+        expect(conceded(ws)).toEqual([]);
+        expect(conceded(candidate)).toEqual([]);
+
+        // Positive control: once adopted, the candidate's own GameStarted lets it concede.
+        answerReconnected(candidate, createMockDraftView());
+        await vi.waitFor(() => expect(reconnecting.value()).toEqual({ resolvedWith: undefined }));
+        candidate.dispatchSynthetic("message", draftFrame("Full", {
+          type: "GameStarted",
+          data: { state: matchState("adopted-start"), your_player: 0, full_key: FULL_KEY },
+        }));
+        await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({
+          type: "gameStateUpdated", state: expect.objectContaining({ label: "adopted-start" }),
+        })));
+        adapter.sendMatchConcede();
+        expect(conceded(candidate)).toHaveLength(1);
+        expect(conceded(ws)).toEqual([]);
       } finally {
         adapter.dispose();
         vi.useRealTimers();
@@ -4404,7 +5498,7 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       adapter.onEvent((event) => events.push(event));
       const roundTwo = {
         match_id: "r2-t0", round: 2, game_code: "GAME02", full_key: { game_code: "GAME02", generation: 1 },
-        player_token: "match-draft-token", your_player: 0, opponent_name: "Bob",
+        player_token: "match-draft-token", your_player: 0, opponent_name: "Bob", opponent_player: 1,
       };
       try {
         const incumbentSends = ws.send.mock.calls.length;
@@ -4417,15 +5511,14 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
         // seat-authority refusal, and the candidate's is already written.
         expect(ws.send.mock.calls.slice(incumbentSends)).toEqual([]);
         expect(candidate.send.mock.calls.slice(candidateSends)).toEqual([]);
-        // attach_current_draft_match answers the candidate's reattach with the
-        // current match, its GameStarted and the view, in that order
-        // (phase-server main.rs:2812-2818).
+        // The server answers the candidate's reattach with the current match,
+        // its GameStarted and then the reattach's own result, in that order.
         receive(candidate, "DraftMatchStart", roundTwo);
         candidate.dispatchSynthetic("message", draftFrame("Full", {
           type: "GameStarted",
           data: { state: matchState("round-two-start"), your_player: 0, full_key: roundTwo.full_key },
         }));
-        receive(candidate, "DraftStateUpdate", { view: createMockDraftView({ status: "MatchInProgress" }) });
+        answerReconnected(candidate, createMockDraftView({ status: "MatchInProgress" }));
         await vi.waitFor(() => expect(reconnecting.value()).toEqual({ resolvedWith: undefined }));
         expect(adapter.currentMatchId).toBe("r2-t0");
         // The new match runs on the candidate: its next command goes out there.
@@ -4461,7 +5554,7 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
         const incumbentSends = ws.send.mock.calls.length;
         receive(ws, "DraftMatchStart", {
           match_id: "r2-t0", round: 2, game_code: "GAME02", full_key: { game_code: "GAME02", generation: 1 },
-          player_token: "match-draft-token", your_player: 0, opponent_name: "Bob",
+          player_token: "match-draft-token", your_player: 0, opponent_name: "Bob", opponent_player: 1,
         });
         await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ type: "matchStarting", matchId: "r2-t0" })));
         expect(ws.send.mock.calls.slice(incumbentSends)).toEqual([]);
@@ -4474,6 +5567,8 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
         expect(ws.close).not.toHaveBeenCalled();
         expect(ws.send.mock.calls.slice(incumbentSends).map(([frame]) => JSON.parse(String(frame)).type))
           .toEqual(["ReconnectDraft"]);
+        // It is its own command: a fresh id, not the unwritten reattach's.
+        expect(sentRequestId(ws, "ReconnectDraft")).toBeGreaterThan(sentRequestId(candidate, "ReconnectDraft"));
         expect(adapter.currentMatchId).toBe("r2-t0");
       } finally {
         adapter.dispose();
@@ -4625,7 +5720,7 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
         candidate.dispatchSynthetic("message", CODEC_SERVER_HELLO);
         await vi.waitFor(() => expect(candidate.sendReceipt).toHaveBeenCalledOnce());
         // The server's answer arrives while the write receipt is still held.
-        receive(candidate, "DraftCreated", {
+        answerCreated(candidate, {
           draft_code: "DRAFT1", player_token: "draft-token", seat_index: 0,
         });
         release();
@@ -4690,8 +5785,8 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
           expect.stringContaining('"type":"JoinDraftWithPassword"'),
         ));
         expect(join.value()).toBe("never settled");
-        receive(joinSocket, "DraftJoined", {
-          draft_code: "ABCD12", player_token: "join-token", seat_index: 1, view: createMockDraftView(),
+        answerJoined(joinSocket, createMockDraftView(), {
+          draft_code: "ABCD12", player_token: "join-token", seat_index: 1,
         });
         await vi.waitFor(() => expect(join.value()).toMatchObject({ resolvedWith: expect.anything() }));
       } finally {
@@ -4705,7 +5800,10 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       const { adapter, candidate, reconnecting } = await sentCandidate();
       // Synthetic padding: a view larger than 8 Mi UTF-16 code units.
       const view = { ...createMockDraftView({ pick_number: 2 }), padding: "x".repeat(8_388_608) };
-      const bootstrap = JSON.stringify({ type: "DraftStateUpdate", data: { view } });
+      const bootstrap = JSON.stringify({
+        type: "DraftCommandAccepted",
+        data: { request_id: sentRequestId(candidate, "ReconnectDraft"), result: { type: "Reconnected", data: { view } } },
+      });
       expect(bootstrap.length).toBeGreaterThan(8_388_608);
       // The confirmation drains first, as frames arriving in separate tasks
       // do: a frame this large is admitted only as the transport's sole message.
@@ -4724,22 +5822,49 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       }
     });
 
-    it("does not adopt on an Error refusal: retires both sockets, surfaces the reason and nothing retries", async () => {
+    it("adopts on the reattach's own refusal: closes the incumbent, rejects the reattach with the reason and nothing retries", async () => {
+      vi.useFakeTimers();
+      const { adapter, ws, candidate, reconnecting } = await sentCandidate({ withCommand: false });
+      const events: unknown[] = [];
+      adapter.onEvent((event) => events.push(event));
+      try {
+        // The mode gate's correlated refusal of a ReconnectDraft: the result
+        // does not say whether the seat was installed, so it adopts.
+        answerRejected(candidate, "ReconnectDraft", "Server is in lobby-only mode — this message is not supported");
+        await vi.waitFor(() => expect(reconnecting.value()).toMatchObject({
+          code: "ACTION_REJECTED", message: "Server is in lobby-only mode — this message is not supported",
+        }));
+        expect(events).toContainEqual({
+          type: "draftActionRejected", reason: "Server is in lobby-only mode — this message is not supported",
+        });
+        // Adopted: the incumbent, which owns nothing, is closed; the candidate is not.
+        await vi.waitFor(() => expect(ws.close).toHaveBeenCalledOnce());
+        expect(candidate.close).not.toHaveBeenCalled();
+        // Nothing redials on its own.
+        const dialed = MockWebSocket.last;
+        await vi.advanceTimersByTimeAsync(130_000);
+        expect(MockWebSocket.last).toBe(dialed);
+        expect(candidate.close).not.toHaveBeenCalled();
+      } finally {
+        adapter.dispose();
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not adopt on an Error: retires both sockets, surfaces the reason and nothing retries", async () => {
       vi.useFakeTimers();
       const { adapter, ws, candidate, command, reconnecting } = await sentCandidate();
       const events: unknown[] = [];
       adapter.onEvent((event) => events.push(event));
       try {
-        // The mode gate's answer to a ReconnectDraft (phase-server main.rs:10062-10067).
-        receive(candidate, "Error", { message: "Server is in lobby-only mode — this message is not supported" });
+        // The answer to a frame the server could not decode, which carries no id.
+        receive(candidate, "Error", { message: "Invalid message: missing field `request_id`" });
         await vi.waitFor(() => expect(ws.close).toHaveBeenCalledOnce());
         await vi.waitFor(() => expect(reconnecting.value()).toMatchObject({
-          code: "WS_ERROR", message: "Server is in lobby-only mode — this message is not supported",
+          code: "WS_ERROR", message: "Invalid message: missing field `request_id`",
         }));
         // The same event the Error handler emits on an adopted socket.
-        expect(events).toContainEqual({
-          type: "error", message: "Server is in lobby-only mode — this message is not supported",
-        });
+        expect(events).toContainEqual({ type: "error", message: "Invalid message: missing field `request_id`" });
         await vi.waitFor(() => expect(command.value()).toMatchObject({ code: "WS_CLOSED" }));
         expect(candidate.close).toHaveBeenCalled();
         await expect(adapter.submitAction({ type: "PassPriority" } as GameAction, 0)).rejects
@@ -4754,21 +5879,25 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       }
     });
 
-    it("adopts on a DraftActionRejected and lands the DraftStateUpdate that follows, as the server sends on a reattach that succeeded", async () => {
+    it("adopts on its own refusal and lands a later DraftStateUpdate", async () => {
       vi.useFakeTimers();
       const { adapter, candidate, reconnecting } = await sentCandidate();
       const events: unknown[] = [];
       adapter.onEvent((event) => events.push(event));
       try {
-        // attach_current_draft_match's success path when the match ended
-        // (phase-server main.rs:2750-2754): the seat is reattached to this socket.
-        receive(candidate, "DraftActionRejected", { reason: "Draft match is no longer active" });
-        // The server's answer adopts the candidate and replays there, as on
-        // the merge base: the rejection rejects the reattach at once.
+        // A reattach refused before the seat was installed: the save of the
+        // seat's grant failed, and the server answers that on the reattach.
+        const reason = "failed to save draft result: database or disk is full";
+        answerRejected(candidate, "ReconnectDraft", reason);
+        // The refusal adopts the candidate and is dispatched there: it rejects
+        // the reattach at once.
         await vi.waitFor(() => expect(reconnecting.value()).toMatchObject({
-          code: "ACTION_REJECTED", message: "Draft match is no longer active",
+          code: "ACTION_REJECTED", message: reason,
         }));
-        expect(events).toContainEqual({ type: "draftActionRejected", reason: "Draft match is no longer active" });
+        expect(events).toContainEqual({ type: "draftActionRejected", reason });
+        // Synthetic: a refused reattach installs no sender, so the server
+        // routes this candidate no fan-out; this one shows that a later
+        // fan-out to an adopted candidate lands.
         const view = createMockDraftView({ pick_number: 3 });
         receive(candidate, "DraftStateUpdate", { view });
         await vi.waitFor(() => expect(events).toContainEqual({ type: "draftViewUpdated", view }));
@@ -4781,30 +5910,29 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
     });
 
     it.each([
-      // reconnect_draft_seat refuses before installing anything (main.rs:2582, answered at :13100).
+      // A refusal before the seat is installed.
       ["Invalid player token"],
-      // attach_current_draft_match fails AFTER reconnect_draft_seat installed this
-      // candidate as the seat's sender (main.rs:2584, then :2685), answered alone
-      // at :13091: the candidate owns the draft seat.
-      ["Draft match Full identity is unavailable"],
-    ] as const)("keeps the candidate a lone DraftActionRejected (%s) answered, as the merge base did", async (reason) => {
+      // A refusal before the seat is installed, at the save of a held result
+      // the reattach saves before it grants the seat.
+      ["failed to save draft result: database is locked"],
+    ] as const)("keeps the candidate its own refusal (%s) answered", async (reason) => {
       vi.useFakeTimers();
       const { adapter, candidate, reconnecting } = await sentCandidate();
       const events: unknown[] = [];
       adapter.onEvent((event) => events.push(event));
       try {
-        receive(candidate, "DraftActionRejected", { reason });
+        answerRejected(candidate, "ReconnectDraft", reason);
         // Rejected at once, not at the bound.
         await vi.waitFor(() => expect(reconnecting.value()).toMatchObject({ code: "ACTION_REJECTED", message: reason }));
         expect(events).toContainEqual({ type: "draftActionRejected", reason });
-        // No bound retires the socket the server may have given the seat, and
-        // nothing redials.
+        // No bound retires the candidate its refusal adopted, and nothing
+        // redials.
         const dialed = MockWebSocket.last;
         await vi.advanceTimersByTimeAsync(SETUP_CONFIRMATION_TIMEOUT_MS + 130_000);
         expect(candidate.close).not.toHaveBeenCalled();
         expect(MockWebSocket.last).toBe(dialed);
-        // A later broadcast to that seat still lands (synthetic for the refusal
-        // made before the install, where the server routes nothing here).
+        // A later broadcast to that seat still lands (synthetic: neither
+        // refusal installs this candidate, so the server routes nothing here).
         const view = createMockDraftView({ pick_number: 5 });
         receive(candidate, "DraftStateUpdate", { view });
         await vi.waitFor(() => expect(events).toContainEqual({ type: "draftViewUpdated", view }));
@@ -4818,9 +5946,10 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       vi.useFakeTimers();
       const { adapter, ws, candidate, command, reconnecting } = await sentCandidate();
       try {
-        // Synthetic (this server sends whole frames): canonical prefix, body
-        // that does not parse.
-        candidate.dispatchSynthetic("message", '{"type":"DraftStateUpdate","data":{"view":');
+        // Synthetic (this server sends whole frames): canonical prefix of the
+        // reattach's own result, body that does not parse.
+        candidate.dispatchSynthetic("message",
+          `{"type":"DraftCommandAccepted","data":{"request_id":${sentRequestId(candidate, "ReconnectDraft")},"result":`);
         await vi.advanceTimersByTimeAsync(4000);
         expect(ws.close).not.toHaveBeenCalled();
         expect(candidate.close).not.toHaveBeenCalled();
@@ -4837,6 +5966,35 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
         vi.useRealTimers();
       }
     });
+
+    it.each([
+      ["Created", { type: "Created", data: SEAT }],
+      ["Applied", { type: "Applied", data: { prompt_id: null, view: createMockDraftView() } }],
+    ] as const)(
+      "does not adopt on an accepted %s result carrying the reattach's id: the bound retires both sockets and rejects the reattach",
+      async (_kind, result) => {
+        vi.useFakeTimers();
+        const { adapter, ws, candidate, command, reconnecting } = await sentCandidate();
+        try {
+          // Synthetic: an accepted result of another kind carrying the reattach's own id.
+          acceptCommand(candidate, "ReconnectDraft", result as DraftCommandResult);
+          await vi.advanceTimersByTimeAsync(4000);
+          expect(ws.close).not.toHaveBeenCalled();
+          expect(candidate.close).not.toHaveBeenCalled();
+          expect(reconnecting.value()).toBe("never settled");
+          await vi.advanceTimersByTimeAsync(SETUP_CONFIRMATION_TIMEOUT_MS);
+          await vi.waitFor(() => expect(ws.close).toHaveBeenCalledOnce());
+          await vi.waitFor(() => expect(reconnecting.value()).toMatchObject({
+            code: "WS_CLOSED", message: "Reconnect was not confirmed in time",
+          }));
+          await vi.waitFor(() => expect(command.value()).toMatchObject({ code: "WS_CLOSED" }));
+          expect(candidate.close).toHaveBeenCalled();
+        } finally {
+          adapter.dispose();
+          vi.useRealTimers();
+        }
+      },
+    );
 
     it.each([
       ["a newer revision", 12, "rev12"],
@@ -4874,7 +6032,7 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
           // B adopts a same-match DraftMatchStart before its GameStarted.
           receive(candidate, "DraftMatchStart", {
             match_id: "r1-t0", round: 1, game_code: FULL_KEY.game_code, full_key: FULL_KEY,
-            player_token: "match-draft-token", your_player: 0, opponent_name: "Bob",
+            player_token: "match-draft-token", your_player: 0, opponent_name: "Bob", opponent_player: 1,
           });
           await vi.advanceTimersByTimeAsync(0);
           // A's addressed completion arrives on the retired socket.
@@ -4899,9 +6057,9 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
           await vi.waitFor(async () => expect(
             (await adapter.getSnapshot()).state,
           ).toMatchObject({ label: revision === 12 ? "rev12" : "rev11-bootstrap" }));
-          // Either way B's bootstrap authorized it: the reattach settles on B's
-          // view, and B then completes a command of its own.
-          receive(candidate, "DraftStateUpdate", { view: createMockDraftView({ status: "MatchInProgress" }) });
+          // Either way B's bootstrap authorized it: the reattach settles on its
+          // own result, and B then completes a command of its own.
+          answerReconnected(candidate, createMockDraftView({ status: "MatchInProgress" }));
           await vi.waitFor(() => expect(reattach.value()).toMatchObject({ resolvedWith: undefined }));
           const next = watch(adapter.submitAction({ type: "PassPriority" } as GameAction, 0));
           await vi.waitFor(() => expect(submissionTypes(candidate)).toHaveLength(1));
@@ -4935,12 +6093,12 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       const onError = (event: ErrorEvent) => { reported.push(event.error); event.preventDefault(); };
       window.addEventListener("error", onError);
       try {
-        receive(candidate, "DraftStateUpdate", { view: createMockDraftView() });
+        answerReconnected(candidate, createMockDraftView());
         await vi.waitFor(() => expect(reconnecting.value()).toEqual({ resolvedWith: undefined }));
         expect(armed).toBe(false);
         expect(reported).toEqual([failure]);
         expect(candidate.close).not.toHaveBeenCalled();
-        const pick = adapter.submitPick("picked-after-throw").catch((error: unknown) => error);
+        const pick = adapter.submitPick(["picked-after-throw"]).catch((error: unknown) => error);
         await vi.waitFor(() => expect(candidate.send).toHaveBeenCalledWith(
           expect.stringContaining('"type":"DraftAction"'),
         ));
@@ -4969,16 +6127,17 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       window.addEventListener("error", onError);
       const roundTwo = {
         match_id: "r2-t0", round: 2, game_code: "GAME02", full_key: { game_code: "GAME02", generation: 1 },
-        player_token: "match-draft-token", your_player: 0, opponent_name: "Bob",
+        player_token: "match-draft-token", your_player: 0, opponent_name: "Bob", opponent_player: 1,
       };
       try {
-        // The server's order for a reattach into a new match (main.rs:2812-2817).
+        // The server's order for a reattach into a new match: the match, its
+        // GameStarted, then the reattach's own result.
         receive(candidate, "DraftMatchStart", roundTwo);
         candidate.dispatchSynthetic("message", draftFrame("Full", {
           type: "GameStarted",
           data: { state: matchState("round-two-start"), your_player: 0, full_key: roundTwo.full_key },
         }));
-        receive(candidate, "DraftStateUpdate", { view: createMockDraftView({ status: "MatchInProgress" }) });
+        answerReconnected(candidate, createMockDraftView({ status: "MatchInProgress" }));
         await vi.waitFor(() => expect(reconnecting.value()).toEqual({ resolvedWith: undefined }));
         expect(armed).toBe(false);
         expect(reported).toEqual([failure]);
@@ -5001,10 +6160,12 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       vi.useFakeTimers();
       const { adapter, candidate, reconnecting } = await sentCandidate();
       try {
-        // Synthetic: a positive-tagged DraftStateUpdate without its view. The
-        // tag confirms the candidate, and handling the frame throws before the
+        // Synthetic: the reattach's own Reconnected result without its data.
+        // It confirms the candidate, and handling the frame throws before the
         // reattach is settled.
-        receive(candidate, "DraftStateUpdate", {});
+        receive(candidate, "DraftCommandAccepted", {
+          request_id: sentRequestId(candidate, "ReconnectDraft"), result: { type: "Reconnected" },
+        });
         // Nothing else would settle the reattach, so it fails and the
         // candidate is retired, as before the drain was isolated.
         await vi.waitFor(() => expect(reconnecting.value()).toBeInstanceOf(Error));
@@ -5023,7 +6184,7 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       try {
         // Synthetic (this server sends whole frames): a malformed frame first.
         candidate.dispatchSynthetic("message", '{"type":"DraftStateUpdate","data":{"view":');
-        receive(candidate, "DraftStateUpdate", { view: createMockDraftView() });
+        answerReconnected(candidate, createMockDraftView());
         await vi.waitFor(() => expect(reconnecting.value()).toEqual({ resolvedWith: undefined }));
         expect(candidate.close).not.toHaveBeenCalled();
         const view = createMockDraftView({ pick_number: 6 });
@@ -5043,7 +6204,7 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
         await vi.advanceTimersByTimeAsync(4000);
         expect(ws.close).not.toHaveBeenCalled();
         expect(reconnecting.value()).toBe("never settled");
-        receive(candidate, "DraftStateUpdate", { view: createMockDraftView() });
+        answerReconnected(candidate, createMockDraftView());
         await vi.waitFor(() => expect(reconnecting.value()).toEqual({ resolvedWith: undefined }));
         expect(candidate.close).not.toHaveBeenCalled();
       } finally {
@@ -5058,7 +6219,7 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       try {
         receive(candidate, "DraftMatchStart", {
           match_id: "r2-t0", round: 2, game_code: FULL_KEY.game_code, full_key: FULL_KEY,
-          player_token: "match-draft-token", your_player: 0, opponent_name: "Bob",
+          player_token: "match-draft-token", your_player: 0, opponent_name: "Bob", opponent_player: 1,
         });
         await vi.advanceTimersByTimeAsync(0);
         expect(candidate.close).not.toHaveBeenCalled();
@@ -5174,7 +6335,7 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
           expect.stringContaining('"type":"ReconnectDraft"'),
         ));
         successor.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-        receive(successor, "DraftStateUpdate", { view: createMockDraftView() });
+        answerReconnected(successor, createMockDraftView());
         await vi.waitFor(() => expect(second.value()).toEqual({ resolvedWith: undefined }));
         expect(first.value()).toMatchObject({ code: "WS_CLOSED" });
         // A's bound expires after B is current: only A is retired.
@@ -5207,7 +6368,7 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
         candidate.dispatchSynthetic("message", CODEC_SERVER_HELLO);
         await vi.waitFor(() => expect(candidate.sendReceipt).toHaveBeenCalledOnce());
         // The server's answer proves it has the frame; the receipt never settles.
-        receive(candidate, "DraftStateUpdate", { view: createMockDraftView() });
+        answerReconnected(candidate, createMockDraftView());
         await vi.waitFor(() => expect(reconnecting.value()).toEqual({ resolvedWith: undefined }));
         expect(candidate.close).not.toHaveBeenCalled();
       } finally {
@@ -5238,10 +6399,10 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
           await vi.waitFor(() => expect(candidate.sendReceipt).toHaveBeenCalledOnce());
           // The server's answer proves it has the frame; the receipt never settles.
           if (kind === "create") {
-            receive(candidate, "DraftCreated", { draft_code: "DRAFT1", player_token: "draft-token", seat_index: 0 });
+            answerCreated(candidate, { draft_code: "DRAFT1", player_token: "draft-token", seat_index: 0 });
           } else {
-            receive(candidate, "DraftJoined", {
-              draft_code: "DRAFT1", player_token: "draft-token", seat_index: 1, view: createMockDraftView(),
+            answerJoined(candidate, createMockDraftView(), {
+              draft_code: "DRAFT1", player_token: "draft-token", seat_index: 1,
             });
           }
           await vi.waitFor(() => expect(started.value()).not.toBe("never settled"));
@@ -5267,15 +6428,21 @@ describe("ServerDraftAdapter — negotiated StateCodecV1", () => {
       await drainArt();
       const candidate = MockWebSocket.last!;
       // Above the backlog's 16 MiB text budget.
-      const answer = JSON.stringify({
-        type: "DraftJoined",
+      const answer = (requestId: unknown) => JSON.stringify({
+        type: "DraftCommandAccepted",
         data: {
-          draft_code: "DRAFT1", player_token: "draft-token", seat_index: 1,
-          view: { ...createMockDraftView(), padding: "x".repeat(8_400_000) },
+          request_id: requestId,
+          result: {
+            type: "Joined",
+            data: {
+              draft_code: "DRAFT1", player_token: "draft-token", seat_index: 1,
+              view: { ...createMockDraftView(), padding: "x".repeat(8_400_000) },
+            },
+          },
         },
       });
-      candidate.sendReceipt = vi.fn(() => {
-        candidate.dispatchSynthetic("message", answer);
+      candidate.sendReceipt = vi.fn((data: string) => {
+        candidate.dispatchSynthetic("message", answer((JSON.parse(data) as WrittenFrame).data?.request_id));
         return new Promise<void>(() => undefined);
       });
       try {
@@ -5683,7 +6850,7 @@ describe("ServerDraftAdapter — retired codec transport", () => {
     ));
     replacement.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
     // The incumbent is replaced when the candidate's bootstrap arrives.
-    receive(replacement, "DraftStateUpdate", { view: createMockDraftView({ pick_number: 1 }) });
+    answerReconnected(replacement, createMockDraftView({ pick_number: 1 }));
     await vi.waitFor(() => {
       const attached = adapter as unknown as { ws: unknown };
       expect(attached.ws).not.toBe(transport);
@@ -5737,7 +6904,7 @@ describe("ServerDraftAdapter — retired codec transport", () => {
     await vi.waitFor(() => expect(replacement.send).toHaveBeenCalledWith(
       expect.stringContaining('"type":"ReconnectDraft"')));
     replacement.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-    receive(replacement, "DraftStateUpdate", { view: createMockDraftView() });
+    answerReconnected(replacement, createMockDraftView());
     await reattached;
     events.length = 0;
     await enterCodecMatch(replacement, events);
@@ -5797,7 +6964,7 @@ describe("ServerDraftAdapter — codec identity and bootstrap boundaries", () =>
     adapter.onEvent((event) => events.push(event));
     receive(ws, "DraftMatchStart", { match_id: "r1-t0", round: 1,
       game_code: FULL_KEY.game_code, full_key: FULL_KEY,
-      player_token: "match-token", your_player: 0, opponent_name: "Opponent" });
+      player_token: "match-token", your_player: 0, opponent_name: "Opponent", opponent_player: 1 });
     ws.dispatchSynthetic("message", draftFrame(type, { type: "GameStarted",
       data: { state: matchState("bad-start"), your_player: 0, full_key: FULL_KEY } }));
     await vi.waitFor(() => expect(events).toContainEqual({ type: "disconnected" }));
@@ -5817,7 +6984,7 @@ describe("ServerDraftAdapter — codec identity and bootstrap boundaries", () =>
     replacement.dispatchSynthetic("message", CODEC_SERVER_HELLO);
     await vi.waitFor(() => expect(replacement.send).toHaveBeenCalledWith(expect.stringContaining('"type":"ReconnectDraft"')));
     expect(offeredCodec(replacement)).toBe(false);
-    receive(replacement, "DraftStateUpdate", { view: createMockDraftView() });
+    answerReconnected(replacement, createMockDraftView());
     await reattached;
     events.length = 0;
     await enterPlainMatch(replacement, events);
@@ -5845,7 +7012,7 @@ describe("ServerDraftAdapter — codec degradation policy", () => {
     replacement.dispatchSynthetic("message", CODEC_SERVER_HELLO);
     await vi.waitFor(() => expect(replacement.send).toHaveBeenCalledWith(
       expect.stringContaining('"type":"ReconnectDraft"')));
-    receive(replacement, "DraftStateUpdate", { view: createMockDraftView() });
+    answerReconnected(replacement, createMockDraftView());
     await reattached;
     return replacement;
   }
@@ -5895,11 +7062,9 @@ describe("ServerDraftAdapter — codec degradation policy", () => {
 
         ws.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
         if (kind === "create") {
-          receive(ws, "DraftCreated", { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
+          answerCreated(ws, { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
         } else {
-          receive(ws, "DraftJoined", {
-            draft_code: "ABCD12", player_token: "tok123", seat_index: 0, view: createMockDraftView(),
-          });
+          answerJoined(ws, createMockDraftView(), { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
         }
         // The owner is settled with the reply, not rejected.
         expect(await outcome).toBe("resolved");
@@ -6021,7 +7186,7 @@ describe("ServerDraftAdapter — codec degradation policy", () => {
         expect.stringContaining('"type":"ReconnectDraft"')));
       expect(late.close).toHaveBeenCalledOnce();
       expect(offeredCodec(replacement)).toBe(false);
-      receive(replacement, "DraftStateUpdate", { view: createMockDraftView() });
+      answerReconnected(replacement, createMockDraftView());
       // The attachment owner is settled, not stranded.
       expect(await settled()).not.toBe("never settled");
       await enterPlainMatch(replacement, events);
@@ -6109,7 +7274,7 @@ describe("ServerDraftAdapter — codec degradation policy", () => {
         expect.stringContaining('"type":"ReconnectDraft"')));
       expect(offeredCodec(candidate)).toBe(true);
       candidate.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-      receive(candidate, "DraftStateUpdate", { view: createMockDraftView() });
+      answerReconnected(candidate, createMockDraftView());
       // The attachment owner is settled by the authoritative reply, not stranded.
       expect(await settled()).toEqual({ resolvedWith: undefined });
       events.length = 0;
@@ -6163,7 +7328,7 @@ describe("ServerDraftAdapter — codec degradation policy", () => {
       // Reach guard: the first recovery did not degrade the adapter.
       expect(offeredCodec(replacement)).toBe(true);
       replacement.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-      receive(replacement, "DraftStateUpdate", { view: createMockDraftView() });
+      answerReconnected(replacement, createMockDraftView());
       await reattached;
       events.length = 0;
       await enterCodecMatch(replacement, events);
@@ -6207,7 +7372,7 @@ describe("ServerDraftAdapter — codec degradation policy", () => {
         expect.stringContaining('"type":"ReconnectDraft"')));
       expect(offeredCodec(candidate)).toBe(true);
       candidate.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-      receive(candidate, "DraftStateUpdate", { view: createMockDraftView() });
+      answerReconnected(candidate, createMockDraftView());
       await reattached;
 
       // A real qualifying failure degrades the adapter ...
@@ -6225,7 +7390,7 @@ describe("ServerDraftAdapter — codec degradation policy", () => {
       await vi.waitFor(() => expect(plain.send).toHaveBeenCalledWith(
         expect.stringContaining('"type":"ReconnectDraft"')));
       expect(offeredCodec(plain)).toBe(false);
-      receive(plain, "DraftStateUpdate", { view: createMockDraftView() });
+      answerReconnected(plain, createMockDraftView());
       await again;
     } finally {
       adapter.dispose();
@@ -6255,7 +7420,7 @@ describe("ServerDraftAdapter — codec degradation policy", () => {
         expect.stringContaining('"type":"ReconnectDraft"')));
       expect(offeredCodec(candidate)).toBe(true);
       candidate.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-      receive(candidate, "DraftStateUpdate", { view: createMockDraftView() });
+      answerReconnected(candidate, createMockDraftView());
       await reattached;
       events.length = 0;
       await enterCodecMatch(candidate, events);
@@ -6321,10 +7486,10 @@ describe("ServerDraftAdapter — codec degradation policy", () => {
         expect.stringContaining('"type":"CreateDraftWithSettings"')));
       expect(offeredCodec(trapped)).toBe(true);
       trapped.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-      receive(trapped, "DraftCreated", { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
+      answerCreated(trapped, { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
       await creating;
       receive(trapped, "DraftMatchStart", { match_id: "r1-t0", round: 1, game_code: FULL_KEY.game_code,
-        full_key: FULL_KEY, player_token: "match-token", your_player: 0, opponent_name: "Bob" });
+        full_key: FULL_KEY, player_token: "match-token", your_player: 0, opponent_name: "Bob", opponent_player: 1 });
       script.trapNext = true;
       trapped.dispatchSynthetic("message", draftFrame("Full", { type: "GameStarted",
         data: { state: matchState("trap"), your_player: 0, full_key: FULL_KEY } }));
@@ -6348,7 +7513,7 @@ describe("ServerDraftAdapter — codec degradation policy", () => {
       // The default route consulted the shared facade; the runtime itself refused the lease.
       expect(provider).toHaveBeenCalledTimes(2);
       expect(offeredCodec(plain)).toBe(false);
-      receive(plain, "DraftCreated", { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
+      answerCreated(plain, { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
       await creatingNext;
 
       // A genuine plain match, then a correlated command completion.
@@ -6389,10 +7554,10 @@ describe("ServerDraftAdapter — codec degradation policy", () => {
       expect.stringContaining('"type":"CreateDraftWithSettings"')));
     expect(offeredCodec(trapped)).toBe(true);
     trapped.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-    receive(trapped, "DraftCreated", { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
+    answerCreated(trapped, { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
     await creating;
     receive(trapped, "DraftMatchStart", { match_id: "r1-t0", round: 1, game_code: FULL_KEY.game_code,
-      full_key: FULL_KEY, player_token: "match-token", your_player: 0, opponent_name: "Bob" });
+      full_key: FULL_KEY, player_token: "match-token", your_player: 0, opponent_name: "Bob", opponent_player: 1 });
     trapped.dispatchSynthetic("message", draftFrame("Full", { type: "GameStarted",
       data: { state: matchState("trap"), your_player: 0, full_key: FULL_KEY } }));
     await vi.waitFor(() => expect(firstEvents).toContainEqual({ type: "disconnected" }));
@@ -6411,7 +7576,7 @@ describe("ServerDraftAdapter — codec degradation policy", () => {
       // The provider was consulted and refused by the runtime itself.
       expect(provider).toHaveBeenCalledTimes(2);
       expect(offeredCodec(plain)).toBe(false);
-      receive(plain, "DraftCreated", { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
+      answerCreated(plain, { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
       await creatingNext;
       expect(engine.state_codec_decode).toHaveBeenCalledOnce();
     } finally {
@@ -6451,7 +7616,7 @@ describe("ServerDraftAdapter — bounded codec preparation", () => {
         const negotiated = mode === "before deadline";
         expect(socket!.send.mock.calls.some(([text]) => text.includes("state_codecs"))).toBe(negotiated);
         if (negotiated) socket!.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-        receive(socket!, "DraftCreated", { draft_code: "ABCD12", player_token: "tok", seat_index: 0 });
+        answerCreated(socket!, { draft_code: "ABCD12", player_token: "tok", seat_index: 0 });
         await vi.advanceTimersByTimeAsync(0);
         await created;
         if (mode === "timeout") {
@@ -6489,7 +7654,7 @@ describe("ServerDraftAdapter — bounded codec preparation", () => {
         expect(raw).not.toBeNull();
         raw.dispatchSynthetic("message", CODEC_SERVER_HELLO);
         await vi.waitFor(() => expect(raw.send).toHaveBeenCalledWith(expect.stringContaining('"type":"CreateDraftWithSettings"')));
-        receive(raw, "DraftCreated", { draft_code: "ABCD12", player_token: "tok", seat_index: 0 });
+        answerCreated(raw, { draft_code: "ABCD12", player_token: "tok", seat_index: 0 });
         await replacement;
       } else expect(MockWebSocket.last).toBeNull();
       adapter.dispose();
@@ -6512,7 +7677,7 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
     await vi.waitFor(() => expect(replacement.send).toHaveBeenCalledWith(
       expect.stringContaining('"type":"ReconnectDraft"')));
     replacement.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-    receive(replacement, "DraftStateUpdate", { view: createMockDraftView({ status: "MatchInProgress" }) });
+    answerReconnected(replacement, createMockDraftView({ status: "MatchInProgress" }));
     await reattached;
     return { replacement, replacementSession };
   }
@@ -6546,7 +7711,7 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
     expect(ws.send).toHaveBeenCalledWith(expect.stringContaining('"type":"ReconnectDraft"'));
     ws.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
     if (finishReconnect) {
-      receive(ws, "DraftStateUpdate", { view: createMockDraftView() });
+      answerReconnected(ws, createMockDraftView());
       await reconnected;
     } else {
       // The candidate is adopted on its first post-setup frame; a neutral one
@@ -6740,21 +7905,24 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         await expect(adapter.getSnapshot()).rejects.toMatchObject({ message: "No game state available" });
         const credentials = { draft_code: "NEXT12", player_token: "next-draft-token", seat_index: 1 };
         const view = createMockDraftView({ status: "Lobby" });
-        receive(candidate, kind === "create" ? "DraftCreated" : "DraftJoined",
-          kind === "create" ? credentials : { ...credentials, view });
+        if (kind === "create") answerCreated(candidate, credentials);
+        else answerJoined(candidate, view, credentials);
         expect(await initialized()).toMatchObject({ resolvedWith: kind === "create" ? undefined : view });
         await expect(adapter.submitAction({ type: "PassPriority" }, 0)).rejects.toMatchObject({ code: "PHASE_ERROR" });
         const decision = trackRejection(adapter.submitSharedStackDecision(0, "Take"));
         expect(candidate.send).toHaveBeenCalledWith(JSON.stringify({
           type: "DraftAction", data: {
             draft_code: "NEXT12", action: { type: "SharedStackDecision", data: { seat: 1, pile: 0, decision: "Take" } },
+            request_id: sentRequestId(candidate, "DraftAction"),
           },
         }));
-        receive(candidate, "DraftActionRejected", { reason: "invalid transition from Lobby: SharedStackDecision" });
+        answerRejected(candidate, "DraftAction", "invalid transition from Lobby: SharedStackDecision");
         expect(await decision()).toMatchObject({ code: "ACTION_REJECTED" });
         const reattached = await replaceRuntimeSocket(adapter, provider, codec.provider, candidate);
         expect(reattached.ws.send).toHaveBeenCalledWith(JSON.stringify({
-          type: "ReconnectDraft", data: { draft_code: "NEXT12", player_token: "next-draft-token" },
+          type: "ReconnectDraft", data: {
+            draft_code: "NEXT12", player_token: "next-draft-token", request_id: sentRequestId(reattached.ws, "ReconnectDraft"),
+          },
         }));
       } finally {
         adapter.dispose();
@@ -6778,7 +7946,7 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         const nextKey = { game_code: "GAME02", generation: 8 };
         receive(replacement, "DraftMatchStart", {
           match_id: "r2-t0", round: 2, game_code: nextKey.game_code, full_key: nextKey,
-          player_token: "next-match-token", your_player: 1, opponent_name: "Next opponent",
+          player_token: "next-match-token", your_player: 1, opponent_name: "Next opponent", opponent_player: 0,
         });
         replacement.dispatchSynthetic("message", draftFrame("Full", {
           type: "GameStarted", data: { state: matchState("B-start"), your_player: 1, full_key: nextKey },
@@ -6831,7 +7999,7 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         await receiveDraftView(adapter, replacement.ws, currentView);
         receive(replacement.ws, "DraftMatchStart", {
           match_id: "r2-t0", round: 2, game_code: nextKey.game_code, full_key: nextKey,
-          player_token: "next-match-draft-token", your_player: 1, opponent_name: "Next opponent",
+          player_token: "next-match-draft-token", your_player: 1, opponent_name: "Next opponent", opponent_player: 0,
         });
         await drainArt();
         await expect(adapter.getSnapshot()).rejects.toMatchObject({ message: "No game state available" });
@@ -6896,7 +8064,10 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         expect(await nextObserved()).toMatchObject({ resolvedWith: { events: [{ marker: "next-match-completion" }] } });
         const reattached = await replaceRuntimeSocket(adapter, provider, codec.provider, replacement.ws);
         expect(reattached.ws.send).toHaveBeenCalledWith(JSON.stringify({
-          type: "ReconnectDraft", data: { draft_code: "ABCD12", player_token: "next-match-draft-token" },
+          type: "ReconnectDraft", data: {
+            draft_code: "ABCD12", player_token: "next-match-draft-token",
+            request_id: sentRequestId(reattached.ws, "ReconnectDraft"),
+          },
         }));
         expect(settled).toHaveBeenCalledOnce();
       } finally {
@@ -6906,8 +8077,8 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
     },
   );
 
-  it.each(["DraftStateUpdate", "DraftJoined"] as const)(
-    "settles an accepted retained %s pick from exact selected inventory without replacing B's authority",
+  it.each(["an unsolicited DraftStateUpdate", "a Joined result for its id"] as const)(
+    "settles an accepted retained pick on its own Applied after %s, without replacing B's authority",
     async (type) => {
       const { adapter, ws, provider, codec, leaseClose } = await startRuntimeDraft();
       const events: unknown[] = [];
@@ -6920,7 +8091,7 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         await receiveDraftView(adapter, ws, createMockDraftView({
           current_pack: [card], required_pick_count: 1,
         }));
-        const pick = adapter.submitPick(card.instance_id);
+        const pick = adapter.submitPick([card.instance_id]);
         const settled = vi.fn();
         void pick.then(settled, settled);
         const replacementSession = await codec.provider();
@@ -6937,7 +8108,7 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         await vi.waitFor(() => expect(replacement.ws.send).toHaveBeenCalledWith(
           expect.stringContaining('"type":"CreateDraftWithSettings"')));
         replacement.ws.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-        receive(replacement.ws, "DraftCreated", {
+        answerCreated(replacement.ws, {
           draft_code: "NEXT12", player_token: "next-draft-token", seat_index: 1,
         });
         await created;
@@ -6950,9 +8121,19 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         expect(baseline.free).not.toHaveBeenCalled();
         events.length = 0;
         const selected = createMockDraftView({ status: "Deckbuilding", pool: [card] });
-        receive(ws, type, {
-          draft_code: "ABCD12", player_token: "match-draft-token", seat_index: 0, view: selected,
-        });
+        // Neither frame is the pick's result: the retired socket's broadcast
+        // returns at its filter, and a result of another kind owns nothing.
+        if (type === "an unsolicited DraftStateUpdate") {
+          receive(ws, "DraftStateUpdate", { view: selected });
+        } else {
+          acceptCommand(ws, "DraftAction", {
+            type: "Joined",
+            data: { draft_code: "ABCD12", player_token: "match-draft-token", seat_index: 0, view: selected },
+          });
+        }
+        await drainArt();
+        expect(settled).not.toHaveBeenCalled();
+        answerApplied(ws, selected);
         await expect(pick).resolves.toEqual(selected);
         expect(settled).toHaveBeenCalledOnce();
         expect(ws.close).toHaveBeenCalledOnce();
@@ -6962,17 +8143,19 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         expect(adapter.currentPhase).toBe("drafting");
         expect(events).not.toContainEqual(expect.objectContaining({ type: "draftViewUpdated" }));
 
-        const successor = adapter.submitPick(nextCard.instance_id);
+        const successor = adapter.submitPick([nextCard.instance_id]);
         expect(JSON.parse(replacement.ws.send.mock.lastCall![0])).toMatchObject({
           type: "DraftAction",
           data: { draft_code: "NEXT12", action: { data: { seat: 1, card_instance_ids: [nextCard.instance_id] } } },
         });
         const next = createMockDraftView({ pool: [nextCard] });
-        receive(replacement.ws, "DraftStateUpdate", { view: next });
+        answerApplied(replacement.ws, next);
         await expect(successor).resolves.toEqual(next);
         const reattached = await replaceRuntimeSocket(adapter, provider, codec.provider, replacement.ws);
         expect(reattached.ws.send).toHaveBeenCalledWith(JSON.stringify({
-          type: "ReconnectDraft", data: { draft_code: "NEXT12", player_token: "next-draft-token" },
+          type: "ReconnectDraft", data: {
+            draft_code: "NEXT12", player_token: "next-draft-token", request_id: sentRequestId(reattached.ws, "ReconnectDraft"),
+          },
         }));
         adapter.dispose();
         expect(settled).toHaveBeenCalledOnce();
@@ -6985,10 +8168,10 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
     },
   );
 
-  it.each(["DraftStateUpdate", "DraftJoined"] as const)(
+  it.each(["DraftStateUpdate", "DraftCommandAccepted"] as const)(
     "drains a pre-cutover ordinary A %s after B bootstrap before A rejection without acknowledging or publishing it",
     async (type) => {
-      const { adapter, ws, session, provider, transport, codec, leaseClose } = await startRuntimeDraft();
+      const { adapter, ws, session, provider, transport, codec, leaseClose, createRequestId } = await startRuntimeDraft();
       const events: unknown[] = [];
       adapter.onEvent((event) => events.push(event));
       try {
@@ -6997,7 +8180,7 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         const other = cutoverCard("unrelated-same-name-instance");
         const before = createMockDraftView({ current_pack: [card], required_pick_count: 1 });
         await receiveDraftView(adapter, ws, before);
-        const pick = adapter.submitPick(card.instance_id);
+        const pick = adapter.submitPick([card.instance_id]);
         const observed = trackRejection(pick);
         const resolved = vi.fn();
         const rejected = vi.fn();
@@ -7023,13 +8206,19 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
           };
           socket.addEventListener("message", listener);
         });
-        receive(ws, type, {
-          draft_code: "RETIRED", player_token: "retired-token", seat_index: 7,
-          view: createMockDraftView({ status: "Deckbuilding", pick_number: 9, pool: [other] }),
-        });
+        const ordinary = createMockDraftView({ status: "Deckbuilding", pick_number: 9, pool: [other] });
+        if (type === "DraftStateUpdate") {
+          receive(ws, type, { view: ordinary });
+        } else {
+          // A result no pending command owns: the create was answered long ago.
+          receive(ws, type, {
+            request_id: createRequestId,
+            result: { type: "Joined", data: { draft_code: "RETIRED", player_token: "retired-token", seat_index: 7, view: ordinary } },
+          });
+        }
         const replacement = await replaceRuntimeSocket(adapter, provider, codec.provider, ws, false);
         const current = createMockDraftView({ ...before, pick_number: 2 });
-        receive(replacement.ws, "DraftStateUpdate", { view: current });
+        answerReconnected(replacement.ws, current);
         await replacement.reconnected;
         expect(await observed()).toBe("never settled");
         expect(ws.close).not.toHaveBeenCalled();
@@ -7045,7 +8234,7 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         const baseline = codec.latestBaseline();
         expect(baseline.free).not.toHaveBeenCalled();
         const reason = "This socket's draft session identity is no longer current";
-        receive(ws, "DraftActionRejected", { reason });
+        answerRejected(ws, "DraftAction", reason);
         await expect(pick).rejects.toMatchObject({ code: "ACTION_REJECTED", message: reason });
         expect(resolved).not.toHaveBeenCalled();
         expect(rejected).toHaveBeenCalledOnce();
@@ -7053,16 +8242,18 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         expect(leaseClose).toHaveBeenCalledOnce();
         expect(baseline.free).toHaveBeenCalledOnce();
 
-        const successor = adapter.submitPick(card.instance_id);
+        const successor = adapter.submitPick([card.instance_id]);
         expect(JSON.parse(replacement.ws.send.mock.lastCall![0])).toMatchObject({
           data: { draft_code: "ABCD12", action: { data: { seat: 0 } } },
         });
         const selected = createMockDraftView({ pool: [card] });
-        receive(replacement.ws, "DraftStateUpdate", { view: selected });
+        answerApplied(replacement.ws, selected);
         await expect(successor).resolves.toEqual(selected);
         const reattached = await replaceRuntimeSocket(adapter, provider, codec.provider, replacement.ws);
         expect(reattached.ws.send).toHaveBeenCalledWith(JSON.stringify({
-          type: "ReconnectDraft", data: { draft_code: "ABCD12", player_token: "match-draft-token" },
+          type: "ReconnectDraft", data: {
+            draft_code: "ABCD12", player_token: "match-draft-token", request_id: sentRequestId(reattached.ws, "ReconnectDraft"),
+          },
         }));
         adapter.dispose();
         expect(rejected).toHaveBeenCalledOnce();
@@ -7075,28 +8266,31 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
     },
   );
 
-  it.each(["DraftStateUpdate", "DraftJoined"] as const)(
+  it.each(["DraftStateUpdate", "unowned Joined result"] as const)(
     "does not acknowledge a current-source pick from an unrelated %s inventory or counter change",
     async (type) => {
-      const { adapter, ws, codec } = await startRuntimeDraft();
+      const { adapter, ws, codec, createRequestId } = await startRuntimeDraft();
       try {
         const card = cutoverCard("current-source-selection");
         const other = cutoverCard("current-source-other-instance");
-        await receiveDraftView(adapter, ws, createMockDraftView({
-          current_pack: [card, other], required_pick_count: 1,
-        }));
-        const pick = adapter.submitPick(card.instance_id);
+        const offered = createMockDraftView({ current_pack: [card, other], required_pick_count: 1 });
+        await receiveDraftView(adapter, ws, offered);
+        const pick = adapter.submitPick([card.instance_id]);
         const observed = trackRejection(pick);
         const unrelated = createMockDraftView({ pick_number: 9, pool: [other] });
-        receive(ws, type, {
-          draft_code: "ABCD12", player_token: "tok123", seat_index: 0, view: unrelated,
-        });
+        if (type === "DraftStateUpdate") {
+          receive(ws, type, { view: unrelated });
+        } else {
+          receive(ws, "DraftCommandAccepted", {
+            request_id: createRequestId,
+            result: { type: "Joined", data: { draft_code: "ABCD12", player_token: "tok123", seat_index: 0, view: unrelated } },
+          });
+        }
         expect(await observed()).toBe("never settled");
-        expect(adapter.currentDraftView).toEqual(unrelated);
+        // An unsolicited view is installed; an unowned result installs nothing.
+        expect(adapter.currentDraftView).toEqual(type === "DraftStateUpdate" ? unrelated : offered);
         const selected = createMockDraftView({ pool: [other, card] });
-        receive(ws, type, {
-          draft_code: "ABCD12", player_token: "tok123", seat_index: 0, view: selected,
-        });
+        answerApplied(ws, selected);
         await expect(pick).resolves.toEqual(selected);
       } finally {
         adapter.dispose();
@@ -7105,8 +8299,8 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
     },
   );
 
-  it.each(["DraftStateUpdate", "DraftJoined"] as const)(
-    "preserves a retired legacy non-pick %s reply without installing its authority",
+  it.each(["an unsolicited DraftStateUpdate", "a Joined result for its id"] as const)(
+    "preserves a retired non-pick reply after %s without installing its authority",
     async (type) => {
       const { adapter, ws, provider, codec, leaseClose } = await startRuntimeDraft();
       const events: unknown[] = [];
@@ -7115,8 +8309,10 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         const decision = adapter.submitSharedStackDecision(0, "Take");
         const replacement = await replaceRuntimeSocket(adapter, provider, codec.provider, ws, false);
         const current = createMockDraftView({ pick_number: 8 });
-        receive(replacement.ws, "DraftStateUpdate", { view: current });
+        answerReconnected(replacement.ws, current);
         await replacement.reconnected;
+        // The decision is answered on its own socket, now retired.
+        answerApplied(ws, current);
         await expect(decision).resolves.toEqual(current);
         // Keep a distinct non-pick pending on B while C becomes current, so this
         // assertion exercises B's permitted retired reply rather than late input.
@@ -7124,19 +8320,30 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         const next = await replaceRuntimeSocket(adapter, provider, codec.provider, replacement.ws, false);
         events.length = 0;
         const reply = createMockDraftView({ status: "Deckbuilding", pick_number: 3 });
-        receive(replacement.ws, type, {
-          draft_code: "RETIRED", player_token: "retired-token", seat_index: 7, view: reply,
-        });
+        const settledPending = vi.fn();
+        void pending.then(settledPending, settledPending);
+        if (type === "an unsolicited DraftStateUpdate") {
+          receive(replacement.ws, "DraftStateUpdate", { view: reply });
+        } else {
+          acceptCommand(replacement.ws, "DraftAction", {
+            type: "Joined", data: { draft_code: "RETIRED", player_token: "retired-token", seat_index: 7, view: reply },
+          });
+        }
+        await drainArt();
+        expect(settledPending).not.toHaveBeenCalled();
+        answerApplied(replacement.ws, reply);
         await expect(pending).resolves.toEqual(reply);
         expect(adapter.currentDraftView).toEqual(current);
         expect(adapter.currentPhase).toBe("drafting");
         expect(events).not.toContainEqual(expect.objectContaining({ type: "draftViewUpdated" }));
         expect(replacement.ws.close).toHaveBeenCalledOnce();
         expect(replacement.leaseClose).toHaveBeenCalledOnce();
-        receive(next.ws, "DraftStateUpdate", { view: current });
+        answerReconnected(next.ws, current);
         await next.reconnected;
         expect(next.ws.send).toHaveBeenCalledWith(JSON.stringify({
-          type: "ReconnectDraft", data: { draft_code: "ABCD12", player_token: "tok123" },
+          type: "ReconnectDraft", data: {
+            draft_code: "ABCD12", player_token: "tok123", request_id: sentRequestId(next.ws, "ReconnectDraft"),
+          },
         }));
         expect(leaseClose).toHaveBeenCalledOnce();
       } finally {
@@ -7158,7 +8365,7 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         const card = cutoverCard("cutover-rejected");
         const unchanged = createMockDraftView({ current_pack: [card], required_pick_count: 1 });
         await receiveDraftView(adapter, ws, unchanged);
-        const pick = adapter.submitPick(card.instance_id);
+        const pick = adapter.submitPick([card.instance_id]);
         const observed = trackRejection(pick);
         const resolved = vi.fn();
         const rejected = vi.fn();
@@ -7166,17 +8373,17 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         const replacement = await replaceRuntimeSocket(adapter, provider, codec.provider, ws, false);
         const reason = "This socket's draft session identity is no longer current";
         if (order === "replacement snapshot first") {
-          receive(replacement.ws, "DraftStateUpdate", { view: unchanged });
+          answerReconnected(replacement.ws, unchanged);
           await replacement.reconnected;
           expect(await observed()).toBe("never settled");
           expect(ws.close).not.toHaveBeenCalled();
           expect(leaseClose).not.toHaveBeenCalled();
           expect(baseline.free).not.toHaveBeenCalled();
         }
-        receive(ws, "DraftActionRejected", { reason });
+        answerRejected(ws, "DraftAction", reason);
         await expect(pick).rejects.toMatchObject({ code: "ACTION_REJECTED", message: reason });
         if (order === "old rejection first") {
-          receive(replacement.ws, "DraftStateUpdate", { view: unchanged });
+          answerReconnected(replacement.ws, unchanged);
           await replacement.reconnected;
         }
         expect(resolved).not.toHaveBeenCalled();
@@ -7186,9 +8393,9 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         expect(baseline.free).toHaveBeenCalledOnce();
         expect(adapter.currentDraftView).toEqual(unchanged);
 
-        const successor = adapter.submitPick(card.instance_id);
+        const successor = adapter.submitPick([card.instance_id]);
         const selected = createMockDraftView({ pool: [card] });
-        receive(replacement.ws, "DraftStateUpdate", { view: selected });
+        answerApplied(replacement.ws, selected);
         await expect(successor).resolves.toEqual(selected);
         adapter.dispose();
         expect(rejected).toHaveBeenCalledOnce();
@@ -7202,7 +8409,7 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
     },
   );
 
-  it("acknowledges an accepted old pick from the replacement bootstrap before its delayed broadcast", async () => {
+  it("acknowledges an accepted old pick by its own result, not the replacement bootstrap, before its delayed broadcast", async () => {
     const { adapter, ws, provider, codec, leaseClose } = await startRuntimeDraft();
     const events: unknown[] = [];
     adapter.onEvent((event) => events.push(event));
@@ -7213,17 +8420,20 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
       await receiveDraftView(adapter, ws, createMockDraftView({
         current_pack: [card], required_pick_count: 1,
       }));
-      const pick = adapter.submitPick(card.instance_id);
+      const pick = adapter.submitPick([card.instance_id]);
       const settled = vi.fn();
       void pick.then(settled, settled);
       const replacement = await replaceRuntimeSocket(adapter, provider, codec.provider, ws, false);
       expect(ws.close).not.toHaveBeenCalled();
       // A mutates before B replaces its sender. B's bootstrap therefore already
-      // contains the selection, even if A's success fan-out is still awaiting
-      // the draft-state lock. The pick counter need not advance for this seat.
+      // contains the selection, yet it is not the pick's answer: only the
+      // pick's own result on A is.
       const selected = createMockDraftView({ pool: [card] });
-      receive(replacement.ws, "DraftStateUpdate", { view: selected });
+      answerReconnected(replacement.ws, selected);
       await replacement.reconnected;
+      await drainArt();
+      expect(settled).not.toHaveBeenCalled();
+      answerApplied(ws, selected);
       await expect(pick).resolves.toEqual(selected);
       expect(settled).toHaveBeenCalledOnce();
       expect(ws.close).toHaveBeenCalledOnce();
@@ -7236,9 +8446,9 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
       await receiveDraftView(adapter, replacement.ws, createMockDraftView({
         ...selected, current_pack: [nextCard], required_pick_count: 1,
       }));
-      const successor = adapter.submitPick("cutover-next");
+      const successor = adapter.submitPick(["cutover-next"]);
       const next = createMockDraftView({ pool: [card, cutoverCard("cutover-next")] });
-      receive(replacement.ws, "DraftStateUpdate", { view: next });
+      answerApplied(replacement.ws, next);
       await expect(successor).resolves.toEqual(next);
       adapter.dispose();
       expect(leaseClose).toHaveBeenCalledOnce();
@@ -7249,90 +8459,6 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
     }
   });
 
-  it.each(["incomplete commander step", "different selected instance"] as const)(
-    "does not infer cutover pick success from a later pool update: %s",
-    async (request) => {
-      const { adapter, ws, provider, codec } = await startRuntimeDraft();
-      try {
-        const card = cutoverCard("not-a-new-selection");
-        const other = cutoverCard("different-instance-same-name");
-        const before = createMockDraftView({
-          required_pick_count: 1,
-          ...(request === "incomplete commander step" ? { kind: "CommanderDraft", required_pick_count: 2 } : {}),
-          current_pack: [card, other],
-          pool: [],
-        });
-        await receiveDraftView(adapter, ws, before);
-        const pick = adapter.submitPick(card.instance_id);
-        const observed = trackRejection(pick);
-        const replacement = await replaceRuntimeSocket(adapter, provider, codec.provider, ws, false);
-        const updated = createMockDraftView({
-          ...before, pick_number: 10, current_pack: null, required_pick_count: 0,
-          // A timer can select the requested identity without accepting an
-          // incomplete request; a different instance may even have the same name.
-          pool: request === "different selected instance" ? [other] : [card, other],
-        });
-        if (request === "different selected instance") {
-          receive(replacement.ws, "DraftStateUpdate", { view: updated });
-          await replacement.reconnected;
-          expect(await observed()).toBe("never settled");
-          receive(ws, "DraftActionRejected", {
-            reason: "This socket's draft session identity is no longer current",
-          });
-          await expect(pick).rejects.toMatchObject({ code: "ACTION_REJECTED" });
-        } else {
-          // The request carried no complete selection and its sender was
-          // replaced: it is retired as unconfirmed so it can recover. A later
-          // pool update on the successor cannot turn it into a success.
-          expect(await observed()).toMatchObject({
-            code: "WS_CLOSED",
-            message: "The draft connection changed before this pick was confirmed",
-            recoverable: true,
-          });
-          receive(replacement.ws, "DraftStateUpdate", { view: updated });
-          await replacement.reconnected;
-          await expect(pick).rejects.toMatchObject({ code: "WS_CLOSED" });
-        }
-      } finally {
-        adapter.dispose();
-        codec.runtime.dispose();
-      }
-    },
-  );
-
-  it.each(["missing source view", "missing source card"] as const)(
-    "retires an unprovable pick when its sender is replaced instead of awaiting a result it may never receive: %s",
-    async (authority) => {
-      const { adapter, ws, provider, codec, leaseClose } = await startRuntimeDraft();
-      try {
-        const card = cutoverCard("unproven-source-selection");
-        if (authority === "missing source card") {
-          await receiveDraftView(adapter, ws, createMockDraftView({
-            current_pack: [cutoverCard("other-source-card")], required_pick_count: 1,
-          }));
-        }
-        const pick = adapter.submitPick(card.instance_id);
-        const settled = vi.fn();
-        void pick.then(settled, settled);
-        await replaceRuntimeSocket(adapter, provider, codec.provider, ws, false);
-        // Production ordering: the server registers the reconnected sender, so
-        // A receives no success at all. The unprovable request is retired as
-        // recoverable rather than held open forever.
-        await expect(pick).rejects.toMatchObject({
-          code: "WS_CLOSED",
-          message: "The draft connection changed before this pick was confirmed",
-          recoverable: true,
-        });
-        expect(settled).toHaveBeenCalledOnce();
-        expect(ws.close).toHaveBeenCalledOnce();
-        expect(leaseClose).toHaveBeenCalledOnce();
-      } finally {
-        adapter.dispose();
-        codec.runtime.dispose();
-      }
-    },
-  );
-
   it("does not complete an old pick from matching inventory after creating and reconnecting a different draft", async () => {
     const { adapter, ws, provider, codec, leaseClose } = await startRuntimeDraft();
     try {
@@ -7340,7 +8466,7 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
       await receiveDraftView(adapter, ws, createMockDraftView({
         current_pack: [card], required_pick_count: 1,
       }));
-      const pick = adapter.submitPick(card.instance_id);
+      const pick = adapter.submitPick([card.instance_id]);
       const observed = trackRejection(pick);
       const newSession = await codec.provider();
       if (!newSession) throw new Error("The runtime did not open the new draft's codec lease");
@@ -7357,17 +8483,17 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
       await vi.waitFor(() => expect(newDraft.send).toHaveBeenCalledWith(
         expect.stringContaining('"type":"CreateDraftWithSettings"')));
       newDraft.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-      receive(newDraft, "DraftCreated", {
+      answerCreated(newDraft, {
         draft_code: "NEXT12", player_token: "new-draft-token", seat_index: 0,
       });
       await creating;
       const replacement = await replaceRuntimeSocket(adapter, provider, codec.provider, newDraft, false);
-      receive(replacement.ws, "DraftStateUpdate", { view: createMockDraftView({ pool: [card] }) });
+      answerReconnected(replacement.ws, createMockDraftView({ pool: [card] }));
       await replacement.reconnected;
       expect(await observed()).toBe("never settled");
       expect(ws.close).not.toHaveBeenCalled();
       expect(leaseClose).not.toHaveBeenCalled();
-      receive(ws, "DraftActionRejected", { reason: "original draft pick rejected" });
+      answerRejected(ws, "DraftAction", "original draft pick rejected");
       await expect(pick).rejects.toMatchObject({ message: "original draft pick rejected" });
       expect(ws.close).toHaveBeenCalledOnce();
       expect(leaseClose).toHaveBeenCalledOnce();
@@ -7392,30 +8518,37 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
       const card = cutoverCard("source-scoped-pick");
       const before = createMockDraftView({ current_pack: [card], required_pick_count: 1 });
       await receiveDraftView(adapter, ws, before);
-      const pick = adapter.submitPick(card.instance_id);
+      const pick = adapter.submitPick([card.instance_id]);
       const observed = trackRejection(pick);
       const settled = vi.fn();
       void pick.then(settled, settled);
+      // Synthetic: the helper adopts the replacement on a stand-in
+      // DraftMatchStart, which the server sends only to a seat's installed socket.
       const replacement = await replaceRuntimeSocket(adapter, provider, codec.provider, ws, false);
-      receive(replacement.ws, "DraftActionRejected", { reason: "replacement reconnect rejected" });
-      await expect(replacement.reconnected).rejects.toMatchObject({ message: "replacement reconnect rejected" });
+      answerRejected(replacement.ws, "ReconnectDraft", "Invalid player token");
+      await expect(replacement.reconnected).rejects.toMatchObject({ message: "Invalid player token" });
       expect(await observed()).toBe("never settled");
+      // Synthetic: a refused reattach installs no sender, so the server routes
+      // this socket no view; this one shows that a view there settles no pick.
       await receiveDraftView(adapter, replacement.ws, before);
       expect(await observed()).toBe("never settled");
-      receive(ws, "DraftActionRejected", { reason: "old pick rejected" });
+      answerRejected(ws, "DraftAction", "old pick rejected");
       await expect(pick).rejects.toMatchObject({ message: "old pick rejected" });
       expect(settled).toHaveBeenCalledOnce();
       expect(ws.close).not.toHaveBeenCalled();
       expect(leaseClose).not.toHaveBeenCalled();
       expect(baseline.free).not.toHaveBeenCalled();
 
-      const successor = adapter.submitPick(card.instance_id);
+      const successor = adapter.submitPick([card.instance_id]);
       const successorObserved = trackRejection(successor);
-      receive(ws, "DraftActionRejected", { reason: "late old rejection" });
+      // The old pick's id again: it owns nothing now.
+      answerRejected(ws, "DraftAction", "late old rejection");
       ws.onerror?.();
       expect(await successorObserved()).toBe("never settled");
+      // Synthetic: this socket's reattach was refused, so it holds no seat and
+      // the server refuses its pick; this answer shows the successor owns it.
       const selected = createMockDraftView({ pool: [card] });
-      receive(replacement.ws, "DraftStateUpdate", { view: selected });
+      answerApplied(replacement.ws, selected);
       await expect(successor).resolves.toEqual(selected);
       receive(ws, "ManaPaymentPreview", {
         request_id: previewFrame.data.request_id, source_ids: [7],
@@ -7556,6 +8689,40 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
       expect(await labelOf(adapter)).toMatchObject({ label: "replacement-own" });
       expect(events).toContainEqual({ type: "actionPendingChanged", pending: false });
       expect(events).not.toContainEqual(expect.objectContaining({ type: "gameStateUpdated" }));
+      adapter.dispose();
+    });
+
+    it.each([
+      { retired: 6, stale: true },
+      { retired: 8, stale: false },
+    ])("answers the retired socket's command with its reply at $retired as stale=$stale when the replacement's board is at 8", async ({ retired, stale }) => {
+      const session = draftCodecSession(decodeEnvelope);
+      const { adapter, ws, provider } = await startCodecDraft(session.session);
+      const events: unknown[] = [];
+      adapter.onEvent((event) => events.push(event));
+      await enterCodecMatch(ws, events);
+
+      const claimed = adapter.submitAction(passPriority, 0);
+      const claimedId = lastSubmissionCommandId(ws);
+      const { replacement } = await replaceSocket(adapter, provider, ws);
+      await enterCodecMatch(replacement, events);
+      replacement.dispatchSynthetic("message", draftFrame("Delta", {
+        type: "StateUpdate",
+        data: { state: matchState("replacement-own"), events: [], full_key: FULL_KEY, state_revision: 8 },
+      }));
+      await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({
+        type: "gameStateUpdated", state: expect.objectContaining({ label: "replacement-own" }),
+      })));
+
+      ws.dispatchSynthetic("message", draftFrame("Delta", {
+        type: "StateUpdate", command_id: claimedId,
+        data: { state: matchState("retired-answer"), events: [{ marker: "retired-answer" }], full_key: FULL_KEY, state_revision: retired },
+      }));
+      const result = await claimed;
+      expect(result.events).toEqual([{ marker: "retired-answer" }]);
+      // A reply older than the replacement's board is not applied and is not the command's pair.
+      expect(result.delivery).toBe(stale ? "advanced" : undefined);
+      expect(await labelOf(adapter)).toMatchObject({ label: "replacement-own" });
       adapter.dispose();
     });
 
@@ -7819,7 +8986,7 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         ));
         // The hello listeners run when the candidate's bootstrap adopts it.
         candidate.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-        receive(candidate, "DraftStateUpdate", { view: createMockDraftView() });
+        answerReconnected(candidate, createMockDraftView());
         await drainArt();
         expect(initSettled).toHaveBeenCalledOnce();
         expect(initSettled).toHaveBeenCalledWith(expect.objectContaining({ code: "WS_CLOSED" }));
@@ -7842,7 +9009,7 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         replacement.dispatchSynthetic("message", CODEC_SERVER_HELLO);
         await drainArt();
         replacement.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-        receive(replacement, "DraftStateUpdate", { view: createMockDraftView() });
+        answerReconnected(replacement, createMockDraftView());
         await replacementInit;
         events.length = 0;
         await enterCodecMatch(replacement, events);
@@ -8024,8 +9191,8 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
       await enterCodecMatch(second.ws, events);
       const secondBaseline = codec.latestBaseline();
       const interaction = PREVIEW_KINDS.interaction.start(adapter, "dispose-retired-interaction");
-      const pick = adapter.submitPick("dispose-retired-pick");
-      // The third adoption retires this unprovable pick before disposal.
+      const pick = adapter.submitPick(["dispose-retired-pick"]);
+      // The third adoption leaves this pick waiting on its own socket until disposal.
       void pick.catch(() => undefined);
       const third = await replaceRuntimeSocket(adapter, provider, codec.provider, second.ws, false);
       events.length = 0;
@@ -8047,7 +9214,7 @@ describe("ServerDraftAdapter — commands across socket replacement", () => {
         { status: "rejected", reason: { code: "WS_CLOSED", message: "Adapter disposed during action" } },
         { status: "rejected", reason: { code: "WS_CLOSED", message: "Adapter disposed during mana-payment preview" } },
         { status: "rejected", reason: { code: "WS_CLOSED", message: "Adapter disposed during interaction preview" } },
-        { status: "rejected", reason: { code: "WS_CLOSED", message: "The draft connection changed before this pick was confirmed" } },
+        { status: "rejected", reason: { code: "WS_CLOSED", message: "Adapter disposed during draft operation" } },
         { status: "rejected", reason: { code: "WS_CLOSED", message: "Adapter disposed before draft started" } },
         { status: "rejected", reason: { code: "WS_CLOSED", message: "Adapter disposed during mana-payment preview" } },
       ]);
@@ -8223,7 +9390,7 @@ describe("ServerDraftAdapter — production codec provider default", () => {
       expect(hello?.data?.state_codecs).toEqual(["StateCodecV1"]);
 
       ws.dispatchSynthetic("message", CODEC_SERVER_CONFIRMATION);
-      receive(ws, "DraftCreated", { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
+      answerCreated(ws, { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
       await createPromise;
       await enterCodecMatch(ws, events);
       // The Full frames reached the adapter only through the shared engine's session.
@@ -8234,5 +9401,2639 @@ describe("ServerDraftAdapter — production codec provider default", () => {
     } finally {
       adapter.dispose();
     }
+  });
+});
+
+describe("ServerDraftAdapter — native view admission and seat credential", () => {
+  const settings = {
+    displayName: "Alice",
+    setCodes: ["MKM"],
+    kind: "Premier" as const,
+    public: true,
+    tournamentFormat: "Swiss" as const,
+    podPolicy: "Competitive" as const,
+    podSize: 8,
+  };
+  const credentials = { draft_code: "NEXT12", player_token: "next-token", seat_index: 1 };
+  const adapters: ServerDraftAdapter[] = [];
+
+  function fresh(): ServerDraftAdapter {
+    const adapter = new ServerDraftAdapter("ws://localhost:9374/ws", { stateCodecSessionProvider: null });
+    adapters.push(adapter);
+    return adapter;
+  }
+
+  function frames(ws: MockWebSocket): { type: string; data?: Record<string, unknown> }[] {
+    // Outbound frames are authored by the adapter, not external input.
+    return ws.send.mock.calls.map(([raw]) => JSON.parse(raw as string) as { type: string; data?: Record<string, unknown> });
+  }
+
+  /** Opens the attachment's socket and waits until its setup frame is written; no answer yet. */
+  async function openUntilSetup(setupType: string): Promise<MockWebSocket> {
+    await vi.waitFor(() => expect(MockWebSocket.last).not.toBeNull());
+    const ws = MockWebSocket.last!;
+    ws.dispatchSynthetic("message", SERVER_HELLO);
+    await vi.waitFor(() => expect(frames(ws).map(({ type }) => type)).toContain(setupType));
+    return ws;
+  }
+
+  /** A created adapter holding seat 0 of ABCD12. */
+  async function created(): Promise<{ adapter: ServerDraftAdapter; ws: MockWebSocket }> {
+    MockWebSocket.last = null;
+    const adapter = fresh();
+    const creating = adapter.createDraft(settings);
+    const ws = await openUntilSetup("CreateDraftWithSettings");
+    answerCreated(ws, { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
+    await creating;
+    return { adapter, ws };
+  }
+
+  /** A view the shared classifier refuses, built on the legacy shape. */
+  function refusedView(marker: Record<string, unknown>): DraftPlayerView {
+    return { ...createMockDraftView({ status: "Lobby" }), ...marker } as unknown as DraftPlayerView;
+  }
+
+  beforeEach(() => {
+    MockWebSocket.last = null;
+  });
+
+  afterEach(() => {
+    for (const adapter of adapters.splice(0)) adapter.dispose();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["flow", { flow: "FifoAsync" }, "fifo_flow"],
+    ["status", { status: "Review" }, "review_status"],
+    ["fifo", { fifo: {} }, "residual_fifo"],
+  ] as const)("refuses a FIFO or Review join before any effect (%s)", async (_label, marker, code) => {
+    const adapter = fresh();
+    const log: string[] = [];
+    adapter.onEvent((event) => log.push(event.type));
+
+    // Reach: a legacy view in the same harness resolves the join.
+    const legacy = createMockDraftView({ status: "Lobby" });
+    const admitted = adapter.joinDraft("NEXT12", "Alice");
+    const first = await openUntilSetup("JoinDraftWithPassword");
+    answerJoined(first, legacy, credentials);
+    await expect(admitted).resolves.toEqual(legacy);
+    expect(adapter.currentDraftView).toEqual(legacy);
+
+    MockWebSocket.last = null;
+    log.length = 0;
+    const joining = adapter.joinDraft("NEXT12", "Alice");
+    const settled = joining.then(
+      () => log.push("caller:resolved"),
+      () => log.push("caller:rejected"),
+    );
+    const ws = await openUntilSetup("JoinDraftWithPassword");
+    answerJoined(ws, refusedView(marker), credentials);
+    await settled;
+
+    const error = await joining.catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(Draft27IncompatibilityError);
+    expect(error).toMatchObject({ code });
+    expect(log).toEqual(["serverHello", "incompatible", "caller:rejected"]);
+    expect(adapter.currentDraftView).toBeNull();
+    expect(adapter.credential).toBeNull();
+  });
+
+  it("refuses a Review reconnect bootstrap and keeps the held view", async () => {
+    const { adapter, ws: established } = await created();
+    await receiveDraftView(adapter, established, createMockDraftView({ pick_number: 3 }));
+    const log: string[] = [];
+    adapter.onEvent((event) => log.push(event.type));
+
+    MockWebSocket.last = null;
+    const reconnecting = adapter.reconnectDraft();
+    void reconnecting.catch(() => undefined);
+    const ws = await openUntilSetup("ReconnectDraft");
+    // Reach: the reattach was sent on the new socket.
+    expect(ws).not.toBe(established);
+    expect(frames(ws).filter(({ type }) => type === "ReconnectDraft")).toHaveLength(1);
+    answerReconnected(ws, refusedView({ status: "Review" }));
+
+    await expect(reconnecting).rejects.toMatchObject({ code: "review_status" });
+    await expect(reconnecting).rejects.toBeInstanceOf(Draft27IncompatibilityError);
+    expect(log).toEqual(["serverHello", "incompatible"]);
+    expect(adapter.currentDraftView?.pick_number).toBe(3);
+    expect(adapter.currentDraftView?.status).toBe("Drafting");
+  });
+
+  it("refuses a Review reconnect bootstrap and keeps the held view: a retired socket's pending action", async () => {
+    const { adapter, ws: a } = await created();
+    await receiveDraftView(adapter, a, createMockDraftView({ pick_number: 3 }));
+    const held = adapter.currentDraftView;
+
+    /** Sends a decision on the current socket, then replaces that socket by a reattach. */
+    async function decisionOnRetired(current: MockWebSocket) {
+      const decision = trackRejection(adapter.submitSharedStackDecision(0, "Take"));
+      expect(frames(current).map(({ type }) => type)).toContain("DraftAction");
+      MockWebSocket.last = null;
+      void adapter.reconnectDraft().catch(() => undefined);
+      const candidate = await openUntilSetup("ReconnectDraft");
+      // A neutral bootstrap frame adopts the candidate without settling the decision.
+      receive(candidate, "DraftMatchStart", {
+        match_id: "stand-in", round: 1, game_code: "G", player_token: "t", your_player: 0, opponent_name: "x",
+      });
+      await drainArt();
+      expect(await decision()).toBe("never settled");
+      return { decision, candidate };
+    }
+
+    // Reach: the same result carrying a legacy view resolves the retired socket's action.
+    const legacyLeg = await decisionOnRetired(a);
+    const legacy = createMockDraftView({ pick_number: 4 });
+    answerApplied(a, legacy);
+    expect(await legacyLeg.decision()).toEqual({ resolvedWith: legacy });
+
+    const refusedLeg = await decisionOnRetired(legacyLeg.candidate);
+    const viewBefore = adapter.currentDraftView;
+    answerApplied(legacyLeg.candidate, refusedView({ status: "Review" }));
+    const refusal = await refusedLeg.decision();
+    expect(refusal).toBeInstanceOf(Draft27IncompatibilityError);
+    expect(refusal).toMatchObject({ code: "review_status" });
+    expect(adapter.currentDraftView).toBe(viewBefore);
+    expect(adapter.currentDraftView?.status).not.toBe("Review");
+    expect(held?.pick_number).toBe(3);
+  });
+
+  it("reconnects a fresh adapter from a stored credential", async () => {
+    const adapter = fresh();
+    const reconnecting = adapter.reconnectDraft({ draftCode: "NAT001", playerToken: "tok-guest", seatIndex: 3 });
+    const ws = await openUntilSetup("ReconnectDraft");
+    const reattach = frames(ws).filter(({ type }) => type === "ReconnectDraft");
+    // Reach: one reattach frame was sent.
+    expect(reattach).toHaveLength(1);
+    expect(reattach[0]!.data).toEqual({
+      draft_code: "NAT001", player_token: "tok-guest", request_id: sentRequestId(ws, "ReconnectDraft"),
+    });
+    answerReconnected(ws, createMockDraftView());
+    await expect(reconnecting).resolves.toBeUndefined();
+    expect(adapter.credential).toEqual({ draftCode: "NAT001", playerToken: "tok-guest", seatIndex: 3 });
+
+    // Hostile: an adapter holding another seat refuses the credential and opens nothing.
+    const { adapter: holding } = await created();
+    MockWebSocket.last = null;
+    const opened = openedUrls.length;
+    await expect(holding.reconnectDraft({ draftCode: "NAT001", playerToken: "tok-guest", seatIndex: 3 }))
+      .rejects.toMatchObject({ code: "PHASE_ERROR" });
+    expect(MockWebSocket.last).toBeNull();
+    expect(openedUrls.length).toBe(opened);
+    expect(holding.credential).toEqual({ draftCode: "ABCD12", playerToken: "tok123", seatIndex: 0 });
+  });
+});
+
+describe("ServerDraftAdapter — workspace policy preparation fences attachment", () => {
+  const settings = {
+    displayName: "Alice",
+    setCodes: ["MKM"],
+    kind: "Premier" as const,
+    public: true,
+    tournamentFormat: "Swiss" as const,
+    podPolicy: "Competitive" as const,
+    podSize: 8,
+  };
+  let release!: () => void;
+  let fail!: (error: Error) => void;
+  let constructed: MockWebSocket[];
+  let OriginalWebSocket: typeof MockWebSocket;
+
+  beforeEach(() => {
+    MockWebSocket.last = null;
+    constructed = [];
+    OriginalWebSocket = MockWebSocket;
+    vi.stubGlobal("WebSocket", class extends MockWebSocket {
+      constructor(url: string) {
+        super(url);
+        constructed.push(this);
+      }
+    });
+    workspacePolicyGate.prepared = false;
+    workspacePolicyGate.pending = new Promise<void>((resolve, reject) => {
+      release = resolve;
+      fail = reject;
+    });
+  });
+
+  afterEach(() => {
+    workspacePolicyGate.prepared = true;
+    workspacePolicyGate.pending = null;
+    vi.stubGlobal("WebSocket", OriginalWebSocket);
+  });
+
+  const allFrames = () => constructed.flatMap((socket) => writtenFrames(socket));
+
+  it.each(["create", "join", "reconnect"] as const)(
+    "opens nothing for a %s whose owner was superseded during preparation",
+    async (kind) => {
+      const adapter = new ServerDraftAdapter("ws://localhost:9374/ws", { stateCodecSessionProvider: null });
+      let current = true;
+      const owner = () => current;
+      const attempt = kind === "create"
+        ? adapter.createDraft(settings, owner)
+        : kind === "join"
+          ? adapter.joinDraft("ABCD12", "Bob", undefined, owner)
+          : adapter.reconnectDraft({ draftCode: "ABCD12", playerToken: "tok123", seatIndex: 0 }, owner);
+      const outcome = attempt.then(() => "settled", (error: unknown) => error);
+      for (let turn = 0; turn < 8; turn++) await Promise.resolve();
+      expect(constructed).toHaveLength(0);
+      current = false;
+      release();
+      const error = await outcome;
+      expect(error).toBeInstanceOf(AdapterError);
+      expect((error as AdapterError).message).toMatch(/superseded/);
+      for (let turn = 0; turn < 8; turn++) await Promise.resolve();
+      expect(constructed).toHaveLength(0);
+      expect(allFrames()).toEqual([]);
+      // A reconnect's credential is never written by the abandoned attempt.
+      expect(adapter.credential).toBeNull();
+      adapter.dispose();
+    },
+  );
+
+  it("opens nothing when the adapter is disposed during preparation", async () => {
+    const adapter = new ServerDraftAdapter("ws://localhost:9374/ws", { stateCodecSessionProvider: null });
+    const outcome = adapter.createDraft(settings).then(() => "settled", (error: unknown) => error);
+    adapter.dispose();
+    release();
+    expect(await outcome).toBeInstanceOf(AdapterError);
+    expect(constructed).toHaveLength(0);
+  });
+
+  it("lets only the newest overlapping attempt attach, and a fresh one succeeds once", async () => {
+    const adapter = new ServerDraftAdapter("ws://localhost:9374/ws", { stateCodecSessionProvider: null });
+    const stale = adapter.createDraft(settings).then(() => "settled", (error: unknown) => error);
+    const newest = adapter.createDraft(settings);
+    release();
+    expect(await stale).toBeInstanceOf(AdapterError);
+    const ws = await completeHandshake(CORRELATED_HELLO);
+    expect(constructed).toHaveLength(1);
+    expect(writtenFrames(ws).filter((frame) => frame.type === "CreateDraftWithSettings")).toHaveLength(1);
+    answerCreated(ws);
+    await expect(newest).resolves.toBeUndefined();
+    expect(adapter.credential).toMatchObject({ draftCode: "ABCD12", seatIndex: 0 });
+    adapter.dispose();
+  });
+
+  it("surfaces a failed preparation and attaches on a retry", async () => {
+    const adapter = new ServerDraftAdapter("ws://localhost:9374/ws", { stateCodecSessionProvider: null });
+    const failed = adapter.joinDraft("ABCD12", "Bob").then(() => "settled", (error: unknown) => error);
+    fail(new Error("draft engine unavailable"));
+    expect(await failed).toEqual(new Error("draft engine unavailable"));
+    expect(constructed).toHaveLength(0);
+
+    workspacePolicyGate.prepared = true;
+    const joined = adapter.joinDraft("ABCD12", "Bob");
+    const ws = await completeHandshake(CORRELATED_HELLO);
+    expect(writtenFrames(ws).filter((frame) => frame.type === "JoinDraftWithPassword")).toHaveLength(1);
+    answerJoined(ws, createMockDraftView());
+    await expect(joined).resolves.toMatchObject({ status: expect.any(String) });
+    adapter.dispose();
+  });
+});
+
+describe("ServerDraftAdapter — the native FIFO route", () => {
+  const SESSION = "native-session-1";
+  const SEAT_3 = { draft_code: "NAT001", player_token: "tok-seat-3", seat_index: 3 };
+  const adapters: ServerDraftAdapter[] = [];
+
+  function fresh(): ServerDraftAdapter {
+    const adapter = new ServerDraftAdapter("ws://localhost:9374/ws", { stateCodecSessionProvider: null });
+    adapters.push(adapter);
+    return adapter;
+  }
+
+  function frames(ws: MockWebSocket): { type: string; data?: Record<string, unknown> }[] {
+    return ws.send.mock.calls.map(([raw]) => JSON.parse(raw as string) as { type: string; data?: Record<string, unknown> });
+  }
+
+  function draftActions(ws: MockWebSocket): unknown[] {
+    return frames(ws).filter(({ type }) => type === "DraftAction").map(({ data }) => data?.action);
+  }
+
+  async function openUntilSetup(setupType: string): Promise<MockWebSocket> {
+    await vi.waitFor(() => expect(MockWebSocket.last).not.toBeNull());
+    const ws = MockWebSocket.last!;
+    ws.dispatchSynthetic("message", SERVER_HELLO);
+    await vi.waitFor(() => expect(frames(ws).map(({ type }) => type)).toContain(setupType));
+    return ws;
+  }
+
+  function prompt(generation: number, seat = 3, session = SESSION): FifoPromptId {
+    return { session_id: session, seat, generation };
+  }
+
+  /** A complete FIFO player view for seat 3 of `SESSION`, as core publishes it. */
+  function fifoView(options: {
+    revision?: number;
+    prompt?: FifoPromptId | null;
+    session?: string;
+    status?: DraftPlayerView["status"];
+    pool?: DraftPlayerView["pool"];
+  } = {}): DraftPlayerView {
+    const session = options.session ?? SESSION;
+    const fifo: FifoPlayerView = {
+      state: { session_id: session, revision: options.revision ?? 1, paused: null, review_clock: null },
+      progress: { completed_steps: 0, round_completed_steps: 0 },
+      queue_count: 1,
+      head: { pack_id: 4, opening_seat: 3, round: 1, original_size: 14 },
+      prompt_id: options.prompt === undefined ? prompt(3, 3, session) : options.prompt,
+      requirements: { picks: 1, burns: 0 },
+      effects: null,
+      clock: null,
+    };
+    return {
+      ...createMockDraftView({
+        kind: "CommanderDraft",
+        status: options.status ?? "Drafting",
+        pool: options.pool ?? [],
+        current_pack: [cutoverCard("a"), cutoverCard("b"), cutoverCard("c")],
+      }),
+      flow: "FifoAsync",
+      fifo,
+    };
+  }
+
+  function revisionOf(view: DraftPlayerView | null): number | null {
+    return view?.flow === "FifoAsync" ? view.fifo.state.revision : null;
+  }
+
+  /** Answers the latest draft action on `ws` as applied for `promptId`. */
+  function answerAppliedFor(ws: MockWebSocket, promptId: FifoPromptId | null, view: DraftPlayerView): void {
+    acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: promptId, view } });
+  }
+
+  /** An adapter holding seat 3, joined on a FIFO view at revision 1 and prompt g3. */
+  async function joinedSeat3(): Promise<{ adapter: ServerDraftAdapter; ws: MockWebSocket }> {
+    MockWebSocket.last = null;
+    const adapter = fresh();
+    const joining = adapter.joinDraft("NAT001", "Cara");
+    const ws = await openUntilSetup("JoinDraftWithPassword");
+    answerJoined(ws, fifoView(), SEAT_3);
+    await joining;
+    return { adapter, ws };
+  }
+
+  /** A legacy adapter holding seat 0 of ABCD12. */
+  async function created(): Promise<{ adapter: ServerDraftAdapter; ws: MockWebSocket }> {
+    MockWebSocket.last = null;
+    const adapter = fresh();
+    const creating = adapter.createDraft({
+      displayName: "Alice", setCodes: ["MKM"], kind: "Premier", public: true,
+      tournamentFormat: "Swiss", podPolicy: "Competitive", podSize: 8,
+    });
+    const ws = await openUntilSetup("CreateDraftWithSettings");
+    answerCreated(ws, { draft_code: "ABCD12", player_token: "tok123", seat_index: 0 });
+    await creating;
+    return { adapter, ws };
+  }
+
+  beforeEach(() => {
+    MockWebSocket.last = null;
+  });
+
+  afterEach(() => {
+    for (const adapter of adapters.splice(0)) adapter.dispose();
+    vi.restoreAllMocks();
+  });
+
+  it("admits a complete FIFO view for its own seat and refuses one whose prompt names another seat", async () => {
+    // Reach: a legacy join in the same harness resolves first.
+    const legacyAdapter = fresh();
+    const legacy = createMockDraftView({ status: "Lobby" });
+    const legacyJoin = legacyAdapter.joinDraft("NAT001", "Cara");
+    answerJoined(await openUntilSetup("JoinDraftWithPassword"), legacy, SEAT_3);
+    await expect(legacyJoin).resolves.toEqual(legacy);
+
+    MockWebSocket.last = null;
+    const adapter = fresh();
+    const view = fifoView();
+    const joining = adapter.joinDraft("NAT001", "Cara");
+    answerJoined(await openUntilSetup("JoinDraftWithPassword"), view, SEAT_3);
+    await expect(joining).resolves.toEqual(view);
+    expect(adapter.currentDraftView?.flow === "FifoAsync" && adapter.currentDraftView.fifo.prompt_id)
+      .toEqual(prompt(3));
+
+    // Hostile: a complete view whose prompt names seat 2, answered to a seat-3 join.
+    MockWebSocket.last = null;
+    const refused = fresh();
+    const log: string[] = [];
+    refused.onEvent((event) => log.push(event.type));
+    const refusedJoin = refused.joinDraft("NAT001", "Cara");
+    void refusedJoin.catch(() => undefined);
+    answerJoined(await openUntilSetup("JoinDraftWithPassword"), fifoView({ prompt: prompt(3, 2) }), SEAT_3);
+    await expect(refusedJoin).rejects.toMatchObject({ code: "fifo_flow" });
+    expect(refused.credential).toBeNull();
+    expect(refused.currentDraftView).toBeNull();
+    expect(log).toEqual(["serverHello", "incompatible"]);
+  });
+
+  it("clones an admitted view once and a refused view never", async () => {
+    const { adapter, ws } = await joinedSeat3();
+    const emitted: DraftPlayerView[] = [];
+    adapter.onEvent((event) => {
+      if (event.type === "draftViewUpdated") emitted.push(event.view);
+    });
+    const clone = vi.spyOn(globalThis, "structuredClone");
+
+    receive(ws, "DraftStateUpdate", { view: fifoView({ revision: 2 }) });
+    // Reach: the admitted frame's event was emitted.
+    expect(emitted).toHaveLength(1);
+    expect(clone).toHaveBeenCalledTimes(1);
+    expect(adapter.currentDraftView).toBe(emitted[0]);
+
+    clone.mockClear();
+    receive(ws, "DraftStateUpdate", { view: fifoView({ revision: 3, prompt: prompt(4, 2) }) });
+    expect(clone).not.toHaveBeenCalled();
+    expect(revisionOf(adapter.currentDraftView)).toBe(2);
+  });
+
+  it("displays a FIFO session's revisions in order, never an older one, another session's or a legacy view", async () => {
+    const { adapter, ws } = await joinedSeat3();
+    const revisions: (number | null)[] = [];
+    adapter.onEvent((event) => {
+      if (event.type === "draftViewUpdated") revisions.push(revisionOf(event.view));
+    });
+
+    receive(ws, "DraftStateUpdate", { view: fifoView({ revision: 5 }) });
+    receive(ws, "DraftStateUpdate", { view: fifoView({ revision: 4 }) });
+    expect(revisionOf(adapter.currentDraftView)).toBe(5);
+    expect(revisions).toEqual([5]);
+    receive(ws, "DraftStateUpdate", { view: fifoView({ revision: 6 }) });
+    expect(revisionOf(adapter.currentDraftView)).toBe(6);
+    expect(revisions).toEqual([5, 6]);
+
+    // Hostile: a later revision of another session, and a legacy view.
+    receive(ws, "DraftStateUpdate", { view: fifoView({ revision: 9, session: "native-session-2" }) });
+    receive(ws, "DraftStateUpdate", { view: createMockDraftView({ pick_number: 9 }) });
+    expect(revisionOf(adapter.currentDraftView)).toBe(6);
+    expect(adapter.currentDraftView?.flow === "FifoAsync" && adapter.currentDraftView.fifo.state.session_id)
+      .toBe(SESSION);
+    expect(revisions).toEqual([5, 6]);
+  });
+
+  it("settles a selection with its own delayed result while the later pushed view stays displayed", async () => {
+    const { adapter, ws } = await joinedSeat3();
+    const revisions: (number | null)[] = [];
+    adapter.onEvent((event) => {
+      if (event.type === "draftViewUpdated") revisions.push(revisionOf(event.view));
+    });
+    const selecting = adapter.select({
+      prompt_id: prompt(3), picked_card_instance_ids: ["a"], burned_card_instance_ids: [], effect_card_instance_ids: [],
+    });
+    // Reach: the Select frame was written, and the pushed revision 7 was emitted.
+    expect(draftActions(ws)).toEqual([expect.objectContaining({ type: "Select" })]);
+    receive(ws, "DraftStateUpdate", { view: fifoView({ revision: 7, prompt: prompt(4) }) });
+    expect(revisions).toEqual([7]);
+
+    answerAppliedFor(ws, prompt(3), fifoView({ revision: 6, prompt: prompt(4) }));
+    expect(revisionOf(await selecting)).toBe(6);
+    expect(revisionOf(adapter.currentDraftView)).toBe(7);
+  });
+
+  it("keeps a retired socket's delayed result off the display (the current-socket gate)", async () => {
+    const { adapter, ws: retired } = await joinedSeat3();
+    const selecting = trackRejection(adapter.select({
+      prompt_id: prompt(3), picked_card_instance_ids: ["a"], burned_card_instance_ids: [], effect_card_instance_ids: [],
+    }));
+    expect(draftActions(retired)).toEqual([expect.objectContaining({ type: "Select" })]);
+    MockWebSocket.last = null;
+    const reconnecting = adapter.reconnectDraft();
+    void reconnecting.catch(() => undefined);
+    const current = await openUntilSetup("ReconnectDraft");
+    answerReconnected(current, fifoView({ revision: 7, prompt: prompt(4) }));
+    await reconnecting;
+    expect(revisionOf(adapter.currentDraftView)).toBe(7);
+
+    answerAppliedFor(retired, prompt(3), fifoView({ revision: 6, prompt: prompt(4) }));
+    const outcome = await selecting();
+    expect(outcome).toMatchObject({ resolvedWith: expect.objectContaining({ flow: "FifoAsync" }) });
+    expect(revisionOf((outcome as { resolvedWith: DraftPlayerView }).resolvedWith)).toBe(6);
+    expect(revisionOf(adapter.currentDraftView)).toBe(7);
+  });
+
+  it("displays legacy phases in core's order, the same round's Pairing after its results included", async () => {
+    const { adapter, ws } = await created();
+    const displayed = () => [adapter.currentDraftView?.status, adapter.currentDraftView?.current_round];
+
+    receive(ws, "DraftStateUpdate", { view: createMockDraftView({ status: "RoundComplete", current_round: 1 }) });
+    expect(displayed()).toEqual(["RoundComplete", 1]);
+    // AdvanceRound opens Pairing in the same round.
+    receive(ws, "DraftStateUpdate", { view: createMockDraftView({ status: "Pairing", current_round: 1 }) });
+    expect(displayed()).toEqual(["Pairing", 1]);
+    receive(ws, "DraftStateUpdate", { view: createMockDraftView({ status: "MatchInProgress", current_round: 2 }) });
+    expect(displayed()).toEqual(["MatchInProgress", 2]);
+    receive(ws, "DraftStateUpdate", { view: createMockDraftView({ status: "RoundComplete", current_round: 1 }) });
+    expect(displayed()).toEqual(["MatchInProgress", 2]);
+
+    // Hostile: a pause and a pick inside one round's Drafting, in either order.
+    const paused = await created();
+    for (const status of ["Drafting", "Paused", "Drafting"] as const) {
+      receive(paused.ws, "DraftStateUpdate", { view: createMockDraftView({ status, current_round: 0 }) });
+      expect(paused.adapter.currentDraftView?.status).toBe(status);
+    }
+  });
+
+  it("sends a FIFO selection verbatim and settles it only on an Applied echoing its prompt", async () => {
+    const { adapter, ws } = await joinedSeat3();
+    const selection = {
+      prompt_id: prompt(3),
+      picked_card_instance_ids: ["a", "b", "c"],
+      burned_card_instance_ids: [],
+      effect_card_instance_ids: ["cogwork"],
+    };
+    const selecting = adapter.select(selection);
+    const written = frames(ws).filter(({ type }) => type === "DraftAction");
+    expect(written).toEqual([{
+      type: "DraftAction",
+      data: {
+        draft_code: "NAT001",
+        action: { type: "Select", data: { seat: 3, ...selection } },
+        request_id: sentRequestId(ws, "DraftAction"),
+      },
+    }]);
+    answerAppliedFor(ws, prompt(3), fifoView({ revision: 2, prompt: prompt(4) }));
+    expect(revisionOf(await selecting)).toBe(2);
+
+    // Hostile: an Applied echoing another prompt rejects and installs nothing.
+    const before = adapter.currentDraftView;
+    const echoed = trackRejection(adapter.select({ ...selection, prompt_id: prompt(4) }));
+    answerAppliedFor(ws, prompt(5), fifoView({ revision: 3, prompt: prompt(5) }));
+    expect(await echoed()).toMatchObject({ code: "ACTION_REJECTED" });
+    expect(adapter.currentDraftView).toBe(before);
+
+    // Hostile: a refusal rejects and changes nothing.
+    const refused = trackRejection(adapter.select({ ...selection, prompt_id: prompt(4) }));
+    answerRejected(ws, "DraftAction", "stale prompt");
+    expect(await refused()).toMatchObject({ code: "ACTION_REJECTED" });
+    expect(adapter.currentDraftView).toBe(before);
+  });
+
+  it("starts the pod with a data-less StartDraft", async () => {
+    const { adapter, ws } = await created();
+    // Reach: the adapter holds its seat's credential.
+    expect(adapter.credential).toEqual({ draftCode: "ABCD12", playerToken: "tok123", seatIndex: 0 });
+    const starting = adapter.startDraft();
+    expect(draftActions(ws)).toEqual([{ type: "StartDraft" }]);
+    answerApplied(ws, createMockDraftView({ status: "Drafting" }));
+    await expect(starting).resolves.toMatchObject({ status: "Drafting" });
+  });
+
+  it("sends every card of a legacy pick step and of a draft-effect pick", async () => {
+    const { adapter, ws } = await created();
+    const picking = adapter.submitPick(["a", "b"]);
+    answerApplied(ws, createMockDraftView({ pool: [cutoverCard("a"), cutoverCard("b")] }));
+    await picking;
+    const effect = adapter.submitPickWithDraftEffect("cog", ["c", "d"]);
+    answerApplied(ws, createMockDraftView({ pool: [cutoverCard("a"), cutoverCard("b"), cutoverCard("c"), cutoverCard("d")] }));
+    await effect;
+    expect(draftActions(ws)).toEqual([
+      { type: "Pick", data: { seat: 0, card_instance_ids: ["a", "b"] } },
+      { type: "PickWithDraftEffect", data: { seat: 0, effect_card_instance_id: "cog", card_instance_ids: ["c", "d"] } },
+    ]);
+
+    // Sibling: an id already in the pool is refused before any frame.
+    receive(ws, "DraftStateUpdate", { view: createMockDraftView({ pool: [cutoverCard("a")] }) });
+    await expect(adapter.submitPick(["e", "a"])).rejects.toMatchObject({ code: "PHASE_ERROR" });
+    expect(draftActions(ws)).toHaveLength(2);
+  });
+
+  it("announces the match identity and answers it once that match's GameStarted is accepted", async () => {
+    const { adapter, ws } = await created();
+    const starting: ServerDraftAdapterEvent[] = [];
+    adapter.onEvent((event) => {
+      if (event.type === "matchStarting") starting.push(event);
+    });
+    receive(ws, "DraftMatchStart", {
+      match_id: "m1", round: 1, game_code: FULL_KEY.game_code, full_key: FULL_KEY,
+      player_token: "match-token", your_player: 1, opponent_name: "Bo", opponent_player: 0,
+    });
+    expect(starting).toEqual([{
+      type: "matchStarting", matchId: "m1", fullKey: FULL_KEY, yourPlayer: 1, opponentPlayer: 0,
+      round: 1, opponentName: "Bo", gameCode: FULL_KEY.game_code,
+    }]);
+    expect(adapter.currentMatchIdentity).toBeNull();
+
+    // Hostile: a GameStarted for another full key is not this match's.
+    receive(ws, "GameStarted", {
+      state: matchState("other"), your_player: 1, full_key: { ...FULL_KEY, generation: FULL_KEY.generation + 1 },
+    });
+    expect(adapter.currentMatchIdentity).toBeNull();
+
+    receive(ws, "GameStarted", { state: matchState("m1"), your_player: 1, full_key: FULL_KEY });
+    expect(adapter.currentMatchIdentity).toEqual({ matchId: "m1", fullKey: FULL_KEY, yourPlayer: 1 });
+  });
+
+  it("announces the opponent's player the server assigned, and refuses a match without a valid one", async () => {
+    const MATCH_IDENTITY_REFUSED = "Server omitted a valid Full session identity for the draft match.";
+    const matchStart = (opponent: Record<string, unknown>) => ({
+      match_id: "m1", round: 1, game_code: FULL_KEY.game_code, full_key: FULL_KEY,
+      player_token: "match-token", your_player: 0, opponent_name: "Bo", ...opponent,
+    });
+    for (const [label, opponent] of [
+      ["missing", {}],
+      ["negative", { opponent_player: -1 }],
+      ["text", { opponent_player: "1" }],
+      ["the seat's own player", { opponent_player: 0 }],
+    ] as const) {
+      const { adapter, ws } = await created();
+      const events: ServerDraftAdapterEvent[] = [];
+      adapter.onEvent((event) => events.push(event));
+      receive(ws, "DraftMatchStart", matchStart(opponent));
+      expect({ label, events }).toEqual({ label, events: [{ type: "error", message: MATCH_IDENTITY_REFUSED }] });
+      expect(frames(ws).map(({ type }) => type)).not.toContain("ReconnectDraft");
+      expect(adapter.currentPhase).not.toBe("match");
+    }
+
+    // Reach: the same frame with a valid opponent starts the match, keyed by the
+    // wire's value, which no two-seat derivation from `your_player` gives.
+    const { adapter, ws } = await created();
+    const events: ServerDraftAdapterEvent[] = [];
+    adapter.onEvent((event) => events.push(event));
+    receive(ws, "DraftMatchStart", matchStart({ opponent_player: 3 }));
+    expect(events).toEqual([expect.objectContaining({ type: "matchStarting", yourPlayer: 0, opponentPlayer: 3 })]);
+    expect(frames(ws).map(({ type }) => type)).toContain("ReconnectDraft");
+    expect(adapter.currentPhase).toBe("match");
+  });
+});
+
+describe("ServerDraftAdapter — a seat's saved draft commands", () => {
+  const ENDPOINT = "ws://localhost:9374/ws";
+  const CODE = "FIFO01";
+  const TOKEN = "tok-seat-2";
+  const CREDENTIAL = { draftCode: CODE, playerToken: TOKEN, seatIndex: 2 };
+  const COMMAND_KEY = `phase-native-draft-command:${JSON.stringify([ENDPOINT, CODE, 2])}`;
+  const SAVE_FAILED = "Could not save draft recovery details";
+  const RECONNECTING = "The connection is being re-established; this action was not sent.";
+
+  // Core's own views of one session, seat 2: Q holds the seat's prompt
+  // (revision 2); W is the later review (revision 5, no prompt).
+  const contract = JSON.parse(readFileSync(resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    "../../../../fixtures/draft-contract/fifo_legacy_admission.json",
+  ), "utf8")) as { queued_view: DraftPlayerView; review_view: DraftPlayerView };
+  const Q = contract.queued_view;
+  const W = contract.review_view;
+  const Q_PROMPT = (Q as DraftPlayerView & { fifo: FifoPlayerView }).fifo.prompt_id!;
+  const SEAT = { endpoint: ENDPOINT, draftCode: CODE, seatIndex: 2, playerToken: TOKEN };
+  const adapters: ServerDraftAdapter[] = [];
+
+  function fresh(): ServerDraftAdapter {
+    const adapter = new ServerDraftAdapter(ENDPOINT, { stateCodecSessionProvider: null });
+    adapters.push(adapter);
+    return adapter;
+  }
+
+  function real(): typeof DraftPersistence {
+    if (commandStore.real === null) throw new Error("The persistence module was not loaded");
+    return commandStore.real;
+  }
+
+  function frames(ws: MockWebSocket): { type: string; data?: Record<string, unknown> }[] {
+    return ws.send.mock.calls.map(([raw]) => JSON.parse(raw as string) as { type: string; data?: Record<string, unknown> });
+  }
+
+  /** The exact text of every draft action written on `ws`. */
+  function actionTexts(ws: MockWebSocket): string[] {
+    return ws.send.mock.calls
+      .map(([raw]) => raw as string)
+      .filter((raw) => (JSON.parse(raw) as { type?: string }).type === "DraftAction");
+  }
+
+  function reattachFrames(ws: MockWebSocket): Record<string, unknown>[] {
+    return frames(ws).filter(({ type }) => type === "ReconnectDraft").map(({ data }) => data ?? {});
+  }
+
+  async function openUntilSetup(setupType: string): Promise<MockWebSocket> {
+    await vi.waitFor(() => expect(MockWebSocket.last).not.toBeNull());
+    const ws = MockWebSocket.last!;
+    ws.dispatchSynthetic("message", SERVER_HELLO);
+    await vi.waitFor(() => expect(frames(ws).map(({ type }) => type)).toContain(setupType));
+    return ws;
+  }
+
+  /**
+   * An adapter holding seat 2, joined on Q; `generation` is the stream its join
+   * was granted, or none, and `readings` what the server published beside the view.
+   */
+  async function joined(
+    generation: number | undefined,
+    view: DraftPlayerView = Q,
+    readings?: NativeDraftReadings,
+  ): Promise<{ adapter: ServerDraftAdapter; ws: MockWebSocket }> {
+    MockWebSocket.last = null;
+    const adapter = fresh();
+    const joining = adapter.joinDraft(CODE, "Cara");
+    const ws = await openUntilSetup("JoinDraftWithPassword");
+    acceptCommand(ws, "JoinDraftWithPassword", {
+      type: "Joined",
+      data: {
+        draft_code: CODE, player_token: TOKEN, seat_index: 2, view,
+        ...(readings !== undefined ? { readings } : {}),
+        ...(generation !== undefined ? { stream_generation: generation } : {}),
+      },
+    });
+    await joining;
+    return { adapter, ws };
+  }
+
+  /** A selection on Q's prompt, which asks one pick. */
+  function selectOnQ(adapter: ServerDraftAdapter): Promise<DraftPlayerView> {
+    return adapter.select({
+      prompt_id: Q_PROMPT, picked_card_instance_ids: ["s2-r0-a"], burned_card_instance_ids: [], effect_card_instance_ids: [],
+    });
+  }
+
+  async function storedCommand(): Promise<PendingNativeDraftCommand | null> {
+    const loaded = await real().loadPendingNativeDraftCommand(SEAT);
+    return loaded.type === "present" ? loaded.record : null;
+  }
+
+  /** A selection saved and written on a seat granted `generation`, with no answer yet. */
+  async function sentSelection(adapter: ServerDraftAdapter, ws: MockWebSocket) {
+    const outcome = trackRejection(selectOnQ(adapter));
+    await vi.waitFor(() => expect(actionTexts(ws)).toHaveLength(1));
+    const record = (await storedCommand())!;
+    expect(record.frame).toBe(actionTexts(ws)[0]);
+    return { outcome, record };
+  }
+
+  /** Closes `ws` as the transport reports a lost connection. */
+  function lose(ws: MockWebSocket): void {
+    ws.readyState = MockWebSocket.CLOSED;
+    ws.dispatchSynthetic("close");
+  }
+
+  /** A fresh adapter's reattach from the stored credential, its setup written and unanswered. */
+  async function freshReattach() {
+    MockWebSocket.last = null;
+    const adapter = fresh();
+    const views: DraftPlayerView[] = [];
+    const events: ServerDraftAdapterEvent[] = [];
+    adapter.onEvent((event) => {
+      events.push(event);
+      if (event.type === "draftViewUpdated") views.push(event.view);
+    });
+    const reconnecting = adapter.reconnectDraft(CREDENTIAL);
+    void reconnecting.catch(() => undefined);
+    const ws = await openUntilSetup("ReconnectDraft");
+    return { adapter, ws, reconnecting, views, events };
+  }
+
+  function gate<T>() {
+    let release!: (value: T) => void;
+    const promise = new Promise<T>((resolve) => { release = resolve; });
+    return { promise, release };
+  }
+
+  /** A saved frame of `action` under (`generation`, `requestId`). */
+  function savedFrame(generation: number, requestId: number, action: unknown): string {
+    return JSON.stringify({
+      type: "DraftAction",
+      data: { draft_code: CODE, action, request_id: requestId, stream_generation: generation },
+    });
+  }
+
+  beforeEach(() => {
+    MockWebSocket.last = null;
+  });
+
+  afterEach(() => {
+    for (const adapter of adapters.splice(0)) adapter.dispose();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("saves a granted seat's action before it writes it", async () => {
+    const { adapter, ws } = await joined(3);
+    const held = gate<void>();
+    commandStore.save.mockImplementationOnce(async (input: DraftPersistence.NativeDraftCommand) => {
+      await held.promise;
+      return real().savePendingNativeDraftCommand(input);
+    });
+    const selecting = selectOnQ(adapter);
+    await vi.waitFor(() => expect(commandStore.save).toHaveBeenCalledTimes(1));
+    await drainArt();
+    expect(actionTexts(ws)).toEqual([]);
+
+    held.release();
+    await vi.waitFor(() => expect(actionTexts(ws)).toHaveLength(1));
+    const record = await storedCommand();
+    expect(actionTexts(ws)[0]).toBe(record?.frame);
+    const written = JSON.parse(actionTexts(ws)[0]!) as { data: Record<string, unknown> };
+    expect(written.data.stream_generation).toBe(3);
+    expect(written.data.request_id).toBe(record?.requestId);
+    expect(record).toMatchObject({ generation: 3, playerToken: TOKEN });
+
+    acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: Q_PROMPT, view: W } });
+    await expect(selecting).resolves.toEqual(W);
+  });
+
+  it("sends nothing when the action cannot be saved", async () => {
+    const { adapter, ws } = await joined(3);
+    commandStore.save.mockRejectedValueOnce(new Error("storage unavailable"));
+    await expect(selectOnQ(adapter)).rejects.toMatchObject({
+      code: AdapterErrorCode.ACTION_NOT_SENT, message: SAVE_FAILED,
+    });
+    // Reach: the save was attempted.
+    expect(commandStore.save).toHaveBeenCalledTimes(1);
+    expect(actionTexts(ws)).toEqual([]);
+
+    // Positive: the same seat's next selection, saved, is sent.
+    const selecting = trackRejection(selectOnQ(adapter));
+    await vi.waitFor(() => expect(actionTexts(ws)).toHaveLength(1));
+    void selecting;
+  });
+
+  it("sends nothing when the store refuses the write", async () => {
+    const { adapter, ws } = await joined(3);
+    const put = IDBObjectStore.prototype.put;
+    const refusing = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+      this: IDBObjectStore,
+      value: unknown,
+      key?: IDBValidKey,
+    ) {
+      if (key === COMMAND_KEY) throw new DOMException("refused", "UnknownError");
+      return put.call(this, value, key);
+    });
+    await expect(selectOnQ(adapter)).rejects.toMatchObject({
+      code: AdapterErrorCode.ACTION_NOT_SENT, message: SAVE_FAILED,
+    });
+    // Reach: the real save tried the record's key.
+    expect(refusing).toHaveBeenCalledWith(expect.anything(), COMMAND_KEY);
+    expect(actionTexts(ws)).toEqual([]);
+    refusing.mockRestore();
+    await expect(idbGet(COMMAND_KEY, getDraftStore())).resolves.toBeUndefined();
+  });
+
+  it.each([
+    ["startDraft", (adapter: ServerDraftAdapter) => adapter.startDraft(), null],
+    ["select", (adapter: ServerDraftAdapter) => selectOnQ(adapter), Q_PROMPT],
+    ["submitPick", (adapter: ServerDraftAdapter) => adapter.submitPick(["s2-r0-a"]), null],
+    [
+      "submitPickWithDraftEffect",
+      (adapter: ServerDraftAdapter) => adapter.submitPickWithDraftEffect("cogwork", ["s2-r0-a", "s2-r0-z"]),
+      null,
+    ],
+    ["submitSharedStackDecision", (adapter: ServerDraftAdapter) => adapter.submitSharedStackDecision(0, "Take"), null],
+    ["submitDeck", (adapter: ServerDraftAdapter) => adapter.submitDeck(["Plains"], []), null],
+    ["replaceSeatWithBot", (adapter: ServerDraftAdapter) => adapter.replaceSeatWithBot(2), null],
+    ["advanceRound", (adapter: ServerDraftAdapter) => adapter.advanceRound(), null],
+    ["overrideMatchResult (a draw)", (adapter: ServerDraftAdapter) => adapter.overrideMatchResult("m1", null), null],
+    ["overrideMatchResult (a winner)", (adapter: ServerDraftAdapter) => adapter.overrideMatchResult("m1", 3), null],
+    ["requestPause", (adapter: ServerDraftAdapter) => adapter.requestPause(), null],
+    ["requestResume", (adapter: ServerDraftAdapter) => adapter.requestResume(), null],
+  ] as const)("saves and sends %s on a granted seat", async (_method, act, prompt) => {
+    const { adapter, ws } = await joined(3);
+    const acting = act(adapter);
+    await vi.waitFor(() => expect(actionTexts(ws)).toHaveLength(1));
+    expect(commandStore.save).toHaveBeenCalledTimes(1);
+    const record = await storedCommand();
+    expect(actionTexts(ws)).toEqual([record?.frame]);
+    if (_method in HOST_COMMAND_ACTIONS) {
+      expect((JSON.parse(record!.frame) as { data: { action: unknown } }).data.action)
+        .toEqual(HOST_COMMAND_ACTIONS[_method as keyof typeof HOST_COMMAND_ACTIONS]);
+    }
+    if (_method === "submitPickWithDraftEffect") {
+      expect((JSON.parse(record!.frame) as { data: { action: unknown } }).data.action).toEqual({
+        type: "PickWithDraftEffect",
+        data: { seat: 2, effect_card_instance_id: "cogwork", card_instance_ids: ["s2-r0-a", "s2-r0-z"] },
+      });
+    }
+    acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: prompt, view: Q } });
+    await expect(acting).resolves.toEqual(Q);
+  });
+
+  /** The host commands' actions, verbatim in draft-core's serde shapes. */
+  const HOST_COMMAND_ACTIONS = {
+    replaceSeatWithBot: { type: "ReplaceSeatWithBot", data: { seat: 2 } },
+    advanceRound: { type: "AdvanceRound" },
+    "overrideMatchResult (a draw)": { type: "ReportMatchResult", data: { match_id: "m1", winner_seat: null } },
+    "overrideMatchResult (a winner)": { type: "ReportMatchResult", data: { match_id: "m1", winner_seat: 3 } },
+    requestPause: { type: "Control", data: { control: { type: "Pause", reason: "PausedByHost" } } },
+    requestResume: { type: "Control", data: { control: { type: "Resume" } } },
+  } as const;
+
+  /** A lobby view whose seat 1 is open, or a published bot. */
+  function lobbyView(seat1Bot: boolean): DraftPlayerView {
+    const seat = (index: number, name: string, isBot = false) => ({
+      seat_index: index, display_name: name, is_bot: isBot, connected: name !== "", has_submitted_deck: false,
+      pick_status: "NotDrafting" as const, active_pack_count: 0, drafted_card_count: 0, face_up_draft_cards: [],
+    });
+    return createMockDraftView({
+      status: "Lobby",
+      seats: [seat(0, "Host"), seat1Bot ? seat(1, "Seat 2", true) : seat(1, ""), seat(2, "Cara")],
+    });
+  }
+
+  it("writes the native host's commands as draft actions", async () => {
+    const { adapter, ws } = await joined(undefined, lobbyView(false));
+    const commands: [string, () => Promise<DraftPlayerView>][] = [
+      ["replaceSeatWithBot", () => adapter.replaceSeatWithBot(2)],
+      ["advanceRound", () => adapter.advanceRound()],
+      ["overrideMatchResult (a draw)", () => adapter.overrideMatchResult("m1", null)],
+      ["overrideMatchResult (a winner)", () => adapter.overrideMatchResult("m1", 3)],
+      ["requestPause", () => adapter.requestPause()],
+      ["requestResume", () => adapter.requestResume()],
+    ];
+    for (const [index, [name, act]] of commands.entries()) {
+      const acting = trackRejection(act());
+      // A legacy seat writes it within the call, in these bytes, and saves nothing.
+      const requestId = sentRequestId(ws as MockWebSocket, "DraftAction");
+      expect(actionTexts(ws)[index]).toBe(JSON.stringify({
+        type: "DraftAction",
+        data: {
+          draft_code: CODE,
+          action: HOST_COMMAND_ACTIONS[name as keyof typeof HOST_COMMAND_ACTIONS],
+          request_id: requestId,
+        },
+      }));
+      // Another command's result settles nothing.
+      acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: null, view: lobbyView(false) } }, requestId + 100);
+      expect(await acting()).toBe("never settled");
+      acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: null, view: lobbyView(false) } }, requestId);
+      expect(await acting()).toEqual({ resolvedWith: expect.objectContaining({ status: "Lobby" }) });
+    }
+    expect(commandStore.save).not.toHaveBeenCalled();
+  });
+
+  it("a lobby publication settles no pending host command", async () => {
+    const { adapter, ws } = await joined(undefined, lobbyView(false));
+    const replacing = trackRejection(adapter.replaceSeatWithBot(1));
+    expect(actionTexts(ws)).toHaveLength(1);
+    // Reach: the publication is admitted and displayed.
+    await receiveDraftView(adapter, ws as MockWebSocket, lobbyView(true));
+    expect(adapter.currentDraftView?.seats[1]?.is_bot).toBe(true);
+    expect(await replacing()).toBe("never settled");
+    answerApplied(ws as MockWebSocket, lobbyView(true));
+    expect(await replacing()).toEqual({ resolvedWith: expect.objectContaining({ status: "Lobby" }) });
+  });
+
+  it("translates the server's refusal of a replacement whose game is running", async () => {
+    // The server's own text, read from its source: a rewording there fails here.
+    const source = readFileSync(resolve(repoRoot(), "crates/server-core/src/draft_session.rs"), "utf8");
+    const reason = /pub const REPLACE_WAITS_FOR_THE_SEATS_GAME: &str =\s*"([^"]*)";/.exec(source)?.[1];
+    expect(reason).toBe(REPLACE_WAITS_FOR_THE_SEATS_GAME);
+
+    const { adapter, ws } = await joined(undefined, lobbyView(false));
+    const replacing = adapter.replaceSeatWithBot(2);
+    // Reach: the frame was written.
+    expect(actionTexts(ws)).toHaveLength(1);
+    answerRejected(ws as MockWebSocket, "DraftAction", reason!);
+    await expect(replacing).rejects.toMatchObject({
+      code: AdapterErrorCode.ACTION_REJECTED, message: "Waiting for match results...",
+    });
+
+    // Another reason is shown as written.
+    const advancing = adapter.advanceRound();
+    answerRejected(ws as MockWebSocket, "DraftAction", "refused by core");
+    await expect(advancing).rejects.toMatchObject({ code: AdapterErrorCode.ACTION_REJECTED, message: "refused by core" });
+  });
+
+  it("a legacy seat sends at once and stores nothing", async () => {
+    const legacy = createMockDraftView({ pick_number: 1 });
+    const { adapter, ws } = await joined(undefined, legacy);
+    const picking = adapter.submitPick(["x"]);
+    // Written within the call, in the base bytes.
+    const requestId = sentRequestId(ws as MockWebSocket, "DraftAction");
+    expect(actionTexts(ws)).toEqual([JSON.stringify({
+      type: "DraftAction",
+      data: { draft_code: CODE, action: { type: "Pick", data: { seat: 2, card_instance_ids: ["x"] } }, request_id: requestId },
+    })]);
+    expect(commandStore.save).not.toHaveBeenCalled();
+    answerApplied(ws, createMockDraftView({ pick_number: 2 }));
+    await picking;
+    await expect(real().loadPendingNativeDraftCommand(SEAT)).resolves.toEqual({ type: "absent" });
+
+    // During a match transition's reattach the legacy readiness check is unchanged.
+    receive(ws, "DraftMatchStart", {
+      match_id: "m1", round: 1, game_code: FULL_KEY.game_code, full_key: FULL_KEY,
+      player_token: TOKEN, your_player: 0, opponent_name: "Bo", opponent_player: 1,
+    });
+    expect(reattachFrames(ws)).toHaveLength(1);
+    const during = adapter.submitPick(["y"]);
+    expect(actionTexts(ws)).toHaveLength(2);
+    answerApplied(ws, createMockDraftView({ pick_number: 3 }));
+    await during;
+
+    // A legacy seat's own reattach reads no store and asks nothing.
+    MockWebSocket.last = null;
+    const reconnecting = adapter.reconnectDraft();
+    void reconnecting.catch(() => undefined);
+    const candidate = await openUntilSetup("ReconnectDraft");
+    expect(commandStore.load).not.toHaveBeenCalled();
+    expect(reattachFrames(candidate)).toHaveLength(1);
+    expect(reattachFrames(candidate)[0]).not.toHaveProperty("pending_command");
+  });
+
+  it("leaves nothing to ask about once the action is answered", async () => {
+    const { adapter, ws } = await joined(3);
+    const { outcome } = await sentSelection(adapter, ws);
+    acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: Q_PROMPT, view: W } });
+    expect(await outcome()).toEqual({ resolvedWith: W });
+    await vi.waitFor(async () => expect(await storedCommand()).toBeNull());
+
+    const { ws: next } = await freshReattach();
+    expect(reattachFrames(next)).toHaveLength(1);
+    expect(reattachFrames(next)[0]).not.toHaveProperty("pending_command");
+  });
+
+  it("a fresh reattach asks about the unanswered command", async () => {
+    const { adapter, ws } = await joined(3);
+    const { outcome, record } = await sentSelection(adapter, ws);
+    lose(ws);
+    expect(await outcome()).toMatchObject({ code: "WS_CLOSED" });
+    expect(await storedCommand()).toEqual(record);
+
+    const { adapter: reattached, ws: next, reconnecting, views } = await freshReattach();
+    expect(reattachFrames(next)).toEqual([{
+      draft_code: CODE, player_token: TOKEN, request_id: sentRequestId(next, "ReconnectDraft"),
+      pending_command: { stream_generation: 3, request_id: record.requestId },
+    }]);
+    acceptCommand(next, "ReconnectDraft", {
+      type: "Reconnected",
+      data: { view: W, stream_generation: 4, pending_command: { type: "Committed", data: { prompt_id: Q_PROMPT, view: Q } } },
+    });
+    await expect(reconnecting).resolves.toBeUndefined();
+    expect(reattached.currentDraftView).toEqual(W);
+    expect(views).toEqual([W]);
+    // Reach: the outcome's prompt matched, so Committed cleared the record.
+    await vi.waitFor(async () => expect(await storedCommand()).toBeNull());
+  });
+
+  it.each([
+    ["NotCommitted", { type: "NotCommitted" }, "cleared"],
+    ["ReceiptExpired", { type: "ReceiptExpired" }, "cleared"],
+    ["no outcome", undefined, "kept"],
+  ] as const)("answers a fresh reattach's question: %s", async (_label, answer, expected) => {
+    const { adapter, ws } = await joined(3);
+    const { outcome, record } = await sentSelection(adapter, ws);
+    lose(ws);
+    await outcome();
+
+    const { adapter: reattached, ws: next, reconnecting, views } = await freshReattach();
+    expect(reattachFrames(next)[0]).toHaveProperty("pending_command");
+    acceptCommand(next, "ReconnectDraft", {
+      type: "Reconnected",
+      data: { view: Q, stream_generation: 4, ...(answer !== undefined ? { pending_command: answer } : {}) },
+    });
+    await expect(reconnecting).resolves.toBeUndefined();
+    expect(reattached.currentDraftView).toEqual(Q);
+    expect(views).toEqual([Q]);
+    if (expected === "cleared") {
+      await vi.waitFor(async () => expect(await storedCommand()).toBeNull());
+    } else {
+      await drainArt();
+      await new Promise((settle) => setTimeout(settle, 20));
+      expect(await storedCommand()).toEqual(record);
+    }
+  });
+
+  it("checks a recovered result before it installs it", async () => {
+    // Labelled hostile: the server answers a key with its own receipt's prompt,
+    // and core sends seat 2 no view of another seat's prompt.
+    for (const arm of ["another prompt", "a refused view"] as const) {
+      const { adapter, ws } = await joined(3);
+      const { outcome } = await sentSelection(adapter, ws);
+      lose(ws);
+      await outcome();
+
+      const { adapter: reattached, ws: next, reconnecting, views, events } = await freshReattach();
+      const recovered = arm === "another prompt"
+        ? { prompt_id: null, view: W }
+        : {
+          prompt_id: Q_PROMPT,
+          view: {
+            ...Q,
+            fifo: { ...(Q as DraftPlayerView & { fifo: FifoPlayerView }).fifo, prompt_id: { ...Q_PROMPT, seat: 3 } },
+          } as DraftPlayerView,
+        };
+      acceptCommand(next, "ReconnectDraft", {
+        type: "Reconnected",
+        data: { view: Q, stream_generation: 4, pending_command: { type: "Committed", data: recovered } },
+      });
+      await expect(reconnecting).resolves.toBeUndefined();
+      // Positive: the reattach's own view is installed in both arms.
+      expect(reattached.currentDraftView).toEqual(Q);
+      expect(views).toEqual([Q]);
+      if (arm === "a refused view") {
+        expect(events).toContainEqual({ type: "incompatible", failure: expect.objectContaining({ code: "fifo_flow" }) });
+      } else {
+        expect(events.map(({ type }) => type)).not.toContain("incompatible");
+      }
+      await vi.waitFor(async () => expect(await storedCommand()).toBeNull());
+    }
+  });
+
+  it("resends the same bytes while the action's result is unsaved", async () => {
+    const { adapter, ws } = await joined(3);
+    const { outcome } = await sentSelection(adapter, ws);
+    const text = actionTexts(ws)[0]!;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    refuseCommand(ws, "DraftAction", { type: "ResultUnsaved" });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(actionTexts(ws)).toEqual([text]);
+    // The resend is the same command: a match transition's reattach does not hold it.
+    receive(ws, "DraftMatchStart", {
+      match_id: "m1", round: 1, game_code: FULL_KEY.game_code, full_key: FULL_KEY,
+      player_token: TOKEN, your_player: 0, opponent_name: "Bo", opponent_player: 1,
+    });
+    expect(reattachFrames(ws)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(actionTexts(ws)).toEqual([text, text]);
+    vi.useRealTimers();
+    expect(await outcome()).toBe("never settled");
+
+    acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: Q_PROMPT, view: W } });
+    expect(await outcome()).toEqual({ resolvedWith: W });
+    await vi.waitFor(async () => expect(await storedCommand()).toBeNull());
+  });
+
+  it("a resent legacy action's result never displaces a later view", async () => {
+    const opening = createMockDraftView({ pick_number: 0 });
+    const original = createMockDraftView({ pick_number: 1 });
+    const later = createMockDraftView({ pick_number: 2 });
+    const { adapter, ws } = await joined(3, opening);
+    const views: DraftPlayerView[] = [];
+    adapter.onEvent((event) => {
+      if (event.type === "draftViewUpdated") views.push(event.view);
+    });
+    const outcome = trackRejection(adapter.submitPick(["x"]));
+    await vi.waitFor(() => expect(actionTexts(ws)).toHaveLength(1));
+    refuseCommand(ws, "DraftAction", { type: "ResultUnsaved" });
+    // Another seat's operation released the held result: a later view arrives.
+    receive(ws, "DraftStateUpdate", { view: later });
+    await vi.waitFor(() => expect(adapter.currentDraftView).toEqual(later));
+
+    acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: null, view: original } });
+    // The command settles with its own result; the later view stays displayed.
+    expect(await outcome()).toEqual({ resolvedWith: original });
+    expect(adapter.currentDraftView).toEqual(later);
+    expect(views).toEqual([later]);
+    // Reach: the durable path ran, so the answer cleared the saved record.
+    await vi.waitFor(async () => expect(await storedCommand()).toBeNull());
+  });
+
+  it("a resent legacy action's result shows when nothing newer arrived", async () => {
+    const opening = createMockDraftView({ pick_number: 0 });
+    const original = createMockDraftView({ pick_number: 1 });
+    const { adapter, ws } = await joined(3, opening);
+    const outcome = trackRejection(adapter.submitPick(["x"]));
+    await vi.waitFor(() => expect(actionTexts(ws)).toHaveLength(1));
+    refuseCommand(ws, "DraftAction", { type: "ResultUnsaved" });
+
+    acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: null, view: original } });
+    expect(await outcome()).toEqual({ resolvedWith: original });
+    expect(adapter.currentDraftView).toEqual(original);
+    await vi.waitFor(async () => expect(await storedCommand()).toBeNull());
+  });
+
+  it("stops resending when the socket closes", async () => {
+    const { adapter, ws } = await joined(3);
+    const { outcome, record } = await sentSelection(adapter, ws);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    refuseCommand(ws, "DraftAction", { type: "ResultUnsaved" });
+    lose(ws);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(actionTexts(ws)).toHaveLength(1);
+    vi.useRealTimers();
+    expect(await outcome()).toMatchObject({ code: "WS_CLOSED" });
+    expect(await storedCommand()).toEqual(record);
+  });
+
+  it("an unavailable store opens no socket for a fresh reattach", async () => {
+    commandStore.load.mockResolvedValueOnce({ type: "readFailure", error: new Error("unavailable") });
+    const opened = openedUrls.length;
+    const adapter = fresh();
+    await expect(adapter.reconnectDraft(CREDENTIAL)).rejects.toMatchObject({
+      code: AdapterErrorCode.ACTION_NOT_SENT, message: SAVE_FAILED,
+    });
+    expect(commandStore.load).toHaveBeenCalledTimes(1);
+    expect(openedUrls.length).toBe(opened);
+    expect(MockWebSocket.last).toBeNull();
+
+    // Positive: with the store readable and empty, a socket opens and nothing is asked.
+    const { ws } = await freshReattach();
+    expect(reattachFrames(ws)).toHaveLength(1);
+    expect(reattachFrames(ws)[0]).not.toHaveProperty("pending_command");
+  });
+
+  it.each(["i: a match transition", "ii: a transition the unwritten reattach left", "iii: an incumbent swap"] as const)(
+    "a reattach holds durable sends until its result (%s)",
+    async (arm) => {
+      const matchStart = (matchId: string) => ({
+        match_id: matchId, round: 1, game_code: FULL_KEY.game_code, full_key: FULL_KEY,
+        player_token: TOKEN, your_player: 0, opponent_name: "Bo", opponent_player: 1,
+      });
+      const { adapter, ws } = await joined(arm === "iii: an incumbent swap" ? 2 : 3);
+      let answering = ws;
+      let reconnecting: Promise<void> | null = null;
+      if (arm === "i: a match transition") {
+        receive(ws, "DraftMatchStart", matchStart("m1"));
+      } else if (arm === "ii: a transition the unwritten reattach left") {
+        MockWebSocket.last = null;
+        reconnecting = adapter.reconnectDraft();
+        void reconnecting.catch(() => undefined);
+        const candidate = MockWebSocket.last!;
+        let failWrite!: (error: Error) => void;
+        candidate.sendReceipt = vi.fn(() => new Promise<void>((_, reject) => { failWrite = reject; }));
+        candidate.dispatchSynthetic("message", SERVER_HELLO);
+        await vi.waitFor(() => expect(candidate.sendReceipt).toHaveBeenCalledOnce());
+        receive(ws, "DraftMatchStart", matchStart("m1"));
+        failWrite(new Error("write failed"));
+        await expect(reconnecting).rejects.toMatchObject({ message: "Failed to send setup frame" });
+        // The incumbent attached the transition itself.
+        expect(reattachFrames(ws)).toHaveLength(1);
+      } else {
+        receive(ws, "DraftMatchStart", matchStart("m1"));
+        acceptCommand(ws, "ReconnectDraft", { type: "Reconnected", data: { view: Q, stream_generation: 3 } });
+        MockWebSocket.last = null;
+        reconnecting = adapter.reconnectDraft();
+        void reconnecting.catch(() => undefined);
+        const candidate = await openUntilSetup("ReconnectDraft");
+        // The candidate is confirmed by the current match's transition: no
+        // match reattach is sent, and the reattach's own result is still due.
+        receive(candidate, "DraftMatchStart", matchStart("m1"));
+        await drainArt();
+        expect(reattachFrames(candidate)).toHaveLength(1);
+        answering = candidate;
+        // Hostile: a result carrying the reattach's id on the retired incumbent changes nothing.
+        receive(ws, "DraftCommandAccepted", {
+          request_id: sentRequestId(candidate, "ReconnectDraft"),
+          result: { type: "Reconnected", data: { view: W, stream_generation: 9 } },
+        });
+      }
+      const saves = commandStore.save.mock.calls.length;
+      await expect(selectOnQ(adapter)).rejects.toMatchObject({
+        code: AdapterErrorCode.ACTION_NOT_SENT, message: RECONNECTING,
+      });
+      expect(actionTexts(ws)).toEqual([]);
+      expect(actionTexts(answering)).toEqual([]);
+      expect(commandStore.save.mock.calls.length).toBe(saves);
+
+      acceptCommand(answering, "ReconnectDraft", { type: "Reconnected", data: { view: Q, stream_generation: 4 } });
+      if (reconnecting !== null && arm === "iii: an incumbent swap") await reconnecting;
+      // Positive: the next selection is saved and sent under the new generation.
+      const selecting = trackRejection(selectOnQ(adapter));
+      await vi.waitFor(() => expect(actionTexts(answering)).toHaveLength(1));
+      expect(commandStore.save.mock.calls.length).toBe(saves + 1);
+      expect((JSON.parse(actionTexts(answering)[0]!) as { data: Record<string, unknown> }).data.stream_generation).toBe(4);
+      expect(await storedCommand()).toMatchObject({ generation: 4 });
+      void selecting;
+    },
+  );
+
+  it("a displaced tab's save does not replace the current tab's record", async () => {
+    const { adapter: first, ws: firstWs } = await joined(3);
+    const { adapter: second, ws: secondWs } = await joined(4);
+    const { record: current } = await sentSelection(second, secondWs);
+    expect(current.generation).toBe(4);
+
+    await expect(selectOnQ(first)).rejects.toMatchObject({
+      code: AdapterErrorCode.ACTION_NOT_SENT, message: SAVE_FAILED,
+    });
+    // Reach: the displaced tab's save ran and was superseded.
+    await expect(commandStore.save.mock.results.at(-1)!.value).resolves.toBe("superseded");
+    expect(actionTexts(firstWs)).toEqual([]);
+    expect(await storedCommand()).toEqual(current);
+
+    const { ws: next } = await freshReattach();
+    expect(reattachFrames(next)[0]).toMatchObject({
+      pending_command: { stream_generation: 4, request_id: current.requestId },
+    });
+  });
+
+  it("a displaced tab's save racing the current tab's does not replace its record", async () => {
+    const { adapter: first, ws: firstWs } = await joined(3);
+    const { adapter: second, ws: secondWs } = await joined(4);
+    const held = gate<void>();
+    const saveOnRelease = async (input: DraftPersistence.NativeDraftCommand) => {
+      await held.promise;
+      return real().savePendingNativeDraftCommand(input);
+    };
+    commandStore.save.mockImplementationOnce(saveOnRelease).mockImplementationOnce(saveOnRelease);
+    const current = trackRejection(selectOnQ(second));
+    const displaced = trackRejection(selectOnQ(first));
+    // Both saves have begun before either completes: the current tab's first.
+    await vi.waitFor(() => expect(commandStore.save).toHaveBeenCalledTimes(2));
+    expect(commandStore.save.mock.calls.map(([input]) => (input as DraftPersistence.NativeDraftCommand).generation))
+      .toEqual([4, 3]);
+    held.release();
+    const answers = await Promise.all(commandStore.save.mock.results.map(({ value }) => value as Promise<unknown>));
+
+    const record = await storedCommand();
+    expect(record).toMatchObject({ generation: 4, playerToken: TOKEN });
+    await vi.waitFor(() => expect(actionTexts(secondWs)).toHaveLength(1));
+    expect(actionTexts(secondWs)).toEqual([record?.frame]);
+    expect(answers).toEqual(["saved", "superseded"]);
+    expect(await displaced()).toMatchObject({ code: AdapterErrorCode.ACTION_NOT_SENT, message: SAVE_FAILED });
+    expect(actionTexts(firstWs)).toEqual([]);
+    void current;
+  });
+
+  it("a socket lost during the save writes nothing and keeps the record", async () => {
+    const { adapter, ws } = await joined(3);
+    const held = gate<void>();
+    commandStore.save.mockImplementationOnce(async (input: DraftPersistence.NativeDraftCommand) => {
+      await held.promise;
+      return real().savePendingNativeDraftCommand(input);
+    });
+    const sends = ws.send.mock.calls.length;
+    const outcome = trackRejection(selectOnQ(adapter));
+    await vi.waitFor(() => expect(commandStore.save).toHaveBeenCalledTimes(1));
+    lose(ws);
+    held.release();
+    expect(await outcome()).toMatchObject({ code: "WS_CLOSED" });
+    await vi.waitFor(async () => expect(await storedCommand()).not.toBeNull());
+    expect(ws.send.mock.calls.length).toBe(sends);
+    const record = (await storedCommand())!;
+
+    const { ws: next, reconnecting } = await freshReattach();
+    expect(reattachFrames(next)[0]).toMatchObject({
+      pending_command: { stream_generation: 3, request_id: record.requestId },
+    });
+    acceptCommand(next, "ReconnectDraft", {
+      type: "Reconnected", data: { view: Q, stream_generation: 4, pending_command: { type: "NotCommitted" } },
+    });
+    await reconnecting;
+    await vi.waitFor(async () => expect(await storedCommand()).toBeNull());
+  });
+
+  it("a reattach that begins during the save writes nothing", async () => {
+    const { adapter, ws } = await joined(3);
+    const held = gate<void>();
+    commandStore.save.mockImplementationOnce(async (input: DraftPersistence.NativeDraftCommand) => {
+      await held.promise;
+      return real().savePendingNativeDraftCommand(input);
+    });
+    const outcome = trackRejection(selectOnQ(adapter));
+    await vi.waitFor(() => expect(commandStore.save).toHaveBeenCalledTimes(1));
+    receive(ws, "DraftMatchStart", {
+      match_id: "m1", round: 1, game_code: FULL_KEY.game_code, full_key: FULL_KEY,
+      player_token: TOKEN, your_player: 0, opponent_name: "Bo", opponent_player: 1,
+    });
+    expect(reattachFrames(ws)).toHaveLength(1);
+    held.release();
+    // The real save runs after the release; its answer precedes the outcome.
+    await expect(commandStore.save.mock.results[0]!.value).resolves.toBe("saved");
+    expect(await outcome()).toMatchObject({ code: AdapterErrorCode.ACTION_NOT_SENT, message: RECONNECTING });
+    expect(actionTexts(ws)).toEqual([]);
+    await vi.waitFor(async () => expect(await storedCommand()).not.toBeNull());
+  });
+
+  it("a generation granted during the save holds the action back and keeps it to ask about", async () => {
+    const { adapter, ws } = await joined(3);
+    const held = gate<void>();
+    commandStore.save.mockImplementationOnce(async (input: DraftPersistence.NativeDraftCommand) => {
+      await held.promise;
+      return real().savePendingNativeDraftCommand(input);
+    });
+    const outcome = trackRejection(selectOnQ(adapter));
+    await vi.waitFor(() => expect(commandStore.save).toHaveBeenCalledTimes(1));
+    // The match transition's reattach is sent and answered before the save
+    // ends: the seat now holds generation 4 and no reattach is outstanding.
+    receive(ws, "DraftMatchStart", {
+      match_id: "m1", round: 1, game_code: FULL_KEY.game_code, full_key: FULL_KEY,
+      player_token: TOKEN, your_player: 0, opponent_name: "Bo", opponent_player: 1,
+    });
+    expect(reattachFrames(ws)).toHaveLength(1);
+    acceptCommand(ws, "ReconnectDraft", { type: "Reconnected", data: { view: Q, stream_generation: 4 } });
+    held.release();
+    await expect(commandStore.save.mock.results[0]!.value).resolves.toBe("saved");
+    expect(await outcome()).toMatchObject({ code: AdapterErrorCode.ACTION_NOT_SENT, message: RECONNECTING });
+    expect(actionTexts(ws)).toEqual([]);
+    const record = (await storedCommand())!;
+    expect(record).toMatchObject({ generation: 3 });
+
+    // The seat's next reattach asks about the action it saved and never sent.
+    MockWebSocket.last = null;
+    void adapter.reconnectDraft().catch(() => undefined);
+    const candidate = await openUntilSetup("ReconnectDraft");
+    expect(reattachFrames(candidate)[0]).toMatchObject({
+      pending_command: { stream_generation: 3, request_id: record.requestId },
+    });
+  });
+
+  it("a socket closing during the save writes nothing and announces nothing", async () => {
+    const { adapter, ws } = await joined(3);
+    const errors: string[] = [];
+    adapter.onEvent((event) => {
+      if (event.type === "error") errors.push(event.message);
+    });
+    const held = gate<void>();
+    commandStore.save.mockImplementationOnce(async (input: DraftPersistence.NativeDraftCommand) => {
+      await held.promise;
+      return real().savePendingNativeDraftCommand(input);
+    });
+    const sends = ws.send.mock.calls.length;
+    const outcome = trackRejection(selectOnQ(adapter));
+    await vi.waitFor(() => expect(commandStore.save).toHaveBeenCalledTimes(1));
+    // The transport has begun closing; its close event has not arrived.
+    ws.readyState = MockWebSocket.CLOSING;
+    held.release();
+    await expect(commandStore.save.mock.results[0]!.value).resolves.toBe("saved");
+    expect(await outcome()).toMatchObject({ code: "WS_CLOSED", message: "Failed to send draft action" });
+    expect(ws.send.mock.calls.length).toBe(sends);
+    // Settled before any write was tried, so no write failure is announced.
+    expect(errors).toEqual([]);
+    expect(await storedCommand()).toMatchObject({ generation: 3 });
+  });
+
+  it("an action started after the socket closed saves nothing over the sent one", async () => {
+    const { adapter, ws } = await joined(3);
+    const { outcome, record } = await sentSelection(adapter, ws);
+    lose(ws);
+    expect(await outcome()).toMatchObject({ code: "WS_CLOSED" });
+    await expect(selectOnQ(adapter)).rejects.toMatchObject({ code: "WS_CLOSED", message: "Failed to send draft action" });
+    expect(commandStore.save).toHaveBeenCalledTimes(1);
+    expect(await storedCommand()).toEqual(record);
+  });
+
+  it("a fresh reattach with a malformed record asks nothing and replaces it", async () => {
+    const stored = { endpoint: ENDPOINT, draftCode: CODE, seatIndex: 2, playerToken: TOKEN, generation: "three" };
+    await idbSet(COMMAND_KEY, stored, getDraftStore());
+
+    const { adapter, ws, reconnecting } = await freshReattach();
+    expect(commandStore.load).toHaveBeenCalledTimes(1);
+    expect(reattachFrames(ws)).toHaveLength(1);
+    expect(reattachFrames(ws)[0]).not.toHaveProperty("pending_command");
+    await expect(idbGet(COMMAND_KEY, getDraftStore())).resolves.toEqual(stored);
+    acceptCommand(ws, "ReconnectDraft", { type: "Reconnected", data: { view: Q, stream_generation: 5 } });
+    await reconnecting;
+
+    const selecting = trackRejection(selectOnQ(adapter));
+    await vi.waitFor(() => expect(actionTexts(ws)).toHaveLength(1));
+    await expect(commandStore.save.mock.results[0]!.value).resolves.toBe("saved");
+    const record = await storedCommand();
+    expect(record).toMatchObject({ generation: 5 });
+    expect(actionTexts(ws)).toEqual([record?.frame]);
+    void selecting;
+  });
+
+  it.each([
+    ["Committed", { type: "Committed", data: { prompt_id: null, view: Q } }],
+    ["NotCommitted", { type: "NotCommitted" }],
+    ["ReceiptExpired", { type: "ReceiptExpired" }],
+  ] as const)("a fresh reattach asks about a command saved five hours earlier: %s", async (_label, answer) => {
+    await real().savePendingNativeDraftCommand({
+      ...SEAT, generation: 2, requestId: 9,
+      frame: savedFrame(2, 9, { type: "Pick", data: { seat: 2, card_instance_ids: ["s2-r0-a"] } }),
+    });
+    const saved = await idbGet(COMMAND_KEY, getDraftStore()) as PendingNativeDraftCommand;
+    const aged = { ...saved, timestamp: saved.timestamp - 5 * 60 * 60 * 1000 };
+    await idbSet(COMMAND_KEY, aged, getDraftStore());
+    // Reach: the aged record is stored at the seat's key before the reattach reads it.
+    await expect(idbGet(COMMAND_KEY, getDraftStore())).resolves.toEqual(aged);
+
+    const { adapter, ws, reconnecting } = await freshReattach();
+    expect(commandStore.load).toHaveBeenCalledTimes(1);
+    expect(reattachFrames(ws)).toEqual([{
+      draft_code: CODE, player_token: TOKEN, request_id: sentRequestId(ws, "ReconnectDraft"),
+      pending_command: { stream_generation: 2, request_id: 9 },
+    }]);
+    acceptCommand(ws, "ReconnectDraft", {
+      type: "Reconnected", data: { view: Q, stream_generation: 5, pending_command: answer },
+    });
+    await reconnecting;
+    await vi.waitFor(async () => expect(await storedCommand()).toBeNull());
+
+    const selecting = trackRejection(selectOnQ(adapter));
+    await vi.waitFor(() => expect(actionTexts(ws)).toHaveLength(1));
+    const record = await storedCommand();
+    expect(record).toMatchObject({ generation: 5 });
+    expect(actionTexts(ws)).toEqual([record?.frame]);
+    void selecting;
+  });
+
+  describe("the refusal of a match attachment", () => {
+    const ENDED = "This match game has already ended";
+    const EXPIRED = "Reconnect grace period expired";
+    const MATCH_START = {
+      match_id: "m1", round: 1, game_code: FULL_KEY.game_code, full_key: FULL_KEY,
+      player_token: TOKEN, your_player: 0, opponent_name: "Bo", opponent_player: 1,
+    };
+
+    function recordEvents(adapter: ServerDraftAdapter): ServerDraftAdapterEvent[] {
+      const events: ServerDraftAdapterEvent[] = [];
+      adapter.onEvent((event) => events.push(event));
+      return events;
+    }
+
+    /** The seat's next selection: saved and written under `generation` on `ws`, then applied. */
+    async function nextSelectionUnder(adapter: ServerDraftAdapter, ws: MockWebSocket, generation: number): Promise<void> {
+      const selecting = selectOnQ(adapter);
+      await vi.waitFor(() => expect(actionTexts(ws)).toHaveLength(1));
+      expect((JSON.parse(actionTexts(ws)[0]!) as { data: Record<string, unknown> }).data.stream_generation).toBe(generation);
+      expect(await storedCommand()).toMatchObject({ generation });
+      acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: Q_PROMPT, view: W } });
+      await expect(selecting).resolves.toEqual(W);
+    }
+
+    it("surfaces the refusal after a match transition's reattach, which keeps its grant", async () => {
+      const { adapter, ws } = await joined(3);
+      const events = recordEvents(adapter);
+      receive(ws, "DraftMatchStart", MATCH_START);
+      // Reach: the transition wrote its reattach.
+      expect(reattachFrames(ws)).toHaveLength(1);
+      acceptCommand(ws, "ReconnectDraft", { type: "Reconnected", data: { view: Q, stream_generation: 4, server_now_ms: 1000 } });
+      receive(ws, "RequestRejected", { reason: ENDED });
+      expect(events.at(-1)).toEqual({ type: "error", message: ENDED });
+      expect(events.map(({ type }) => type)).not.toContain("draftActionRejected");
+      expect(adapter.currentMatchIdentity).toBeNull();
+      await nextSelectionUnder(adapter, ws, 4);
+    });
+
+    it("surfaces a refusal no reattach awaits, and nothing from a retired socket", async () => {
+      const { adapter, ws } = await joined(3);
+      const events = recordEvents(adapter);
+      receive(ws, "RequestRejected", { reason: ENDED });
+      expect(events).toEqual([{ type: "error", message: ENDED }]);
+      // A reason that is not text surfaces nothing.
+      receive(ws, "RequestRejected", { reason: 7 });
+      expect(events).toHaveLength(1);
+
+      const { outcome } = await sentSelection(adapter, ws);
+      MockWebSocket.last = null;
+      const reconnecting = adapter.reconnectDraft();
+      const candidate = await openUntilSetup("ReconnectDraft");
+      acceptCommand(candidate, "ReconnectDraft", { type: "Reconnected", data: { view: Q, stream_generation: 4 } });
+      await reconnecting;
+      events.length = 0;
+      receive(ws, "RequestRejected", { reason: ENDED });
+      expect(events.filter(({ type }) => type === "error")).toEqual([]);
+      // Reach: the retired socket still answers its own command.
+      acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: Q_PROMPT, view: W } });
+      expect(await outcome()).toEqual({ resolvedWith: W });
+    });
+
+    it.each(
+      (["a reload", "a reconnect on the same adapter"] as const).flatMap((route) => [
+        [route, "Committed", { type: "Committed", data: { prompt_id: Q_PROMPT, view: Q } }],
+        [route, "NotCommitted", { type: "NotCommitted" }],
+        [route, "ReceiptExpired", { type: "ReceiptExpired" }],
+      ] as const),
+    )("settles %s that asked about a command, then surfaces its refusal (%s)", async (route, _label, answer) => {
+      const { adapter, ws } = await joined(3);
+      const { outcome, record } = await sentSelection(adapter, ws);
+      lose(ws);
+      expect(await outcome()).toMatchObject({ code: "WS_CLOSED" });
+
+      let reattached: ServerDraftAdapter;
+      let next: MockWebSocket;
+      let reconnecting: Promise<void>;
+      let events: ServerDraftAdapterEvent[];
+      if (route === "a reload") {
+        ({ adapter: reattached, ws: next, reconnecting, events } = await freshReattach());
+      } else {
+        reattached = adapter;
+        events = recordEvents(adapter);
+        MockWebSocket.last = null;
+        reconnecting = adapter.reconnectDraft();
+        void reconnecting.catch(() => undefined);
+        next = await openUntilSetup("ReconnectDraft");
+      }
+      // Reach: the reattach asked about the saved command.
+      expect(reattachFrames(next)[0]).toMatchObject({ pending_command: { stream_generation: 3, request_id: record.requestId } });
+      acceptCommand(next, "ReconnectDraft", {
+        type: "Reconnected", data: { view: Q, stream_generation: 4, pending_command: answer },
+      });
+      receive(next, "RequestRejected", { reason: EXPIRED });
+      await expect(reconnecting).resolves.toBeUndefined();
+      expect(reattached.currentDraftView).toEqual(Q);
+      const types = events.map(({ type }) => type);
+      expect(types.lastIndexOf("draftViewUpdated")).toBeLessThan(types.lastIndexOf("error"));
+      expect(events.at(-1)).toEqual({ type: "error", message: EXPIRED });
+      await vi.waitFor(async () => expect(await storedCommand()).toBeNull());
+      await nextSelectionUnder(reattached, next, 4);
+    });
+
+    it("surfaces the refusal of a transition deferred to an open reattach, after the reattach settles", async () => {
+      const { adapter, ws } = await joined(3);
+      const events = recordEvents(adapter);
+      MockWebSocket.last = null;
+      const reconnecting = adapter.reconnectDraft();
+      const candidate = await openUntilSetup("ReconnectDraft");
+      receive(ws, "DraftMatchStart", MATCH_START);
+      // Reach: the incumbent wrote no reattach of its own; the server attaches the match on the candidate.
+      expect(reattachFrames(ws)).toEqual([]);
+      acceptCommand(candidate, "ReconnectDraft", { type: "Reconnected", data: { view: Q, stream_generation: 4 } });
+      receive(candidate, "RequestRejected", { reason: ENDED });
+      await expect(reconnecting).resolves.toBeUndefined();
+      expect(events.at(-1)).toEqual({ type: "error", message: ENDED });
+      // The incumbent is retired: its frames no longer reach the display.
+      receive(ws, "DraftStateUpdate", { view: W });
+      expect(adapter.currentDraftView).toEqual(Q);
+      await nextSelectionUnder(adapter, candidate, 4);
+    });
+  });
+
+  describe("a save that ends after another attachment", () => {
+    function holdNextSave() {
+      const held = gate<void>();
+      commandStore.save.mockImplementationOnce(async (input: DraftPersistence.NativeDraftCommand) => {
+        await held.promise;
+        return real().savePendingNativeDraftCommand(input);
+      });
+      return held;
+    }
+
+    /** The next reattach `adapter` writes from memory, after its current socket is lost. */
+    async function nextReattachFrame(adapter: ServerDraftAdapter, current: MockWebSocket) {
+      lose(current);
+      MockWebSocket.last = null;
+      void adapter.reconnectDraft().catch(() => undefined);
+      const candidate = await openUntilSetup("ReconnectDraft");
+      return reattachFrames(candidate)[0];
+    }
+
+    it.each(["a create", "a join after the socket's close"] as const)(
+      "leaves another seat's recovery question untouched (%s)",
+      async (route) => {
+        const { adapter, ws } = await joined(3);
+        const held = holdNextSave();
+        const outcome = trackRejection(selectOnQ(adapter));
+        await vi.waitFor(() => expect(commandStore.save).toHaveBeenCalledTimes(1));
+
+        MockWebSocket.last = null;
+        let other: MockWebSocket;
+        if (route === "a create") {
+          const creating = adapter.createDraft({
+            displayName: "Cara", setCodes: ["MKM"], kind: "Premier", public: true,
+            tournamentFormat: "Swiss", podPolicy: "Competitive", podSize: 8,
+          });
+          other = await openUntilSetup("CreateDraftWithSettings");
+          acceptCommand(other, "CreateDraftWithSettings", {
+            type: "Created", data: { draft_code: "OTHER1", player_token: "tok-other", seat_index: 0, stream_generation: 1 },
+          });
+          await creating;
+        } else {
+          lose(ws);
+          const joining = adapter.joinDraft("OTHER1", "Cara");
+          other = await openUntilSetup("JoinDraftWithPassword");
+          acceptCommand(other, "JoinDraftWithPassword", {
+            type: "Joined",
+            data: {
+              draft_code: "OTHER1", player_token: "tok-other", seat_index: 5,
+              view: createMockDraftView({ status: "Lobby" }), stream_generation: 1,
+            },
+          });
+          await joining;
+        }
+        held.release();
+        // Reach: the late save completed, under the first seat's own key.
+        await expect(commandStore.save.mock.results[0]!.value).resolves.toBe("saved");
+        expect(await outcome()).toMatchObject({ code: "WS_CLOSED" });
+        expect(await storedCommand()).toMatchObject({ generation: 3 });
+        expect(adapter.credential).toMatchObject({ draftCode: "OTHER1" });
+
+        expect(await nextReattachFrame(adapter, other)).not.toHaveProperty("pending_command");
+      },
+    );
+
+    it("keeps the same seat's late save to ask about across a reconnect's newer grant", async () => {
+      const { adapter, ws } = await joined(3);
+      const held = holdNextSave();
+      const outcome = trackRejection(selectOnQ(adapter));
+      await vi.waitFor(() => expect(commandStore.save).toHaveBeenCalledTimes(1));
+      lose(ws);
+      MockWebSocket.last = null;
+      const reconnecting = adapter.reconnectDraft();
+      const candidate = await openUntilSetup("ReconnectDraft");
+      // Reach: the save had not ended, so this reattach asked nothing.
+      expect(reattachFrames(candidate)[0]).not.toHaveProperty("pending_command");
+      acceptCommand(candidate, "ReconnectDraft", { type: "Reconnected", data: { view: Q, stream_generation: 4 } });
+      await reconnecting;
+      held.release();
+      await expect(commandStore.save.mock.results[0]!.value).resolves.toBe("saved");
+      expect(await outcome()).toMatchObject({ code: "WS_CLOSED" });
+      const record = (await storedCommand())!;
+      expect(record).toMatchObject({ generation: 3 });
+
+      expect(await nextReattachFrame(adapter, candidate)).toMatchObject({
+        pending_command: { stream_generation: 3, request_id: record.requestId },
+      });
+    });
+  });
+
+  it("a legacy seat's action answered ResultUnsaved is refused, not resent", async () => {
+    // Labelled hostile: the server sends ResultUnsaved only to a held stream key.
+    const { adapter, ws } = await joined(undefined, createMockDraftView({ pick_number: 1 }));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const picking = adapter.submitPick(["x"]);
+    const settled = picking.then(() => "resolved", (error: unknown) => error);
+    // Reach: the legacy frame was the action's own.
+    expect(actionTexts(ws)).toHaveLength(1);
+    refuseCommand(ws, "DraftAction", { type: "ResultUnsaved" });
+    await expect(settled).resolves.toMatchObject({ code: AdapterErrorCode.ACTION_NOT_SENT, message: SAVE_FAILED });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(actionTexts(ws)).toHaveLength(1);
+  });
+
+  it.each(["dispose", "join", "a second reattach"] as const)(
+    "a reattach overtaken during its record read writes nothing (%s)",
+    async (overtaker) => {
+      const held = gate<void>();
+      commandStore.load.mockImplementationOnce(async (seat: DraftPersistence.NativeDraftCommandSeat) => {
+        await held.promise;
+        return real().loadPendingNativeDraftCommand(seat);
+      });
+      const opened = openedUrls.length;
+      const adapter = fresh();
+      const outcome = trackRejection(adapter.reconnectDraft(CREDENTIAL));
+      await vi.waitFor(() => expect(commandStore.load).toHaveBeenCalledTimes(1));
+      expect(openedUrls.length).toBe(opened);
+
+      let later: MockWebSocket | null = null;
+      if (overtaker === "dispose") {
+        adapter.dispose();
+      } else if (overtaker === "join") {
+        void adapter.joinDraft(CODE, "Cara").catch(() => undefined);
+        later = await openUntilSetup("JoinDraftWithPassword");
+      } else {
+        void adapter.reconnectDraft(CREDENTIAL).catch(() => undefined);
+        later = await openUntilSetup("ReconnectDraft");
+        expect(commandStore.load).toHaveBeenCalledTimes(2);
+      }
+      held.release();
+      await drainArt();
+      await new Promise((settle) => setTimeout(settle, 20));
+
+      if (overtaker === "dispose") {
+        expect(await outcome()).toMatchObject({ code: "WS_CLOSED", message: "Adapter disposed before draft started" });
+        expect(openedUrls.length).toBe(opened);
+        expect(MockWebSocket.last).toBeNull();
+      } else {
+        expect(await outcome()).toMatchObject({
+          code: "WS_CLOSED", message: "Draft attachment superseded by a new operation",
+        });
+        expect(openedUrls.length).toBe(opened + 1);
+        expect(MockWebSocket.last).toBe(later);
+        expect(reattachFrames(later!)).toHaveLength(overtaker === "join" ? 0 : 1);
+      }
+    },
+  );
+
+  it("a reattach with no interleaving dials only after its record read", async () => {
+    const held = gate<void>();
+    commandStore.load.mockImplementationOnce(async (seat: DraftPersistence.NativeDraftCommandSeat) => {
+      await held.promise;
+      return real().loadPendingNativeDraftCommand(seat);
+    });
+    const opened = openedUrls.length;
+    const adapter = fresh();
+    void adapter.reconnectDraft(CREDENTIAL).catch(() => undefined);
+    await vi.waitFor(() => expect(commandStore.load).toHaveBeenCalledTimes(1));
+    await drainArt();
+    expect(openedUrls.length).toBe(opened);
+    held.release();
+    const ws = await openUntilSetup("ReconnectDraft");
+    expect(openedUrls.length).toBe(opened + 1);
+    expect(reattachFrames(ws)).toHaveLength(1);
+  });
+
+  it("an attached seat asks about its own unanswered command", async () => {
+    const { adapter, ws } = await joined(3);
+    const { outcome, record } = await sentSelection(adapter, ws);
+    lose(ws);
+    expect(await outcome()).toMatchObject({ code: "WS_CLOSED" });
+    // Another tab's fresh reattach and send left the seat's record at generation 5.
+    const other = {
+      ...SEAT, generation: 5, requestId: 1,
+      frame: savedFrame(5, 1, { type: "Pick", data: { seat: 2, card_instance_ids: ["s2-r0-a"] } }),
+    };
+    await expect(real().savePendingNativeDraftCommand(other)).resolves.toBe("saved");
+
+    MockWebSocket.last = null;
+    const reconnecting = adapter.reconnectDraft();
+    // Dialled within the call: no store read precedes the socket.
+    expect(MockWebSocket.last).not.toBeNull();
+    const candidate = await openUntilSetup("ReconnectDraft");
+    expect(reattachFrames(candidate)[0]).toMatchObject({
+      pending_command: { stream_generation: 3, request_id: record.requestId },
+    });
+    expect(commandStore.load).not.toHaveBeenCalled();
+    acceptCommand(candidate, "ReconnectDraft", {
+      type: "Reconnected", data: { view: Q, stream_generation: 6, pending_command: { type: "NotCommitted" } },
+    });
+    await reconnecting;
+    await drainArt();
+    await new Promise((settle) => setTimeout(settle, 20));
+    expect(await storedCommand()).toMatchObject({ generation: 5, requestId: 1 });
+
+    // Positive: the answer cleared what it remembered, so the next reattach asks nothing.
+    MockWebSocket.last = null;
+    void adapter.reconnectDraft().catch(() => undefined);
+    const again = await openUntilSetup("ReconnectDraft");
+    expect(reattachFrames(again)[0]).not.toHaveProperty("pending_command");
+  });
+
+  it("a recovered result never displaces the reattach's own view", async () => {
+    // Labelled: the shape a pod that is not FIFO answers once its seats hold
+    // streams; its views carry no revision, and a pick inside one round's
+    // drafting has an equal display key.
+    const pick = { type: "Pick", data: { seat: 2, card_instance_ids: ["x"] } };
+    await expect(real().savePendingNativeDraftCommand({
+      ...SEAT, generation: 3, requestId: 7, frame: savedFrame(3, 7, pick),
+    })).resolves.toBe("saved");
+    const first = createMockDraftView({ pick_number: 1 });
+    const second = createMockDraftView({ pick_number: 2 });
+
+    const { adapter, ws, reconnecting, views } = await freshReattach();
+    expect(reattachFrames(ws)[0]).toMatchObject({ pending_command: { stream_generation: 3, request_id: 7 } });
+    acceptCommand(ws, "ReconnectDraft", {
+      type: "Reconnected",
+      data: { view: second, stream_generation: 4, pending_command: { type: "Committed", data: { prompt_id: null, view: first } } },
+    });
+    await reconnecting;
+    expect(adapter.currentDraftView).toEqual(second);
+    expect(views).toEqual([second]);
+    // Reach: the outcome's prompt (none, as the pick answered) matched, so Committed cleared it.
+    await vi.waitFor(async () => expect(await storedCommand()).toBeNull());
+  });
+
+  it.each(
+    (["a create", "a join", "a reattach", "a match transition's reattach"] as const)
+      .flatMap((arm) => [[arm, 0], [arm, "3"]] as const),
+  )("an attachment result naming an invalid stream is refused (%s, %j)", async (arm, generation) => {
+    const INVALID_STREAM = "The server named an invalid draft command stream";
+    // An attachment that holds no seat yet starts from a fresh adapter, as
+    // production builds one per create or join; a reattach starts from a seat granted 3.
+    const seated = arm === "a reattach" || arm === "a match transition's reattach";
+    const { adapter, ws } = seated ? await joined(3) : { adapter: fresh(), ws: null };
+    const events: ServerDraftAdapterEvent[] = [];
+    adapter.onEvent((event) => events.push(event));
+    let settled: (() => Promise<unknown>) | null = null;
+    let answering: MockWebSocket;
+    let answer: () => void;
+    if (arm === "a create") {
+      MockWebSocket.last = null;
+      settled = trackRejection(adapter.createDraft({
+        displayName: "Cara", setCodes: ["MKM"], kind: "Premier", public: true,
+        tournamentFormat: "Swiss", podPolicy: "Competitive", podSize: 8,
+      }));
+      answering = await openUntilSetup("CreateDraftWithSettings");
+      answer = () => acceptCommand(answering, "CreateDraftWithSettings", {
+        type: "Created",
+        data: { draft_code: CODE, player_token: TOKEN, seat_index: 2, stream_generation: generation },
+      } as unknown as DraftCommandResult);
+    } else if (arm === "a join") {
+      MockWebSocket.last = null;
+      settled = trackRejection(adapter.joinDraft(CODE, "Cara"));
+      answering = await openUntilSetup("JoinDraftWithPassword");
+      answer = () => acceptCommand(answering, "JoinDraftWithPassword", {
+        type: "Joined",
+        data: { draft_code: CODE, player_token: TOKEN, seat_index: 2, view: Q, stream_generation: generation },
+      } as unknown as DraftCommandResult);
+    } else if (arm === "a reattach") {
+      MockWebSocket.last = null;
+      settled = trackRejection(adapter.reconnectDraft());
+      answering = await openUntilSetup("ReconnectDraft");
+      answer = () => acceptCommand(answering, "ReconnectDraft", {
+        type: "Reconnected", data: { view: W, stream_generation: generation },
+      } as unknown as DraftCommandResult);
+    } else {
+      answering = ws!;
+      receive(answering, "DraftMatchStart", {
+        match_id: "m1", round: 1, game_code: FULL_KEY.game_code, full_key: FULL_KEY,
+        player_token: TOKEN, your_player: 0, opponent_name: "Bo", opponent_player: 1,
+      });
+      expect(reattachFrames(answering)).toHaveLength(1);
+      answer = () => acceptCommand(answering, "ReconnectDraft", {
+        type: "Reconnected", data: { view: W, stream_generation: generation },
+      } as unknown as DraftCommandResult);
+    }
+    events.length = 0;
+    answer();
+    if (settled !== null) {
+      expect(await settled()).toMatchObject({ code: "ACTION_REJECTED", message: INVALID_STREAM });
+    }
+    await drainArt();
+    // Nothing is displayed or announced. A reattach's socket is adopted on the
+    // answer's arrival and names its server, as it does for any answer.
+    expect(events.filter(({ type }) => type !== "serverHello")).toEqual([]);
+    expect(adapter.currentDraftView).toEqual(seated ? Q : null);
+
+    // The seat's stream is unchanged: the next selection takes the path it took before.
+    if (!seated) {
+      await expect(selectOnQ(adapter)).rejects.toMatchObject({ code: "PHASE_ERROR", message: "Not in a draft session" });
+      expect(commandStore.save).not.toHaveBeenCalled();
+      expect(actionTexts(answering)).toEqual([]);
+      return;
+    }
+    const sockets = [...new Set([ws!, answering])];
+    const selecting = trackRejection(selectOnQ(adapter));
+    await vi.waitFor(() => expect(sockets.flatMap(actionTexts)).toHaveLength(1));
+    expect(commandStore.save).toHaveBeenCalledTimes(1);
+    const record = await storedCommand();
+    expect(record).toMatchObject({ generation: 3 });
+    expect(sockets.flatMap(actionTexts)).toEqual([record?.frame]);
+    void selecting;
+  });
+
+  describe("the readings the server publishes beside a view", () => {
+    /** Readings as the server publishes them: offers on the host's seat alone. */
+    function readings(filled: number[], start: string, replace?: number[], override: string[] = []): NativeDraftReadings {
+      return {
+        start: { filled_seats: filled, start },
+        ...(replace === undefined ? {} : { host_offers: { replace_seats: replace, override_matches: override } }),
+      } as NativeDraftReadings;
+    }
+
+    const READ_A = readings([0, 1], "WaitsForSeats", [1]);
+    const READ_B = readings([0, 1, 2], "Admitted", [1, 2]);
+    const READ_E = readings([0, 1, 2, 3], "PastLobby", [3], ["m1"]);
+
+    function update(ws: MockWebSocket, view: DraftPlayerView, published?: unknown): void {
+      receive(ws, "DraftStateUpdate", { view, ...(published === undefined ? {} : { readings: published }) });
+    }
+
+    function announced(adapter: ServerDraftAdapter): { views: DraftPlayerView[]; events: ServerDraftAdapterEvent[] } {
+      const views: DraftPlayerView[] = [];
+      const events: ServerDraftAdapterEvent[] = [];
+      adapter.onEvent((event) => {
+        events.push(event);
+        if (event.type === "draftViewUpdated") views.push(event.view);
+      });
+      return { views, events };
+    }
+
+    /** A legacy adapter holding seat 0 of `CODE`, created and answered. */
+    async function createdSeat(): Promise<{ adapter: ServerDraftAdapter; ws: MockWebSocket }> {
+      MockWebSocket.last = null;
+      const adapter = fresh();
+      const creating = adapter.createDraft({
+        displayName: "Host", setCodes: ["MKM"], kind: "Premier", public: false,
+        tournamentFormat: "Swiss", podPolicy: "Competitive", podSize: 4,
+      });
+      const ws = await openUntilSetup("CreateDraftWithSettings");
+      answerCreated(ws, { draft_code: CODE, player_token: "tok-host", seat_index: 0 });
+      await creating;
+      return { adapter, ws };
+    }
+
+    it("admits an update's readings with its view", async () => {
+      const { adapter, ws } = await joined(3);
+      const { views } = announced(adapter);
+      update(ws, W, READ_E);
+      // Reach: the update was displayed and announced.
+      expect(views).toHaveLength(1);
+      expect(adapter.currentDraftView).toBe(views[0]);
+      expect(nativeDraftReadingsOf(adapter.currentDraftView!)).toEqual(READ_E);
+      expect(nativeDraftReadingsOf(views[0]!)).toEqual(READ_E);
+    });
+
+    it("admits a join's readings with its view", async () => {
+      const guest = readings([0, 2], "WaitsForSeats");
+      const { adapter } = await joined(3, Q, guest);
+      // Reach: the join's seat is held.
+      expect(adapter.credential?.seatIndex).toBe(2);
+      expect(nativeDraftReadingsOf(adapter.currentDraftView!)).toEqual(guest);
+      expect(nativeDraftReadingsOf(adapter.currentDraftView!)?.host_offers).toBeUndefined();
+    });
+
+    it("admits a reattach's readings with its view", async () => {
+      const { adapter, ws, reconnecting, views } = await freshReattach();
+      acceptCommand(ws, "ReconnectDraft", { type: "Reconnected", data: { view: W, stream_generation: 4, readings: READ_E } });
+      // Reach: the reattach settled, granted.
+      await expect(reconnecting).resolves.toBeUndefined();
+      expect(views).toHaveLength(1);
+      expect(nativeDraftReadingsOf(adapter.currentDraftView!)).toEqual(READ_E);
+      expect(nativeDraftReadingsOf(views[0]!)).toEqual(READ_E);
+    });
+
+    it("admits an applied command's readings with its view", async () => {
+      const { adapter, ws } = await joined(undefined, lobbyView(false));
+      const replacing = adapter.replaceSeatWithBot(2);
+      // Reach: the frame was written.
+      expect(JSON.parse(actionTexts(ws)[0]!)).toMatchObject({ data: { action: { type: "ReplaceSeatWithBot", data: { seat: 2 } } } });
+      acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: null, view: lobbyView(true), readings: READ_B } });
+      const view = await replacing;
+      expect(nativeDraftReadingsOf(view)).toEqual(READ_B);
+      expect(adapter.currentDraftView).toBe(view);
+    });
+
+    it("shows the reattach's own readings over a recovered result's", async () => {
+      const RQ = readings([0, 1], "PastLobby", [1]);
+      const RW = readings([0, 1, 2], "PastLobby", [2]);
+      for (const arm of ["realistic", "hostile"] as const) {
+        const { adapter, ws } = await joined(3);
+        const { outcome } = await sentSelection(adapter, ws);
+        lose(ws);
+        await outcome();
+
+        const { adapter: reattached, ws: next, reconnecting } = await freshReattach();
+        // Labelled hostile: the server never recovers a view newer than the reattach's own.
+        const [recovered, own] = arm === "realistic" ? [[Q, RQ], [W, RW]] as const : [[W, RW], [Q, RQ]] as const;
+        acceptCommand(next, "ReconnectDraft", {
+          type: "Reconnected",
+          data: {
+            view: own[0], readings: own[1], stream_generation: 4,
+            pending_command: { type: "Committed", data: { prompt_id: Q_PROMPT, view: recovered[0], readings: recovered[1] } },
+          },
+        });
+        await expect(reconnecting).resolves.toBeUndefined();
+        // Reach: the outcome's prompt matched, so Committed cleared the record.
+        await vi.waitFor(async () => expect(await storedCommand()).toBeNull());
+        expect(reattached.currentDraftView).toEqual(W);
+        expect(nativeDraftReadingsOf(reattached.currentDraftView!)).toEqual(RW);
+      }
+    });
+
+    it("shows an equal revision's newer readings, on either flow", async () => {
+      const { adapter, ws } = await joined(3);
+      const fifo = announced(adapter);
+      update(ws, Q, READ_A);
+      // Reach: the first frame was displayed.
+      expect(nativeDraftReadingsOf(adapter.currentDraftView!)).toEqual(READ_A);
+      update(ws, Q, READ_B);
+      expect(fifo.views).toHaveLength(2);
+      expect(nativeDraftReadingsOf(adapter.currentDraftView!)).toEqual(READ_B);
+
+      const drafting = createMockDraftView({ pick_number: 1 });
+      const { adapter: legacy, ws: legacyWs } = await joined(undefined, drafting);
+      const shown = announced(legacy);
+      update(legacyWs, drafting, READ_A);
+      expect(nativeDraftReadingsOf(legacy.currentDraftView!)).toEqual(READ_A);
+      update(legacyWs, drafting, READ_B);
+      expect(shown.views).toHaveLength(2);
+      expect(nativeDraftReadingsOf(legacy.currentDraftView!)).toEqual(READ_B);
+    });
+
+    it("never shows an older frame's readings with the displayed view", async () => {
+      const { adapter, ws } = await joined(3);
+      const { events } = announced(adapter);
+      update(ws, W, READ_E);
+      update(ws, Q, READ_A);
+      // Reach: the older frame was admitted, not refused.
+      expect(events.map(({ type }) => type)).not.toContain("incompatible");
+      expect(adapter.currentDraftView).toEqual(W);
+      expect(nativeDraftReadingsOf(adapter.currentDraftView!)).toEqual(READ_E);
+    });
+
+    it("shows no readings for a frame without them or with readings not in the server's shape", async () => {
+      const { adapter, ws } = await joined(3);
+      const { views } = announced(adapter);
+      update(ws, W, READ_E);
+      expect(nativeDraftReadingsOf(adapter.currentDraftView!)).toEqual(READ_E);
+      const frames: [string, unknown][] = [
+        ["none", undefined],
+        ["an unknown start", { start: { filled_seats: [0], start: "Started" } }],
+        ["a negative seat", { start: { filled_seats: [-1], start: "Admitted" } }],
+      ];
+      for (const [index, [_label, published]] of frames.entries()) {
+        update(ws, W, published);
+        // Reach: each frame was displayed.
+        expect(views).toHaveLength(index + 2);
+        expect(nativeDraftReadingsOf(adapter.currentDraftView!)).toBeNull();
+      }
+    });
+
+    it("never displays a resent action's original readings over a later frame's", async () => {
+      const { adapter, ws } = await joined(3);
+      const { outcome } = await sentSelection(adapter, ws);
+      refuseCommand(ws, "DraftAction", { type: "ResultUnsaved" });
+      // Another seat's operation released the held result: a later frame arrives.
+      update(ws, W, READ_E);
+      expect(nativeDraftReadingsOf(adapter.currentDraftView!)).toEqual(READ_E);
+
+      acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: Q_PROMPT, view: W, readings: READ_A } });
+      expect(await outcome()).toEqual({ resolvedWith: W });
+      expect(nativeDraftReadingsOf(adapter.currentDraftView!)).toEqual(READ_E);
+      // Reach: the durable path ran, so the answer cleared the saved record.
+      await vi.waitFor(async () => expect(await storedCommand()).toBeNull());
+
+      // With nothing between, the original result's readings show.
+      const { adapter: quiet, ws: quietWs } = await joined(3);
+      const sent = await sentSelection(quiet, quietWs);
+      refuseCommand(quietWs, "DraftAction", { type: "ResultUnsaved" });
+      acceptCommand(quietWs, "DraftAction", { type: "Applied", data: { prompt_id: Q_PROMPT, view: W, readings: READ_A } });
+      expect(await sent.outcome()).toEqual({ resolvedWith: W });
+      expect(nativeDraftReadingsOf(quiet.currentDraftView!)).toEqual(READ_A);
+    });
+
+    it("keeps each view's readings with that view", async () => {
+      const { adapter, ws } = await joined(3);
+      const { views } = announced(adapter);
+      update(ws, Q, READ_A);
+      update(ws, Q, READ_B);
+      // Reach: both views were announced.
+      expect(views).toHaveLength(2);
+      expect(nativeDraftReadingsOf(views[0]!)).toEqual(READ_A);
+      expect(nativeDraftReadingsOf(views[1]!)).toEqual(READ_B);
+    });
+
+    it("admits exactly the server's pinned readings", async () => {
+      const source = readFileSync(resolve(repoRoot(), "crates/server-core/src/protocol.rs"), "utf8");
+      const literal = (name: string) => new RegExp(`let ${name} = r#"(.*)"#;`).exec(source)?.[1];
+      const guestJson = literal("guest_json");
+      const hostJson = literal("host_json");
+      const pastLobby = /r#"("PastLobby")"#/.exec(source)?.[1];
+      // Reach: each literal was found.
+      expect(guestJson).toBeDefined();
+      expect(hostJson).toBeDefined();
+      expect(pastLobby).toBeDefined();
+      const pinned = [
+        JSON.parse(guestJson!) as unknown,
+        JSON.parse(hostJson!) as unknown,
+        { start: { filled_seats: [0, 1], start: JSON.parse(pastLobby!) as unknown } },
+      ];
+
+      const { adapter, ws } = await joined(3);
+      for (const published of pinned) {
+        update(ws, Q, published);
+        expect(nativeDraftReadingsOf(adapter.currentDraftView!)).toEqual(published);
+      }
+    });
+
+    it("admits the host's result and advance offers typed, and an earlier build's two-field offer as it was", async () => {
+      const offers = {
+        replace_seats: [1], override_matches: ["m1"],
+        override_results: [{ match_id: "m1", winner_seats: [0, 1, null] }], advance_round: 3,
+      };
+      const full: NativeDraftReadings = { start: { filled_seats: [0, 1, 2], start: "PastLobby" }, host_offers: offers };
+      const { adapter, ws } = await joined(3);
+      update(ws, Q, full);
+      expect(nativeDraftReadingsOf(adapter.currentDraftView!)).toEqual(full);
+      const twoField = readings([0, 1, 2], "PastLobby", [1], ["m1"]);
+      update(ws, Q, twoField);
+      const earlier = nativeDraftReadingsOf(adapter.currentDraftView!);
+      expect(earlier).toEqual(twoField);
+      expect(earlier?.host_offers).not.toHaveProperty("override_results");
+      expect(earlier?.host_offers).not.toHaveProperty("advance_round");
+
+      for (const malformed of [
+        { ...offers, override_results: [{ match_id: "m1", winner_seats: [-1] }] },
+        { ...offers, override_results: [{ match_id: 1, winner_seats: [0] }] },
+        { ...offers, advance_round: "3" },
+      ]) {
+        // Reach: a well-formed frame's readings are admitted just before.
+        update(ws, Q, full);
+        expect(nativeDraftReadingsOf(adapter.currentDraftView!)).toEqual(full);
+        update(ws, Q, { ...full, host_offers: malformed });
+        expect(nativeDraftReadingsOf(adapter.currentDraftView!)).toBeNull();
+      }
+
+      // An applied command's offers are admitted through the same door.
+      const { adapter: host, ws: hostWs } = await joined(undefined, lobbyView(false));
+      const replacing = host.replaceSeatWithBot(2);
+      acceptCommand(hostWs, "DraftAction", { type: "Applied", data: { prompt_id: null, view: lobbyView(true), readings: full } });
+      expect(nativeDraftReadingsOf(await replacing)).toEqual(full);
+    });
+
+    it("records each carrier's server clock reading with its view, and moves it only by the monotonic clock", async () => {
+      vi.useFakeTimers({ toFake: ["Date", "performance"] });
+      const elapsedRead = (view: DraftPlayerView, reading: number) => {
+        // At receipt the estimate is the reading; it grows with the monotonic
+        // clock and ignores a change of the wall clock.
+        expect(nativeDraftServerNowMs(view, performance.now())).toBe(reading);
+        vi.advanceTimersByTime(4000);
+        expect(nativeDraftServerNowMs(view, performance.now())).toBe(reading + 4000);
+        vi.setSystemTime(Date.now() - 30_000);
+        expect(nativeDraftServerNowMs(view, performance.now())).toBe(reading + 4000);
+      };
+
+      // A join.
+      MockWebSocket.last = null;
+      const joiner = fresh();
+      const joining = joiner.joinDraft(CODE, "Cara");
+      const joinWs = await openUntilSetup("JoinDraftWithPassword");
+      acceptCommand(joinWs, "JoinDraftWithPassword", {
+        type: "Joined",
+        data: { draft_code: CODE, player_token: TOKEN, seat_index: 2, view: Q, stream_generation: 3, server_now_ms: 10_000 },
+      });
+      await joining;
+      elapsedRead(joiner.currentDraftView!, 10_000);
+
+      // An update, and an applied command's own view.
+      const { adapter, ws } = await joined(3);
+      receive(ws, "DraftStateUpdate", { view: Q, server_now_ms: 20_000 });
+      elapsedRead(adapter.currentDraftView!, 20_000);
+      const { outcome } = await sentSelection(adapter, ws);
+      acceptCommand(ws, "DraftAction", { type: "Applied", data: { prompt_id: Q_PROMPT, view: W, server_now_ms: 30_000 } });
+      const applied = await outcome() as { resolvedWith: DraftPlayerView };
+      elapsedRead(applied.resolvedWith, 30_000);
+
+      // A reattach's own view, and the recovered result it carries.
+      lose(ws);
+      const { adapter: reattached, ws: next, reconnecting } = await freshReattach();
+      acceptCommand(next, "ReconnectDraft", { type: "Reconnected", data: { view: W, stream_generation: 4, server_now_ms: 40_000 } });
+      await reconnecting;
+      elapsedRead(reattached.currentDraftView!, 40_000);
+      const { adapter: asking, ws: askingWs } = await joined(5);
+      const asked = await sentSelection(asking, askingWs);
+      lose(askingWs);
+      await asked.outcome();
+      const { adapter: recovering, ws: recoveringWs, reconnecting: recovery } = await freshReattach();
+      // Labelled: the server never recovers a view newer than the reattach's
+      // own; this order displays the recovered result, so its reading is read.
+      acceptCommand(recoveringWs, "ReconnectDraft", {
+        type: "Reconnected",
+        data: {
+          view: Q, stream_generation: 6, server_now_ms: 50_000,
+          pending_command: { type: "Committed", data: { prompt_id: Q_PROMPT, view: W } },
+        },
+      });
+      await recovery;
+      // Reach: the displayed view is the recovered result's clone.
+      expect(recovering.currentDraftView).toEqual(W);
+      elapsedRead(recovering.currentDraftView!, 50_000);
+
+      // No reading, or one that is not a non-negative integer, records no clock.
+      for (const reading of [undefined, "5", -1, 1.5]) {
+        const before = recovering.currentDraftView;
+        receive(recoveringWs, "DraftStateUpdate", { view: W, ...(reading === undefined ? {} : { server_now_ms: reading }) });
+        const view = recovering.currentDraftView!;
+        // Reach: the frame was displayed.
+        expect(view).not.toBe(before);
+        expect(view).toEqual(W);
+        expect(nativeDraftServerNowMs(view, performance.now())).toBeNull();
+      }
+      // A view this route did not admit has none.
+      expect(nativeDraftServerNowMs(createMockDraftView(), performance.now())).toBeNull();
+      vi.useRealTimers();
+    });
+
+    it("ends a view's readings with the attachment that admitted it, and a later attachment's views read their own", async () => {
+      const { adapter, ws } = await createdSeat();
+      const { views, events } = announced(adapter);
+      const lobby = lobbyView(false);
+      update(ws, lobby, READ_A);
+      update(ws, lobby);
+      const [withReadings, without] = views;
+      expect(nativeDraftReadingsOf(withReadings!)).toEqual(READ_A);
+      expect(nativeDraftReadingsOf(without!)).toBeNull();
+      expect(nativeDraftAttachmentEnded(withReadings!)).toBe(false);
+      expect(nativeDraftAttachmentEnded(without!)).toBe(false);
+
+      lose(ws);
+      // Reach: the close ended the seat's attachment, and the last view stays displayed.
+      expect(events.map(({ type }) => type)).toContain("disconnected");
+      expect(adapter.currentDraftView).toBe(without);
+      expect(nativeDraftReadingsOf(withReadings!)).toBeNull();
+      expect(nativeDraftAttachmentEnded(withReadings!)).toBe(true);
+      expect(nativeDraftAttachmentEnded(without!)).toBe(true);
+
+      MockWebSocket.last = null;
+      const reconnecting = adapter.reconnectDraft();
+      const next = await openUntilSetup("ReconnectDraft");
+      acceptCommand(next, "ReconnectDraft", { type: "Reconnected", data: { view: lobbyView(true), readings: READ_B } });
+      await reconnecting;
+      const reattached = adapter.currentDraftView!;
+      expect(reattached).toBe(views.at(-1));
+      expect(nativeDraftReadingsOf(reattached)).toEqual(READ_B);
+      expect(nativeDraftAttachmentEnded(reattached)).toBe(false);
+      expect(nativeDraftReadingsOf(withReadings!)).toBeNull();
+      expect(nativeDraftAttachmentEnded(withReadings!)).toBe(true);
+      expect(nativeDraftAttachmentEnded(without!)).toBe(true);
+    });
+  });
+});
+
+describe("ServerDraftAdapter — a native match's terminal delivery and concession", () => {
+  const MATCH_TOKEN = "full-seat-token";
+  const NEXT_KEY = { game_code: "GAME02", generation: 1 };
+  /** The adapter's endpoint, and the records it retains its two matches' deliveries under there for this seat. */
+  const ENDPOINT = "ws://localhost:9374/ws";
+  const SEAT = { endpoint: ENDPOINT, playerToken: MATCH_TOKEN };
+  const TERMINAL_RECORD_KEY = 'phase-full-terminal-recipient:["ws://localhost:9374/ws","full-seat-token","GAME01",7]';
+  const NEXT_RECORD_KEY = 'phase-full-terminal-recipient:["ws://localhost:9374/ws","full-seat-token","GAME02",1]';
+  let adapter: ServerDraftAdapter;
+  let ws: MockWebSocket;
+  let events: ServerDraftAdapterEvent[];
+
+  beforeEach(async () => {
+    await idbClear(createStore("phase-full-terminal", "phase-full-terminal"));
+    MockWebSocket.last = null;
+    adapter = new ServerDraftAdapter(ENDPOINT, { stateCodecSessionProvider: null });
+    const creating = adapter.createDraft({
+      displayName: "Alice", setCodes: ["MKM"], kind: "Premier", public: true,
+      tournamentFormat: "Swiss", podPolicy: "Competitive", podSize: 8,
+    });
+    ws = await completeHandshake();
+    answerCreated(ws);
+    await creating;
+    events = [];
+    adapter.onEvent((event) => events.push(event));
+  });
+
+  afterEach(() => {
+    adapter.dispose();
+    vi.restoreAllMocks();
+  });
+
+  /** The server's announcement of match `matchId` under `key`, carrying the seat's draft credential. */
+  function announce(key = FULL_KEY, matchId = "r1-t0"): void {
+    receive(ws, "DraftMatchStart", {
+      match_id: matchId, round: 1, game_code: key.game_code, full_key: key,
+      player_token: "match-draft-token", your_player: 0, opponent_name: "Bob", opponent_player: 1,
+    });
+  }
+
+  /** The announced match's `GameStarted`, carrying the seat's Full credential unless `fields` replaces it. */
+  function start(key = FULL_KEY, fields: Record<string, unknown> = {}): void {
+    receive(ws, "GameStarted", {
+      state: matchState("started"), your_player: 0, full_key: key, player_token: MATCH_TOKEN, ...fields,
+    });
+  }
+
+  function delivery(fields: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      key: FULL_KEY, terminalRevision: 3, deliveryId: "del-1", credential: "cred-1",
+      display: { winner: 1, reason: "Match conceded" }, ...fields,
+    };
+  }
+
+  const ended = () => events.filter((event) => event.type === "gameOver");
+  const acknowledged = () => events.filter((event) => event.type === "terminalAcknowledged");
+
+  /** The terminal-only socket opened after `previous`, through its handshake, once `type` is written on it. */
+  async function terminalRequest(previous: MockWebSocket, type: string): Promise<{ socket: MockWebSocket; request: WrittenFrame }> {
+    await vi.waitFor(() => expect(MockWebSocket.last).not.toBe(previous));
+    const socket = MockWebSocket.last!;
+    socket.dispatchSynthetic("message", SERVER_HELLO);
+    await vi.waitFor(() => expect(writtenFrames(socket).map((frame) => frame.type)).toContain(type));
+    return { socket, request: writtenFrames(socket).find((frame) => frame.type === type)! };
+  }
+
+  /** Answers the acknowledgement of `deliveryId` on `socket` with the server's release of `releasedId`. */
+  async function answerAcknowledgement(socket: MockWebSocket, releasedId: string): Promise<void> {
+    receive(socket, "TerminalDeliveryAcknowledged", { delivery_id: releasedId });
+    // Reach: the request helper read the reply and closed its socket.
+    await vi.waitFor(() => expect(socket.close).toHaveBeenCalled());
+    await drainArt();
+  }
+
+  /** A private constant of the native server, read from its source; throws when the declaration is gone. */
+  function serverConstant(name: string): string {
+    const source = readFileSync(resolve(repoRoot(), "crates/phase-server/src/main.rs"), "utf8");
+    const match = new RegExp(`const ${name}: &str =\\s*"([^"]*)";`).exec(source);
+    if (!match) throw new Error(`${name} was not found in main.rs`);
+    return match[1]!;
+  }
+
+  it("ends the accepted match once on its terminal delivery, then ignores its GameOver", async () => {
+    announce();
+    start();
+    const finalView = gameStateFactory.gameOver(1).build();
+    // Reach: the final view is one a delivery may carry.
+    expect(isValidFinalView(finalView)).toBe(true);
+
+    receive(ws, "TerminalResult", { delivery: delivery({ finalView }) });
+    expect(ended()).toEqual([
+      { type: "gameOver", winner: 1, reason: "Match conceded", fullKey: FULL_KEY, finalView },
+    ]);
+    expect(adapter.currentPhase).toBe("between_rounds");
+    expect(adapter.currentMatchIdentity).toBeNull();
+    expect(adapter.currentMatchCredential).toBeNull();
+
+    receive(ws, "GameOver", { winner: 0, reason: "late" });
+    expect(ended()).toHaveLength(1);
+    const { socket } = await terminalRequest(ws, "AckTerminalDelivery");
+    await answerAcknowledgement(socket, "del-1");
+  });
+
+  it("ends the accepted match once on its GameOver, then ignores its terminal delivery", async () => {
+    const reads: IDBValidKey[] = [];
+    const read = IDBObjectStore.prototype.get;
+    vi.spyOn(IDBObjectStore.prototype, "get").mockImplementation(function (this: IDBObjectStore, key: IDBValidKey | IDBKeyRange) {
+      if (key === TERMINAL_RECORD_KEY || key === NEXT_RECORD_KEY) reads.push(key);
+      return read.call(this, key);
+    });
+    announce();
+    start();
+    receive(ws, "GameOver", { winner: 0, reason: "life total" });
+    // Reach: the GameOver ended the match.
+    expect(ended()).toEqual([{ type: "gameOver", winner: 0, reason: "life total", fullKey: FULL_KEY }]);
+
+    receive(ws, "TerminalResult", { delivery: delivery() });
+    expect(ended()).toHaveLength(1);
+    // Dropped before any claim: its retention never starts, and no terminal socket opens.
+    await drainArt();
+    expect(reads).toEqual([]);
+    expect(MockWebSocket.last).toBe(ws);
+
+    // Positive control: the same drain records the retention read of the next match's admitted delivery.
+    announce(NEXT_KEY, "r2-t0");
+    start(NEXT_KEY);
+    receive(ws, "TerminalResult", { delivery: delivery({ key: NEXT_KEY }) });
+    expect(ended()).toHaveLength(2);
+    await drainArt();
+    expect(reads).toEqual([NEXT_RECORD_KEY]);
+    const { socket } = await terminalRequest(ws, "AckTerminalDelivery");
+    await answerAcknowledgement(socket, "del-1");
+  });
+
+  it.each([
+    ["another lifetime's", false, () => delivery({ key: { ...FULL_KEY, generation: FULL_KEY.generation + 1 } })],
+    ["a malformed", false, () => {
+      const { credential: _dropped, ...rest } = delivery();
+      return rest;
+    }],
+    ["an early", true, () => delivery()],
+  ] as const)("ignores %s delivery before claiming the ending", async (_label, early, hostile) => {
+    announce();
+    if (!early) start();
+    receive(ws, "TerminalResult", { delivery: hostile() });
+    expect(ended()).toEqual([]);
+    expect(adapter.currentPhase).toBe("match");
+    if (early) start();
+    // The live game still submits.
+    const submitted = adapter.submitAction({ type: "PassPriority" }, 0);
+    expect(submissionTypes(ws)).toEqual(["Action"]);
+    receive(ws, "StateUpdate", { state: matchState("after"), events: [], full_key: FULL_KEY });
+    await submitted;
+
+    // Positive control: the exact delivery ends the game.
+    receive(ws, "TerminalResult", { delivery: delivery() });
+    expect(ended()).toHaveLength(1);
+    const { socket } = await terminalRequest(ws, "AckTerminalDelivery");
+    await answerAcknowledgement(socket, "del-1");
+  });
+
+  it.each([
+    ["names it", "del-1", false, 1],
+    ["names another delivery", "del-other", false, 0],
+    ["arrives after dispose", "del-1", true, 0],
+  ] as const)("retains a delivery before acknowledging it; a release that %s is reported accordingly", async (
+    _label, releasedId, disposeFirst, reports,
+  ) => {
+    announce();
+    start();
+    receive(ws, "TerminalResult", { delivery: delivery() });
+    await vi.waitFor(() => expect(MockWebSocket.last).not.toBe(ws));
+    // The acknowledgement's socket opens only once the delivery is retained.
+    await expect(loadFullTerminalDelivery(SEAT, FULL_KEY)).resolves.toMatchObject({ deliveryId: "del-1", credential: "cred-1" });
+    // It is retained for this seat's Full token at this endpoint only.
+    await expect(loadFullTerminalDelivery({ endpoint: ENDPOINT, playerToken: "another-seat-token" }, FULL_KEY)).resolves.toBeNull();
+    await expect(loadFullTerminalDelivery({ endpoint: "ws://other.example/ws", playerToken: MATCH_TOKEN }, FULL_KEY)).resolves.toBeNull();
+    const { socket, request } = await terminalRequest(ws, "AckTerminalDelivery");
+    expect(request.data).toEqual({ delivery_id: "del-1", credential: "cred-1" });
+
+    if (disposeFirst) adapter.dispose();
+    await answerAcknowledgement(socket, releasedId);
+    expect(acknowledged()).toEqual(reports === 1 ? [{ type: "terminalAcknowledged", fullKey: FULL_KEY }] : []);
+  });
+
+  it("acknowledges nothing it could not retain", async () => {
+    await commitFullTerminalDelivery(SEAT, {
+      key: FULL_KEY, terminalRevision: 2, deliveryId: "del-other", credential: "cred-other",
+      display: { winner: 0, reason: "earlier" },
+    });
+    const reads: IDBRequest[] = [];
+    const read = IDBObjectStore.prototype.get;
+    vi.spyOn(IDBObjectStore.prototype, "get").mockImplementation(function (this: IDBObjectStore, key: IDBValidKey | IDBKeyRange) {
+      const request = read.call(this, key);
+      if (key === TERMINAL_RECORD_KEY) reads.push(request);
+      return request;
+    });
+    announce();
+    start();
+    receive(ws, "TerminalResult", { delivery: delivery() });
+    // Reach: the game ended, and its retention read the key's committed delivery.
+    expect(ended()).toHaveLength(1);
+    await vi.waitFor(() => expect(reads.map((request) => request.readyState)).toEqual(["done"]));
+    await drainArt();
+    expect(MockWebSocket.last).toBe(ws);
+    expect(acknowledged()).toEqual([]);
+  });
+
+  it("retains and acknowledges its own delivery beside another seat's under the same key", async () => {
+    const anotherSeat = { endpoint: ENDPOINT, playerToken: "another-seat-token" };
+    const theirs = {
+      key: FULL_KEY, terminalRevision: 3, deliveryId: "del-other", credential: "cred-other",
+      display: { winner: 1, reason: "Match conceded" },
+    };
+    expect(await commitFullTerminalDelivery(anotherSeat, theirs)).toBe(true);
+    announce();
+    start();
+    receive(ws, "TerminalResult", { delivery: delivery() });
+    expect(ended()).toHaveLength(1);
+
+    const { socket, request } = await terminalRequest(ws, "AckTerminalDelivery");
+    expect(request.data).toEqual({ delivery_id: "del-1", credential: "cred-1" });
+    expect(acknowledged()).toEqual([]);
+    await answerAcknowledgement(socket, "del-1");
+    expect(acknowledged()).toEqual([{ type: "terminalAcknowledged", fullKey: FULL_KEY }]);
+    // The other seat's record stays, for that seat only.
+    await expect(loadFullTerminalDelivery(anotherSeat, FULL_KEY)).resolves.toEqual(theirs);
+    await expect(loadFullTerminalDelivery(SEAT, FULL_KEY)).resolves.toMatchObject({ deliveryId: "del-1" });
+  });
+
+  it("holds the attached match's Full credential only for that match", () => {
+    announce();
+    expect(adapter.currentMatchCredential).toBeNull();
+    start(FULL_KEY, { state_revision: 5 });
+    expect(adapter.currentMatchCredential).toEqual({ fullKey: FULL_KEY, fullToken: MATCH_TOKEN });
+    // The seat's draft credential is still the one the announcement carried.
+    expect(adapter.credential?.playerToken).toBe("match-draft-token");
+    // A same-key bootstrap that regresses the applied revision still records its own credential.
+    start(FULL_KEY, { state_revision: 3, player_token: "full-seat-token-2" });
+    expect(adapter.currentMatchCredential).toEqual({ fullKey: FULL_KEY, fullToken: "full-seat-token-2" });
+    // One that carries none holds none.
+    start(FULL_KEY, { state_revision: 6, player_token: undefined });
+    expect(adapter.currentMatchCredential).toBeNull();
+    start(FULL_KEY, { state_revision: 7 });
+    expect(adapter.currentMatchCredential).not.toBeNull();
+
+    // A new match's announcement drops it until that match's own GameStarted.
+    announce(NEXT_KEY, "r2-t0");
+    expect(adapter.currentMatchCredential).toBeNull();
+    start(NEXT_KEY);
+    expect(adapter.currentMatchCredential).toEqual({ fullKey: NEXT_KEY, fullToken: MATCH_TOKEN });
+    // The game's end drops it.
+    receive(ws, "GameOver", { winner: 0, reason: "life total" });
+    expect(adapter.currentMatchCredential).toBeNull();
+
+    announce(FULL_KEY, "r3-t0");
+    start();
+    expect(adapter.currentMatchCredential).not.toBeNull();
+    adapter.dispose();
+    expect(adapter.currentMatchCredential).toBeNull();
+  });
+
+  it("announces a match transition's settled reattach after its view", () => {
+    announce();
+    const requestId = sentRequestId(ws, "ReconnectDraft");
+    events.length = 0;
+    answerReconnected(ws, createMockDraftView({ status: "MatchInProgress" }), requestId);
+    // Reach: the reattach's view was announced.
+    expect(events.map((event) => event.type)).toEqual(["draftViewUpdated", "reconnected"]);
+  });
+
+  it("announces a reconnect's settled reattach once, and a refused one not at all", async () => {
+    const seat = () => {
+      MockWebSocket.last = null;
+      const reconnecting = new ServerDraftAdapter("ws://localhost:9374/ws", { stateCodecSessionProvider: null });
+      const seen: string[] = [];
+      reconnecting.onEvent((event) => seen.push(event.type));
+      return { reconnecting, seen };
+    };
+    const settled = seat();
+    try {
+      const reattach = settled.reconnecting.reconnectDraft({ draftCode: "ABCD12", playerToken: "tok123", seatIndex: 0 });
+      await vi.waitFor(() => expect(MockWebSocket.last).not.toBeNull());
+      const socket = await completeHandshake();
+      answerReconnected(socket, createMockDraftView());
+      await reattach;
+      expect(settled.seen.filter((type) => type === "draftViewUpdated" || type === "reconnected"))
+        .toEqual(["draftViewUpdated", "reconnected"]);
+    } finally {
+      settled.reconnecting.dispose();
+    }
+
+    const refused = seat();
+    try {
+      const reattach = trackRejection(refused.reconnecting.reconnectDraft({ draftCode: "ABCD12", playerToken: "tok123", seatIndex: 0 }));
+      await vi.waitFor(() => expect(MockWebSocket.last).not.toBeNull());
+      const socket = await completeHandshake();
+      answerRejected(socket, "ReconnectDraft", "Draft not found");
+      // Reach: the refusal settled the reattach.
+      expect(await reattach()).toMatchObject({ message: expect.stringContaining("Draft not found") });
+      expect(refused.seen).not.toContain("reconnected");
+    } finally {
+      refused.reconnecting.dispose();
+    }
+  });
+
+  it("concedes the attached match once per lifetime, and again after the server's refusal", () => {
+    const conceded = () => writtenFrames(ws).filter((frame) => frame.type === "ConcedeMatch");
+    expect(adapter.supportsMatchConcede).toBe(true);
+    announce();
+    // Not yet accepted: nothing is sent.
+    adapter.sendMatchConcede();
+    expect(conceded()).toEqual([]);
+
+    start();
+    adapter.sendMatchConcede();
+    expect(ws.send).toHaveBeenLastCalledWith(JSON.stringify({ type: "ConcedeMatch" }));
+    expect(conceded()).toHaveLength(1);
+    // A second press for the same lifetime sends nothing.
+    adapter.sendMatchConcede();
+    expect(conceded()).toHaveLength(1);
+
+    // The server refused the forfeit and the game goes on: the next press sends again.
+    receive(ws, "Error", { message: serverConstant("DRAFT_MATCH_FORFEIT_UNREADABLE") });
+    adapter.sendMatchConcede();
+    expect(conceded()).toHaveLength(2);
+
+    // A later match is conceded on its own.
+    announce(NEXT_KEY, "r2-t0");
+    start(NEXT_KEY);
+    adapter.sendMatchConcede();
+    expect(conceded()).toHaveLength(3);
+  });
+
+  it("concedes nothing on a closed socket", () => {
+    const conceded = () => writtenFrames(ws).filter((frame) => frame.type === "ConcedeMatch");
+    announce();
+    start();
+    ws.readyState = MockWebSocket.CLOSED;
+    adapter.sendMatchConcede();
+    expect(conceded()).toEqual([]);
+    // Positive control: the same lifetime on the open socket is conceded.
+    ws.readyState = MockWebSocket.OPEN;
+    adapter.sendMatchConcede();
+    expect(conceded()).toHaveLength(1);
   });
 });

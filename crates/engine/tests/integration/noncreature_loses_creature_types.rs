@@ -18,6 +18,7 @@
 use engine::game::effects::attach::attach_to;
 use engine::game::game_object::{AttachTarget, BestowFormState};
 use engine::game::layers::evaluate_layers;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::ability::{ContinuousModification, Duration, TargetFilter};
@@ -154,7 +155,7 @@ fn impending_balemurk(registry: &[&str]) -> (GameRunner, ObjectId) {
     assert_eq!(runner.state().objects[&id].zone, Zone::Battlefield);
     assert_eq!(
         runner.state().objects[&id]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Time)
             .copied(),
         Some(5),
@@ -192,7 +193,7 @@ fn balemurk_regains_avatar_horror_when_last_time_counter_is_removed() {
         .objects
         .get_mut(&id)
         .unwrap()
-        .counters
+        .counters_mut(Reader::Outside)
         .remove(&CounterType::Time);
     refresh(&mut runner);
 
@@ -230,7 +231,7 @@ fn impending_mistmoors_has_no_creature_types_while_it_has_time_counters() {
     assert_eq!(variant, CastingVariant::Impending, "reach: impending paid");
     assert_eq!(
         runner.state().objects[&id]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Time)
             .copied(),
         Some(4),
@@ -458,7 +459,7 @@ fn kindred_artifact_keeps_creature_types_when_its_creature_type_is_removed() {
         .objects
         .get_mut(&idol)
         .unwrap()
-        .counters
+        .counters_mut(Reader::Outside)
         .insert(CounterType::Plus1Plus1, 8);
     refresh(&mut runner);
     assert!(
@@ -523,8 +524,8 @@ fn changeling_one_with_stars_does_not_regain_creature_types() {
     );
     for id in [changeling, sibling] {
         assert!(runner.state().objects[&id].has_keyword(&Keyword::Changeling));
-        assert!(subtypes(&runner, id).contains(&"Bear".to_string()));
-        assert!(subtypes(&runner, id).contains(&"Elf".to_string()));
+        assert!(subtypes(&runner, id).iter().any(|i| i == "Bear"));
+        assert!(subtypes(&runner, id).iter().any(|i| i == "Elf"));
     }
     add_mana(&mut runner, ManaType::Blue, 4);
     let outcome = runner.cast(aura).target_object(changeling).resolve();
@@ -546,7 +547,7 @@ fn changeling_one_with_stars_does_not_regain_creature_types() {
     assert_eq!(runner.state().objects[&sibling].controller, P1);
     assert!(has_core(&runner, sibling, CoreType::Creature));
     for ty in ["Bear", "Elf"] {
-        assert!(subtypes(&runner, sibling).contains(&ty.to_string()));
+        assert!(subtypes(&runner, sibling).iter().any(|i| i == ty));
     }
 
     let mut events = Vec::new();
@@ -555,7 +556,7 @@ fn changeling_one_with_stars_does_not_regain_creature_types() {
     assert!(has_core(&runner, changeling, CoreType::Creature));
     for id in [changeling, sibling] {
         for ty in ["Bear", "Elf"] {
-            assert!(subtypes(&runner, id).contains(&ty.to_string()));
+            assert!(subtypes(&runner, id).iter().any(|i| i == ty));
         }
     }
 }

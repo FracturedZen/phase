@@ -3,7 +3,9 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::draft_socket_authority_tests::start_draft_match_with_deck;
+use crate::draft_socket_authority_tests::{
+    accepted_result, draft_request_id, start_draft_match_with_deck,
+};
 use crate::game_submission_tests::{basic_land_test_database, connect_and_hello};
 use crate::issue_4548_full_create_tests::{
     recv_server_message, send_test_message, spawn_full_mode_server_with_db,
@@ -11,7 +13,9 @@ use crate::issue_4548_full_create_tests::{
 use crate::socket_test_hooks::{room_request, run_async_test};
 use engine::types::actions::{GameAction, MulliganChoice};
 use engine::types::player::PlayerId;
-use server_core::protocol::{ClientMessage, DeckChoice, DeckData, ServerMessage};
+use server_core::protocol::{
+    ClientMessage, DeckChoice, DeckData, DraftCommandResult, ServerMessage,
+};
 
 #[derive(Clone, Copy)]
 enum HandoffScenario {
@@ -101,22 +105,43 @@ fn assert_draft_handoff(scenario: HandoffScenario) {
                 draft.active_matches.remove(&id);
                 id
             };
-            let reconnect = ClientMessage::ReconnectDraft {
+            // Each send of the seat's reconnect is its own command: 301 before
+            // the target is published, 302 the handoff, 303 the retry after a
+            // restored backend.
+            let reconnect = |id: u64| ClientMessage::ReconnectDraft {
                 draft_code: draft_code.clone(),
-                player_token: draft_token,
+                player_token: draft_token.clone(),
+                request_id: draft_request_id(id),
+                pending_command: None,
+            };
+            // The seat's saved grant: the generation its committed stream holds.
+            let saved_grant = || async {
+                let drafts = app.draft_sessions.lock().await;
+                drafts.sessions[&draft_code].command_streams()[0].generation()
             };
             let mut moving = connect_and_hello(url.clone()).await;
-            send_test_message(&mut moving, &reconnect, false).await;
-            loop {
-                match recv_server_message(&mut moving).await {
-                    ServerMessage::DraftStateUpdate { .. } => break,
-                    ServerMessage::DraftMatchStart { .. } => {
-                        panic!("the target is not published yet")
+            send_test_message(&mut moving, &reconnect(301), false).await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match recv_server_message(&mut moving).await {
+                        ServerMessage::DraftCommandAccepted {
+                            request_id,
+                            result: DraftCommandResult::Reconnected { .. },
+                        } if request_id == draft_request_id(301) => break,
+                        ServerMessage::DraftMatchStart { .. } => {
+                            panic!("the target is not published yet")
+                        }
+                        reply @ (ServerMessage::DraftCommandAccepted { .. }
+                        | ServerMessage::DraftCommandRefused { .. }) => {
+                            panic!("draft: {reply:?}")
+                        }
+                        _ => {}
                     }
-                    ServerMessage::DraftActionRejected { reason } => panic!("draft: {reason}"),
-                    _ => {}
                 }
-            }
+            })
+            .await
+            .expect("the unpublished target's reconnect was never answered");
+            let mut handoff_id = 302;
             let mut prior_host = connect_and_hello(url.clone()).await;
             send_test_message(
                 &mut prior_host,
@@ -212,12 +237,15 @@ fn assert_draft_handoff(scenario: HandoffScenario) {
                 .get_mut(&draft_code)
                 .unwrap()
                 .active_matches
-                .insert(match_id, target_key.game_code.clone());
+                .insert(
+                    match_id,
+                    server_core::persist::MatchBinding::Lifetime(target_key.clone()),
+                );
             let prior_lease = crate::lock_session(&app.sessions, &prior_code)
                 .await
                 .unwrap();
             let gate = app.context.socket_hooks.arm_cutover();
-            send_test_message(&mut moving, &reconnect, false).await;
+            send_test_message(&mut moving, &reconnect(handoff_id), false).await;
             gate.entered.notified().await;
             if let Some(stale) = stale_target.as_mut() {
                 let connected = app.player_count.load(Ordering::Acquire);
@@ -346,12 +374,27 @@ fn assert_draft_handoff(scenario: HandoffScenario) {
                 gate.release.notify_one();
                 drop(prior_lease);
                 let refusal = async {
-                    let mut refused = false;
+                    let mut granted = None;
                     loop {
                         match recv_server_message(&mut moving).await {
-                            ServerMessage::DraftActionRejected { .. } => refused = true,
-                            ServerMessage::DraftStateUpdate { .. } => {
-                                assert!(refused, "terminal handoff must report its refusal");
+                            ServerMessage::DraftCommandAccepted {
+                                request_id,
+                                result:
+                                    DraftCommandResult::Reconnected {
+                                        stream_generation, ..
+                                    },
+                            } if request_id == draft_request_id(302) && granted.is_none() => {
+                                granted = Some(stream_generation);
+                            }
+                            reply @ (ServerMessage::DraftCommandAccepted { .. }
+                            | ServerMessage::DraftCommandRefused { .. }) => {
+                                panic!("terminal handoff answered {reply:?}")
+                            }
+                            ServerMessage::RequestRejected { .. } => {
+                                let granted =
+                                    granted.expect("the reattach is answered before the refusal");
+                                assert!(granted.is_some(), "the answer carries the grant");
+                                assert_eq!(granted, saved_grant().await);
                                 break;
                             }
                             ServerMessage::DraftMatchStart { .. }
@@ -436,9 +479,29 @@ fn assert_draft_handoff(scenario: HandoffScenario) {
                     | HandoffScenario::ValidationFails
                     | HandoffScenario::ValidationFailsWithOwner
             ) {
+                let mut granted = None;
                 loop {
                     match recv_server_message(&mut moving).await {
-                        ServerMessage::DraftActionRejected { .. } => break,
+                        ServerMessage::DraftCommandAccepted {
+                            request_id,
+                            result:
+                                DraftCommandResult::Reconnected {
+                                    stream_generation, ..
+                                },
+                        } if request_id == draft_request_id(302) && granted.is_none() => {
+                            granted = Some(stream_generation);
+                        }
+                        ServerMessage::RequestRejected { .. } => {
+                            let granted =
+                                granted.expect("the reattach is answered before the refusal");
+                            assert!(granted.is_some(), "the answer carries the grant");
+                            assert_eq!(granted, saved_grant().await);
+                            break;
+                        }
+                        reply @ (ServerMessage::DraftCommandAccepted { .. }
+                        | ServerMessage::DraftCommandRefused { .. }) => {
+                            panic!("a failed or superseded handoff answered {reply:?}")
+                        }
                         ServerMessage::DraftMatchStart { .. }
                         | ServerMessage::GameStarted { .. }
                         | ServerMessage::StateUpdate { .. } => {
@@ -486,7 +549,8 @@ fn assert_draft_handoff(scenario: HandoffScenario) {
                         .unwrap();
                     // A restored backend must let this same healthy draft
                     // connection reclaim the coherently disconnected seat.
-                    send_test_message(&mut moving, &reconnect, false).await;
+                    handoff_id = 303;
+                    send_test_message(&mut moving, &reconnect(handoff_id), false).await;
                 } else {
                     if let Some(database) = validation_database.take() {
                         database
@@ -567,6 +631,10 @@ fn assert_draft_handoff(scenario: HandoffScenario) {
                     _ => {}
                 }
             }
+            assert!(matches!(
+                accepted_result(recv_server_message(&mut moving).await, handoff_id),
+                DraftCommandResult::Reconnected { .. }
+            ));
             if matches!(
                 scenario,
                 HandoffScenario::ClosesDuringRetirement

@@ -42,6 +42,7 @@ use engine::game::scenario_db::GameScenarioDbExt;
 use engine::game::specialize::SpecializeFaceMap;
 use engine::game::visibility::{
     filter_events_for_viewer, filter_state_for_unseated_viewer, filter_state_for_viewer,
+    HIDDEN_CARD_NAME,
 };
 use engine::game::zone_pipeline::{move_object_for_test, ZoneMoveRequest};
 use engine::game::zones::create_object;
@@ -94,10 +95,7 @@ const VIEWERS: [Viewer; 4] = [
 ];
 
 fn sentinel(tag: &str) -> SharedPrinting {
-    SharedPrinting::new(CardPrinting {
-        set_code: format!("S{tag}"),
-        collector_number: "1".to_string(),
-    })
+    SharedPrinting::new(CardPrinting::owner(format!("S{tag}"), "1"))
 }
 
 fn carried(tag: &str) -> DisplayOnly<Option<SharedPrinting>> {
@@ -659,6 +657,13 @@ fn projection_clears_printing_with_the_name() {
     ];
     for (id, tag, _) in table {
         board.stamp(id, tag);
+        if [hand0, public, foretold].contains(&id) {
+            let object = board.state_mut().objects.get_mut(&id).unwrap();
+            let mut printing = sentinel(tag).as_ref().clone();
+            printing.automatic_art_catalog_version = std::num::NonZeroU8::new(1);
+            object.printing = DisplayOnly::new(Some(SharedPrinting::new(printing)));
+            object.base_printing = object.printing.clone();
+        }
     }
 
     for (id, tag, sees) in table {
@@ -678,6 +683,15 @@ fn projection_clears_printing_with_the_name() {
                     "{tag} {viewer:?}: the printing is shown beside the name"
                 );
                 assert_eq!(object["base_printing"]["set_code"], set_code);
+                if [hand0, public, foretold].contains(&id) {
+                    for carrier in ["printing", "base_printing"] {
+                        assert_eq!(
+                            object[carrier]["collector_number"],
+                            sentinel(tag).collector_number
+                        );
+                        assert_eq!(object[carrier]["automatic_art_catalog_version"], 1);
+                    }
+                }
             } else {
                 assert_eq!(
                     object["name"], HIDDEN,
@@ -1060,11 +1074,17 @@ fn stack_row_of_a_face_down_cast_has_no_printing_and_ignores_cached_lki() {
             "{viewer:?}: no printing from the cached earlier incarnation: {row}"
         );
     }
-    // The opponent's filtered cache still holds the earlier incarnation's name (parity); it
-    // carries no printing.
+    // CR 708.5: the opponent can't look at the face-down spell, so its filtered cache drops
+    // the earlier incarnation's last-known information under the same id. The controller's
+    // view keeps it.
     let p1 = filter_state_for_viewer(board.state(), P1);
-    assert!(json(&p1.lki_cache[&trap]).get("printing").is_none());
-    assert_eq!(p1.lki_cache[&trap].name, MORPH_NAME);
+    assert!(
+        !p1.lki_cache.contains_key(&trap),
+        "the opponent's cache must not name the face-down spell"
+    );
+    let p0_view = filter_state_for_viewer(board.state(), P0);
+    assert_eq!(p0_view.lki_cache[&trap].name, MORPH_NAME);
+    assert!(json(&p0_view.lki_cache[&trap]).get("printing").is_none());
     board.assert_exposure_rule("face-down cast row");
 }
 
@@ -1107,6 +1127,7 @@ fn triggered_stack_rows_follow_their_latched_authority() {
                 description: None,
                 source_name: name.to_string(),
                 subject_match_count: None,
+                damage_total: None,
                 die_result: None,
                 provenance: None,
             },
@@ -1547,7 +1568,15 @@ fn debug_library_row_only_inside_its_gate() {
     let own = s.add_card_to_library_top(P0, "Own Library Card");
     let other = s.add_card_to_library_top(P1, "Other Library Card");
     let mut board = Board::new(s);
-    board.stamp(own, "LIBA");
+    let stamp = Some(SharedPrinting::new(
+        serde_json::from_value(serde_json::json!({
+            "set_code": "m21", "collector_number": "272", "automatic_art_catalog_version": 1
+        }))
+        .unwrap(),
+    ));
+    let object = board.state_mut().objects.get_mut(&own).unwrap();
+    object.printing = DisplayOnly::new(stamp.clone());
+    object.base_printing = DisplayOnly::new(stamp);
     board.stamp(other, "LIBB");
     {
         let state = board.state_mut();
@@ -1562,12 +1591,25 @@ fn debug_library_row_only_inside_its_gate() {
         1,
         "reach: the permitted viewer receives its library"
     );
-    assert_eq!(rows[0]["name"], "Own Library Card");
-    assert_eq!(rows[0]["printing"]["set_code"], "SLIBA");
+    let row = rows
+        .iter()
+        .find(|row| row["object_id"] == own.0)
+        .expect("own library row");
+    assert_eq!(row["name"], "Own Library Card");
+    assert_eq!(
+        row["printing"],
+        serde_json::json!({
+            "set_code": "m21", "collector_number": "272", "automatic_art_catalog_version": 1
+        })
+    );
     // The ordinary projection of the same card carries neither the name nor the printing.
     let p0 = board.forms(Viewer::Seat(P0));
     assert_eq!(projected_object(&p0[0].1, own)["name"], HIDDEN);
-    assert_eq!(count_set_code(&p0[0].1, "SLIBA"), 0);
+    assert_eq!(count_set_code(&p0[0].1, "m21"), 0);
+    assert!(!p0[0]
+        .1
+        .to_string()
+        .contains("automatic_art_catalog_version"));
     // The other player's library is never in the row set.
     assert_eq!(count_set_code(&p0[1].1, "SLIBB"), 0);
 
@@ -1581,7 +1623,11 @@ fn debug_library_row_only_inside_its_gate() {
     gated_out.push(("debug off".to_string(), board.forms(Viewer::Seat(P0))));
     for (label, forms) in gated_out {
         for (form_label, form) in forms {
-            for tag in ["SLIBA", "SLIBB"] {
+            assert!(!form.to_string().contains("automatic_art_catalog_version"));
+            assert!(form["derived"]["debug_library_cards"]
+                .as_array()
+                .is_none_or(|rows| { rows.iter().all(|row| row["object_id"] != own.0) }));
+            for tag in ["m21", "SLIBB"] {
                 assert_eq!(
                     count_set_code(&form, tag),
                     0,
@@ -1995,7 +2041,7 @@ fn face_down_cast_conceals_the_printing_through_turn_up_and_departure() {
     board.assert_nowhere("BEAST", "resolved face down");
     board.act(GameAction::TurnFaceUp {
         object_id: morph,
-        x: 0,
+        x: Some(0),
     });
     let object = &board.state().objects[&morph];
     assert!(!object.face_down, "reach: turned face up");
@@ -2049,6 +2095,66 @@ fn cancelled_face_down_cast_returns_the_card_to_hand_without_resurrecting_a_prin
     );
     assert_eq!(base_set_code(board.state(), morph), None);
     board.assert_nowhere("CNCL", "after the cancel");
+}
+
+/// CR 702.37a + CR 708.2 + CR 733.1: a face-down cast cancelled during mana payment reports
+/// `SpellCastCancelled` once to the caster, the opponent and a spectator, and the event does not
+/// show the opponent or spectator which card it was. The cast is driven only through the
+/// public `CastSpell` and `ChooseAlternativeCast` actions with manual payment.
+#[test]
+fn cancelled_face_down_cast_reports_once_and_keeps_the_card_hidden() {
+    let mut s = scenario();
+    let morph = add_morph(&mut s, P0);
+    let mut board = Board::new(s);
+    fund(&mut board, P0, 5);
+    // Glacial Stalker's printed {5}{U} stays affordable, so the face-down {3} is a choice.
+    fund_unit(&mut board, P0, ManaType::Blue);
+    cast(&mut board, morph, CastPaymentMode::Manual);
+    board.act(GameAction::ChooseAlternativeCast {
+        choice: AlternativeCastDecision::Alternative,
+    });
+    assert!(
+        matches!(board.state().waiting_for, WaitingFor::ManaPayment { .. }),
+        "reach: the cast waits at mana payment, got {:?}",
+        board.state().waiting_for
+    );
+    assert!(
+        board.state().objects[&morph].face_down,
+        "reach: the announced cast is face down"
+    );
+
+    let before = board.log.len();
+    board.act(GameAction::CancelCast);
+    let cancel_events = board.log[before..].to_vec();
+    assert_eq!(board.state().objects[&morph].zone, Zone::Hand);
+
+    let expected = GameEvent::SpellCastCancelled {
+        player_id: P0,
+        object_id: morph,
+        returned_to: Some(Zone::Hand),
+    };
+    for viewer in [P0, P1, SPECTATOR] {
+        let events = filter_events_for_viewer(&cancel_events, board.state(), viewer);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, GameEvent::SpellCastCancelled { .. }))
+                .collect::<Vec<_>>(),
+            vec![&expected],
+            "viewer {viewer:?} receives the cancellation exactly once"
+        );
+    }
+    for viewer in [P1, SPECTATOR] {
+        let state = filter_state_for_viewer(board.state(), viewer);
+        let hidden = state
+            .objects
+            .get(&morph)
+            .expect("the projection keeps the hidden card slot");
+        assert_eq!(
+            hidden.name, HIDDEN_CARD_NAME,
+            "viewer {viewer:?} must not learn the card's identity"
+        );
+    }
 }
 
 /// The printing `tag` is held by the owner's forms (the authoritative state and the owner's
@@ -2398,6 +2504,18 @@ fn face_down_permanent_owned_and_controlled_by_different_players() {
     let stolen = add_morph(&mut s, P0);
     let mut board = Board::new(s);
     board.stamp(stolen, "STLN");
+    {
+        let object = board.state_mut().objects.get_mut(&stolen).unwrap();
+        let mut printing = sentinel("STLN").as_ref().clone();
+        printing.automatic_art_catalog_version = std::num::NonZeroU8::new(1);
+        object.printing = DisplayOnly::new(Some(SharedPrinting::new(printing)));
+        object.base_printing = object.printing.clone();
+    }
+    assert_eq!(
+        projected_object(&board.forms(Viewer::Seat(P0))[0].1, stolen)["printing"]
+            ["automatic_art_catalog_version"],
+        1
+    );
     board.play_face_down(P0, stolen);
     {
         let state = board.state_mut();
@@ -2419,6 +2537,9 @@ fn face_down_permanent_owned_and_controlled_by_different_players() {
         "the owner who does not control it does not"
     );
     board.assert_nowhere("STLN", "owner and controller differ");
+    for (_, form) in p0.iter().chain(&p1) {
+        assert!(!form.to_string().contains("automatic_art_catalog_version"));
+    }
 }
 
 // ---------------------------------------------------------------------------

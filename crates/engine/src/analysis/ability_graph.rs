@@ -267,7 +267,9 @@ impl Proj {
     }
     /// CR 111.1: tokens created (controller-implicit production).
     fn add_tokens(&mut self, amount: i64, mag: AxisMagnitude) {
-        self.vector.tokens_created += amount;
+        if amount != 0 {
+            *self.vector.tokens_created.entry(CONTROLLER).or_insert(0) += amount;
+        }
         if amount > 0 {
             self.mark(AxisKey::Tokens, mag);
         }
@@ -397,6 +399,7 @@ fn scoped_players(scope: &PlayerFilter) -> Option<&'static [PlayerId]> {
         | PlayerFilter::PerformedActionThisWay { .. }
         | PlayerFilter::OwnersOfCardsExiledBySource
         | PlayerFilter::TriggeringPlayer
+        | PlayerFilter::TriggeringSourceController
         | PlayerFilter::OpponentOtherThanTriggering
         | PlayerFilter::OpponentOfTriggeringPlayer
         | PlayerFilter::OpponentOfTriggeringPlayerNotAttacked
@@ -409,6 +412,7 @@ fn scoped_players(scope: &PlayerFilter) -> Option<&'static [PlayerId]> {
         | PlayerFilter::GrantingObjectCaster
         | PlayerFilter::AnyOf { .. }
         | PlayerFilter::TargetPlayer
+        | PlayerFilter::DeclaredPlayers { .. }
         | PlayerFilter::TrackedSetPossessor { .. } => None,
     }
 }
@@ -474,6 +478,10 @@ fn type_filter_excludes_creature(tf: &TypeFilter) -> bool {
         | TypeFilter::Planeswalker
         | TypeFilter::Battle
         | TypeFilter::Kindred
+        // CR 314.1: Scheme is a positive type — same conservative `false` as
+        // Battle (a scheme filter is not a creature exclusion, and `Non`'s
+        // duality reads the sibling predicate below).
+        | TypeFilter::Scheme
         | TypeFilter::Permanent
         | TypeFilter::Card
         | TypeFilter::Any
@@ -501,6 +509,8 @@ fn type_filter_matches_all_creatures(tf: &TypeFilter) -> bool {
         | TypeFilter::Planeswalker
         | TypeFilter::Battle
         | TypeFilter::Kindred
+        // CR 314.1: not every creature is a scheme (none is).
+        | TypeFilter::Scheme
         | TypeFilter::Permanent
         | TypeFilter::Card
         | TypeFilter::Subtype(_) => false,
@@ -614,8 +624,7 @@ fn project_mana_production(p: &ManaProduction) -> (Vec<(usize, i64)>, AxisMagnit
         }
         ManaProduction::ChosenColor { count, .. }
         | ManaProduction::NotedType { count, .. }
-        | ManaProduction::OpponentLandColors { count, .. }
-        | ManaProduction::AnyTypeProduceableBy { count, .. }
+        | ManaProduction::AnyProduceableBy { count, .. }
         | ManaProduction::AnyInCommandersColorIdentity { count, .. }
         | ManaProduction::AnyOneColorAmongPermanents { count, .. }
         | ManaProduction::AnyCombinationOfObjectColors { count, .. } => {
@@ -685,22 +694,29 @@ fn effect_projection(effect: &Effect) -> Projection {
     let mut b = Proj::default();
     // CR 111.1 + CR 603.6a: a token's entry is an enters-the-battlefield event.
     if let Some(count) = resolution_token_mint(effect) {
-        let (a, mag) = count_seed(count);
-        b.add_tokens(a, mag);
-        b.add_etb(a, mag);
-        for ability in minted_mana_abilities(effect) {
-            let mut resolved = Vec::new();
-            collect_effects(&ability, &mut resolved);
-            for (added, _) in resolved {
-                if let Effect::Mana { produced, .. } = added {
-                    let (seeds, each) = project_mana_production(produced);
-                    // A fixed number of tokens each adding a fixed amount is a fixed amount.
-                    let mag = match (mag, each) {
-                        (AxisMagnitude::Fixed(_), AxisMagnitude::Fixed(_)) => mag,
-                        _ => AxisMagnitude::Unbounded,
-                    };
-                    for (slot, amount) in seeds {
-                        b.add_mana(slot, a * amount, mag);
+        let additional_mints = effect.token_creation_members().skip(1).map(|effect| {
+            let count =
+                resolution_token_mint(effect).expect("a token creation member mints tokens");
+            (effect, count)
+        });
+        for (member, count) in std::iter::once((effect, count)).chain(additional_mints) {
+            let (a, mag) = count_seed(count);
+            b.add_tokens(a, mag);
+            b.add_etb(a, mag);
+            for ability in minted_mana_abilities(member) {
+                let mut resolved = Vec::new();
+                collect_effects(&ability, &mut resolved);
+                for (added, _) in resolved {
+                    if let Effect::Mana { produced, .. } = added {
+                        let (seeds, each) = project_mana_production(produced);
+                        // A fixed number of tokens each adding a fixed amount is a fixed amount.
+                        let mag = match (mag, each) {
+                            (AxisMagnitude::Fixed(_), AxisMagnitude::Fixed(_)) => mag,
+                            _ => AxisMagnitude::Unbounded,
+                        };
+                        for (slot, amount) in seeds {
+                            b.add_mana(slot, a * amount, mag);
+                        }
                     }
                 }
             }
@@ -922,7 +938,7 @@ fn effect_projection(effect: &Effect) -> Projection {
         // CR 701.21a: sacrificing produces sac + LTB (+ dies for creature filters,
         // §3.5) — same polarity as the 4a `AbilityCost::Sacrifice` cost arm.
         Effect::Sacrifice { target, count, .. } => {
-            let (a, mag) = count_seed(count);
+            let (a, mag) = count.count_expr().map_or((1, AxisMagnitude::Unbounded), count_seed);
             b.add_sac(a, mag);
             b.add_ltb(a, mag);
             if sac_produces_death(target) {
@@ -1110,9 +1126,14 @@ fn effect_projection(effect: &Effect) -> Projection {
         | Effect::VentureIntoDungeon
         | Effect::VentureInto { .. }
         | Effect::TakeTheInitiative
+        | Effect::ArrangeLibraryTop { .. }
         | Effect::ArrangePlanarDeckTop { .. }
         | Effect::Planeswalk
         | Effect::AbandonScheme
+        // CR 701.32b: re-firing projects no axis (no modeled zone change,
+        // mana, or counters) — the re-fired triggers project as their own
+        // resolutions, not this node's.
+        | Effect::SetSchemeInMotion { .. }
         | Effect::ChaosEnsues
         | Effect::RedistributeLifeTotals
         | Effect::ReverseTurnOrder
@@ -1187,6 +1208,7 @@ fn effect_projection(effect: &Effect) -> Projection {
         | Effect::GiveControl { .. }
         | Effect::RemoveFromCombat { .. }
         | Effect::BecomeBlocked { .. }
+        | Effect::ReselectAttackTarget { .. }
         | Effect::ApplyPerpetual { .. }
         | Effect::Intensify { .. }
         | Effect::DraftFromSpellbook { .. }
@@ -1348,7 +1370,7 @@ fn trigger_axis(trig: &TriggerDefinition) -> Option<AxisKey> {
         | TriggerMode::Evolved
         | TriggerMode::GotchaSaid
         | TriggerMode::Touched
-        | TriggerMode::Explored
+        | TriggerMode::Explored { .. }
         | TriggerMode::Exploited
         | TriggerMode::Enlisted
         | TriggerMode::ManaExpend
@@ -1746,16 +1768,28 @@ fn sink_mana_cost(acc: &mut NodeAcc, cost: &ManaCost) {
 fn fold_cost(acc: &mut NodeAcc, cost: &AbilityCost) {
     match cost {
         // CR 106.1: mana costs ⇒ requires Mana (R3-MANA-COLLAPSE).
-        AbilityCost::Mana { cost } => sink_mana_cost(acc, cost),
+        AbilityCost::Mana { cost }
+        | AbilityCost::ManaDynamic { printed: Some(cost), .. }
+        | AbilityCost::Waterbend { cost } => sink_mana_cost(acc, cost),
         // Un-card: saying a phrase consumes and produces nothing on any axis.
         AbilityCost::SayPhrase { .. } => {}
-        AbilityCost::ManaDynamic { .. } => acc.net.mana[COLORLESS_INDEX] -= 1,
-        AbilityCost::Waterbend { cost } => sink_mana_cost(acc, cost),
+        AbilityCost::ManaDynamic { printed: None, .. } => acc.net.mana[COLORLESS_INDEX] -= 1,
         AbilityCost::NinjutsuFamily { mana_cost, .. } => sink_mana_cost(acc, mana_cost),
         // CR 701.26a/b: tap costs consume / untap costs produce untapped state.
-        AbilityCost::Tap | AbilityCost::TapCreatures { .. } => {
+        // A Tap-direction TapCreatures leg consumes the tap axis; an
+        // Untap-direction leg sets tapped permanents up, so it produces the
+        // tap axis just like the {Q} untap symbol.
+        AbilityCost::Tap => {
             acc.requires.insert(AxisKey::Tap);
         }
+        AbilityCost::TapCreatures { direction, .. } => match direction {
+            crate::types::ability::TapStateChange::Tap => {
+                acc.requires.insert(AxisKey::Tap);
+            }
+            crate::types::ability::TapStateChange::Untap => {
+                acc.produces.insert(AxisKey::Tap);
+            }
+        },
         // {Q} — the untap-cost producer that closes the {Q}-untap engine class.
         AbilityCost::Untap => {
             acc.produces.insert(AxisKey::Tap);
@@ -1774,7 +1808,7 @@ fn fold_cost(acc: &mut NodeAcc, cost: &AbilityCost) {
             *acc.net
                 .counters
                 .entry((CounterClass::Minus1Minus1, ObjectClass::Creature))
-                .or_insert(0) += *count as i64;
+                .or_insert(0) += i64::from(count.with_announced_x(0));
         }
         // CR 701.21a: sacrificing PRODUCES sac/LTB (and dies) events (R3-SAC-POLARITY).
         // CR 700.4: the dies (Death) event is gated to creature-or-undeterminable
@@ -1961,11 +1995,9 @@ fn fold_one_of(acc: &mut NodeAcc, costs: &[AbilityCost]) {
     max_map_envelope(&mut net_env.generic_triggers, &branches, |b| {
         &b.net.generic_triggers
     });
-    net_env.tokens_created = branches
-        .iter()
-        .map(|b| b.net.tokens_created)
-        .max()
-        .unwrap_or(0);
+    max_map_envelope(&mut net_env.tokens_created, &branches, |b| {
+        &b.net.tokens_created
+    });
     net_env.cards_drawn = branches
         .iter()
         .map(|b| b.net.cards_drawn)
@@ -2056,7 +2088,10 @@ fn net_axis_components(net: &ResourceVector) -> Vec<(ResourceAxis, i64)> {
         }
     }
     for (axis, n) in [
-        (ResourceAxis::TokensCreated, net.tokens_created),
+        (
+            ResourceAxis::TokensCreated,
+            net.tokens_created_by_any_controller(),
+        ),
         (ResourceAxis::CardsDrawn, net.cards_drawn),
         (ResourceAxis::Casts, net.casts_this_step),
         (ResourceAxis::LandfallTriggers, net.landfall_triggers),
@@ -2094,7 +2129,9 @@ fn add_into(acc: &mut ResourceVector, v: &ResourceVector) {
     for (k, n) in &v.generic_triggers {
         *acc.generic_triggers.entry(*k).or_insert(0) += n;
     }
-    acc.tokens_created += v.tokens_created;
+    for (k, n) in &v.tokens_created {
+        *acc.tokens_created.entry(*k).or_insert(0) += n;
+    }
     acc.cards_drawn += v.cards_drawn;
     acc.casts_this_step += v.casts_this_step;
     acc.landfall_triggers += v.landfall_triggers;
@@ -2711,6 +2748,7 @@ mod tests {
         fold_cost(
             &mut acc,
             &AbilityCost::ManaDynamic {
+                printed: None,
                 quantity: dynamic(),
             },
         );
@@ -2719,6 +2757,26 @@ mod tests {
             acc.unbounded_production.is_empty(),
             "a dynamic cost is not unbounded production"
         );
+    }
+
+    #[test]
+    fn defined_x_projects_the_same_mana_sinks_as_its_printed_cost() {
+        use crate::types::mana::ManaCostShard;
+        let cost = ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue, ManaCostShard::X, ManaCostShard::X],
+            generic: 2,
+        };
+        let mut expected = NodeAcc::default();
+        fold_cost(&mut expected, &AbilityCost::Mana { cost: cost.clone() });
+        let mut actual = NodeAcc::default();
+        fold_cost(
+            &mut actual,
+            &AbilityCost::ManaDynamic {
+                printed: Some(cost),
+                quantity: dynamic(),
+            },
+        );
+        assert_eq!(actual.net.mana, expected.net.mana);
     }
 
     #[test]
@@ -2734,7 +2792,7 @@ mod tests {
             counter_type: Some(CounterType::Plus1Plus1),
             count: fixed(3),
             target: default_target_filter_any(),
-            scope: crate::types::ability::EffectScope::Single,
+            scope: crate::types::ability::CounterRemovalScope::Single,
         };
         let Projection::Modeled { vector, .. } = effect_projection(&remove) else {
             panic!("modeled")
@@ -2748,21 +2806,22 @@ mod tests {
     /// negative amount, and a dynamic count stays one unit of consumption.
     #[test]
     fn remove_all_counters_sentinel_is_consumption() {
-        use crate::types::ability::EffectScope;
+        use crate::types::ability::CounterRemovalScope;
         let fate = CounterType::Generic("fate".to_string());
-        let removal = |counter_type: CounterType, count: QuantityExpr, scope: EffectScope| {
-            Effect::RemoveCounter {
-                counter_type: Some(counter_type),
-                count,
-                target: default_target_filter_any(),
-                scope,
-            }
-        };
+        let removal =
+            |counter_type: CounterType, count: QuantityExpr, scope: CounterRemovalScope| {
+                Effect::RemoveCounter {
+                    counter_type: Some(counter_type),
+                    count,
+                    target: default_target_filter_any(),
+                    scope,
+                }
+            };
         let fate_key = (
             CounterClass::from_counter_type(&fate),
             default_object_class(CounterClass::from_counter_type(&fate)),
         );
-        for scope in [EffectScope::All, EffectScope::Single] {
+        for scope in [CounterRemovalScope::All, CounterRemovalScope::Single] {
             let Projection::Modeled {
                 vector, produces, ..
             } = effect_projection(&removal(fate.clone(), fixed(-1), scope))
@@ -2777,9 +2836,11 @@ mod tests {
         }
 
         // "Remove two loyalty counters from each planeswalker" (Pestilent Haze).
-        let Projection::Modeled { vector, .. } =
-            effect_projection(&removal(CounterType::Loyalty, fixed(2), EffectScope::All))
-        else {
+        let Projection::Modeled { vector, .. } = effect_projection(&removal(
+            CounterType::Loyalty,
+            fixed(2),
+            CounterRemovalScope::All,
+        )) else {
             panic!("modeled")
         };
         let loyalty_key = (CounterClass::Loyalty, ObjectClass::Planeswalker);
@@ -2802,7 +2863,7 @@ mod tests {
             let Projection::Modeled { vector, .. } = effect_projection(&removal(
                 CounterType::Plus1Plus1,
                 count.clone(),
-                EffectScope::Single,
+                CounterRemovalScope::Single,
             )) else {
                 panic!("modeled")
             };
@@ -2960,6 +3021,35 @@ mod tests {
     }
 
     #[test]
+    fn tap_creatures_direction_controls_axis_polarity() {
+        let mut untap = activated(Effect::unimplemented("test", "untap cost"));
+        untap.cost = Some(AbilityCost::TapCreatures {
+            requirement: crate::types::ability::TapCreaturesRequirement::count(1),
+            filter: crate::types::ability::TargetFilter::Any,
+            direction: crate::types::ability::TapStateChange::Untap,
+        });
+        let untap_node = build_node(ORIGIN, &untap, None);
+        assert!(
+            untap_node.produces.contains(&AxisKey::Tap),
+            "CR 701.26b: an Untap-direction TapCreatures cost produces the Tap axis"
+        );
+        assert!(!untap_node.requires.contains(&AxisKey::Tap));
+
+        let mut tap = activated(Effect::unimplemented("test", "tap cost"));
+        tap.cost = Some(AbilityCost::TapCreatures {
+            requirement: crate::types::ability::TapCreaturesRequirement::count(2),
+            filter: crate::types::ability::TargetFilter::Any,
+            direction: crate::types::ability::TapStateChange::Tap,
+        });
+        let tap_node = build_node(ORIGIN, &tap, None);
+        assert!(
+            tap_node.requires.contains(&AxisKey::Tap),
+            "CR 701.26a: a Tap-direction TapCreatures cost requires the Tap axis"
+        );
+        assert!(!tap_node.produces.contains(&AxisKey::Tap));
+    }
+
+    #[test]
     fn colored_mana_feeds_generic_cost_is_candidate() {
         // R3-MANA-COLLAPSE: a Mana(Green) unbounded producer feeds a GENERIC {3}
         // (colorless) cost. Built through `build_node` so produces/requires are
@@ -3056,7 +3146,9 @@ mod tests {
         )));
 
         let mut blight = activated(Effect::unimplemented("t", "blight"));
-        blight.cost = Some(AbilityCost::Blight { count: 1 });
+        blight.cost = Some(AbilityCost::Blight {
+            count: crate::types::ability::BlightCount::Fixed(1),
+        });
         let nb = build_node(ORIGIN, &blight, None);
         assert!(nb.produces.contains(&AxisKey::Counter(
             CounterClass::Minus1Minus1,
@@ -3230,6 +3322,7 @@ mod tests {
     }
     fn token(count: QuantityExpr) -> Effect {
         Effect::Token {
+            enters_blocking: None,
             name: "Servo".into(),
             power: PtValue::Fixed(1),
             toughness: PtValue::Fixed(1),
@@ -3245,12 +3338,13 @@ mod tests {
             supertypes: Vec::new(),
             static_abilities: Vec::new(),
             enter_with_counters: Vec::new(),
+            additional_members: Vec::new(),
         }
     }
     fn sacrifice(target: TargetFilter) -> Effect {
         Effect::Sacrifice {
             target,
-            count: fixed(1),
+            count: fixed(1).into(),
             min_count: 0,
         }
     }
@@ -3351,7 +3445,7 @@ mod tests {
         // CR 603.6a: a token entry IS an ETB — this is the producer half of the
         // aristocrats edge. REVERT PROBE: drop `b.add_etb` ⇒ no Etb ⇒ no A→B edge.
         let np = build_node(ORIGIN, &activated(token(fixed(2))), None);
-        assert_eq!(np.net.tokens_created, 2);
+        assert_eq!(np.net.tokens_created, BTreeMap::from([(CONTROLLER, 2)]));
         assert_eq!(np.net.etb_triggers, 2);
         assert!(np.produces.contains(&AxisKey::Tokens));
         assert!(np.produces.contains(&AxisKey::Etb));
@@ -3361,7 +3455,7 @@ mod tests {
     fn token_family_readers(effect: &Effect) -> [bool; 2] {
         let projection_seeds_tokens = matches!(
             effect_projection(effect),
-            Projection::Modeled { ref vector, .. } if vector.tokens_created > 0
+            Projection::Modeled { ref vector, .. } if vector.tokens_created_by_any_controller() > 0
         );
         [
             resolution_token_mint(effect).is_some(),
@@ -3409,7 +3503,10 @@ mod tests {
             };
             // CR 111.1 + CR 603.6a: the token axis and the entry axis carry the authority's count.
             assert_eq!(
-                (vector.tokens_created, vector.etb_triggers),
+                (
+                    vector.tokens_created.get(&CONTROLLER).copied().unwrap_or(0),
+                    vector.etb_triggers
+                ),
                 (amount, amount),
                 "{name}"
             );
@@ -4006,6 +4103,12 @@ mod tests {
     /// ("They have "Sacrifice this token: Add {C}.""), in a fixed number or not.
     #[test]
     fn a_mint_produces_the_mana_its_tokens_add() {
+        let fae = first_trigger_node("Fae Offering");
+        assert_eq!(fae.net.tokens_created, BTreeMap::from([(CONTROLLER, 3)]));
+        assert_eq!(fae.net.etb_triggers, 3);
+        assert_eq!(fae.net.mana.iter().sum::<i64>(), 1);
+        assert!(fae.produces.contains(&AxisKey::Mana));
+
         let gnawbone = first_trigger_node("Old Gnawbone");
         assert!(gnawbone.produces.contains(&AxisKey::Mana));
         assert!(gnawbone.unbounded_production.contains(&AxisKey::Mana));
