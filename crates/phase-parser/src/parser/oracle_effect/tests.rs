@@ -16164,14 +16164,14 @@ fn leading_duration_conjunct_cut_leaves_other_shapes_alone() {
             .map(|chunk| chunk.text)
             .collect()
     };
-    // Synthetic: Perch Protection's clause minus its "until your next turn, "
-    // window. Perch Protection is the nearest printed card, and the only one that
-    // prints "phase out, and …". No earlier arm cuts this ", and <subject> …"
-    // conjunct, so only the leading-duration recognizer could, and it must not
-    // without a window.
+    // Synthetic: "phase out, and …" with no leading duration window and a
+    // conjunct no earlier bare-and arm cuts (life-lock possessives are cut by
+    // `starts_bare_and_clause_lower` for Teferi's Reproach, #10223), so only
+    // the leading-duration recognizer could cut it, and it must not without a
+    // window.
     assert_eq!(
-        texts("all permanents you control phase out, and your life total can't change"),
-        vec!["all permanents you control phase out, and your life total can't change"]
+        texts("all permanents you control phase out, and your opponents' spells cost {1} more to cast"),
+        vec!["all permanents you control phase out, and your opponents' spells cost {1} more to cast"]
     );
     assert_eq!(
         texts(
