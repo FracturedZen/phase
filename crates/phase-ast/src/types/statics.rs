@@ -2,12 +2,12 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use strum::EnumCount;
 
 use super::ability::{
-    AbilityCost, AbilityTag, CardPlayMode, CastTimingPermission, ControllerRef, CostCategory,
-    ManaSpendPermission, PlayerFilter, QuantityExpr, QuantityRef, TargetFilter,
+    AbilityCost, AbilityTag, CardPlayMode, CastTimingPermission, CombatDamageScope, ControllerRef,
+    CostCategory, ManaSpendPermission, PlayerFilter, QuantityExpr, QuantityRef, TargetFilter,
 };
 use super::event_kinds::ActivatedAbilityKind;
 use super::identifiers::ObjectIncarnationRef;
@@ -36,6 +36,17 @@ pub enum ProhibitionScope {
     /// "enchanted creature's controller" — the controller of the creature this aura enchants.
     /// CR 303.4e: Used by auras that restrict the enchanted creature's controller.
     EnchantedCreatureController,
+}
+
+/// CR 701.23 + CR 608.2c: Which participant the search prohibition scopes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SearchProhibitionSubject {
+    /// "Your opponents can't search libraries."
+    #[default]
+    Searcher,
+    /// "Spells and abilities your opponents control can't cause their controller
+    /// to search their library."
+    CauseController,
 }
 
 /// Legacy name retained as a type alias during the codebase-wide rename.
@@ -761,7 +772,6 @@ pub enum PlayerCauseAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(from = "TriggerCauseWire")]
 pub enum TriggerCause {
     /// Unrestricted doubler — matches any trigger cause.
     Any,
@@ -836,115 +846,6 @@ pub enum TriggerCause {
 fn default_true() -> bool {
     true
 }
-
-/// Deserialize-only mirror of [`TriggerCause`] that also accepts the legacy
-/// unit `"ControlledCreatureDealtDamage"` written before the "creature you
-/// control" causes were parameterized into `ControlledCreature { event }`
-/// (persisted games and card exports). Tripwired by
-/// `_LEGACY_DESER_TRIGGER_CAUSE_CONTROLLED_CREATURE_2026Q4`; see
-/// docs/LEGACY-COMPAT.md.
-#[derive(Deserialize)]
-#[serde(rename = "TriggerCause")]
-enum TriggerCauseWire {
-    Any,
-    EntersBattlefield {
-        #[serde(default)]
-        core_types: Vec<super::card_type::CoreType>,
-        #[serde(default)]
-        entrant: CausingObject,
-    },
-    CreatureAttacking,
-    CreatureDying,
-    ControlledCreature {
-        event: ControlledCreatureEvent,
-    },
-    ControllerCastOrCopiedSpell {
-        #[serde(default)]
-        core_types: Vec<super::card_type::CoreType>,
-    },
-    RoomEntered,
-    BattlefieldTransition {
-        #[serde(default = "default_true")]
-        enter: bool,
-        #[serde(default)]
-        leave: bool,
-        #[serde(default)]
-        qualifiers: Vec<ZoneChangeQualifier>,
-    },
-    PlayerAction {
-        player: super::ability::PlayerRelation,
-        action: PlayerCauseAction,
-    },
-    TurnedFaceUp,
-    /// LEGACY_DESER_TRIGGER_CAUSE_CONTROLLED_CREATURE_2026Q4: the pre-2026-Q4
-    /// shape of `ControlledCreature { event: DealtDamage }`.
-    ControlledCreatureDealtDamage,
-}
-
-impl From<TriggerCauseWire> for TriggerCause {
-    fn from(wire: TriggerCauseWire) -> Self {
-        match wire {
-            TriggerCauseWire::Any => TriggerCause::Any,
-            TriggerCauseWire::EntersBattlefield {
-                core_types,
-                entrant,
-            } => TriggerCause::EntersBattlefield {
-                core_types,
-                entrant,
-            },
-            TriggerCauseWire::CreatureAttacking => TriggerCause::CreatureAttacking,
-            TriggerCauseWire::CreatureDying => TriggerCause::CreatureDying,
-            TriggerCauseWire::ControlledCreature { event } => {
-                TriggerCause::ControlledCreature { event }
-            }
-            TriggerCauseWire::ControlledCreatureDealtDamage => TriggerCause::ControlledCreature {
-                event: ControlledCreatureEvent::DealtDamage,
-            },
-            TriggerCauseWire::ControllerCastOrCopiedSpell { core_types } => {
-                TriggerCause::ControllerCastOrCopiedSpell { core_types }
-            }
-            TriggerCauseWire::RoomEntered => TriggerCause::RoomEntered,
-            TriggerCauseWire::PlayerAction { player, action } => {
-                TriggerCause::PlayerAction { player, action }
-            }
-            TriggerCauseWire::TurnedFaceUp => TriggerCause::TurnedFaceUp,
-            TriggerCauseWire::BattlefieldTransition {
-                enter,
-                leave,
-                qualifiers,
-            } => TriggerCause::BattlefieldTransition {
-                enter,
-                leave,
-                qualifiers,
-            },
-        }
-    }
-}
-
-const fn parse_legacy_version_component(text: &str) -> u32 {
-    let bytes = text.as_bytes();
-    let mut value = 0;
-    let mut index = 0;
-    while index < bytes.len() {
-        value = value * 10 + (bytes[index] - b'0') as u32;
-        index += 1;
-    }
-    value
-}
-
-/// Tripwire: fails to compile once the workspace ships past 0.140.x, the
-/// removal point for the legacy `ControlledCreatureDealtDamage` shape.
-/// Clippy sees the version comparisons as constant; that is the point of a
-/// compile-time tripwire.
-#[allow(dead_code, clippy::absurd_extreme_comparisons)]
-const _LEGACY_DESER_TRIGGER_CAUSE_CONTROLLED_CREATURE_2026Q4: () = {
-    const MAJOR: u32 = parse_legacy_version_component(env!("CARGO_PKG_VERSION_MAJOR"));
-    const MINOR: u32 = parse_legacy_version_component(env!("CARGO_PKG_VERSION_MINOR"));
-    assert!(
-        !(MAJOR > 0 || MINOR > 140),
-        "LEGACY_DESER_TRIGGER_CAUSE_CONTROLLED_CREATURE_2026Q4: remove the legacy arm of TriggerCauseWire and this tripwire; see docs/LEGACY-COMPAT.md."
-    );
-};
 
 impl fmt::Display for TriggerCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1087,6 +988,7 @@ fn special_action_registry_str(action: SpecialAction) -> &'static str {
         SpecialAction::RollPlanarDie => "RollPlanarDie",
         SpecialAction::EndContinuousEffect => "EndContinuousEffect",
         SpecialAction::Foretell => "Foretell",
+        SpecialAction::Suspend => "Suspend",
     }
 }
 
@@ -1103,6 +1005,7 @@ fn special_action_from_registry_str(s: &str) -> Option<SpecialAction> {
         "EndContinuousEffect" => Some(SpecialAction::EndContinuousEffect),
         // CR 116.2h: same non-compiler-forced registry round-trip obligation.
         "Foretell" => Some(SpecialAction::Foretell),
+        "Suspend" => Some(SpecialAction::Suspend),
         _ => None,
     }
 }
@@ -1142,6 +1045,18 @@ pub enum CrewAction {
 pub enum CombatAloneAction {
     Attack,
     Block,
+}
+
+/// Which CR 704.5 state-based action is exempted by a rule-modification mode.
+///
+/// CR 704.5j: the "legend rule" (same-name legendary permanents).
+/// CR 704.5i: the zero-loyalty state-based action for planeswalkers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RuleModExemptionAction {
+    /// CR 704.5j: "the 'legend rule' doesn't apply" exemption.
+    LegendRule,
+    /// CR 704.5i: "aren't put into their owners' graveyards for having 0 loyalty" exemption.
+    ZeroLoyalty,
 }
 
 /// The polarity of a `CombatAlone` static.
@@ -1286,6 +1201,13 @@ impl<'de> Deserialize<'de> for RequiredDefender {
     }
 }
 
+/// CR 120.3b + CR 120.3d: Source keywords that substitute counters for a damage result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, strum::EnumCount)]
+pub enum DamageResultKeyword {
+    Wither,
+    Infect,
+}
+
 /// All static ability modes from Forge's static ability registry.
 /// Matched case-sensitively against Forge mode strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1298,12 +1220,24 @@ pub enum StaticMode {
     /// Adamantoise, Patient Zero, Uthgardt Fury, …), so their marked damage
     /// persists across turns.
     DamageNotRemovedDuringCleanup,
+    /// CR 615.12: Damage within the specified scope can't be prevented.
+    /// An absent combat scope covers both kinds of damage. The definition’s
+    /// affected filter selects damage sources, or every source when absent.
+    DamagePreventionDisabled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        combat_scope: Option<CombatDamageScope>,
+    },
     /// CR 120.6 + CR 704.5g + CR 613.11: "Lethal damage dealt to [filter] is determined by
     /// their power rather than their toughness" (Zilortha, Strength Incarnate). A rule
     /// modification read at query time: for creatures matched by the definition's `affected`
     /// filter, marked damage is checked against power instead of toughness wherever the game
     /// checks for lethal damage. Reader: `game::lethal_damage::lethal_damage_basis`.
     LethalDamageDeterminedByPower,
+    /// CR 609.4 + CR 120.3b + CR 120.3d: Treat damage to the recipients in `affected`
+    /// as though its source had this keyword, for damage results only.
+    DamageAsThoughSourceHad {
+        keyword: DamageResultKeyword,
+    },
     CantAttack,
     CantBlock,
     CantAttackOrBlock,
@@ -1324,6 +1258,9 @@ pub enum StaticMode {
     /// become suspected again": this prohibits the designation even while the
     /// permanent is NOT suspected.
     CantBecomeSuspected,
+    /// CR 506.3 + CR 508.1b/c: The affected permanent cannot be chosen
+    /// as a destination when attackers are declared.
+    CantBeAttacked,
     /// CR 508.1c: No more than `max` creatures can be declared as attackers
     /// each combat. `defender` scopes *which declarations* the cap restricts:
     /// `None` is a global per-combat cap (no more than `max` creatures can
@@ -1405,15 +1342,15 @@ pub enum StaticMode {
         #[serde(default)]
         kind: Option<ActivatedAbilityKind>,
     },
-    /// CR 701.23 + CR 609.3: "Spells and abilities <scope> can't cause their controller
-    /// to search their library." E.g., Ashiok, Dream Render's first static ability.
-    /// When a muzzled spell/ability would cause a search, the search is treated as
-    /// impossible and produces no-op behavior (CR 609.3).
-    ///
-    /// `cause` = which player's spells/abilities are muzzled (the *source* of the search,
-    /// not the searcher). For Ashiok: `cause = Opponents`.
+    /// CR 701.23 + CR 101.2 + CR 609.3: Prohibit a library search, scoping
+    /// either the searcher ("Your opponents can't search libraries.") or the
+    /// controller of the spell or ability causing them to search their own
+    /// library (Ashiok, Dream Render). A prohibited search does nothing.
     CantSearchLibrary {
         cause: ProhibitionScope,
+        // Older Opponents definitions are ambiguous between the two bindings.
+        // Require the subject even when it is Searcher.
+        subject: SearchProhibitionSubject,
     },
     /// CR 701.23f + CR 614.1a: "If an opponent would search a library, that
     /// player searches the top N cards of that library instead." (Aven
@@ -1718,6 +1655,16 @@ pub enum StaticMode {
         who: ProhibitionScope,
         cost: CostPaymentProhibition,
     },
+    /// CR 701.21a + CR 101.2: The scoped player(s) can't sacrifice permanents
+    /// matching `filter`, whether as a cost or during an effect's resolution.
+    ///
+    /// Quark, Humble Proprietor's class: "You can't sacrifice Treasure tokens."
+    /// Unlike [`StaticMode::CantPayCost`] this is not cost-scoped; the sacrifice
+    /// simply doesn't happen. `filter` is evaluated per candidate permanent.
+    CantSacrifice {
+        who: ProhibitionScope,
+        filter: TargetFilter,
+    },
     CantGainLife,
     CantLoseLife,
     /// CR 702.16: The scoped player(s) have protection from a quality —
@@ -1942,6 +1889,15 @@ pub enum StaticMode {
         /// zeros the spell's mana cost and routes this cost through
         /// `pay_additional_cost` (mirrors the `ExileWithAltAbilityCost` flow).
         alt_cost: Option<AbilityCost>,
+        /// CR 611.3d + CR 400.7b + CR 400.7h: "If you cast a <quality> spell this way,
+        /// it gains <modifications> [<duration>]" (Thundermane Dragon). Latched at
+        /// announcement and applied at finalization by the same rider loop as
+        /// `GraveyardCastPermission::enters_modifications`.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::types::ability::PendingEntersModifications::is_empty"
+        )]
+        enters_modifications: crate::types::ability::PendingEntersModifications,
     },
     /// CR 702.170a + CR 702.170f: GRANT half of plot-from-library — "The top
     /// card of your library has plot." The top card of the controller's library
@@ -2016,7 +1972,7 @@ pub enum StaticMode {
     /// (per-turn-scoped), not the controller's graveyard. Distinct from
     /// `TopOfLibraryCastPermission`: the eligible cards are a tracked exile
     /// set carved out by a prior exile-with-source effect, not the live top
-    /// of library. Distinct from `Effect::CastFromZone` (Court of Locthwain,
+    /// of library. Distinct from `Effect::CastFromZone` (Idol of Endurance,
     /// Mizzix's Mastery): that is a one-shot effect that grants per-card
     /// permissions; this is a continuous static that grants the controller a
     /// recurring per-turn cast slot.
@@ -2190,9 +2146,13 @@ pub enum StaticMode {
     /// Distinct from `CantBeActivated`:
     /// - `CantBeActivated` narrows by **permanent** (which permanent's abilities
     ///   are blocked) and has no time axis.
-    /// - `CantActivateDuring` narrows by **time** (which turn condition the
-    ///   prohibition is active under) and has no permanent narrowing — every
-    ///   activated ability is blocked when the timing predicate matches.
+    /// - `CantActivateDuring` narrows by **time** (which turn or phase condition
+    ///   the prohibition is active under). Optional permanent/zone narrowing
+    ///   rides `StaticDefinition.affected` (e.g., Grand Abolisher / Myrel, Shield
+    ///   of Argive carrying `Artifact | Creature | Enchantment` with CR 109.2
+    ///   `FilterProp::InZone { zone: Zone::Battlefield }`), while `affected: None`
+    ///   prohibits activating any ability regardless of source or zone (City of
+    ///   Solitude, Yuriko, Blade of the Mighty, Hand to Hand).
     ///
     /// `exemption: ActivationExemption` carries CR 605.1a's "unless they're mana
     /// abilities" exemption. City of Solitude per its 2009-10-01 ruling
@@ -2502,15 +2462,18 @@ pub enum StaticMode {
     CantWinTheGame,
     /// CR 104.3b: This player can't lose the game (Platinum Angel effect).
     CantLoseTheGame,
-    /// CR 704.5j: The "legend rule" doesn't apply to the affected permanents, so
-    /// they are excluded from the same-name legendary grouping in the legend-rule
-    /// SBA. Scope rides on `StaticDefinition::affected`: `None` = global (Mirror
-    /// Gallery, "the legend rule doesn't apply"); a controller-scoped filter =
-    /// "doesn't apply to [permanents/tokens/Slivers/commanders] you control"
-    /// (Sakashima of a Thousand Faces, Mirror Box, Cadric, Sliver Gravemother,
-    /// Try-My-Deck Elemental, ...). Enforced per-permanent in `sba.rs` via
-    /// `check_static_ability` with the candidate as the target object.
-    LegendRuleDoesntApply,
+    /// CR 704.5i / CR 704.5j: The affected permanents are exempted from the
+    /// selected CR 704.5 state-based action (`RuleModExemptionAction::ZeroLoyalty`
+    /// for Sanctum Lurker; `RuleModExemptionAction::LegendRule` for Mirror
+    /// Gallery / Sakashima / Hall of Echoes class). Scope rides on
+    /// `StaticDefinition::affected`: `None` = global, or a controller/type/
+    /// subtype/token/commander filter evaluated per permanent in `sba.rs` via
+    /// `check_static_ability` with the candidate as target object; transient
+    /// `AddStaticMode` exemptions are matched by exact mode in
+    /// `static_abilities::transient_object_rule_effects`.
+    RuleModExemption {
+        action: RuleModExemptionAction,
+    },
     /// Speed may increase beyond 4, and 4+ still counts as max speed for that player.
     SpeedCanIncreaseBeyondFour,
     /// CR 118.8 + CR 118.8b: Defiler cycle — "As an additional cost to cast [color]
@@ -2567,6 +2530,9 @@ pub enum StaticMode {
     /// `AnyColor` (the default, omitted on the wire), "type" → `AnyTypeOrColor`
     /// (Vizier of the Menagerie).
     SpendManaAsAnyColor {
+        /// CR 609.4b: The actual mana type covered by the concession. None covers every type.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_type: Option<crate::types::mana::ManaType>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spell_filter: Option<TargetFilter>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2668,15 +2634,29 @@ pub enum StaticMode {
     /// Used for creatures like Ornithopter of Paradise and various Walls that can
     /// attack/block but deal 0 combat damage.
     AssignNoCombatDamage,
-    /// CR 502.3 + CR 113.6: Continuous static that grants a second untap pass
-    /// during each OTHER player's untap step. The source's controller untaps
-    /// the permanents matching `StaticDefinition.affected` — NOT the active
-    /// player's permanents. Canonical card: Seedborn Muse ("Untap all
-    /// permanents you control during each other player's untap step.").
-    /// Runtime: `turns::execute_untap` runs a second pass after the active
-    /// player's normal untap, scanning the battlefield for this variant on
-    /// permanents whose controller != active_player.
+    /// CR 502.3 + CR 113.6: Continuous static that adds the source controller's
+    /// permanents matching `StaticDefinition.affected` to the untap of each
+    /// untap step that is not that controller's own (CR 805.4a: on a shared
+    /// team turn the step belongs to every member of the active team). Canonical
+    /// card: Seedborn Muse ("Untap all permanents you control during each other
+    /// player's untap step.").
+    ///
+    /// CR 102.3: the printed "each opponent's untap step" form (Teferi, Who
+    /// Slows the Sunset's emblem) is this mode gated by
+    /// `StaticCondition::DuringOpponentsTurn`, so a teammate's untap step is
+    /// excluded while "each other player's" keeps it.
+    /// Runtime: `turns::untap_permanents` folds these grants into the single
+    /// CR 502.3 untap together with the active player's own permanents.
     UntapsDuringEachOtherPlayersUntapStep,
+    /// CR 504.1 + CR 113.6: Continuous static that makes its controller draw a
+    /// card during each draw step that is not that controller's own.
+    /// CR 102.3: the printed "each opponent's draw step" form (Teferi, Who
+    /// Slows the Sunset's emblem) is this mode gated by
+    /// `StaticCondition::DuringOpponentsTurn`, the same scope axis as
+    /// `UntapsDuringEachOtherPlayersUntapStep`.
+    /// Runtime: `turns::execute_draw` queues each granted draw after the active
+    /// player's (team's) draws, in turn order (CR 121.2c + CR 805.6a).
+    DrawsDuringEachOtherPlayersDrawStep,
     /// CR 502.3: "Players can't untap more than `max` `filter` during their
     /// untap steps." A continuous restriction on the untap turn-based action:
     /// while any source with this static is on the battlefield, the active
@@ -2759,11 +2739,14 @@ pub enum StaticMode {
 pub enum StaticModeKind {
     Continuous,
     DamageNotRemovedDuringCleanup,
+    DamagePreventionDisabled,
     LethalDamageDeterminedByPower,
+    DamageAsThoughSourceHad,
     CantAttack,
     CantBlock,
     CantAttackOrBlock,
     CantBecomeSuspected,
+    CantBeAttacked,
     MaxAttackersEachCombat,
     MaxBlockersEachCombat,
     CantBeTargeted,
@@ -2787,6 +2770,7 @@ pub enum StaticModeKind {
     ModifyActivationLimit,
     ActivateAsInstant,
     CantPayCost,
+    CantSacrifice,
     CantGainLife,
     CantLoseLife,
     PlayerProtection,
@@ -2862,7 +2846,7 @@ pub enum StaticModeKind {
     CantHaveKeyword,
     CantWinTheGame,
     CantLoseTheGame,
-    LegendRuleDoesntApply,
+    RuleModExemption,
     SpeedCanIncreaseBeyondFour,
     DefilerCostReduction,
     SkipStep,
@@ -2878,6 +2862,7 @@ pub enum StaticModeKind {
     CanBlockShadow,
     AssignNoCombatDamage,
     UntapsDuringEachOtherPlayersUntapStep,
+    DrawsDuringEachOtherPlayersDrawStep,
     MaxUntapPerType,
     EntersWithAdditionalCounters,
     CountersCantBeRemoved,
@@ -2915,16 +2900,21 @@ impl StaticMode {
     pub fn kind(&self) -> StaticModeKind {
         match self {
             StaticMode::Continuous => StaticModeKind::Continuous,
+            StaticMode::DamagePreventionDisabled { combat_scope: _ } => {
+                StaticModeKind::DamagePreventionDisabled
+            }
             StaticMode::DamageNotRemovedDuringCleanup => {
                 StaticModeKind::DamageNotRemovedDuringCleanup
             }
             StaticMode::LethalDamageDeterminedByPower => {
                 StaticModeKind::LethalDamageDeterminedByPower
             }
+            StaticMode::DamageAsThoughSourceHad { .. } => StaticModeKind::DamageAsThoughSourceHad,
             StaticMode::CantAttack => StaticModeKind::CantAttack,
             StaticMode::CantBlock => StaticModeKind::CantBlock,
             StaticMode::CantAttackOrBlock => StaticModeKind::CantAttackOrBlock,
             StaticMode::CantBecomeSuspected => StaticModeKind::CantBecomeSuspected,
+            StaticMode::CantBeAttacked => StaticModeKind::CantBeAttacked,
             StaticMode::MaxAttackersEachCombat { .. } => StaticModeKind::MaxAttackersEachCombat,
             StaticMode::MaxBlockersEachCombat { .. } => StaticModeKind::MaxBlockersEachCombat,
             StaticMode::CantBeTargeted { .. } => StaticModeKind::CantBeTargeted,
@@ -2954,6 +2944,7 @@ impl StaticMode {
             StaticMode::ModifyActivationLimit { .. } => StaticModeKind::ModifyActivationLimit,
             StaticMode::ActivateAsInstant { .. } => StaticModeKind::ActivateAsInstant,
             StaticMode::CantPayCost { .. } => StaticModeKind::CantPayCost,
+            StaticMode::CantSacrifice { .. } => StaticModeKind::CantSacrifice,
             StaticMode::CantGainLife => StaticModeKind::CantGainLife,
             StaticMode::CantLoseLife => StaticModeKind::CantLoseLife,
             StaticMode::PlayerProtection(..) => StaticModeKind::PlayerProtection,
@@ -3035,7 +3026,7 @@ impl StaticMode {
             StaticMode::CantHaveKeyword { .. } => StaticModeKind::CantHaveKeyword,
             StaticMode::CantWinTheGame => StaticModeKind::CantWinTheGame,
             StaticMode::CantLoseTheGame => StaticModeKind::CantLoseTheGame,
-            StaticMode::LegendRuleDoesntApply => StaticModeKind::LegendRuleDoesntApply,
+            StaticMode::RuleModExemption { .. } => StaticModeKind::RuleModExemption,
             StaticMode::SpeedCanIncreaseBeyondFour => StaticModeKind::SpeedCanIncreaseBeyondFour,
             StaticMode::DefilerCostReduction { .. } => StaticModeKind::DefilerCostReduction,
             StaticMode::SkipStep { .. } => StaticModeKind::SkipStep,
@@ -3058,6 +3049,9 @@ impl StaticMode {
             StaticMode::AssignNoCombatDamage => StaticModeKind::AssignNoCombatDamage,
             StaticMode::UntapsDuringEachOtherPlayersUntapStep => {
                 StaticModeKind::UntapsDuringEachOtherPlayersUntapStep
+            }
+            StaticMode::DrawsDuringEachOtherPlayersDrawStep => {
+                StaticModeKind::DrawsDuringEachOtherPlayersDrawStep
             }
             StaticMode::MaxUntapPerType { .. } => StaticModeKind::MaxUntapPerType,
             StaticMode::EntersWithAdditionalCounters { .. } => {
@@ -3104,6 +3098,7 @@ impl StaticMode {
             | StaticMode::CantBlock
             | StaticMode::AttackOnlyNeighbor
             | StaticMode::CantBecomeSuspected
+            | StaticMode::CantBeAttacked
             | StaticMode::MaxAttackersEachCombat { .. }
             | StaticMode::MaxBlockersEachCombat { .. }
             | StaticMode::CantBeTargeted { .. }
@@ -3127,6 +3122,7 @@ impl StaticMode {
             | StaticMode::ModifyActivationLimit { .. }
             | StaticMode::ActivateAsInstant { .. }
             | StaticMode::CantPayCost { .. }
+            | StaticMode::CantSacrifice { .. }
             | StaticMode::CantGainLife
             | StaticMode::CantLoseLife
             | StaticMode::PlayerProtection(_)
@@ -3190,7 +3186,7 @@ impl StaticMode {
             | StaticMode::CantHaveKeyword { .. }
             | StaticMode::CantWinTheGame
             | StaticMode::CantLoseTheGame
-            | StaticMode::LegendRuleDoesntApply
+            | StaticMode::RuleModExemption { .. }
             | StaticMode::SpeedCanIncreaseBeyondFour
             | StaticMode::DefilerCostReduction { .. }
             | StaticMode::SkipStep { .. }
@@ -3204,13 +3200,16 @@ impl StaticMode {
             | StaticMode::CanBlockShadow
             | StaticMode::AssignNoCombatDamage
             | StaticMode::UntapsDuringEachOtherPlayersUntapStep
+            | StaticMode::DrawsDuringEachOtherPlayersDrawStep
             | StaticMode::MaxUntapPerType { .. }
             | StaticMode::EntersWithAdditionalCounters { .. }
             | StaticMode::CountersCantBeRemoved { .. }
             | StaticMode::CountsAsNamed { .. }
             | StaticMode::LinkedCollectionCounterPlayPermission
+            | StaticMode::DamagePreventionDisabled { combat_scope: _ }
             | StaticMode::DamageNotRemovedDuringCleanup
             | StaticMode::LethalDamageDeterminedByPower
+            | StaticMode::DamageAsThoughSourceHad { .. }
             | StaticMode::CantSetSchemeInMotion
             | StaticMode::Other(_) => None,
         }
@@ -3221,13 +3220,19 @@ impl StaticMode {
 /// layers pipeline. Answers "does any functioning static of kind K exist?" without an
 /// O(battlefield) scan. Backed by a fixed-size `bool` array indexed by `kind as usize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StaticModePresence([bool; StaticModeKind::COUNT]);
+pub struct StaticModePresence {
+    kinds: [bool; StaticModeKind::COUNT],
+    damage_keywords: [bool; DamageResultKeyword::COUNT],
+}
 
 impl StaticModePresence {
     /// All-false. Only used inside the layers-pipeline refresh fold, which rebuilds the index
     /// wholesale from the same iterator its consumers would scan.
     pub fn empty() -> Self {
-        StaticModePresence([false; StaticModeKind::COUNT])
+        Self {
+            kinds: [false; StaticModeKind::COUNT],
+            damage_keywords: [false; DamageResultKeyword::COUNT],
+        }
     }
 
     /// All-true conservative default. Used before the first layers flush makes the index
@@ -3236,28 +3241,48 @@ impl StaticModePresence {
     /// costs at most one redundant scan; a false negative would be a correctness bug and is
     /// impossible in the all-true state.
     pub fn all_present() -> Self {
-        StaticModePresence([true; StaticModeKind::COUNT])
+        Self {
+            kinds: [true; StaticModeKind::COUNT],
+            damage_keywords: [true; DamageResultKeyword::COUNT],
+        }
+    }
+
+    /// Record both the mode and the keyword that can affect damage results.
+    pub fn insert_mode(&mut self, mode: &StaticMode) {
+        self.insert(mode.kind());
+        if let StaticMode::DamageAsThoughSourceHad { keyword } = mode {
+            self.damage_keywords[*keyword as usize] = true;
+        }
+    }
+
+    pub fn contains_damage_keyword(&self, keyword: DamageResultKeyword) -> bool {
+        self.damage_keywords[keyword as usize]
     }
 
     /// Marks `kind` as present.
     pub fn insert(&mut self, kind: StaticModeKind) {
-        self.0[kind as usize] = true;
+        self.kinds[kind as usize] = true;
     }
 
     /// Returns whether any functioning static of `kind` is currently indexed as present.
     pub fn contains(&self, kind: StaticModeKind) -> bool {
-        self.0[kind as usize]
+        self.kinds[kind as usize]
     }
 }
 
 /// Manual Hash impl because `ModifyCost` contains `TargetFilter` and `QuantityRef`
-/// which don't implement `Hash`. For data-carrying variants, we hash only the discriminant +
-/// simple fields. This is safe because data-carrying variants are never used as HashMap keys
-/// (they're handled by `is_data_carrying_static` in coverage.rs instead).
+/// which don't implement `Hash`. Most data-carrying variants hash only the
+/// discriminant (+ simple fields where present); those are never used as
+/// HashMap keys and are handled by `is_data_carrying_static` in coverage.rs.
+/// Keyed data-carrying variants such as `RuleModExemption { action }` are used
+/// as static-registry keys and also hash their key fields (`action`), so
+/// distinct actions hash distinctly.
 impl Hash for StaticMode {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
         match self {
+            StaticMode::DamageAsThoughSourceHad { keyword } => keyword.hash(state),
+            StaticMode::DamagePreventionDisabled { combat_scope } => combat_scope.hash(state),
             StaticMode::ReduceAbilityCost {
                 mode,
                 keyword,
@@ -3432,6 +3457,7 @@ impl Hash for StaticMode {
             StaticMode::ModifyCost { .. }
             | StaticMode::ImposeAdditionalCost { .. }
             | StaticMode::CantPayCost { .. }
+            | StaticMode::CantSacrifice { .. }
             | StaticMode::DefilerCostReduction { .. }
             | StaticMode::CantDraw { .. }
             | StaticMode::DrawFromBottom { .. }
@@ -3464,6 +3490,9 @@ impl Hash for StaticMode {
             // resolver, never used as a HashMap key.
             | StaticMode::ReduceActionCost { .. }
             | StaticMode::SuppressTriggers { .. } => {}
+            // CR 704.5i / CR 704.5j: keyed data-carrying variant used as a
+            // static-registry key; hash the action so distinct actions differ.
+            StaticMode::RuleModExemption { action } => action.hash(state),
             // All other variants are unit variants — discriminant suffices.
             _ => {}
         }
@@ -3490,6 +3519,7 @@ impl StaticMode {
             | StaticMode::CantAttackOrBlock
             | StaticMode::AttackOnlyNeighbor
             | StaticMode::CantBecomeSuspected
+            | StaticMode::CantBeAttacked
             | StaticMode::MaxAttackersEachCombat { .. }
             | StaticMode::MaxBlockersEachCombat { .. }
             | StaticMode::CantBeTargeted { .. }
@@ -3513,6 +3543,7 @@ impl StaticMode {
             | StaticMode::ModifyActivationLimit { .. }
             | StaticMode::ActivateAsInstant { .. }
             | StaticMode::CantPayCost { .. }
+            | StaticMode::CantSacrifice { .. }
             | StaticMode::CantGainLife
             | StaticMode::CantLoseLife
             | StaticMode::PlayerProtection(_)
@@ -3576,7 +3607,7 @@ impl StaticMode {
             | StaticMode::CantHaveKeyword { .. }
             | StaticMode::CantWinTheGame
             | StaticMode::CantLoseTheGame
-            | StaticMode::LegendRuleDoesntApply
+            | StaticMode::RuleModExemption { .. }
             | StaticMode::SpeedCanIncreaseBeyondFour
             | StaticMode::DefilerCostReduction { .. }
             | StaticMode::SkipStep { .. }
@@ -3591,13 +3622,16 @@ impl StaticMode {
             | StaticMode::CanBlockShadow
             | StaticMode::AssignNoCombatDamage
             | StaticMode::UntapsDuringEachOtherPlayersUntapStep
+            | StaticMode::DrawsDuringEachOtherPlayersDrawStep
             | StaticMode::MaxUntapPerType { .. }
             | StaticMode::EntersWithAdditionalCounters { .. }
             | StaticMode::CountersCantBeRemoved { .. }
             | StaticMode::CountsAsNamed { .. }
             | StaticMode::LinkedCollectionCounterPlayPermission
+            | StaticMode::DamagePreventionDisabled { combat_scope: _ }
             | StaticMode::DamageNotRemovedDuringCleanup
             | StaticMode::LethalDamageDeterminedByPower
+            | StaticMode::DamageAsThoughSourceHad { .. }
             | StaticMode::CantSetSchemeInMotion
             | StaticMode::Other(_) => None,
         }
@@ -3608,17 +3642,24 @@ impl fmt::Display for StaticMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StaticMode::Continuous => write!(f, "Continuous"),
+            StaticMode::DamagePreventionDisabled { combat_scope: _ } => {
+                write!(f, "DamagePreventionDisabled")
+            }
             StaticMode::DamageNotRemovedDuringCleanup => {
                 write!(f, "DamageNotRemovedDuringCleanup")
             }
             StaticMode::LethalDamageDeterminedByPower => {
                 write!(f, "LethalDamageDeterminedByPower")
             }
+            StaticMode::DamageAsThoughSourceHad { keyword } => {
+                write!(f, "DamageAsThoughSourceHad({keyword:?})")
+            }
             StaticMode::CantAttack => write!(f, "CantAttack"),
             StaticMode::CantBlock => write!(f, "CantBlock"),
             StaticMode::CantAttackOrBlock => write!(f, "CantAttackOrBlock"),
             StaticMode::AttackOnlyNeighbor => write!(f, "AttackOnlyNeighbor"),
             StaticMode::CantBecomeSuspected => write!(f, "CantBecomeSuspected"),
+            StaticMode::CantBeAttacked => write!(f, "CantBeAttacked"),
             StaticMode::MaxAttackersEachCombat { max, defender } => match defender {
                 None => write!(f, "MaxAttackersEachCombat({max})"),
                 Some(AttackDefenderScope::Controller) => {
@@ -3637,7 +3678,12 @@ impl fmt::Display for StaticMode {
             },
             StaticMode::CantBeCast { who } => write!(f, "CantBeCast({who})"),
             StaticMode::CantBeActivated { who, .. } => write!(f, "CantBeActivated({who})"),
-            StaticMode::CantSearchLibrary { cause } => write!(f, "CantSearchLibrary({cause})"),
+            StaticMode::CantSearchLibrary { cause, subject } => match subject {
+                SearchProhibitionSubject::Searcher => write!(f, "CantSearchLibrary({cause})"),
+                SearchProhibitionSubject::CauseController => {
+                    write!(f, "CantSearchLibrary({cause},cause_controller)")
+                }
+            },
             StaticMode::RestrictLibrarySearchToTop { who, count } => {
                 write!(f, "RestrictLibrarySearchToTop({who},{count})")
             }
@@ -3732,6 +3778,7 @@ impl fmt::Display for StaticMode {
                 None => write!(f, "ActivateAsInstant({cost_category:?})"),
             },
             StaticMode::CantPayCost { who, cost } => write!(f, "CantPayCost({who},{cost})"),
+            StaticMode::CantSacrifice { who, filter: _ } => write!(f, "CantSacrifice({who})"),
             StaticMode::CantGainLife => write!(f, "CantGainLife"),
             StaticMode::CantLoseLife => write!(f, "CantLoseLife"),
             StaticMode::PlayerProtection(target) => {
@@ -3796,6 +3843,10 @@ impl fmt::Display for StaticMode {
                 alt_cost,
                 library,
                 mana_spend_permission,
+                // CR 611.3d: the gains-rider payload rides on serde, not the
+                // Display round-trip (mirrors `GraveyardCastPermission`'s
+                // `enters_modifications`); FromStr defaults it to empty.
+                enters_modifications: _,
             } => {
                 if *library != ControllerRef::You || mana_spend_permission.is_some() {
                     let payload = serde_json::to_string(&(
@@ -4046,7 +4097,12 @@ impl fmt::Display for StaticMode {
             }
             StaticMode::CantWinTheGame => write!(f, "CantWinTheGame"),
             StaticMode::CantLoseTheGame => write!(f, "CantLoseTheGame"),
-            StaticMode::LegendRuleDoesntApply => write!(f, "LegendRuleDoesntApply"),
+            StaticMode::RuleModExemption { action } => match action {
+                RuleModExemptionAction::LegendRule => write!(f, "LegendRuleDoesntApply"),
+                RuleModExemptionAction::ZeroLoyalty => {
+                    write!(f, "ZeroLoyaltyGraveyardExemption")
+                }
+            },
             StaticMode::SpeedCanIncreaseBeyondFour => write!(f, "SpeedCanIncreaseBeyondFour"),
             StaticMode::DefilerCostReduction { color, .. } => {
                 write!(f, "DefilerCostReduction({color:?})")
@@ -4078,6 +4134,9 @@ impl fmt::Display for StaticMode {
             StaticMode::AssignNoCombatDamage => write!(f, "AssignNoCombatDamage"),
             StaticMode::UntapsDuringEachOtherPlayersUntapStep => {
                 write!(f, "UntapsDuringEachOtherPlayersUntapStep")
+            }
+            StaticMode::DrawsDuringEachOtherPlayersDrawStep => {
+                write!(f, "DrawsDuringEachOtherPlayersDrawStep")
             }
             // CR 502.3: Debug format, one-way (mirrors BlockRestriction). The
             // `filter` carries a TargetFilter, so no from_str reconstruction.
@@ -4115,11 +4174,18 @@ impl FromStr for StaticMode {
         let mode = match s {
             "Continuous" => StaticMode::Continuous,
             "LethalDamageDeterminedByPower" => StaticMode::LethalDamageDeterminedByPower,
+            "DamageAsThoughSourceHad(Wither)" => StaticMode::DamageAsThoughSourceHad {
+                keyword: DamageResultKeyword::Wither,
+            },
+            "DamageAsThoughSourceHad(Infect)" => StaticMode::DamageAsThoughSourceHad {
+                keyword: DamageResultKeyword::Infect,
+            },
             "CantAttack" => StaticMode::CantAttack,
             "CantBlock" => StaticMode::CantBlock,
             "CantAttackOrBlock" => StaticMode::CantAttackOrBlock,
             "AttackOnlyNeighbor" => StaticMode::AttackOnlyNeighbor,
             "CantBecomeSuspected" => StaticMode::CantBecomeSuspected,
+            "CantBeAttacked" => StaticMode::CantBeAttacked,
             "LinkedCollectionCounterPlayPermission" => {
                 StaticMode::LinkedCollectionCounterPlayPermission
             }
@@ -4387,6 +4453,7 @@ impl FromStr for StaticMode {
                 play_mode: CardPlayMode::Cast,
                 frequency: CastFrequency::Unlimited,
                 alt_cost: None,
+                enters_modifications: Default::default(),
             },
             s if s.starts_with("TopOfLibraryCastPermission(") => {
                 // Display form: "TopOfLibraryCastPermission(<play_mode>
@@ -4408,6 +4475,7 @@ impl FromStr for StaticMode {
                                 library,
                                 mana_spend_permission,
                                 alt_cost,
+                                enters_modifications: Default::default(),
                             }
                         },
                     ));
@@ -4430,6 +4498,7 @@ impl FromStr for StaticMode {
                     // CR 118.9: the alt_cost payload is preserved through serde,
                     // not the FromStr round-trip, so FromStr defaults to None.
                     alt_cost: None,
+                    enters_modifications: Default::default(),
                 }
             }
             // CR 702.170a grant + CR 702.170f permission markers; both nullary —
@@ -4610,7 +4679,12 @@ impl FromStr for StaticMode {
             "MayPlayAdditionalLand" => StaticMode::MayPlayAdditionalLand,
             "CantWinTheGame" => StaticMode::CantWinTheGame,
             "CantLoseTheGame" => StaticMode::CantLoseTheGame,
-            "LegendRuleDoesntApply" => StaticMode::LegendRuleDoesntApply,
+            "LegendRuleDoesntApply" => StaticMode::RuleModExemption {
+                action: RuleModExemptionAction::LegendRule,
+            },
+            "ZeroLoyaltyGraveyardExemption" => StaticMode::RuleModExemption {
+                action: RuleModExemptionAction::ZeroLoyalty,
+            },
             "CanAttackWithDefender" => StaticMode::CanAttackWithDefender,
             // CR 509.1b + CR 609.4 + CR 702.14c: bare form = all-landwalk canceller.
             "IgnoreLandwalkForBlocking" => {
@@ -4623,6 +4697,9 @@ impl FromStr for StaticMode {
             "WinFirstCoinFlipSetEachTurn" => StaticMode::WinFirstCoinFlipSetEachTurn,
             "UntapsDuringEachOtherPlayersUntapStep" => {
                 StaticMode::UntapsDuringEachOtherPlayersUntapStep
+            }
+            "DrawsDuringEachOtherPlayersDrawStep" => {
+                StaticMode::DrawsDuringEachOtherPlayersDrawStep
             }
             // CR 701.38d: "While voting, you may vote an additional time."
             "GrantsExtraVote" => StaticMode::GrantsExtraVote,
@@ -4698,9 +4775,13 @@ impl FromStr for StaticMode {
                     .strip_prefix("CantSearchLibrary(")
                     .and_then(|s| s.strip_suffix(')'))
                 {
-                    // CR 701.23: Round-trip of the scope identifier.
-                    if let Ok(cause) = ProhibitionScope::from_str(inner) {
-                        return Ok(StaticMode::CantSearchLibrary { cause });
+                    let (scope, subject) = inner
+                        .strip_suffix(",cause_controller")
+                        .map_or((inner, SearchProhibitionSubject::Searcher), |scope| {
+                            (scope, SearchProhibitionSubject::CauseController)
+                        });
+                    if let Ok(cause) = ProhibitionScope::from_str(scope) {
+                        return Ok(StaticMode::CantSearchLibrary { cause, subject });
                     }
                     return Ok(StaticMode::Other(other.to_string()));
                 } else if let Some(inner) = other
@@ -4990,6 +5071,21 @@ where
                     who: ProhibitionScope::AllPlayers,
                 });
             }
+            // Legacy definitions/saves persisted the two SBA-exemption modes as bare
+            // unit-variant strings. Restore each to its concrete action; the object
+            // form {"RuleModExemption":{"action":"..."}} falls through to the derived
+            // deserializer in the `other` branch, and unknown strings still fall back
+            // to Other(s) below.
+            if s == "LegendRuleDoesntApply" {
+                return Ok(StaticMode::RuleModExemption {
+                    action: RuleModExemptionAction::LegendRule,
+                });
+            }
+            if s == "ZeroLoyaltyGraveyardExemption" {
+                return Ok(StaticMode::RuleModExemption {
+                    action: RuleModExemptionAction::ZeroLoyalty,
+                });
+            }
             // Try the derived deserializer so all known unit variants
             // (e.g. "CantTap", "Flying", …) round-trip correctly. Struct/
             // parameterized variants (e.g. the now-struct `SpendManaAsAnyColor`)
@@ -5003,6 +5099,15 @@ where
             }
         }
         other => {
+            if other
+                .get("CantSearchLibrary")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|fields| !fields.contains_key("subject"))
+            {
+                return Err(serde::de::Error::custom(
+                    "Incompatible CantSearchLibrary definition: required field `subject` is missing",
+                ));
+            }
             if let Some(mode) = deserialize_legacy_modify_cost_object(&other) {
                 return mode.map_err(serde::de::Error::custom);
             }
@@ -5010,6 +5115,28 @@ where
             // which handles all struct/newtype variants correctly.
             serde_json::from_value::<StaticMode>(other).map_err(serde::de::Error::custom)
         }
+    }
+}
+
+/// Write-side counterpart to [`deserialize_static_mode_fwd`] for persisted
+/// `mode` fields: emits the legacy bare-string names for the two unified
+/// rule-modification SBA exemption actions so existing saves/fixtures and
+/// readers that predate the parameterization keep the same JSON shape.
+/// All other modes delegate to the derived `StaticMode` serializer.
+///
+/// Usage: `#[serde(serialize_with = "crate::types::statics::serialize_static_mode_compat")]`
+pub fn serialize_static_mode_compat<S>(mode: &StaticMode, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match mode {
+        StaticMode::RuleModExemption { action } => match action {
+            RuleModExemptionAction::LegendRule => serializer.serialize_str("LegendRuleDoesntApply"),
+            RuleModExemptionAction::ZeroLoyalty => {
+                serializer.serialize_str("ZeroLoyaltyGraveyardExemption")
+            }
+        },
+        other => other.serialize(serializer),
     }
 }
 
@@ -5113,6 +5240,7 @@ mod tests {
             frequency: CastFrequency::Unlimited,
             alt_cost: None,
             mana_spend_permission: Some(ManaSpendPermission::AnyColor),
+            enters_modifications: Default::default(),
         };
         assert_eq!(play.to_string().parse::<StaticMode>().unwrap(), play);
     }
@@ -5121,18 +5249,22 @@ mod tests {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
-    /// LEGACY_DESER_TRIGGER_CAUSE_CONTROLLED_CREATURE_2026Q4: a persisted
-    /// pre-parameterization Wayta cause still decodes, and every current shape
-    /// round-trips through the deserialize mirror.
+    /// Every current `TriggerCause` shape round-trips through the derived deserializer, and the
+    /// pre-0.131 unit `ControlledCreatureDealtDamage` is refused.
     #[test]
-    fn trigger_cause_decodes_the_legacy_controlled_creature_shape() {
-        let legacy: TriggerCause =
-            serde_json::from_str("\"ControlledCreatureDealtDamage\"").expect("legacy decodes");
+    fn trigger_cause_round_trips_every_shape_and_refuses_the_pre_parameterization_tag() {
         assert_eq!(
-            legacy,
+            serde_json::from_str::<TriggerCause>(
+                r#"{"ControlledCreature":{"event":"DealtDamage"}}"#
+            )
+            .unwrap(),
             TriggerCause::ControlledCreature {
                 event: ControlledCreatureEvent::DealtDamage
             }
+        );
+        assert!(
+            serde_json::from_str::<TriggerCause>("\"ControlledCreatureDealtDamage\"").is_err(),
+            "the pre-parameterization unit tag is no longer accepted"
         );
         for cause in [
             TriggerCause::Any,
@@ -5336,6 +5468,14 @@ mod tests {
             StaticMode::GrantsExtraVillainousChoice.to_string(),
             "GrantsExtraVillainousChoice"
         );
+        assert_eq!(
+            StaticMode::from_str("DrawsDuringEachOtherPlayersDrawStep").unwrap(),
+            StaticMode::DrawsDuringEachOtherPlayersDrawStep
+        );
+        assert_eq!(
+            StaticMode::DrawsDuringEachOtherPlayersDrawStep.to_string(),
+            "DrawsDuringEachOtherPlayersDrawStep"
+        );
     }
 
     #[test]
@@ -5438,6 +5578,14 @@ mod tests {
             StaticMode::CantUntap,
             StaticMode::MustBeBlocked { by: None },
             StaticMode::CantPhaseIn,
+            // CR 704.5i / CR 704.5j: unified SBA-exemption actions keep their
+            // legacy display names and round-trip through FromStr.
+            StaticMode::RuleModExemption {
+                action: RuleModExemptionAction::LegendRule,
+            },
+            StaticMode::RuleModExemption {
+                action: RuleModExemptionAction::ZeroLoyalty,
+            },
             StaticMode::CombatAlone {
                 action: CombatAloneAction::Attack,
                 requirement: CombatAloneRequirement::NeedsCompanion,
@@ -5746,6 +5894,12 @@ mod tests {
             StaticMode::MustBeBlocked { by: None },
             StaticMode::MustAttackAwayFromSource,
             StaticMode::GrantsExtraVote,
+            StaticMode::RuleModExemption {
+                action: RuleModExemptionAction::LegendRule,
+            },
+            StaticMode::RuleModExemption {
+                action: RuleModExemptionAction::ZeroLoyalty,
+            },
             // CR 118.9: data-carrying ManaCost — serde must preserve {0} and {WUBRG}.
             StaticMode::CastWithAlternativeCost {
                 cost: AbilityCost::Mana {
@@ -5836,6 +5990,127 @@ mod tests {
         let json = serde_json::to_string(&modes).unwrap();
         let deserialized: Vec<StaticMode> = serde_json::from_str(&json).unwrap();
         assert_eq!(modes, deserialized);
+    }
+
+    /// CR 704.5j / CR 704.5i: the unified `RuleModExemption` mode keeps the
+    /// legacy bare-string wire names for both actions on all three persisted
+    /// `mode` fields, accepts the derived object form, hashes its action, and
+    /// preserves the unknown-string `Other` fallback.
+    #[test]
+    fn rule_mod_exemption_legacy_wire_names_and_hash() {
+        use super::super::ability::{
+            ContinuousModification, PerpetualGrantModification, StaticDefinition,
+        };
+
+        let legend = StaticMode::RuleModExemption {
+            action: RuleModExemptionAction::LegendRule,
+        };
+        let zero = StaticMode::RuleModExemption {
+            action: RuleModExemptionAction::ZeroLoyalty,
+        };
+        assert_eq!(legend.to_string(), "LegendRuleDoesntApply");
+        assert_eq!(zero.to_string(), "ZeroLoyaltyGraveyardExemption");
+        assert_eq!(
+            StaticMode::from_str("LegendRuleDoesntApply").unwrap(),
+            legend
+        );
+        assert_eq!(
+            StaticMode::from_str("ZeroLoyaltyGraveyardExemption").unwrap(),
+            zero
+        );
+        assert_eq!(legend.kind(), StaticModeKind::RuleModExemption);
+        assert_eq!(zero.kind(), StaticModeKind::RuleModExemption);
+
+        let mut set = std::collections::HashSet::new();
+        set.insert(legend.clone());
+        set.insert(zero.clone());
+        assert_eq!(set.len(), 2, "both actions stay distinct set members");
+        assert_ne!(
+            static_mode_hash(&legend),
+            static_mode_hash(&zero),
+            "RuleModExemption must hash its action so the two actions hash distinctly"
+        );
+
+        #[derive(serde::Deserialize)]
+        struct Wrapper {
+            #[serde(deserialize_with = "deserialize_static_mode_fwd")]
+            mode: StaticMode,
+        }
+
+        for (mode, legacy_name, action_name) in [
+            (legend.clone(), "LegendRuleDoesntApply", "LegendRule"),
+            (zero.clone(), "ZeroLoyaltyGraveyardExemption", "ZeroLoyalty"),
+        ] {
+            // StaticDefinition: legacy bare-string write, bare-string read, and
+            // derived object-form read.
+            let def = StaticDefinition::new(mode.clone());
+            let value = serde_json::to_value(&def).unwrap();
+            assert_eq!(value["mode"], serde_json::json!(legacy_name));
+            let back: StaticDefinition = serde_json::from_value(value).unwrap();
+            assert_eq!(back.mode, mode);
+
+            let object_wrapper: Wrapper = serde_json::from_value(serde_json::json!({
+                "mode": {"RuleModExemption": {"action": action_name}}
+            }))
+            .unwrap();
+            assert_eq!(object_wrapper.mode, mode);
+
+            // ContinuousModification::AddStaticMode
+            let modification = ContinuousModification::AddStaticMode { mode: mode.clone() };
+            let value = serde_json::to_value(&modification).unwrap();
+            assert_eq!(value["type"], "AddStaticMode");
+            assert_eq!(value["mode"], serde_json::json!(legacy_name));
+            let back: ContinuousModification = serde_json::from_value(value).unwrap();
+            assert_eq!(back, modification);
+            let legacy_mod: ContinuousModification = serde_json::from_value(serde_json::json!({
+                "type": "AddStaticMode",
+                "mode": legacy_name
+            }))
+            .unwrap();
+            assert_eq!(legacy_mod, modification);
+
+            // PerpetualGrantModification::AddStaticMode
+            let grant = PerpetualGrantModification::AddStaticMode { mode: mode.clone() };
+            let value = serde_json::to_value(&grant).unwrap();
+            assert_eq!(value["type"], "AddStaticMode");
+            assert_eq!(value["mode"], serde_json::json!(legacy_name));
+            let back: PerpetualGrantModification = serde_json::from_value(value).unwrap();
+            assert_eq!(back, grant);
+            let legacy_grant: PerpetualGrantModification =
+                serde_json::from_value(serde_json::json!({
+                    "type": "AddStaticMode",
+                    "mode": legacy_name
+                }))
+                .unwrap();
+            assert_eq!(legacy_grant, grant);
+            let object_grant: PerpetualGrantModification =
+                serde_json::from_value(serde_json::json!({
+                    "type": "AddStaticMode",
+                    "mode": {"RuleModExemption": {"action": action_name}}
+                }))
+                .unwrap();
+            assert_eq!(object_grant, grant);
+        }
+
+        // Positive control: a non-exemption mode still serializes bare.
+        let cant_attack = StaticDefinition::new(StaticMode::CantAttack);
+        let value = serde_json::to_value(&cant_attack).unwrap();
+        assert_eq!(value["mode"], serde_json::json!("CantAttack"));
+        let back: StaticDefinition = serde_json::from_value(value).unwrap();
+        assert_eq!(back.mode, StaticMode::CantAttack);
+
+        // Unknown legacy strings still map to Other; Other round-trips via the hook.
+        let unknown: Wrapper =
+            serde_json::from_value(serde_json::json!({"mode": "FutureUnknownVariant"})).unwrap();
+        assert_eq!(
+            unknown.mode,
+            StaticMode::Other("FutureUnknownVariant".to_string())
+        );
+        let custom = StaticDefinition::new(StaticMode::Other("Custom".to_string()));
+        let value = serde_json::to_value(&custom).unwrap();
+        assert_eq!(value["mode"], serde_json::json!({"Other": "Custom"}));
+        let back: StaticDefinition = serde_json::from_value(value).unwrap();
+        assert_eq!(back.mode, StaticMode::Other("Custom".to_string()));
     }
 
     /// Regression test for forward-compat: card-data.json produced by a newer
@@ -5983,6 +6258,7 @@ mod tests {
         let board_wide = StaticMode::SpendManaAsAnyColor {
             spell_filter: None,
             activation_source_filter: None,
+            input_type: None,
             concession: crate::types::ability::ManaSpendPermission::AnyColor,
         };
         let json = serde_json::to_string(&board_wide).unwrap();
@@ -5998,6 +6274,7 @@ mod tests {
         let filtered = StaticMode::SpendManaAsAnyColor {
             spell_filter: Some(TargetFilter::Typed(TypedFilter::creature())),
             activation_source_filter: None,
+            input_type: None,
             concession: crate::types::ability::ManaSpendPermission::AnyTypeOrColor,
         };
         let json = serde_json::to_string(&filtered).unwrap();
@@ -6018,9 +6295,21 @@ mod tests {
             StaticMode::SpendManaAsAnyColor {
                 spell_filter: Some(TargetFilter::Typed(TypedFilter::creature())),
                 activation_source_filter: None,
+                input_type: None,
                 concession: crate::types::ability::ManaSpendPermission::AnyColor,
             }
         );
+
+        let input_filtered = StaticMode::SpendManaAsAnyColor {
+            spell_filter: None,
+            activation_source_filter: Some(TargetFilter::SelfRef),
+            input_type: Some(crate::types::mana::ManaType::Blue),
+            concession: crate::types::ability::ManaSpendPermission::AnyColor,
+        };
+        let json = serde_json::to_string(&input_filtered).unwrap();
+        assert!(json.contains(r#""input_type":"Blue""#));
+        let back: StaticMode = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, input_filtered);
 
         // (c) legacy bare string downgrades to Other through the fwd-compat path.
         #[derive(serde::Deserialize, PartialEq, Debug)]
@@ -6118,51 +6407,6 @@ mod tests {
         }
     }
 
-    /// C1 (LEGACY_SPELLS_CAST_LAST_TURN_2026Q4), the three `StaticMode` carriers: the pre-window
-    /// unit tag `SpellsCastLastTurn` in `dynamic_count` loads as the table-wide
-    /// `SpellsCast { All, None, LastTurn }` through `ModifyCost`, `ReduceAbilityCost` and the
-    /// legacy `ReduceCost` payload.
-    #[test]
-    fn legacy_spells_cast_last_turn_tag_loads_through_the_static_mode_carriers() {
-        #[derive(serde::Deserialize)]
-        struct Wrapper {
-            #[serde(deserialize_with = "deserialize_static_mode_fwd")]
-            mode: StaticMode,
-        }
-        let legacy = r#"{"type":"SpellsCastLastTurn"}"#;
-        let current_modify = format!(
-            r#"{{"ModifyCost":{{"mode":"Reduce","amount":{{"type":"Cost","shards":[],"generic":1}},"spell_filter":null,"dynamic_count":{legacy}}}}}"#
-        );
-        let current_ability = format!(
-            r#"{{"ReduceAbilityCost":{{"keyword":"activated","amount":2,"dynamic_count":{legacy}}}}}"#
-        );
-        let legacy_reduce = format!(
-            r#"{{"mode":{{"ReduceCost":{{"amount":{{"type":"Cost","shards":[],"generic":3}},"spell_filter":null,"dynamic_count":{legacy}}}}}}}"#
-        );
-        let modes = [
-            serde_json::from_str::<StaticMode>(&current_modify).unwrap(),
-            serde_json::from_str::<StaticMode>(&current_ability).unwrap(),
-            serde_json::from_str::<Wrapper>(&legacy_reduce)
-                .unwrap()
-                .mode,
-        ];
-        for mode in modes {
-            let dynamic_count = match &mode {
-                StaticMode::ModifyCost { dynamic_count, .. }
-                | StaticMode::ReduceAbilityCost { dynamic_count, .. } => dynamic_count,
-                other => panic!("expected a cost modifier, got {other:?}"),
-            };
-            assert_eq!(
-                dynamic_count,
-                &Some(QuantityRef::SpellsCast {
-                    scope: crate::types::ability::CountScope::All,
-                    filter: None,
-                    window: crate::types::ability::TurnWindow::LastTurn,
-                })
-            );
-        }
-    }
-
     #[test]
     fn fwd_compat_legacy_cost_modify_strings_map_to_modify_cost() {
         #[derive(serde::Deserialize, PartialEq, Debug)]
@@ -6204,11 +6448,30 @@ mod tests {
         };
         assert_eq!(mode.to_string(), "CantBeActivated(all_players)");
 
-        // CR 701.23: CantSearchLibrary display carries the cause scope.
-        let mode = StaticMode::CantSearchLibrary {
-            cause: ProhibitionScope::Opponents,
-        };
-        assert_eq!(mode.to_string(), "CantSearchLibrary(opponents)");
+        // CR 701.23: Both forms round-trip with their search prohibition subject.
+        for (subject, text) in [
+            (
+                SearchProhibitionSubject::Searcher,
+                "CantSearchLibrary(opponents)",
+            ),
+            (
+                SearchProhibitionSubject::CauseController,
+                "CantSearchLibrary(opponents,cause_controller)",
+            ),
+        ] {
+            let mode = StaticMode::CantSearchLibrary {
+                cause: ProhibitionScope::Opponents,
+                subject,
+            };
+            assert_eq!(mode.to_string(), text);
+            assert_eq!(StaticMode::from_str(text).unwrap(), mode);
+            let json = serde_json::to_value(&mode).unwrap();
+            assert_eq!(
+                json["CantSearchLibrary"]["subject"],
+                serde_json::to_value(subject).unwrap(),
+            );
+            assert_eq!(serde_json::from_value::<StaticMode>(json).unwrap(), mode);
+        }
 
         // CR 701.23f + CR 614.1a: RestrictLibrarySearchToTop display + FromStr
         // round-trip carries both the searcher scope and the count.

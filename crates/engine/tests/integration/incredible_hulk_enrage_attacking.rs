@@ -39,6 +39,7 @@
 
 use engine::game::combat::{AttackTarget, AttackerInfo, CombatState};
 use engine::game::effects::deal_damage;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameScenario, P0, P1};
 use engine::game::triggers::process_triggers;
 use engine::types::ability::{
@@ -138,7 +139,7 @@ fn run_enrage(attacking: bool) -> EnrageOutcome {
     let state = runner.state();
     EnrageOutcome {
         plus_counters: state.objects[&hulk]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or(0),
@@ -282,7 +283,10 @@ fn enrage_chain_gates_untap_and_extra_combat_on_attacking() {
         untap.condition,
         Some(AbilityCondition::SourceMatchesFilter {
             filter: TargetFilter::Typed(TypedFilter {
-                properties: vec![FilterProp::Attacking { defender: None }],
+                properties: vec![FilterProp::Attacking {
+                    scope: Default::default(),
+                    defender: None
+                }],
                 ..Default::default()
             }),
         }),

@@ -280,6 +280,7 @@ pub fn resolve(
                 duration_subject: matches!(duration, Duration::ForAsLongAs { .. })
                     .then_some(recipient),
                 granting_object: None,
+                fixed_affected_set: None,
             },
         );
         if installed.is_none() {
@@ -829,6 +830,7 @@ fn mark_echo_due_for_new_controller(state: &mut GameState, obj_id: ObjectId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::object_reads::Reader;
     use crate::game::zones::create_object;
     use crate::types::ability::{ControllerRef, Effect, TargetFilter, TargetRef, TypedFilter};
     use crate::types::format::FormatConfig;
@@ -951,10 +953,10 @@ mod tests {
             let o = state.objects.get_mut(&target).unwrap();
             o.card_types.core_types = vec![CoreType::Creature];
             o.base_card_types = o.card_types.clone();
-            o.power = Some(2);
-            o.toughness = Some(2);
-            o.base_power = Some(2);
-            o.base_toughness = Some(2);
+            o.set_power(Some(2));
+            o.set_toughness(Some(2));
+            o.set_copiable_base_power(Some(2));
+            o.set_copiable_base_toughness(Some(2));
         }
 
         let def = parse_trigger_line(
@@ -975,7 +977,10 @@ mod tests {
 
         let obj = &state.objects[&target];
         assert_eq!(
-            obj.counters.get(&CounterType::Shield).copied().unwrap_or(0),
+            obj.counters(Reader::Outside)
+                .get(&CounterType::Shield)
+                .copied()
+                .unwrap_or(0),
             1,
             "a shield counter must be placed on the target"
         );
@@ -989,7 +994,7 @@ mod tests {
             .objects
             .get_mut(&target)
             .expect("target remains on battlefield")
-            .counters
+            .counters_mut(Reader::Outside)
             .remove(&CounterType::Shield);
         state.layers_dirty.mark_full();
         evaluate_layers(&mut state);
@@ -1347,6 +1352,7 @@ mod tests {
         );
         state.current_trigger_event = Some(GameEvent::BlockersDeclared {
             assignments: vec![(source, event_context_target)],
+            blocker_incarnations: Vec::new(),
         });
         let ability = ResolvedAbility::new(
             Effect::GiveControl {
@@ -1704,6 +1710,7 @@ mod tests {
                 supertypes: vec![],
                 static_abilities: vec![],
                 enter_with_counters: vec![],
+                additional_members: Vec::new(),
             },
             vec![],
             purse,
@@ -1982,6 +1989,7 @@ mod tests {
             is_combat: true,
             excess: 0,
             source_incarnation: None,
+            target_incarnation: None,
         });
         let ability = ResolvedAbility::new(
             Effect::GiveControl {
@@ -2061,6 +2069,7 @@ then lose that much life.";
             is_combat: true,
             excess: 0,
             source_incarnation: None,
+            target_incarnation: None,
         });
 
         let resolved = build_resolved_from_def(execute, kain, PlayerId(0));

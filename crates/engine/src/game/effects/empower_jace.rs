@@ -92,7 +92,7 @@ pub fn resolve(
                 source_id,
                 vec![owed()],
             );
-            state.waiting_for = replacement::replacement_choice_waiting_for(player, state);
+            state.set_waiting_for(replacement::replacement_choice_waiting_for(player, state));
         }
     }
     Ok(())
@@ -125,6 +125,7 @@ fn jace_token_spec(controller: PlayerId, source_id: ObjectId) -> TokenSpec {
         source_id,
         controller,
         blocking_attacker: None,
+        blocking_attacker_incarnation: None,
     }
 }
 
@@ -176,12 +177,12 @@ pub(crate) fn continue_after_creation(
         [only] => place_loyalty_counters(state, controller, source_id, *only, count, events),
         _ => {
             // CR 608.2d: the controller chooses while applying the effect.
-            state.waiting_for = WaitingFor::EmpowerJaceChoice {
+            state.set_waiting_for(WaitingFor::EmpowerJaceChoice {
                 player: controller,
                 source_id,
                 choices,
                 count,
-            };
+            });
             false
         }
     }
