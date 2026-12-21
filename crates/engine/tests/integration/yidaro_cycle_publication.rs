@@ -3,11 +3,12 @@ use engine::ai_support::legal_actions_full;
 use engine::game::combat::AttackTarget;
 use engine::game::engine::EngineError;
 use engine::game::keywords::object_has_effective_keyword_kind;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::parser::oracle::parse_oracle_text;
 use engine::types::ability::{
-    AbilityTag, ChoiceType, Comparator, CountScope, CyclingHistoryWindow, Effect, QuantityExpr,
+    AbilityTag, ChoiceType, Comparator, CountScope, Effect, HistoryWindow, QuantityExpr,
     QuantityRef, ResolvedAbility, TargetFilter, TargetRef, TriggerCondition, TriggerDefinition,
 };
 use engine::types::actions::GameAction;
@@ -517,7 +518,13 @@ fn assert_drakes(runner: &GameRunner, count: usize) {
     assert_eq!(drakes.len(), count);
     for drake in drakes {
         assert_eq!(drake.controller, P0);
-        assert_eq!((drake.power, drake.toughness), (Some(2), Some(2)));
+        assert_eq!(
+            (
+                drake.power(Reader::Outside),
+                drake.toughness(Reader::Outside)
+            ),
+            (Some(2), Some(2))
+        );
         assert_eq!(drake.effective_colors(), [ManaColor::Blue]);
         assert!(drake.keywords.contains(&Keyword::Flying));
     }
@@ -718,8 +725,8 @@ fn v4_stack_side_boast() {
                     && object.is_token
                     && object.controller == P0
                     && object.name == "Human Warrior"
-                    && object.power == Some(1)
-                    && object.toughness == Some(1)
+                    && object.power(Reader::Outside) == Some(1)
+                    && object.toughness(Reader::Outside) == Some(1)
                     && object.effective_colors() == [ManaColor::White]
                     && object
                         .card_types
@@ -1165,6 +1172,7 @@ fn phase2_v6_action_replay_seeks_across_cycle_placements() {
     let mut main_deck = vec!["Street Wraith".to_owned(); 4];
     main_deck.extend(vec!["Island".to_owned(); 5]);
     let header = ReplayHeader {
+        accepted_registrations: None,
         format_config: FormatConfig::freeform(),
         match_config: Default::default(),
         player_count: 2,
@@ -1311,6 +1319,13 @@ fn apply_cycle_journal_command(state: &mut GameState, command: &ResolvedRulesCom
         }
         ResolvedRulesCommand::FrameTransition(command) => {
             state.apply_resolved_frame_transition(command).unwrap();
+        }
+        ResolvedRulesCommand::ObjectProvenance(command) => {
+            zones::apply_resolved_object_provenance(state, command).unwrap();
+        }
+        ResolvedRulesCommand::PromptTransition(command) => {
+            engine::game::effects::apply_resolution_prompt_transition(state, &command.transition)
+                .unwrap();
         }
         other => panic!("unexpected command in Street Wraith journal: {other:?}"),
     }
@@ -1917,7 +1932,7 @@ fn read_cycles(
     state: &GameState,
     ability: &ResolvedAbility,
     scope: CountScope,
-    window: CyclingHistoryWindow,
+    window: HistoryWindow,
     name: Option<&str>,
 ) -> i32 {
     engine::game::quantity::resolve_quantity_with_targets(
@@ -1940,11 +1955,13 @@ fn assert_cycle_windows(
     expected: [i32; 2],
 ) {
     assert_eq!(
-        [
-            CyclingHistoryWindow::ThisTurn,
-            CyclingHistoryWindow::ThisGame
-        ]
-        .map(|window| read_cycles(state, ability, scope.clone(), window, None)),
+        [HistoryWindow::ThisTurn, HistoryWindow::ThisGame].map(|window| read_cycles(
+            state,
+            ability,
+            scope.clone(),
+            window,
+            None
+        )),
         expected,
         "{scope:?}",
     );
@@ -2067,17 +2084,24 @@ fn phase3_v1_counts_repeated_cycles_across_turn_windows() {
 }
 
 fn priority_for(runner: &mut GameRunner, seat: PlayerId, player_count: usize) {
+    // CR 805.5a (F8-class driver): `seat` acts when its team holds priority —
+    // a parked shared-team window never rotates the holder to a teammate.
+    // Identical to holder rotation in individual-turn formats.
     for _ in 0..player_count {
-        let WaitingFor::Priority { player } = runner.state().waiting_for else {
+        let WaitingFor::Priority { .. } = runner.state().waiting_for else {
             panic!("expected priority while rotating to {seat:?}");
         };
-        if player == seat {
+        if engine::game::turn_control::decision_owners(runner.state()).contains(&seat) {
             return;
         }
-        act(runner, GameAction::PassPriority);
+        runner
+            .pass_holding_team()
+            .expect("team pass rotates priority");
     }
     assert!(
-        matches!(runner.state().waiting_for, WaitingFor::Priority { player } if player == seat)
+        engine::game::turn_control::decision_owners(runner.state()).contains(&seat),
+        "expected {seat:?} able to act, got {:?}",
+        runner.state().waiting_for
     );
 }
 
@@ -2107,7 +2131,15 @@ fn cycle_population(
                 |runner: &GameRunner| engine::game::players::team_life_total(runner.state(), seat);
             let life_before = paid_life(&runner);
             let index = wraith_index(&runner, card);
-            let events = act(&mut runner, activation(card, index, CastPaymentMode::Auto));
+            // CR 805.5a: the cycling seat submits its own activation — on a
+            // parked team window the holder is its representative, not itself.
+            let events = engine::game::engine::apply(
+                runner.state_mut(),
+                seat,
+                activation(card, index, CastPaymentMode::Auto),
+            )
+            .expect("seat cycles its own wraith")
+            .events;
             assert_eq!(paid_life(&runner), life_before - 2);
             assert_eq!(cycle_events(&events), [(seat, card)]);
             last_cycle = events
@@ -2142,7 +2174,12 @@ fn cycle_population(
                     runner.state().waiting_for,
                     WaitingFor::Priority { .. }
                 ));
-                act(&mut runner, GameAction::PassPriority);
+                // CR 805.5b (F8-class driver): pass the whole holding team —
+                // passing only the parked holder stalls a shared-team window.
+                // Identical to a holder pass in individual-turn formats.
+                runner
+                    .pass_holding_team()
+                    .expect("team pass settles the cycle");
             }
             assert!(runner.state().stack.is_empty());
             let WaitingFor::Priority { player } = runner.state().waiting_for else {
@@ -2338,7 +2375,7 @@ fn phase3_v3_counts_recorded_names_and_excludes_ordinary_discard() {
             runner.state(),
             &ability,
             CountScope::Controller,
-            CyclingHistoryWindow::ThisGame,
+            HistoryWindow::ThisGame,
             name,
         )
     };
@@ -2469,7 +2506,7 @@ fn assert_yidaro_branch(trigger: &engine::types::ability::TriggerDefinition) {
         matches!(&branch.condition, Some(AbilityCondition::ConditionInstead { inner })
         if matches!(inner.as_ref(), AbilityCondition::QuantityCheck {
             lhs: QuantityExpr::Ref { qty: QuantityRef::CardsCycled {
-                scope: CountScope::Controller, window: CyclingHistoryWindow::ThisGame, ..
+                scope: CountScope::Controller, window: HistoryWindow::ThisGame, ..
             }},
             comparator: Comparator::GE,
             rhs: QuantityExpr::Fixed { value: 4 },
@@ -2913,7 +2950,7 @@ fn phoenix_guard() -> TriggerCondition {
         lhs: QuantityExpr::Ref {
             qty: QuantityRef::CardsCycled {
                 scope: CountScope::Controller,
-                window: CyclingHistoryWindow::ThisTurn,
+                window: HistoryWindow::ThisTurn,
                 name: None,
             },
         },

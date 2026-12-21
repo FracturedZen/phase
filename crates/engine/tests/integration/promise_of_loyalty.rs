@@ -15,6 +15,7 @@
 //! removing the counter lifts the restriction.
 
 use engine::game::combat::AttackTarget;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::zones::create_object;
 use engine::types::ability::{
@@ -25,6 +26,7 @@ use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::counter::CounterType;
 use engine::types::events::GameEvent;
+use engine::types::game_state::CounterRemovalResponse;
 use engine::types::game_state::{GameState, WaitingFor};
 use engine::types::identifiers::{CardId, ObjectId};
 use engine::types::phase::Phase;
@@ -80,10 +82,10 @@ fn spawn_creature(state: &mut GameState, player: PlayerId, name: &str) -> Object
     let object = state.objects.get_mut(&id).expect("spawned object exists");
     object.card_types.core_types.push(CoreType::Creature);
     object.base_card_types = object.card_types.clone();
-    object.base_power = Some(2);
-    object.base_toughness = Some(2);
-    object.power = Some(2);
-    object.toughness = Some(2);
+    object.set_copiable_base_power(Some(2));
+    object.set_copiable_base_toughness(Some(2));
+    object.set_power(Some(2));
+    object.set_toughness(Some(2));
     object.summoning_sick = false;
     state.layers_dirty.mark_full();
     id
@@ -94,7 +96,7 @@ fn vow_counters(runner: &GameRunner, id: ObjectId) -> u32 {
         .state()
         .objects
         .get(&id)
-        .and_then(|object| object.counters.get(&VOW()).copied())
+        .and_then(|object| object.counters(Reader::Outside).get(&VOW()).copied())
         .unwrap_or(0)
 }
 
@@ -247,7 +249,7 @@ fn promise_of_loyalty_each_player_keeps_one_creature() {
 
 /// V1's hostile fixture — CR 609.3: a seat with at most the printed count of
 /// eligible creatures is never prompted; it keeps what it has. Reaching this
-/// branch (`step_exact_count`'s `eligible.len() <= count` auto-keep) is what
+/// branch (`step_keeper_count`'s `eligible.len() <= count` auto-keep) is what
 /// proves the prompt loop is not simply skipped when a seat is empty.
 #[test]
 fn promise_of_loyalty_auto_keeps_a_seat_that_cannot_choose() {
@@ -456,7 +458,7 @@ fn promise_of_loyalty_keeper_attacks_after_vow_counter_removed() {
             .objects
             .get_mut(&p1_keeper)
             .expect("keeper exists")
-            .counters
+            .counters_mut(Reader::Outside)
             .entry(VOW())
             .or_insert(0) += 1;
         assert_eq!(vow_counters(&runner, p1_keeper), 2);
@@ -465,7 +467,7 @@ fn promise_of_loyalty_keeper_attacks_after_vow_counter_removed() {
             .objects
             .get_mut(&p1_keeper)
             .expect("keeper exists")
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(VOW(), 1);
         advance_to_declare_attackers_for(&mut runner, P1);
         assert!(
@@ -488,7 +490,7 @@ fn promise_of_loyalty_keeper_attacks_after_vow_counter_removed() {
         .objects
         .get_mut(&p1_keeper)
         .expect("keeper exists")
-        .counters
+        .counters_mut(Reader::Outside)
         .remove(&VOW());
 
     // Cross-seat control: the caster's own keeper ("Caster Keeper") still carries
@@ -555,7 +557,7 @@ fn vow_counter_on_unchosen_creature_does_not_restrict_it() {
         .objects
         .get_mut(&latecomer)
         .expect("latecomer exists")
-        .counters
+        .counters_mut(Reader::Outside)
         .insert(VOW(), 1);
 
     advance_to_declare_attackers_for(&mut runner, P1);
@@ -719,7 +721,7 @@ fn razias_purification_sacrifices_the_unchosen_not_the_keeper() {
 /// V7's hostile fixture — CR 609.3: "If an effect attempts to do something
 /// impossible, it does only as much as possible." A seat that controls FEWER
 /// permanents than the printed count keeps every one of them and sacrifices
-/// nothing, and is never prompted — `step_exact_count`'s
+/// nothing, and is never prompted — `step_keeper_count`'s
 /// `eligible.len() <= count` auto-keep arm.
 ///
 /// `promise_of_loyalty_auto_keeps_a_seat_that_cannot_choose` reaches the same
@@ -1052,7 +1054,7 @@ fn planetary_annihilation_deals_six_to_each_surviving_creature() {
         "the trailing damage must still be dealt"
     );
     assert_eq!(
-        runner.state().objects[&survivor].damage_marked,
+        runner.state().objects[&survivor].damage_marked(Reader::Outside),
         6,
         "each creature takes the printed six damage"
     );
@@ -1484,7 +1486,7 @@ fn promise_of_loyalty_sentence_two_binds_to_the_keepers_on_every_pause_path() {
 /// pre-existing baseline, on every pause shape.
 ///
 /// MEASURED: a real interactive exact-keeper choice emits TWO such events
-/// even at BASE_SHA — `step_exact_count` pushes one when it first raises
+/// even at BASE_SHA — `step_keeper_count` pushes one when it first raises
 /// `WaitingFor::KeepExactPermanentsChoice`, and
 /// `perform_player_scope_sacrifices`'s completion tail pushes a second when
 /// the sacrifice actually finishes. BASELINE = 2 on
@@ -1712,7 +1714,7 @@ fn resolve_hex_removal_under_humility(
     humility: ObjectId,
     keeper: ObjectId,
 ) {
-    use engine::types::game_state::{CastPaymentMode, CounterRemoveChoice, ShardChoice};
+    use engine::types::game_state::{CastPaymentMode, CounterCostChoice, ShardChoice};
     use engine::types::mana::{ManaType, ManaUnit};
 
     let pool = &mut runner.state_mut().players[0].mana_pool;
@@ -1770,15 +1772,16 @@ fn resolve_hex_removal_under_humility(
     // CR 608.2d: X = 1 limits the choice to the keeper's single vow counter.
     assert!(
         matches!(&runner.state().waiting_for, WaitingFor::RemoveCountersChoice {
-        player: P0, source_id, max_total: Some(1), available, ..
-    } if *source_id == keeper && available.as_slice() == [(VOW(), 1)])
+        player: P0, max_total: Some(1), available, ..
+    } if matches!(available.as_slice(), [budget] if budget.object_id == keeper && budget.counters == [(VOW(), 1)]))
     );
     runner
         .act(GameAction::ChooseCountersToRemove {
-            selections: vec![CounterRemoveChoice {
+            response: CounterRemovalResponse::Remove(vec![CounterCostChoice {
+                object_id: keeper,
                 counter_type: VOW(),
                 count: 1,
-            }],
+            }]),
         })
         .unwrap();
     assert_promise_priority(runner, P0);

@@ -8,6 +8,7 @@ use engine::game::deck_loading::create_scheme_deck_card;
 use engine::game::effects::attach::attach_to_player;
 use engine::game::engine::EngineError;
 use engine::game::layers::evaluate_layers;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::game::trigger_index::reindex_object_triggers;
@@ -20,7 +21,7 @@ use engine::types::game_state::{
 };
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaCost, ManaCostShard, ManaType, ManaUnit};
-use engine::types::phase::Phase;
+use engine::types::phase::{Phase, PhaseStop, PhaseStopScope};
 use engine::types::player::{PlayerCounterKind, PlayerId};
 use engine::types::zones::Zone;
 use engine::types::CounterType;
@@ -45,8 +46,10 @@ fn mana(types: &[ManaType]) -> Vec<ManaUnit> {
         .collect()
 }
 
+/// CR 805.5b: the holding team passes — every living member that has not yet passed (one seat in
+/// an individual-turn format).
 fn pass(runner: &mut GameRunner) {
-    runner.act(GameAction::PassPriority).expect("pass");
+    runner.pass_holding_team().expect("pass");
 }
 
 fn concede(runner: &mut GameRunner, player: PlayerId) {
@@ -184,7 +187,7 @@ fn archenemy_board() -> GameScenario {
 }
 
 /// CR 805.5b: a team's pass stays the team's when the player who made it leaves and a teammate
-/// remains.
+/// remains. The team passes only once every living member has, so each hero's pass is recorded.
 #[test]
 fn a_team_keeps_its_pass_when_its_representative_leaves() {
     let mut runner = archenemy(archenemy_board());
@@ -197,11 +200,135 @@ fn a_team_keeps_its_pass_when_its_representative_leaves() {
             .iter()
             .copied()
             .collect::<Vec<_>>(),
-        [P1]
+        [P1, P2, P3]
     );
     concede(&mut runner, P1);
     pass(&mut runner);
     assert_ne!(runner.state().phase, Phase::PreCombatMain);
+}
+
+fn passes(runner: &GameRunner) -> Vec<PlayerId> {
+    runner.state().priority_passes.iter().copied().collect()
+}
+
+/// An Archenemy game where the heroes (P1, P2, P3) are the active team. The archenemy (P0)
+/// has cast Lightning Bolt at `bolt_target` and passed, so the heroes hold priority (P1, their
+/// representative) with the Bolt on the stack. P2 holds Counterspell with {U}{U}.
+fn bolt_awaiting_the_heroes(bolt_target: PlayerId) -> (GameRunner, ObjectId, ObjectId) {
+    let db = shared_card_db().expect("card db");
+    let mut scenario = archenemy_board();
+    let bolt = scenario.add_real_card(P0, "Lightning Bolt", Zone::Hand, db);
+    scenario.with_mana_pool(P0, mana(&[ManaType::Red]));
+    let counterspell = scenario.add_real_card(P2, "Counterspell", Zone::Hand, db);
+    scenario.with_mana_pool(P2, mana(&[ManaType::Blue, ManaType::Blue]));
+    let mut runner = archenemy(scenario);
+
+    // The heroes pass.
+    pass(&mut runner);
+    assert_eq!(priority_seat(&runner), Some(P0));
+    // P0 casts the Bolt; CR 117.3c: the caster receives priority afterward.
+    runner.cast(bolt).target_player(bolt_target).commit();
+    assert_eq!(priority_seat(&runner), Some(P0));
+    assert_eq!(runner.stack_names(), ["Lightning Bolt"]);
+    // P0's whole team passes.
+    pass(&mut runner);
+    assert_eq!(priority_seat(&runner), Some(P1));
+    assert_eq!(passes(&runner), [P0]);
+    (runner, bolt, counterspell)
+}
+
+/// CR 104.3a + CR 800.4a + CR 805.5b: the representative's departure drops only its own pass
+/// record. P2 stays unpassed and can still answer the Bolt after P3 passes.
+#[test]
+fn a_departed_heros_pass_is_not_given_to_an_unpassed_teammate() {
+    let (mut runner, bolt, counterspell) = bolt_awaiting_the_heroes(P2);
+    let p2_life = runner.state().players[2].life;
+
+    // P1 passes alone.
+    engine::game::engine::apply(runner.state_mut(), P1, GameAction::PassPriority)
+        .expect("P1 passes alone");
+    // Reach guard: a partial team pass with the Bolt still on the stack.
+    assert_eq!(passes(&runner), [P0, P1]);
+    assert_eq!(runner.stack_names(), ["Lightning Bolt"]);
+
+    concede(&mut runner, P1);
+
+    // Revert-failing: P1's record is gone and P2 is NOT passed.
+    assert_eq!(passes(&runner), [P0]);
+    // The dead holder is re-seated to a surviving hero.
+    assert!(
+        matches!(priority_seat(&runner), Some(P2 | P3)),
+        "priority must re-seat to a surviving hero, got {:?}",
+        runner.state().waiting_for
+    );
+
+    // A teammate's pass is accepted on the team's window.
+    engine::game::engine::apply(runner.state_mut(), P3, GameAction::PassPriority)
+        .expect("P3 passes on the team's window");
+
+    // Revert-failing: the round is NOT complete — the Bolt still waits and P2 holds.
+    assert_eq!(runner.stack_names(), ["Lightning Bolt"]);
+    assert_eq!(passes(&runner), [P0, P3]);
+    assert_eq!(priority_seat(&runner), Some(P2));
+
+    // Positive: P2 answers with Counterspell.
+    runner.cast(counterspell).target_object(bolt).commit();
+    assert_eq!(runner.stack_names(), ["Lightning Bolt", "Counterspell"]);
+
+    // Drain the stack.
+    for _ in 0..6 {
+        if runner.state().stack.is_empty() {
+            break;
+        }
+        pass(&mut runner);
+    }
+    assert!(runner.state().stack.is_empty());
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::Priority { .. }
+    ));
+    assert_eq!(runner.state().objects[&bolt].zone, Zone::Graveyard);
+    assert_eq!(runner.state().players[2].life, p2_life);
+}
+
+/// CR 800.4a + CR 805.5b: a non-representative teammate's departure never passes the
+/// representative. P1 stays unpassed, and its own later pass completes the round.
+#[test]
+fn a_departed_teammates_pass_is_not_given_to_its_representative() {
+    let (mut runner, _bolt, _counterspell) = bolt_awaiting_the_heroes(P3);
+    let p3_life = runner.state().players[3].life;
+
+    // A teammate passes while P1 holds.
+    engine::game::engine::apply(runner.state_mut(), P2, GameAction::PassPriority)
+        .expect("P2 passes while P1 holds");
+    // Reach guard.
+    assert_eq!(passes(&runner), [P0, P2]);
+    assert_eq!(priority_seat(&runner), Some(P1));
+
+    concede(&mut runner, P2);
+
+    // Revert-failing: P2's record is gone and P1 is NOT passed.
+    assert_eq!(passes(&runner), [P0]);
+    // The holder is alive, so there is no re-seat.
+    assert_eq!(priority_seat(&runner), Some(P1));
+
+    engine::game::engine::apply(runner.state_mut(), P3, GameAction::PassPriority)
+        .expect("P3 passes on the team's window");
+
+    // Revert-failing: the Bolt still waits and P1 holds.
+    assert_eq!(runner.stack_names(), ["Lightning Bolt"]);
+    assert_eq!(passes(&runner), [P0, P3]);
+    assert_eq!(priority_seat(&runner), Some(P1));
+
+    // Positive: P1's own pass completes the round — the Bolt resolves.
+    engine::game::engine::apply(runner.state_mut(), P1, GameAction::PassPriority)
+        .expect("P1 passes");
+    assert!(runner.state().stack.is_empty());
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::Priority { .. }
+    ));
+    assert_eq!(runner.state().players[3].life, p3_life - 3);
 }
 
 /// CR 805.4a + CR 805.8: "skips their next combat phase" recorded for one member of the active
@@ -979,7 +1106,7 @@ fn a_departed_players_unanswered_mana_order_passes_to_the_next_ordering_player()
 }
 
 fn counters(state: &GameState, id: ObjectId) -> u32 {
-    state.objects[&id].counters.values().sum()
+    state.objects[&id].counters(Reader::Outside).values().sum()
 }
 
 /// What triggers while P0's turn runs to its end, answering every prompt: the names in the first
@@ -1028,6 +1155,18 @@ fn end_step_triggers(runner: &mut GameRunner) -> (Vec<String>, Vec<String>) {
                 runner
                     .act(GameAction::DecideOptionalEffect { accept: true })
                     .expect("accept the optional effect");
+            }
+            // CR 101.4 + CR 701.21a: Archfiend of Depravity's keep prompt, answered
+            // within the engine's published bound.
+            WaitingFor::KeepExactPermanentsChoice {
+                eligible,
+                required_count,
+                ..
+            } => {
+                let kept: Vec<_> = eligible.iter().take(*required_count).copied().collect();
+                runner
+                    .act(GameAction::ChooseKeptPermanents { kept })
+                    .expect("keep within the published bound");
             }
             other => panic!("unexpected prompt in P0's turn: {other:?}"),
         }
@@ -1213,6 +1352,147 @@ fn festival_is_not_cast_in_an_upkeep_without_an_active_player() {
     }
 }
 
+/// CR 102.3 + CR 800.4j: on an upkeep without an active player no directional phase-stop scope
+/// fires — the turn is no one's turn — while `AllTurns` still does. P1's `OpponentsTurns` stop
+/// and P0's (eliminated) `OwnTurn` stop both fire on the live control and go quiet once P0
+/// leaves (the bool API fired both departed: raw `active_player` still names P0).
+/// The discriminating path is the public block below: stops delivered through `SetPhaseStops`,
+/// read through the viewer recommendation; the direct block above stays as secondary pins.
+#[test]
+fn departed_active_player_upkeep_quiets_directional_phase_stops() {
+    let db = shared_card_db().expect("card db");
+    for leaves in [false, true] {
+        let mut scenario = free_for_all();
+        scenario.at_phase(Phase::Upkeep);
+        let festival = scenario.add_real_card(P1, "Festival", Zone::Hand, db);
+        scenario.with_mana_pool(P1, mana(&[ManaType::White]));
+        let mut runner = scenario.build();
+        if leaves {
+            concede(&mut runner, P0);
+        } else {
+            pass(&mut runner);
+        }
+        assert_eq!(priority_seat(&runner), Some(P1));
+        assert_eq!(runner.state().phase, Phase::Upkeep);
+
+        // Three owners × three scopes on one board, plus the departed seat's own `OwnTurn` stop.
+        let stop = |scope| PhaseStop {
+            phase: Phase::Upkeep,
+            scope,
+        };
+        runner
+            .state_mut()
+            .phase_stops
+            .insert(P1, vec![stop(PhaseStopScope::OpponentsTurns)]);
+        runner
+            .state_mut()
+            .phase_stops
+            .insert(P2, vec![stop(PhaseStopScope::OwnTurn)]);
+        runner
+            .state_mut()
+            .phase_stops
+            .insert(P3, vec![stop(PhaseStopScope::AllTurns)]);
+        runner
+            .state_mut()
+            .phase_stops
+            .insert(P0, vec![stop(PhaseStopScope::OwnTurn)]);
+
+        let state = runner.state();
+        // Machinery reach-guard: the stop map is read on this phase.
+        assert!(state.phase_stop_hit(P3), "leaves={leaves}");
+        // First discriminator: P1's opponents'-turns stop fires on P0's live turn and quiets once
+        // the turn has no active player.
+        assert_eq!(state.phase_stop_hit(P1), !leaves, "leaves={leaves}");
+        // P2's own-turn stop is quiet on both (never P2's turn): the multi-authority pin against
+        // cross-seat bleed.
+        assert!(!state.phase_stop_hit(P2), "leaves={leaves}");
+        // Second discriminator: the departed seat's own stop fires on the live control and quiets
+        // departed (pre-fix raw `active_player == P0` fired it).
+        assert_eq!(state.phase_stop_hit(P0), !leaves, "leaves={leaves}");
+
+        // Independent `is_opponents_turn` oracle: Festival is castable iff the upkeep has an
+        // active player.
+        let castable = engine::ai_support::legal_actions(runner.state())
+            .iter()
+            .any(
+                |a| matches!(a, GameAction::CastSpell { object_id, .. } if *object_id == festival),
+            );
+        let card_id = runner.state().objects[&festival].card_id;
+        let applies = engine::game::engine::apply(
+            &mut runner.state().clone(),
+            P1,
+            GameAction::CastSpell {
+                object_id: festival,
+                card_id,
+                targets: vec![],
+                payment_mode: Default::default(),
+            },
+        )
+        .is_ok();
+        assert_eq!((castable, applies), (!leaves, !leaves), "leaves={leaves}");
+
+        // Discriminating path: the same verdicts through the PUBLIC seams — stops
+        // delivered through `SetPhaseStops`, read through the viewer recommendation
+        // — on a Festival-free board (P1 empty-handed, so the stop is the only hold
+        // source). Separate fresh runners per scope: no cross-scope bleed by
+        // construction.
+        for scope in [PhaseStopScope::OpponentsTurns, PhaseStopScope::AllTurns] {
+            let mut scenario = free_for_all();
+            scenario.at_phase(Phase::Upkeep);
+            let mut runner = scenario.build();
+            if leaves {
+                concede(&mut runner, P0);
+            } else {
+                pass(&mut runner);
+            }
+            assert_eq!(priority_seat(&runner), Some(P1), "leaves={leaves}");
+            assert_eq!(runner.state().phase, Phase::Upkeep, "leaves={leaves}");
+            assert!(
+                runner.state().stack.is_empty(),
+                "leaves={leaves}: the stop rung needs an empty stack"
+            );
+            assert!(
+                engine::game::turn_control::is_authorized_submitter(runner.state(), P1),
+                "leaves={leaves}: P1 must pass the viewer gate"
+            );
+            engine::game::engine::apply(
+                runner.state_mut(),
+                P1,
+                GameAction::SetPhaseStops {
+                    stops: vec![PhaseStop {
+                        phase: Phase::Upkeep,
+                        scope,
+                    }],
+                },
+            )
+            .expect("public stop set is accepted");
+            let (actions, _, _) = engine::ai_support::legal_actions_for_viewer(runner.state(), P1);
+            let recommended =
+                engine::ai_support::auto_pass_recommended_for_viewer(runner.state(), P1, &actions);
+            // Opp holds on the live opponent's upkeep and releases after departure
+            // (CR 800.4j: the turn is no one's turn); All holds on both.
+            assert_eq!(
+                !recommended,
+                scope == PhaseStopScope::AllTurns || !leaves,
+                "leaves={leaves}, scope={scope:?}"
+            );
+            // Reach-guard: the public clear restores the otherwise-auto-passable
+            // upkeep, so every hold above is attributable to the stop.
+            engine::game::engine::apply(
+                runner.state_mut(),
+                P1,
+                GameAction::SetPhaseStops { stops: vec![] },
+            )
+            .expect("public stop clear is accepted");
+            let (actions, _, _) = engine::ai_support::legal_actions_for_viewer(runner.state(), P1);
+            assert!(
+                engine::ai_support::auto_pass_recommended_for_viewer(runner.state(), P1, &actions),
+                "leaves={leaves}: with no stop the empty upkeep must recommend auto-pass"
+            );
+        }
+    }
+}
+
 /// CR 102.1 + CR 102.3: "each opponent's turn" (Sentinel of the Eternal Watch) and "each other
 /// player's draw step" (Well of Ideas) are steps of another player's turn, so on its controller's
 /// own turn neither triggers.
@@ -1372,6 +1652,13 @@ fn answer_while(runner: &mut GameRunner, keep_going: impl Fn(&GameState) -> bool
                     .act(GameAction::DecideOptionalEffect { accept: true })
                     .expect("accept the optional effect");
             }
+            WaitingFor::ChooseDrawStepOrder { candidates, .. } => {
+                runner
+                    .act(GameAction::ChooseDrawStepPlayer {
+                        player: candidates[0],
+                    })
+                    .expect("CR 121.2d: order the shared-team draw step");
+            }
             other => panic!("unexpected prompt: {other:?}"),
         }
     }
@@ -1442,11 +1729,13 @@ fn each_players_upkeep_triggers_once_for_each_player_of_the_active_team() {
         .objects
         .get_mut(&archive)
         .unwrap()
-        .counters
+        .counters_mut(Reader::Outside)
         .insert(CounterType::Plus1Plus1, 1);
     let before = libraries(&runner, &[P0, P1]);
     let stacked = answer_while(&mut runner, |s| {
-        !(s.active_player == P0 && s.phase == Phase::Draw)
+        !(s.active_player == P0
+            && s.phase == Phase::Draw
+            && !matches!(s.waiting_for, WaitingFor::ChooseDrawStepOrder { .. }))
     });
     assert_eq!(drawn(&runner, &before), [2, 2]);
     assert_eq!(
@@ -1480,7 +1769,7 @@ fn each_players_upkeep_triggers_once_when_it_does_not_refer_to_that_player() {
         .objects
         .get_mut(&archive)
         .unwrap()
-        .counters
+        .counters_mut(Reader::Outside)
         .insert(CounterType::Plus1Plus1, 1);
     let stacked = answer_while(&mut runner, |s| {
         !(s.active_player == P0 && s.phase == Phase::Draw)
@@ -1517,7 +1806,11 @@ fn each_opponents_upkeep_triggers_once_when_only_your_graveyard_is_read() {
     let placed: u32 = state
         .battlefield
         .iter()
-        .filter_map(|id| state.objects[id].counters.get(&CounterType::Plus1Plus1))
+        .filter_map(|id| {
+            state.objects[id]
+                .counters(Reader::Outside)
+                .get(&CounterType::Plus1Plus1)
+        })
         .sum();
     assert_eq!(placed, 1);
 }
@@ -1537,7 +1830,9 @@ fn each_players_intervening_if_is_checked_for_that_player() {
         opposing_teams_turn(&mut runner);
         let before = libraries(&runner, &[empty_handed, holding]);
         let stacked = answer_while(&mut runner, |s| {
-            !(s.active_player == P0 && s.phase == Phase::Draw)
+            !(s.active_player == P0
+                && s.phase == Phase::Draw
+                && !matches!(s.waiting_for, WaitingFor::ChooseDrawStepOrder { .. }))
         });
         assert_eq!(drawn(&runner, &before), [4, 1], "{empty_handed:?}");
         assert_eq!(
@@ -1856,7 +2151,10 @@ fn during_your_turn_is_during_your_teams() {
         scenario.add_real_card(P0, "Consuming Sepulcher", Zone::Battlefield, db);
         let mut runner = scenario.build();
         let before = libraries(&runner, &[controller]);
-        let stacked = answer_while(&mut runner, |s| s.phase != Phase::Draw);
+        let stacked = answer_while(&mut runner, |s| {
+            s.phase != Phase::Draw
+                || matches!(s.waiting_for, WaitingFor::ChooseDrawStepOrder { .. })
+        });
         assert_eq!(
             stacked_for(&stacked, "Kefka, Ruler of Ruin"),
             [None, None],

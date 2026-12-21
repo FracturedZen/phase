@@ -27,6 +27,7 @@
 //! activation pipeline (`GameAction::ActivateAbility` → cost payment → stack →
 //! resolution) rather than asserting a parsed filter shape.
 
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::ability::Effect;
 use engine::types::actions::GameAction;
@@ -75,7 +76,7 @@ fn mold_folk_pays_its_cost_by_sacrificing_an_artifact() {
 
     assert_eq!(
         state.objects[&source]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or(0),
@@ -116,7 +117,7 @@ fn mold_folk_still_pays_its_cost_by_sacrificing_a_creature() {
 
     assert_eq!(
         state.objects[&source]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or(0),
@@ -262,7 +263,7 @@ fn mold_folk_cannot_sacrifice_itself_while_it_is_only_a_creature() {
     );
     assert_eq!(
         state.objects[&source]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or(0),
@@ -287,7 +288,10 @@ fn suspended_gargadon() -> (GameScenario, ObjectId) {
 fn gargadon_activation(runner: &GameRunner, source: ObjectId) -> GameAction {
     let card = &runner.state().objects[&source];
     assert_eq!(card.zone, Zone::Exile);
-    assert_eq!(card.counters.get(&CounterType::Time), Some(&2));
+    assert_eq!(
+        card.counters(Reader::Outside).get(&CounterType::Time),
+        Some(&2)
+    );
     GameAction::ActivateAbility {
         source_id: source,
         ability_index: card
@@ -344,7 +348,9 @@ fn finish_gargadon_payment(
     }
     assert_eq!(state.objects[&source].zone, Zone::Exile);
     assert_eq!(
-        state.objects[&source].counters.get(&CounterType::Time),
+        state.objects[&source]
+            .counters(Reader::Outside)
+            .get(&CounterType::Time),
         Some(&2)
     );
     assert_eq!(state.stack.len(), 1);
@@ -517,20 +523,15 @@ fn greater_gargadon_activates_from_its_exile_row_after_suspend() {
     let mut runner = scenario.build();
     let hand = public_activations(&runner, gargadon);
     assert_eq!(hand.len(), 1, "select Suspend on the card in hand");
-    let GameAction::ActivateAbility {
-        ability_index: suspend,
-        ..
-    } = hand[0]
-    else {
-        panic!("main still models suspend as an activation (CR 116.2f gap)");
-    };
-    runner
-        .activate(gargadon, suspend)
-        .target_object(gargadon)
-        .resolve();
+    runner.act(hand[0].clone()).unwrap();
+    assert!(
+        runner.state().stack.is_empty(),
+        "suspend doesn't use the stack (CR 116.2f)"
+    );
+    assert_eq!(runner.state().priority_player, P0, "CR 116.3");
     assert_eq!(runner.state().objects[&gargadon].zone, Zone::Exile);
     assert_eq!(
-        runner.state().objects[&gargadon].counters[&CounterType::Time],
+        runner.state().objects[&gargadon].counters(Reader::Outside)[&CounterType::Time],
         10
     );
     let exile = public_activations(&runner, gargadon);
@@ -549,13 +550,13 @@ fn greater_gargadon_activates_from_its_exile_row_after_suspend() {
         .unwrap();
     assert_eq!(runner.state().objects[&mountain].zone, Zone::Graveyard);
     assert_eq!(
-        runner.state().objects[&gargadon].counters[&CounterType::Time],
+        runner.state().objects[&gargadon].counters(Reader::Outside)[&CounterType::Time],
         10
     );
     assert_eq!(runner.state().stack.len(), 1);
     runner.resolve_top();
     assert_eq!(
-        runner.state().objects[&gargadon].counters[&CounterType::Time],
+        runner.state().objects[&gargadon].counters(Reader::Outside)[&CounterType::Time],
         9
     );
 }
@@ -590,7 +591,8 @@ fn suspended_activation_checks_this_face_its_keyword_and_its_time_counter() {
             let card = runner.state_mut().objects.get_mut(&source).unwrap();
             match change {
                 "last counter" => {
-                    card.counters.remove(&CounterType::Time);
+                    card.counters_mut(Reader::Outside)
+                        .remove(&CounterType::Time);
                 }
                 "lost suspend" => {
                     card.keywords.clear();
@@ -651,15 +653,17 @@ fn paid_sacrifice_removes_a_counter_only_from_the_announced_incarnation() {
             }
             let reentered = pending.state_mut().objects.get_mut(&source).unwrap();
             assert_ne!(reentered.incarnation, old);
-            reentered.counters.insert(CounterType::Time, 7);
+            reentered
+                .counters_mut(Reader::Outside)
+                .insert(CounterType::Time, 7);
         }
         pending.resolve_top();
         assert_eq!(
-            pending.state().objects[&source].counters[&CounterType::Time],
+            pending.state().objects[&source].counters(Reader::Outside)[&CounterType::Time],
             if leave { 7 } else { 1 }
         );
         assert_eq!(
-            pending.state().objects[&sibling].counters[&CounterType::Time],
+            pending.state().objects[&sibling].counters(Reader::Outside)[&CounterType::Time],
             4
         );
         assert_eq!(pending.state().objects[&land].zone, Zone::Graveyard);
@@ -925,7 +929,7 @@ fn an_independent_exile_cast_and_the_sacrifice_are_separate_choices() {
         .objects
         .get_mut(&card)
         .unwrap()
-        .counters
+        .counters_mut(Reader::Outside)
         .insert(CounterType::Time, 4);
     let (_, _, grouped) = engine::ai_support::legal_actions_for_viewer(runner.state(), P0);
     let row = &grouped[&card];
@@ -948,4 +952,81 @@ fn an_independent_exile_cast_and_the_sacrifice_are_separate_choices() {
     runner.act(activation).unwrap();
     assert_sacrifice_prompt(&runner, &mountains);
     assert_eq!(runner.state().objects[&card].zone, Zone::Exile);
+}
+
+/// CR 116.2f: a real non-mana activation triggers Burning-Tree Shaman, but Suspend does not.
+#[test]
+fn suspend_generates_no_activation_event_or_history() {
+    use engine::types::events::{ActivatedAbilityKind, GameEvent};
+
+    let mut s = GameScenario::new();
+    s.at_phase(Phase::PreCombatMain);
+    let mountain = s.add_basic_land(P0, ManaColor::Red);
+    let shaman = s.add_creature_from_oracle(
+        P1, "Burning-Tree Shaman", 3, 4,
+        "Whenever a player activates an ability that isn't a mana ability, this creature deals 1 damage to that player.",
+    ).id();
+    let card = s
+        .add_creature_to_hand_from_oracle(P0, "Greater Gargadon", 9, 7, GARGADON)
+        .id();
+    let spare = s
+        .add_creature_to_hand_from_oracle(P0, "Greater Gargadon", 9, 7, GARGADON)
+        .id();
+    let mut r = s.build();
+    let action = public_activations(&r, card)
+        .pop()
+        .expect("Suspend is offered");
+    let finished = r.act(action).expect("take the offered Suspend action");
+    assert!(r.state().stack.is_empty());
+    assert!(r.state().objects[&mountain].tapped);
+    assert_eq!(r.state().objects[&spare].zone, Zone::Hand);
+    assert!(r.state().objects[&spare]
+        .counters(Reader::Outside)
+        .is_empty());
+    assert!(!r.state().objects[&card].face_down);
+    assert!(r.state().abilities_activated_this_turn_by_player.is_empty());
+    assert!(finished.events.iter().any(|event| matches!(event,
+        GameEvent::AbilityActivated { source_id, kind: ActivatedAbilityKind::Mana, .. }
+            if *source_id == mountain
+    )));
+    assert!(!finished.events.iter().any(|event| matches!(event,
+        GameEvent::AbilityActivated { source_id, .. } if *source_id == card
+    )));
+    assert!(finished.events.iter().any(|event| matches!(event,
+        GameEvent::CounterAdded { object_id, counter_type: CounterType::Time, count: 10, actor: P0, instruction_lead: _ }
+            if *object_id == card
+    )));
+
+    let sacrifice = public_activations(&r, card)
+        .pop()
+        .expect("real exile activation");
+    r.act(sacrifice).expect("announce the real activation");
+    let result = r
+        .act(GameAction::SelectCards {
+            cards: vec![mountain],
+        })
+        .expect("pay the sacrifice");
+    assert!(result.events.iter().any(
+        |event| matches!(event, GameEvent::AbilityActivated { source_id, .. } if *source_id == card)
+    ));
+    assert_eq!(
+        r.state().abilities_activated_this_turn_by_player[&P0].len(),
+        1
+    );
+    assert_eq!(
+        r.state().stack.last().expect("Shaman's trigger").source_id,
+        shaman
+    );
+    let life = r.state().players[P0.0 as usize].life;
+    r.resolve_top();
+    assert_eq!(r.state().players[P0.0 as usize].life, life - 1);
+    assert_eq!(
+        r.state().objects[&card].counters(Reader::Outside)[&CounterType::Time],
+        10
+    );
+    r.resolve_top();
+    assert_eq!(
+        r.state().objects[&card].counters(Reader::Outside)[&CounterType::Time],
+        9
+    );
 }

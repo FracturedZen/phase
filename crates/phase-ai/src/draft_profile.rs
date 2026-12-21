@@ -1082,7 +1082,7 @@ fn is_evasion_modification(modification: &ContinuousModification) -> bool {
         | ContinuousModification::SetColor { .. }
         | ContinuousModification::AddColor { .. }
         | ContinuousModification::SwitchPowerToughness
-        | ContinuousModification::AssignDamageFromToughness
+        | ContinuousModification::AssignDamageFrom { .. }
         | ContinuousModification::AssignDamageAsThoughUnblocked
         | ContinuousModification::AssignNoCombatDamage
         | ContinuousModification::ChangeController
@@ -1245,6 +1245,9 @@ fn filter_may_name_another_creature(filter: &TargetFilter) -> bool {
         | TargetFilter::ScopedPlayer
         | TargetFilter::LastRevealed
         | TargetFilter::ChosenCard
+        // CR 608.2c: a recorded instruction result, read through
+        // `read_choice_result` by the effects that consume it.
+        | TargetFilter::ChoiceResult
         // CR 608.2c: read only by GiveControl's resolution; every other
         // consumer declines it.
         | TargetFilter::ChoiceAssignment { .. }
@@ -1260,7 +1263,7 @@ fn filter_may_name_another_creature(filter: &TargetFilter) -> bool {
         | TargetFilter::PostReplacementSourceController
         | TargetFilter::PostReplacementDamageTarget
         | TargetFilter::PostReplacementDamageTargetOwner
-        | TargetFilter::DefendingPlayer
+        | TargetFilter::DefendingPlayer { .. }
         | TargetFilter::AttackedPlayerOrPlaneswalker
         | TargetFilter::ParentTarget
         | TargetFilter::ParentTargetSlot { .. }
@@ -1483,7 +1486,8 @@ fn type_names_a_creature(filter: &TypeFilter) -> bool {
         | TypeFilter::Sorcery
         | TypeFilter::Planeswalker
         | TypeFilter::Battle
-        | TypeFilter::Kindred => false,
+        | TypeFilter::Kindred
+        | TypeFilter::Scheme => false,
     }
 }
 
@@ -1504,7 +1508,8 @@ fn type_excludes_creatures(filter: &TypeFilter) -> bool {
         | TypeFilter::Sorcery
         | TypeFilter::Planeswalker
         | TypeFilter::Battle
-        | TypeFilter::Kindred => false,
+        | TypeFilter::Kindred
+        | TypeFilter::Scheme => false,
     }
 }
 
@@ -1576,6 +1581,9 @@ fn may_be_opposing_creature(filter: &TargetFilter) -> bool {
         | TargetFilter::ExiledBySource
         | TargetFilter::ExiledCardByIndex { .. }
         | TargetFilter::LastRevealed
+        // CR 608.2c: a recorded instruction result, read through
+        // `read_choice_result` by the effects that consume it.
+        | TargetFilter::ChoiceResult
         // CR 608.2c: a resolution-scoped control assignment, read only by
         // GiveControl's resolution; every other consumer declines it.
         | TargetFilter::ChoiceAssignment { .. }
@@ -1604,7 +1612,7 @@ fn may_be_opposing_creature(filter: &TargetFilter) -> bool {
         | TargetFilter::OriginalController
         | TargetFilter::PostReplacementSourceController
         | TargetFilter::PostReplacementDamageTargetOwner
-        | TargetFilter::DefendingPlayer
+        | TargetFilter::DefendingPlayer { .. }
         | TargetFilter::Owner
         | TargetFilter::AllPlayers => false,
     }
@@ -1678,7 +1686,7 @@ fn sacrifice_scope_can_be_opposing(scope: &ControllerRef) -> bool {
         | ControllerRef::ParentTargetController
         | ControllerRef::EventTargetController
         | ControllerRef::ParentTargetOwner
-        | ControllerRef::DefendingPlayer
+        | ControllerRef::DefendingPlayer { .. }
         | ControllerRef::ChosenPlayer { .. }
         | ControllerRef::DeclaredPlayer { .. }
         | ControllerRef::SourceChosenPlayer
@@ -5254,7 +5262,7 @@ mod tests {
                 AbilityKind::Spell,
                 Effect::Sacrifice {
                     target,
-                    count: QuantityExpr::Fixed { value: 1 },
+                    count: QuantityExpr::Fixed { value: 1 }.into(),
                     min_count: 0,
                 },
             )
@@ -5281,7 +5289,7 @@ mod tests {
             AbilityKind::Spell,
             Effect::Sacrifice {
                 target: TargetFilter::SelfRef,
-                count: QuantityExpr::Fixed { value: 1 },
+                count: QuantityExpr::Fixed { value: 1 }.into(),
                 min_count: 0,
             },
         );

@@ -341,7 +341,10 @@ fn entry_counter_reference_is_deferred(qty: &QuantityRef) -> bool {
         | QuantityRef::SharedCardTypes { .. } => true,
         QuantityRef::ManaSpentToCast { scope, .. } => match scope {
             CastManaObjectScope::SelfObject => true,
-            CastManaObjectScope::TriggeringSpell | CastManaObjectScope::AbilityTarget => false,
+            // CR 602.2b: an activation's own payment is read while it resolves.
+            CastManaObjectScope::TriggeringSpell
+            | CastManaObjectScope::AbilityTarget
+            | CastManaObjectScope::ResolvingActivation => false,
         },
         QuantityRef::Power { .. }
         | QuantityRef::BasePower { .. }
@@ -384,6 +387,7 @@ fn entry_counter_reference_is_deferred(qty: &QuantityRef) -> bool {
             | PlayerFilter::PerformedActionThisWay { .. }
             | PlayerFilter::OwnersOfCardsExiledBySource
             | PlayerFilter::TriggeringPlayer
+            | PlayerFilter::TriggeringSourceController
             | PlayerFilter::OpponentOtherThanTriggering
             | PlayerFilter::OpponentOfTriggeringPlayer
             | PlayerFilter::OpponentOfTriggeringPlayerNotAttacked
@@ -392,6 +396,7 @@ fn entry_counter_reference_is_deferred(qty: &QuantityRef) -> bool {
             | PlayerFilter::ChosenPlayer { .. }
             | PlayerFilter::ParentObjectTargetOwner
             | PlayerFilter::TargetPlayer
+            | PlayerFilter::DeclaredPlayers { .. }
             | PlayerFilter::GrantingObjectCaster
             | PlayerFilter::OpponentDealtDamage { .. }
             | PlayerFilter::ControlsCount { .. }
@@ -411,7 +416,7 @@ fn entry_counter_reference_is_deferred(qty: &QuantityRef) -> bool {
         | QuantityRef::LifeLost { .. }
         | QuantityRef::PartySize { .. }
         | QuantityRef::Speed { .. }
-        | QuantityRef::LifeGainedThisTurn { .. }
+        | QuantityRef::LifeGained { .. }
         | QuantityRef::CardsDrawnThisTurn { .. }
         | QuantityRef::CardsDrawnLastTurn { .. }
         | QuantityRef::LandsPlayedThisTurn { .. }
@@ -452,6 +457,7 @@ fn entry_counter_reference_is_deferred(qty: &QuantityRef) -> bool {
         | QuantityRef::LifeAboveStarting
         | QuantityRef::TriggeringDiscoverValue
         | QuantityRef::TriggeringScryLookCount
+        | QuantityRef::PreventionDamageAmount { basis: _ }
         | QuantityRef::TriggeringScryBottomCount
         | QuantityRef::PlayerCounter { .. }
         | QuantityRef::TargetControllerCounter { .. }
@@ -459,12 +465,13 @@ fn entry_counter_reference_is_deferred(qty: &QuantityRef) -> bool {
         | QuantityRef::SelfManaValue
         | QuantityRef::TargetZoneCardCount { .. }
         | QuantityRef::Devotion { .. }
-        | QuantityRef::CardsExiledBySource
+        | QuantityRef::CardsExiledBySource { .. }
         | QuantityRef::DeployedBossCount
         | QuantityRef::ExiledCardPower { .. }
         | QuantityRef::BasicLandTypeCount { .. }
         | QuantityRef::TrackedSetSize
         | QuantityRef::ExiledFromHandThisResolution
+        | QuantityRef::InstructionResultAmount { .. }
         | QuantityRef::PreviousEffectAmount { .. }
         | QuantityRef::PreviousEffectCount
         | QuantityRef::UnspentMana { .. }
@@ -472,6 +479,7 @@ fn entry_counter_reference_is_deferred(qty: &QuantityRef) -> bool {
         | QuantityRef::EventContextSourceCostX
         | QuantityRef::EventContextSourceModesChosen
         | QuantityRef::CrimesCommittedThisTurn
+        | QuantityRef::RingTemptCount
         | QuantityRef::EnergyPaidOrLostThisTurn
         | QuantityRef::BendTypesThisTurn
         | QuantityRef::TurnsTaken
@@ -484,6 +492,7 @@ fn entry_counter_reference_is_deferred(qty: &QuantityRef) -> bool {
         | QuantityRef::ColorsInCommandersColorIdentity
         | QuantityRef::CommanderCastFromCommandZoneCount
         | QuantityRef::CommanderManaValue { .. }
+        | QuantityRef::DieResultCount { .. }
         | QuantityRef::VoteCount { .. } => false,
     }
 }
@@ -800,17 +809,28 @@ pub fn resolve(
                         crate::types::replacements::ReplacementEvent::DamageDone
                     ) && replacement.damage_target_filter.is_none()
                     {
+                        // Older exports and saves imply Lightning's player-or-permanent scope.
                         replacement.damage_target_filter =
                             Some(DamageTargetFilter::PlayerOrPermanentsControlledBy {
-                                player: DamageTargetPlayerScope::Specific(player),
+                                player: DamageTargetPlayerScope::InstallTarget,
                                 permanent_type: None,
-                                // CR 109.1: no "other" article in this class —
-                                // the granted shield covers every permanent the
-                                // targeted player controls.
                                 source_scope: SourceExclusion::Include,
                             });
                     }
-                    state.pending_damage_replacements.push(replacement);
+                    // CR 611.2c: Bind the player at resolution. The damage filter
+                    // checks who controls each permanent when damage is proposed.
+                    if let Some(
+                        DamageTargetFilter::Player { player: scope }
+                        | DamageTargetFilter::PlayerOrPermanentsControlledBy {
+                            player: scope, ..
+                        },
+                    ) = &mut replacement.damage_target_filter
+                    {
+                        if *scope == DamageTargetPlayerScope::InstallTarget {
+                            *scope = DamageTargetPlayerScope::Specific(player);
+                        }
+                    }
+                    state.append_shield(replacement);
                     attached += 1;
                 }
             }
@@ -1659,7 +1679,7 @@ mod tests {
     }
 
     #[test]
-    fn pushes_damage_replacement_for_triggering_player() {
+    fn legacy_damage_replacement_binds_to_triggering_player() {
         let mut state = GameState::new_two_player(42);
         state.current_trigger_event = Some(GameEvent::DamageDealt {
             source_id: ObjectId(7),
@@ -1668,6 +1688,7 @@ mod tests {
             is_combat: true,
             excess: 0,
             source_incarnation: None,
+            target_incarnation: None,
         });
 
         let replacement = ReplacementDefinition::new(ReplacementEvent::DamageDone)
@@ -1738,10 +1759,16 @@ mod tests {
             is_combat: true,
             excess: 0,
             source_incarnation: None,
+            target_incarnation: None,
         });
 
         let replacement = ReplacementDefinition::new(ReplacementEvent::DamageDone)
-            .damage_modification(DamageModification::Double);
+            .damage_modification(DamageModification::Double)
+            .damage_target_filter(DamageTargetFilter::PlayerOrPermanentsControlledBy {
+                player: DamageTargetPlayerScope::InstallTarget,
+                permanent_type: None,
+                source_scope: SourceExclusion::Include,
+            });
         let mut ability = ResolvedAbility::new(
             Effect::AddTargetReplacement {
                 replacement: Box::new(replacement),
@@ -1976,6 +2003,8 @@ mod tests {
 
         // Opponent (PlayerId(1)) proposes creating a Treasure token under their control.
         let token_spec = TokenSpec {
+            blocking_attacker: None,
+            blocking_attacker_incarnation: None,
             characteristics: crate::types::proposed_event::TokenCharacteristics {
                 display_name: "Treasure".to_string(),
                 power: None,
@@ -2074,6 +2103,8 @@ mod tests {
         // Opponent's Rabblemaster-style "create a 1/1 Goblin that's tapped
         // and attacking" — `enters_attacking: true`, `spec.controller: P1`.
         let token_spec = TokenSpec {
+            blocking_attacker: None,
+            blocking_attacker_incarnation: None,
             characteristics: crate::types::proposed_event::TokenCharacteristics {
                 display_name: "Goblin".to_string(),
                 power: Some(1),
@@ -2167,6 +2198,8 @@ mod tests {
 
         // Our own token creation — must not be intercepted.
         let token_spec = TokenSpec {
+            blocking_attacker: None,
+            blocking_attacker_incarnation: None,
             characteristics: crate::types::proposed_event::TokenCharacteristics {
                 display_name: "Saproling".to_string(),
                 power: Some(1),
@@ -2335,6 +2368,9 @@ mod tests {
             controller: PlayerId(1),
             object_id: entering,
             cast_mana_value: None,
+            cast_mana_spent: None,
+            cast_incarnation: None,
+            linked_exile: Vec::new(),
         });
         let mut ability = ResolvedAbility::new(
             Effect::AddTargetReplacement {
@@ -2372,6 +2408,7 @@ mod tests {
                 description: None,
                 source_name: String::new(),
                 subject_match_count: None,
+                damage_total: None,
                 die_result: None,
                 provenance: None,
             },

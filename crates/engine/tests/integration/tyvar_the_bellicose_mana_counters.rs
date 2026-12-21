@@ -1,6 +1,7 @@
 use engine::game::interaction::{
     bind_interaction_authority, derive_viewer_interaction, interaction_action_id,
 };
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::ability::{ChosenAttribute, Effect};
@@ -80,7 +81,7 @@ fn activate(runner: &mut GameRunner, source_id: ObjectId) -> ActionResult {
 
 fn counters(runner: &GameRunner, source: ObjectId) -> u32 {
     runner.state().objects[&source]
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Plus1Plus1)
         .copied()
         .unwrap_or(0)
@@ -224,15 +225,14 @@ fn tyvar_triggers_for_a_discard_cost_mana_ability() {
         .id();
     let mut runner = scenario.build();
 
-    let prompt = activate(&mut runner, skirge);
+    // CR 701.9b + CR 400.2: the Bears are the whole hand, so the discard is
+    // paid without a prompt.
+    let activated = activate(&mut runner, skirge);
     assert!(
-        matches!(prompt.waiting_for, WaitingFor::PayCost { ref choices, .. } if choices.as_slice() == [discard])
+        !matches!(activated.waiting_for, WaitingFor::PayCost { .. }),
+        "the only card is discarded without a prompt, got {:?}",
+        activated.waiting_for
     );
-    runner
-        .act(GameAction::SelectCards {
-            cards: vec![discard],
-        })
-        .expect("discard the only choice");
     assert_eq!(runner.state().objects[&discard].zone, Zone::Graveyard);
     assert!(!runner.state().objects[&skirge].tapped);
     resolve_only_trigger(&mut runner, skirge, 1);
@@ -576,7 +576,7 @@ fn tap_ashaya_creature_for_its_intrinsic_forest_mana(runner: &mut GameRunner, cr
     assert!(
         matches!(
             &tap,
-            GameAction::TapLandForMana { selection }
+            GameAction::TapLandForMana { selection, .. }
                 if selection.source.object_id == creature && selection.ability_index.is_some()
         ),
         "the creature land taps through its installed Forest ability, got {tap:?}"
@@ -859,6 +859,7 @@ fn tyvar_animated_lens_echo_choice_leaves_no_undo_for_the_land() {
         source_id: lens,
         exiled_id: imprinted,
         kind: ExileLinkKind::TrackedBySource,
+        supplier: None,
     });
     state.layers_dirty.mark_full();
     let ability_index =

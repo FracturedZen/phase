@@ -1,4 +1,5 @@
 import type { GameEvent, GameObject, GameState, ManaColor, ObjectId, TargetRef, Zone } from "../../../../adapter/types.ts";
+import { GROUPED_COMBAT_DAMAGE_THRESHOLD } from "../../../../animation/types.ts";
 import { gameObjectFactory } from "../../../../test/factories/gameObjectFactory.ts";
 import { buildStackEntry, gameStateFactory } from "../../../../test/factories/gameStateFactory.ts";
 
@@ -42,6 +43,10 @@ const HILL_GIANT = 50;
 const AIR_ELEMENTAL = 51;
 const OPPONENT_LANDS = [52, 53];
 const TOKEN = 60;
+/** A synthesized triggered ability's stack id: never an object id, so no zone list claims it. */
+const VISIONARY_TRIGGER = 70;
+/** Drawn by the story that needs a creature with an enters trigger. */
+const VISIONARY = 71;
 
 interface CardSpec {
   id: ObjectId;
@@ -159,19 +164,29 @@ function move(state: GameState, id: ObjectId, to: Zone, { visible = true } = {})
       );
       break;
   }
-  state.objects[id] = { ...object, zone: to, display_visible_to_viewer: visible };
+  const from = object.zone;
+  const incarnation = (object.incarnation ?? 0) + (to === "Battlefield" || from !== to ? 1 : 0);
+  state.objects[id] = { ...object, zone: to, incarnation, display_visible_to_viewer: visible };
 }
 
-const zoneChanged = (object_id: ObjectId, from: Zone | null, to: Zone): GameEvent => ({
+const zoneChanged = (object_id: ObjectId, from: Zone | null, to: Zone, entered_incarnation?: number): GameEvent => ({
   type: "ZoneChanged",
-  data: { object_id, from, to },
+  data: {
+    object_id, from, to,
+    ...(entered_incarnation !== undefined && { record: { entered_incarnation } }),
+  },
 });
 
 /** Casting `id` from its owner's hand: it goes to the stack, face up. */
 function cast(id: ObjectId, controller: number): GalleryBatch {
   return (state) => {
     move(state, id, "Stack");
-    return [{ type: "SpellCast", data: { card_id: id, controller, object_id: id } }, zoneChanged(id, "Hand", "Stack")];
+    return [
+      { type: "SpellCast", data: {
+        card_id: id, controller, object_id: id, cast_incarnation: state.objects[id].incarnation ?? 0,
+      } },
+      zoneChanged(id, "Hand", "Stack"),
+    ];
   };
 }
 
@@ -181,14 +196,15 @@ function moveAll(ids: ObjectId[], from: Zone, to: Zone, event?: (id: ObjectId) =
   return (state) =>
     ids.flatMap((id) => {
       move(state, id, to);
-      return event ? [zoneChanged(id, from, to), event(id)] : [zoneChanged(id, from, to)];
+      const entered = to === "Battlefield" ? state.objects[id].incarnation : undefined;
+      return event ? [zoneChanged(id, from, to, entered), event(id)] : [zoneChanged(id, from, to, entered)];
     });
 }
 
-function lifeChanged(player_id: number, amount: number, state: GameState): GameEvent {
+function lifeChanged(player_id: number, amount: number, state: GameState, damage_source?: ObjectId): GameEvent {
   const player = state.players[player_id];
   player.life += amount;
-  return { type: "LifeChanged", data: { player_id, amount, new_total: player.life } };
+  return { type: "LifeChanged", data: { player_id, amount, new_total: { total: player.life }, damage_source } };
 }
 
 const CREATURES = [BEARS, ANGEL, HILL_GIANT, AIR_ELEMENTAL];
@@ -205,6 +221,19 @@ const damage = (source_id: ObjectId, target: TargetRef, amount: number, is_comba
   data: { source_id, target, amount, is_combat },
 });
 
+/** A hit on a player as the engine reports it: the life it takes, naming its
+ *  source (CR 120.3a), then the damage. */
+const hitPlayer = (
+  source_id: ObjectId,
+  player_id: number,
+  amount: number,
+  state: GameState,
+  is_combat = false,
+): GameEvent[] => [
+  lifeChanged(player_id, -amount, state, source_id),
+  damage(source_id, { Player: player_id }, amount, is_combat),
+];
+
 export const GALLERY_SCENARIOS: Record<string, GalleryScenario> = {
   castAndResolve: {
     title: "Cast and resolve a creature",
@@ -214,14 +243,70 @@ export const GALLERY_SCENARIOS: Record<string, GalleryScenario> = {
       moveAll([ELVES], "Stack", "Battlefield", (object_id) => ({ type: "StackResolved", data: { object_id } })),
     ],
   },
+  enterWithTrigger: {
+    title: "Enter with a triggered ability",
+    description:
+      "You draw Elvish Visionary, then it enters the battlefield and its enters trigger is pushed in the same update.",
+    batches: [
+      (state) => {
+        state.objects[VISIONARY] = card({
+          id: VISIONARY,
+          name: "Elvish Visionary",
+          zone: "Hand",
+          colors: ["Green"],
+          creature: [1, 1],
+        });
+        state.players[YOU].hand.push(VISIONARY);
+        return [zoneChanged(VISIONARY, "Library", "Hand")];
+      },
+      (state) => {
+        move(state, VISIONARY, "Battlefield");
+        state.stack.push(
+          buildStackEntry({
+            id: VISIONARY_TRIGGER,
+            source_id: VISIONARY,
+            controller: YOU,
+            kind: {
+              type: "TriggeredAbility",
+              data: {
+                source_id: VISIONARY,
+                source_name: "Elvish Visionary",
+                description: "When this creature enters, draw a card.",
+                ability: { targets: [] },
+              },
+            },
+          }),
+        );
+        state.derived = {
+          ...(state.derived ?? {}),
+          stack_entry_details: {
+            ...(state.derived?.stack_entry_details ?? {}),
+            [String(VISIONARY_TRIGGER)]: {
+              source_name: "Elvish Visionary",
+              kind_label: "Triggered",
+              ability_kind: { type: "Triggered" },
+            },
+          },
+        };
+        return [
+          zoneChanged(VISIONARY, "Hand", "Battlefield"),
+          { type: "StackPushed", data: { object_id: VISIONARY_TRIGGER } },
+        ];
+      },
+    ],
+  },
   playLand: {
     title: "Play a land",
     description: "A Forest goes straight from hand to the battlefield.",
     batches: [
-      moveAll([FOREST_IN_HAND], "Hand", "Battlefield", (object_id) => ({
-        type: "LandPlayed",
-        data: { object_id, player_id: YOU, from_zone: "Hand" },
-      })),
+      (state) => {
+        const events = moveAll([FOREST_IN_HAND], "Hand", "Battlefield", (object_id) => ({
+          type: "LandPlayed",
+          data: { object_id, player_id: YOU, from_zone: "Hand" },
+        }))(state);
+        state.objects[FOREST_IN_HAND] = { ...state.objects[FOREST_IN_HAND], played_from_zone: "Hand" };
+        return events;
+      },
     ],
   },
   draw: {
@@ -363,8 +448,7 @@ export const GALLERY_SCENARIOS: Record<string, GalleryScenario> = {
     batches: [
       cast(BOLT, YOU),
       (state) => [
-        damage(BOLT, { Player: OPPONENT }, 3),
-        lifeChanged(OPPONENT, -3, state),
+        ...hitPlayer(BOLT, OPPONENT, 3, state),
         { type: "EffectResolved", data: { kind: "DealDamage", source_id: BOLT } },
         ...moveAll([BOLT], "Stack", "Graveyard")(state),
       ],
@@ -376,10 +460,8 @@ export const GALLERY_SCENARIOS: Record<string, GalleryScenario> = {
     batches: [
       cast(PSIONIC_BLAST, YOU),
       (state) => [
-        damage(PSIONIC_BLAST, { Player: OPPONENT }, 4),
-        lifeChanged(OPPONENT, -4, state),
-        damage(PSIONIC_BLAST, { Player: YOU }, 2),
-        lifeChanged(YOU, -2, state),
+        ...hitPlayer(PSIONIC_BLAST, OPPONENT, 4, state),
+        ...hitPlayer(PSIONIC_BLAST, YOU, 2, state),
         { type: "EffectResolved", data: { kind: "DealDamage", source_id: PSIONIC_BLAST } },
         ...moveAll([PSIONIC_BLAST], "Stack", "Graveyard")(state),
       ],
@@ -435,8 +517,7 @@ export const GALLERY_SCENARIOS: Record<string, GalleryScenario> = {
       (state) => {
         state.objects[HILL_GIANT] = { ...state.objects[HILL_GIANT], damage_marked: 2 };
         return [
-          damage(ANGEL, { Player: OPPONENT }, 4, true),
-          lifeChanged(OPPONENT, -4, state),
+          ...hitPlayer(ANGEL, OPPONENT, 4, state, true),
           damage(BEARS, { Object: HILL_GIANT }, 2, true),
           damage(HILL_GIANT, { Object: BEARS }, 3, true),
           ...moveAll([BEARS], "Battlefield", "Graveyard", diedOfDamage)(state),
@@ -465,6 +546,55 @@ export const GALLERY_SCENARIOS: Record<string, GalleryScenario> = {
       (state) => {
         state.objects[BEARS] = { ...state.objects[BEARS], counters: { P1P1: 1 }, power: 3, toughness: 3 };
         return [{ type: "CounterRemoved", data: { object_id: BEARS, counter_type: "P1P1", count: 1 } }];
+      },
+    ],
+  },
+  meld: {
+    title: "Meld a pair",
+    description: "The pair leaves the battlefield and returns fused as one, and the forge turns over the combined face.",
+    batches: [
+      (state) => {
+        move(state, BEARS, "Exile");
+        move(state, ANGEL, "Exile");
+        state.objects[BEARS] = {
+          ...card({ id: BEARS, name: "Brisela, Voice of Nightmares", zone: "Battlefield", creature: [9, 10] }),
+          merge_kind: "Meld",
+          merged_components: [BEARS, ANGEL],
+        };
+        move(state, BEARS, "Battlefield");
+        return [
+          zoneChanged(BEARS, "Battlefield", "Exile"),
+          zoneChanged(ANGEL, "Battlefield", "Exile"),
+          zoneChanged(BEARS, "Exile", "Battlefield"),
+          { type: "Melded", data: { object_id: BEARS, partner_id: ANGEL, controller: YOU } },
+        ];
+      },
+    ],
+  },
+  cardsRevealed: {
+    title: "Ripple reveal",
+    description: "Ripple reveals the top three cards of your library; they fan out of the library pile.",
+    batches: [
+      () => [
+        {
+          type: "CardsRevealed",
+          data: { player: YOU, card_names: ["Opt", "Island", "Shock"] },
+        },
+      ],
+    ],
+  },
+  damageFlurry: {
+    title: "Synthetic damage flurry (fallback grouping)",
+    description: "Twelve synthetic one-damage hits on the opponent collapse into one flurry through fallback grouping, without a combat aggregate.",
+    batches: [
+      (state) => {
+        const events: GameEvent[] = [];
+        const sources = [BEARS, ANGEL];
+        for (let hit = 0; hit < GROUPED_COMBAT_DAMAGE_THRESHOLD; hit++) {
+          const source = sources[hit % sources.length];
+          events.push(...hitPlayer(source, OPPONENT, 1, state, true));
+        }
+        return events;
       },
     ],
   },

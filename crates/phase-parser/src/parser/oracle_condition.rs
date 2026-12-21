@@ -278,6 +278,7 @@ fn static_condition_to_restriction_condition(
             comparator: Comparator::GE,
             rhs: QuantityExpr::Fixed { value: 1 },
         }),
+        StaticCondition::CurrentPhaseIs { phases } => Some(ParsedCondition::CurrentPhaseIs { phases }),
         // CR 102.1: "it's your turn" — the active player is the scoped player.
         // The `Not` recursion arm above yields `Not(IsYourTurn)` for
         // "it's not your turn".
@@ -427,6 +428,7 @@ fn static_condition_to_restriction_condition(
         | StaticCondition::SourceAttackingAlone
         | StaticCondition::SourceIsBlocking
         | StaticCondition::IsMonarch { .. }
+        | StaticCondition::IsDefendingPlayer { .. }
         | StaticCondition::HasBoon { .. }
         | StaticCondition::IsInitiative
         | StaticCondition::NoMonarch
@@ -592,7 +594,7 @@ fn parse_source_condition(text: &str) -> Option<ParsedCondition> {
     ))
     .parse(text)
     {
-        let keyword: Keyword = keyword_text.trim().parse().unwrap();
+        let keyword = super::oracle_keyword::parse_oracle_keyword_from_str(keyword_text.trim())?;
         if !matches!(keyword, Keyword::Unknown(_)) {
             return Some(ParsedCondition::SourceLacksKeyword { keyword });
         }
@@ -987,7 +989,7 @@ mod tests {
             } => assert!(
                 matches!(&filter, TargetFilter::Typed(tf) if tf.properties.iter().any(|p| matches!(
                     p,
-                    FilterProp::Attacking { defender: Some(ControllerRef::You) }
+                    FilterProp::Attacking { defender: Some(ControllerRef::You) , .. }
                 ))),
                 "filter should be a creature attacking you, got {filter:?}"
             ),
