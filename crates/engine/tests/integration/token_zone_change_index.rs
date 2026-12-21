@@ -60,6 +60,7 @@
 use engine::game::effects::{conjure, gift_delivery, incubate, token, token_copy};
 use engine::game::filter::{matches_target_filter_on_zone_change_record, FilterContext};
 use engine::game::game_object::AttachTarget;
+use engine::game::object_reads::Reader;
 use engine::game::quantity::resolve_quantity;
 use engine::game::scenario::{GameRunner, GameScenario, P0};
 use engine::game::triggers::{drain_order_triggers_with_identity, process_triggers};
@@ -124,6 +125,7 @@ fn mint_token_batch(state: &mut GameState, source: ObjectId, count: i32) -> Vec<
             supertypes: Vec::new(),
             static_abilities: Vec::new(),
             enter_with_counters: Vec::new(),
+            additional_members: Vec::new(),
         },
         Vec::new(),
         source,
@@ -725,7 +727,7 @@ fn suppressed_liminal_copy_token_entry_is_recorded_once() {
         "the recorded entry names the copied creature, not the pre-copy Shapeshifter"
     );
     assert_eq!(
-        entry_row.power,
+        entry_row.power.read(Reader::Outside),
         Some(3),
         "the recorded entry carries the copied power, not the 0/0 the token had before \
          `BecomeCopy` resolved"
@@ -1116,7 +1118,7 @@ fn entry_rows(
         });
     (
         zone_row.name.clone(),
-        zone_row.power,
+        zone_row.power.read(Reader::Outside),
         battlefield_row.name.clone(),
     )
 }
@@ -2412,7 +2414,7 @@ fn drive_s4(mint_batch: bool) -> (GameRunner, SiteRun) {
     // premise is dead too. Declared escalation, not a degradable assertion.
     assert_eq!(
         runner.state().objects[&site_obj]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or(0),
@@ -2536,6 +2538,7 @@ fn spec_token_effect(types: Vec<String>, attach_to: Option<TargetFilter>, name: 
         supertypes: Vec::new(),
         static_abilities: Vec::new(),
         enter_with_counters: vec![(CounterType::Plus1Plus1, QuantityExpr::Fixed { value: 1 })],
+        additional_members: Vec::new(),
     }
 }
 
@@ -2804,13 +2807,13 @@ fn drive_s2(mint_batch: bool) -> (GameRunner, SiteRun) {
     // (that would be satisfied by either doubler alone and so is vacuous).
     assert!(
         runner.state().objects[&site_obj]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or(0)
             >= 3,
         "both counter doublers must have applied to the Incubator; got {:?}",
-        runner.state().objects[&site_obj].counters
+        runner.state().objects[&site_obj].counters(Reader::Outside)
     );
 
     assert_eq!(runner.state().turn_number, turn_start, "one turn");

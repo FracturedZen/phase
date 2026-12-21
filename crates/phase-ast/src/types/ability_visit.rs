@@ -333,7 +333,7 @@ where
 /// descend the one carrier list: shared (every `Effect`) at this module's root,
 /// exclusive (every definition node) in [`nodes_mut`].
 macro_rules! define_walk {
-    ([$($mut_:tt)?]; [$($bound:tt)+]; $on_effect:ident; $on_node:ident; $arc_iter:ident) => {
+    ([$($mut_:tt)?]; [$($bound:tt)+]; $on_effect:ident; $on_node:ident; $arc_iter:ident; $member_statics:ident) => {
 /// Effect-axis wrapper over [`scope_prunes_nested_ability`]. Every recursion
 /// into a nested `AbilityDefinition` that is *not* already behind a boundary
 /// gate goes through here.
@@ -595,7 +595,7 @@ where
         | ContinuousModification::AddColor { .. }
         | ContinuousModification::AddStaticMode { .. }
         | ContinuousModification::SwitchPowerToughness
-        | ContinuousModification::AssignDamageFromToughness
+        | ContinuousModification::AssignDamageFrom { .. }
         | ContinuousModification::AssignDamageAsThoughUnblocked
         | ContinuousModification::AssignNoCombatDamage
         | ContinuousModification::ChangeController
@@ -938,11 +938,16 @@ where
         // permanent that isn't represented by a card." The token is a distinct
         // permanent and its granted abilities are the token's, not this one's.
         Effect::Token {
-            static_abilities, ..
+            static_abilities, additional_members, ..
         } => {
             if scope.resolution == ResolutionScope::IncludeRegisteredLater {
                 for static_def in static_abilities {
                     visit_static_scoped(static_def, scope, visit)?;
+                }
+                for member in additional_members {
+                    for static_def in member.$member_statics() {
+                        visit_static_scoped(static_def, scope, visit)?;
+                    }
                 }
             }
         }
@@ -1099,6 +1104,7 @@ where
         | Effect::BecomeUnprepared { .. }
         | Effect::BecomeSaddled { .. }
         | Effect::BecomeBlocked { .. }
+        | Effect::ReselectAttackTarget { .. }
         | Effect::SetClassLevel { .. }
         | Effect::AddRestriction { .. }
         | Effect::ReduceNextSpellCost { .. }
@@ -1116,6 +1122,7 @@ where
         | Effect::VentureIntoDungeon
         | Effect::VentureInto { .. }
         | Effect::TakeTheInitiative
+        | Effect::ArrangeLibraryTop { .. }
         | Effect::ArrangePlanarDeckTop { .. }
         | Effect::Planeswalk
         | Effect::AbandonScheme
@@ -1240,13 +1247,13 @@ macro_rules! exclusive_iter {
     };
 }
 
-define_walk!([]; [FnMut(&Effect) -> ControlFlow<()>]; visit_each_effect; skip_nodes; shared_iter);
+define_walk!([]; [FnMut(&Effect) -> ControlFlow<()>]; visit_each_effect; skip_nodes; shared_iter; static_abilities);
 
 /// The exclusive walk of effects reachable from an assembled definition.
 pub mod effects_mut {
     use super::*;
 
-    define_walk!([mut]; [FnMut(&mut Effect) -> ControlFlow<()>]; visit_each_effect; skip_nodes; exclusive_iter);
+    define_walk!([mut]; [FnMut(&mut Effect) -> ControlFlow<()>]; visit_each_effect; skip_nodes; exclusive_iter; static_abilities_mut);
 }
 
 /// A definition node surfaced by the exclusive walk.
@@ -1261,7 +1268,7 @@ pub enum DefinitionNodeMut<'a> {
 pub mod nodes_mut {
     use super::*;
 
-    define_walk!([mut]; [FnMut(DefinitionNodeMut<'_>) -> ControlFlow<()>]; skip_effects; visit_each_node; exclusive_iter);
+    define_walk!([mut]; [FnMut(DefinitionNodeMut<'_>) -> ControlFlow<()>]; skip_effects; visit_each_node; exclusive_iter; static_abilities_mut);
 }
 
 macro_rules! visit_each_node_ref {
@@ -1282,7 +1289,7 @@ pub enum DefinitionNode<'a> {
 pub mod nodes {
     use super::*;
 
-    define_walk!([]; [FnMut(DefinitionNode<'_>) -> ControlFlow<()>]; skip_effects; visit_each_node_ref; shared_iter);
+    define_walk!([]; [FnMut(DefinitionNode<'_>) -> ControlFlow<()>]; skip_effects; visit_each_node_ref; shared_iter; static_abilities);
 }
 
 /// CR 201.5a: the positions in one definition node where a granter symbol is bound.
@@ -1292,12 +1299,13 @@ pub mod nodes {
 macro_rules! define_granter_walk {
     ([$($mut_:tt)?]; $Node:ident; $nodes:ident) => {
 use crate::types::ability::{
-    AbilityCondition, AbilityCost, ActivationRestriction, CardTypeSetSource,
+    AbilityCondition, AbilityCost, ActivationRestriction, BlightCount, CardTypeSetSource,
     ContinuousModification, Duration, Effect, FilterProp, ObjectScope, ParsedCondition,
-    PlayerFilter, PtValue, QuantityExpr, QuantityRef, ReplacementCondition, StaticCondition,
-    TargetFilter, TriggerCondition,
+    PerpetualModification, PlayerFilter, PtValue, QuantityExpr, QuantityRef, ReplacementCondition,
+    StaticCondition, TargetFilter, TriggerCondition,
 };
 use crate::types::identifiers::ObjectIncarnationRef;
+use crate::types::keywords::{Keyword, ReplicateCost};
 use crate::types::statics::{BlockExceptionKind, StaticMode};
 use super::{$Node, $nodes};
 use std::ops::ControlFlow;
@@ -1412,6 +1420,10 @@ pub fn node_fields(node: $Node<'_>, v: &mut impl FnMut(Symbol<'_>)) {
 
 fn effect(e: &$($mut_)? Effect, v: &mut impl FnMut(Symbol<'_>)) {
     match e {
+        Effect::ArrangeLibraryTop { count, holder } => {
+            quantity(count, v);
+            filter(holder, v);
+        }
         Effect::Sacrifice { target, count, .. } => {
             filter(target, v);
             if let crate::types::ability::SacrificeSelection::Count(count) = count {
@@ -1434,6 +1446,12 @@ fn effect(e: &$($mut_)? Effect, v: &mut impl FnMut(Symbol<'_>)) {
             filter(target, v);
         }
         Effect::GainLife { amount, .. } => quantity(amount, v),
+        Effect::ReduceNextSpellCost { amount, spell_filter } => {
+            quantity(amount, v);
+            if let Some(spell_filter) = spell_filter {
+                filter(spell_filter, v);
+            }
+        }
         Effect::Pump { power, toughness, target, .. } => {
             pt(power, v);
             pt(toughness, v);
@@ -1451,6 +1469,17 @@ fn effect(e: &$($mut_)? Effect, v: &mut impl FnMut(Symbol<'_>)) {
         Effect::BecomeCopy { duration: Some(d), .. }
         | Effect::CastFromZone { duration: Some(d), .. }
         | Effect::GenericEffect { duration: Some(d), .. } => duration(d, v),
+        Effect::ApplyPerpetual {
+            modification:
+                PerpetualModification::GrantKeywords { keywords }
+                | PerpetualModification::ModifyPowerToughness { keywords, .. }
+                | PerpetualModification::Become { keywords, .. },
+            ..
+        } => {
+            for granted in keywords {
+                keyword(granted, v);
+            }
+        }
         _ => {}
     }
 }
@@ -1461,7 +1490,11 @@ fn ability_cost(cost: &$($mut_)? AbilityCost, v: &mut impl FnMut(Symbol<'_>)) {
         AbilityCost::Exile { filter: Some(f), .. }
         | AbilityCost::RemoveCounter { target: Some(f), .. }
         | AbilityCost::ReturnToHand { filter: Some(f), .. }
-        | AbilityCost::Reveal { filter: Some(f), .. } => filter(f, v),
+        | AbilityCost::Reveal { filter: Some(f), .. }
+        | AbilityCost::TapCreatures { filter: f, .. } => filter(f, v),
+        AbilityCost::Blight {
+            count: BlightCount::AnnouncedX { maximum },
+        } => quantity(maximum, v),
         AbilityCost::EffectCost { effect: e } => effect(e, v),
         AbilityCost::Composite { costs } | AbilityCost::OneOf { costs } => {
             for c in costs {
@@ -1583,6 +1616,7 @@ pub(crate) fn static_condition(condition: &$($mut_)? StaticCondition, v: &mut im
         | StaticCondition::UnlessPay { .. }
         | StaticCondition::Unrecognized { .. }
         | StaticCondition::DuringYourTurn
+        | StaticCondition::CurrentPhaseIs { .. }
         | StaticCondition::FirstCombatPhaseOfTurn
         | StaticCondition::DuringOpponentsTurn
         | StaticCondition::SharesColorWithMostCommonColorAmongPermanents
@@ -1621,6 +1655,7 @@ fn replacement_condition(condition: &$($mut_)? ReplacementCondition, v: &mut imp
         }
         ReplacementCondition::UnlessControlsCountMatching { filter: f, .. } => filter(f, v),
         ReplacementCondition::OnlyIfStatic { condition: c } => static_condition(c, v),
+        ReplacementCondition::Not { condition: c } => replacement_condition(c, v),
         ReplacementCondition::And { conditions } => {
             for c in conditions {
                 replacement_condition(c, v);
@@ -1634,7 +1669,14 @@ fn static_mode(mode: &$($mut_)? StaticMode, v: &mut impl FnMut(Symbol<'_>)) {
     match mode {
         StaticMode::CantBeBlockedBy { filter: f }
         | StaticMode::CantBeBlockedExceptBy { kind: BlockExceptionKind::Quality(f) } => filter(f, v),
+        StaticMode::CastWithKeyword { keyword: granted } => keyword(granted, v),
         _ => {}
+    }
+}
+
+fn keyword(keyword: &$($mut_)? Keyword, v: &mut impl FnMut(Symbol<'_>)) {
+    if let Keyword::Replicate(ReplicateCost::TapOne(f)) = keyword {
+        filter(f, v);
     }
 }
 
@@ -1648,6 +1690,8 @@ pub(crate) fn modification(m: &$($mut_)? ContinuousModification, v: &mut impl Fn
         | ContinuousModification::AddDynamicPower { value }
         | ContinuousModification::AddDynamicToughness { value } => quantity(value, v),
         ContinuousModification::AddStaticMode { mode } => static_mode(mode, v),
+        ContinuousModification::AddKeyword { keyword: granted }
+        | ContinuousModification::RemoveKeyword { keyword: granted } => keyword(granted, v),
         _ => {}
     }
 }

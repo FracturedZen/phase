@@ -306,6 +306,7 @@ fn role_token_effect(attach_to: TargetFilter) -> Effect {
         supertypes: Vec::new(),
         static_abilities: Vec::new(),
         enter_with_counters: Vec::new(),
+        additional_members: Vec::new(),
     }
 }
 
@@ -343,6 +344,7 @@ fn curse_token_effect(attach_to: TargetFilter) -> Effect {
                 keyword: Keyword::Enchant(TargetFilter::Player),
             }])],
         enter_with_counters: Vec::new(),
+        additional_members: Vec::new(),
     }
 }
 
@@ -685,7 +687,7 @@ fn selenias_curse_enchants_the_targeted_opponent() {
         .objects
         .get_mut(&selenia)
         .expect("Selenia is on the battlefield")
-        .damage_marked = 99;
+        .set_damage_marked(99);
     let mut events = Vec::new();
     engine::game::sba::check_state_based_actions(runner.state_mut(), &mut events);
     assert_eq!(

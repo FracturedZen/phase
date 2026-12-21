@@ -1,4 +1,5 @@
 use engine::game::combat::AttackTarget;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::ability::{ChosenAttribute, TargetRef};
@@ -93,7 +94,7 @@ fn brimaz_uses_each_declared_block_pair_and_preserves_vigilance() {
         let declared_pairs: Vec<_> = declarations
             .iter()
             .filter_map(|event| match event {
-                GameEvent::BlockersDeclared { assignments } => Some(assignments.as_slice()),
+                GameEvent::BlockersDeclared { assignments, .. } => Some(assignments.as_slice()),
                 _ => None,
             })
             .collect();
@@ -129,8 +130,10 @@ fn brimaz_uses_each_declared_block_pair_and_preserves_vigilance() {
 }
 
 #[test]
-fn flash_foliage_cast_creates_a_blocker_and_draws_with_multiplication() {
-    for token_count in [1, 2] {
+fn flash_foliage_cast_creates_blockers_with_token_replacements_and_draws() {
+    for (parallel_lives, chatterfang, token_count) in
+        [(false, false, 1), (true, false, 2), (false, true, 2)]
+    {
         let mut scenario = GameScenario::new();
         scenario.at_phase(Phase::BeginCombat);
         scenario.add_creature(P1, "Available blocker", 2, 2);
@@ -140,8 +143,17 @@ fn flash_foliage_cast_creates_a_blocker_and_draws_with_multiplication() {
         let attacker = scenario.add_creature(P0, "Attacker", 2, 2).id();
         scenario.add_creature(P0, "Bystander", 2, 2);
         scenario.with_library_top(P1, &["Drawn card"]);
-        if token_count == 2 {
+        if parallel_lives {
             scenario.add_enchantment_from_oracle(P1, "Parallel Lives", PARALLEL_LIVES);
+        }
+        if chatterfang {
+            let db = crate::support::shared_card_db().expect("integration card fixture");
+            scenario.add_real_card(
+                P1,
+                "Chatterfang, Squirrel General",
+                engine::types::zones::Zone::Battlefield,
+                db,
+            );
         }
         let mut runner = scenario.build();
         declare(
@@ -166,6 +178,15 @@ fn flash_foliage_cast_creates_a_blocker_and_draws_with_multiplication() {
         assert!(blockers
             .iter()
             .all(|id| outcome.state().objects[id].is_token));
+        if chatterfang {
+            assert!(blockers.iter().any(|id| {
+                outcome.state().objects[id]
+                    .card_types
+                    .subtypes
+                    .iter()
+                    .any(|subtype| subtype == "Squirrel")
+            }));
+        }
         // CR 509.3a-d: one first-blocked occurrence and one per entering blocker.
         assert_eq!(outcome.events().iter().filter(|event| matches!(event, GameEvent::AttackerBecameBlocked { attacker: id, .. } if *id == attacker)).count(), 1);
         let entries: Vec<_> = outcome
@@ -334,9 +355,11 @@ fn flash_foliage_announces_only_creatures_attacking_its_caster_directly() {
     battle.card_types.core_types = vec![CoreType::Battle];
     battle.card_types.subtypes = vec!["Siege".to_string()];
     battle.base_card_types = battle.card_types.clone();
-    battle.defense = Some(3);
+    battle.set_defense(Some(3));
     battle.base_defense = Some(3);
-    battle.counters.insert(CounterType::Defense, 3);
+    battle
+        .counters_mut(Reader::Outside)
+        .insert(CounterType::Defense, 3);
     battle.chosen_attributes.push(ChosenAttribute::Player(P1));
 
     declare(
@@ -612,7 +635,7 @@ fn moonlit_meditation_blocking_copy(pause_counters: bool) {
         panic!("exactly one copy must enter, got {entrants:?}");
     };
     assert_eq!(state.objects[entrant].name, "Iron Apprentice");
-    let counters = state.objects[entrant].counters[&CounterType::Plus1Plus1];
+    let counters = state.objects[entrant].counters(Reader::Outside)[&CounterType::Plus1Plus1];
     if pause_counters {
         assert!(matches!(counters, 3 | 4));
     } else {
