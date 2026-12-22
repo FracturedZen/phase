@@ -595,7 +595,7 @@ where
         | ContinuousModification::AddColor { .. }
         | ContinuousModification::AddStaticMode { .. }
         | ContinuousModification::SwitchPowerToughness
-        | ContinuousModification::AssignDamageFromToughness
+        | ContinuousModification::AssignDamageFrom { .. }
         | ContinuousModification::AssignDamageAsThoughUnblocked
         | ContinuousModification::AssignNoCombatDamage
         | ContinuousModification::ChangeController
@@ -1104,6 +1104,7 @@ where
         | Effect::BecomeUnprepared { .. }
         | Effect::BecomeSaddled { .. }
         | Effect::BecomeBlocked { .. }
+        | Effect::ReselectAttackTarget { .. }
         | Effect::SetClassLevel { .. }
         | Effect::AddRestriction { .. }
         | Effect::ReduceNextSpellCost { .. }
@@ -1121,6 +1122,7 @@ where
         | Effect::VentureIntoDungeon
         | Effect::VentureInto { .. }
         | Effect::TakeTheInitiative
+        | Effect::ArrangeLibraryTop { .. }
         | Effect::ArrangePlanarDeckTop { .. }
         | Effect::Planeswalk
         | Effect::AbandonScheme
@@ -1418,6 +1420,10 @@ pub fn node_fields(node: $Node<'_>, v: &mut impl FnMut(Symbol<'_>)) {
 
 fn effect(e: &$($mut_)? Effect, v: &mut impl FnMut(Symbol<'_>)) {
     match e {
+        Effect::ArrangeLibraryTop { count, holder } => {
+            quantity(count, v);
+            filter(holder, v);
+        }
         Effect::Sacrifice { target, count, .. } => {
             filter(target, v);
             if let crate::types::ability::SacrificeSelection::Count(count) = count {
@@ -1440,6 +1446,12 @@ fn effect(e: &$($mut_)? Effect, v: &mut impl FnMut(Symbol<'_>)) {
             filter(target, v);
         }
         Effect::GainLife { amount, .. } => quantity(amount, v),
+        Effect::ReduceNextSpellCost { amount, spell_filter } => {
+            quantity(amount, v);
+            if let Some(spell_filter) = spell_filter {
+                filter(spell_filter, v);
+            }
+        }
         Effect::Pump { power, toughness, target, .. } => {
             pt(power, v);
             pt(toughness, v);
@@ -1604,6 +1616,7 @@ pub(crate) fn static_condition(condition: &$($mut_)? StaticCondition, v: &mut im
         | StaticCondition::UnlessPay { .. }
         | StaticCondition::Unrecognized { .. }
         | StaticCondition::DuringYourTurn
+        | StaticCondition::CurrentPhaseIs { .. }
         | StaticCondition::FirstCombatPhaseOfTurn
         | StaticCondition::DuringOpponentsTurn
         | StaticCondition::SharesColorWithMostCommonColorAmongPermanents
@@ -1642,6 +1655,7 @@ fn replacement_condition(condition: &$($mut_)? ReplacementCondition, v: &mut imp
         }
         ReplacementCondition::UnlessControlsCountMatching { filter: f, .. } => filter(f, v),
         ReplacementCondition::OnlyIfStatic { condition: c } => static_condition(c, v),
+        ReplacementCondition::Not { condition: c } => replacement_condition(c, v),
         ReplacementCondition::And { conditions } => {
             for c in conditions {
                 replacement_condition(c, v);

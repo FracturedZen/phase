@@ -9,6 +9,7 @@
 //! fire naturally because the engine does the work — no reimplementation
 //! of trigger effects in the AI layer.
 
+use engine::game::object_reads::Reader;
 use std::collections::HashMap;
 
 use engine::ai_support::{
@@ -643,10 +644,12 @@ fn resolve_choice(
                 | GameAction::SubmitSideboard { .. }
                 | GameAction::ChoosePlayDraw { .. }
                 | GameAction::ChooseStartingPlayer { .. }
+                | GameAction::ChooseDrawStepPlayer { .. }
                 | GameAction::ChooseOption { .. }
                 | GameAction::SubmitVoteCandidate { .. }
                 | GameAction::SubmitSpellbookDraft { .. }
                 | GameAction::SubmitPilePartition { .. }
+                | GameAction::ArrangeLibraryTop { .. }
                 | GameAction::ChoosePile { .. }
                 | GameAction::ChooseBranch { .. }
                 | GameAction::SubmitLifeRedistribution { .. }
@@ -669,6 +672,9 @@ fn resolve_choice(
                 | GameAction::RespondToSpliceOffer { .. }
                 | GameAction::DecideOptionalEffectAndRemember { .. }
                 | GameAction::PayUnlessCost { .. }
+                // Un-card (no CR entry): a spoken-payment observation is noise
+                // for a Replicate election, exactly as its boolean sibling is.
+                | GameAction::SayPhrase { .. }
                 | GameAction::ChooseUnlessCostBranch { .. }
                 | GameAction::ChooseActivationCostBranch { .. }
                 | GameAction::PayCombatTax { .. }
@@ -888,10 +894,10 @@ pub fn threat_velocity(
             continue;
         }
         base_seen.insert(id);
-        let base_power = base_obj.power.unwrap_or(0);
+        let base_power = base_obj.power(Reader::Outside).unwrap_or(0);
         match projected.objects.get(&id) {
             Some(proj_obj) if projected.battlefield.contains(&id) => {
-                let proj_power = proj_obj.power.unwrap_or(0);
+                let proj_power = proj_obj.power(Reader::Outside).unwrap_or(0);
                 samples.insert(
                     id,
                     VelocitySample::Changed {
@@ -921,7 +927,7 @@ pub fn threat_velocity(
         samples.insert(
             id,
             VelocitySample::Appeared {
-                projected_power: proj_obj.power.unwrap_or(0),
+                projected_power: proj_obj.power(Reader::Outside).unwrap_or(0),
             },
         );
     }
@@ -975,10 +981,10 @@ pub(crate) mod projection_fixtures {
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(power);
-        obj.toughness = Some(toughness);
-        obj.base_power = Some(power);
-        obj.base_toughness = Some(toughness);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
+        obj.set_copiable_base_power(Some(power));
+        obj.set_copiable_base_toughness(Some(toughness));
         obj.entered_battlefield_turn = Some(1);
         obj.summoning_sick = false;
         id
@@ -1481,9 +1487,10 @@ mod tests {
     }
 
     /// CR 805.5b: the projection fast path passes each unpassed team member
-    /// in turn instead of re-issuing the parked holder's pass to the step
-    /// cap, and `project_to` crosses a shared-team window to its horizon
-    /// with every living member recorded passed.
+    /// in turn as the shared-team window rotates across unpassed members,
+    /// instead of re-issuing the holder's pass to the step cap, and
+    /// `project_to` crosses a shared-team window to its horizon with every
+    /// living member recorded passed.
     #[test]
     fn project_to_crosses_a_shared_team_window_with_every_member_passed() {
         let base = projection_fixtures::two_headed_giant_precombat_fixture();
@@ -1492,7 +1499,7 @@ mod tests {
         // again — re-issuing P0's pass is the eddy this test kills.
         let mut state = base.clone();
         let (seat, action, _, _) = resolve_choice(&state, PlayerId(0), PlayerId(2))
-            .expect("a parked team window offers a pass");
+            .expect("a rotating team window offers a pass");
         assert_eq!(seat, PlayerId(0));
         assert!(matches!(action, GameAction::PassPriority));
         let submitter = turn_control::authorized_submitter_for_player(&state, seat);
@@ -1501,10 +1508,19 @@ mod tests {
         assert!(
             matches!(
                 state.waiting_for,
-                WaitingFor::Priority { player } if player == PlayerId(0)
+                WaitingFor::Priority { player } if player == PlayerId(1)
             ),
-            "the team must still hold priority after one pass, got {:?}",
+            "the window must rotate to the teammate who still owes, got {:?}",
             state.waiting_for
+        );
+        assert_eq!(
+            state.priority_passes.len(),
+            1,
+            "only the holder has passed so far"
+        );
+        assert!(
+            state.priority_passes.contains(&PlayerId(0)),
+            "P0's pass is recorded: the team holds because the teammate owes"
         );
         let (seat, action, _, _) = resolve_choice(&state, PlayerId(0), PlayerId(2))
             .expect("the teammate still owes a pass");
@@ -1542,6 +1558,7 @@ mod tests {
                 mandatory: false,
                 residual_board_delta: engine::analysis::resource::BoardDelta::default(),
                 per_cycle: None,
+                period_objects: Default::default(),
             },
             schema: engine::analysis::decision_template::ShortcutDecisionSchema::default(),
             declaration: None,
@@ -2011,8 +2028,8 @@ mod tests {
         );
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(power);
-        obj.toughness = Some(power);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(power));
         (state, id)
     }
 
@@ -2040,7 +2057,7 @@ mod tests {
         // Simulate Ouroboroid effect: same ObjectId, higher projected power.
         let (base, id) = state_with_opp_creature("Scaly", 1);
         let mut projected = base.clone();
-        projected.objects.get_mut(&id).unwrap().power = Some(9);
+        projected.objects.get_mut(&id).unwrap().set_power(Some(9));
 
         let projection = Projection {
             horizon_reached: ProjectionHorizon::OpponentBeginCombat,
@@ -2089,8 +2106,8 @@ mod tests {
         );
         let obj = projected.objects.get_mut(&token_id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(1);
-        obj.toughness = Some(1);
+        obj.set_power(Some(1));
+        obj.set_toughness(Some(1));
 
         let projection = Projection {
             horizon_reached: ProjectionHorizon::OpponentBeginCombat,
@@ -2119,7 +2136,7 @@ mod tests {
         );
         let obj = state.objects.get_mut(&ai_id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(2);
+        obj.set_power(Some(2));
 
         let projection = Projection {
             horizon_reached: ProjectionHorizon::OpponentBeginCombat,

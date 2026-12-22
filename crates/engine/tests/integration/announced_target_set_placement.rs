@@ -1969,7 +1969,7 @@ fn stack_resolved_count(events: &[GameEvent], spell: ObjectId) -> usize {
     events
         .iter()
         .filter(
-            |event| matches!(event, GameEvent::StackResolved { object_id } if *object_id == spell),
+            |event| matches!(event, GameEvent::StackResolved { object_id, .. } if *object_id == spell),
         )
         .count()
 }
@@ -2694,6 +2694,7 @@ fn misinformation_from_owners_exile_board() -> (GameRunner, ObjectId, [ObjectId;
         .unwrap()
         .casting_permissions
         .push(CastingPermission::PlayFromExile {
+            graveyard_replacement: None,
             provenance: PlayFromExileProvenance::Impulse,
             duration: Duration::UntilEndOfTurn,
             granted_to: P0,
@@ -2701,6 +2702,7 @@ fn misinformation_from_owners_exile_board() -> (GameRunner, ObjectId, [ObjectId;
             frequency: CastFrequency::Unlimited,
             source_id: None,
             invalidation: None,
+            source_name: None,
             exiled_by_ability_controller: None,
             mana_spend_permission: None,
             card_filter: None,
@@ -2710,6 +2712,7 @@ fn misinformation_from_owners_exile_board() -> (GameRunner, ObjectId, [ObjectId;
             alt_ability_cost: None,
             without_paying_mana_cost: false,
             land_enter_tapped: EtbTapState::Unspecified,
+            play_window: None,
         });
     grant_priority(&mut runner, P0);
     (runner, misinformation, cards, p3_library_card)
@@ -2753,6 +2756,7 @@ fn assert_arranger_election(
             candidates: offered,
             ability,
             purpose,
+            ..
         } => {
             assert_eq!(
                 *purpose,
