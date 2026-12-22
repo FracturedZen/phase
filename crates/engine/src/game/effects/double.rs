@@ -1,4 +1,5 @@
 use crate::game::mana_sources::mana_color_to_type;
+use crate::game::object_reads::Reader;
 use crate::types::ability::{
     DoubleTarget, Effect, EffectError, EffectKind, ResolvedAbility, TargetFilter,
 };
@@ -74,7 +75,7 @@ fn resolve_double_counters(
                 .ok_or(EffectError::ObjectNotFound(obj_id))?;
             if let Some(ct) = counter_type {
                 // CR 701.10e: Double only the specified counter type
-                let count = obj.counters.get(ct).copied().unwrap_or(0);
+                let count = obj.counters(Reader::Ability).get(ct).copied().unwrap_or(0);
                 if count > 0 {
                     vec![(ct.clone(), count)]
                 } else {
@@ -82,7 +83,7 @@ fn resolve_double_counters(
                 }
             } else {
                 // CR 701.10e: Double each kind of counter on the permanent
-                obj.counters
+                obj.counters(Reader::Ability)
                     .iter()
                     .filter(|(_, &count)| count > 0)
                     .map(|(ct, &count)| (ct.clone(), count))
@@ -104,6 +105,7 @@ fn resolve_double_counters(
                 count: current_count,
                 // CR 614.16: the double instruction is a resolving effect.
                 cause: CounterCause::ResolvingEffect,
+                ability_tag: None,
             });
         }
     }
@@ -116,6 +118,7 @@ fn resolve_double_counters(
             counter_type,
             count,
             cause,
+            ability_tag: _,
         } = addition
         else {
             continue;
@@ -351,7 +354,9 @@ mod tests {
             coin_branches: None,
             declares_chosen_group: None,
             reads_chosen_group: None,
+            linked_exile_role: None,
             declares_return_result: None,
+            instruction_card_type: None,
             reads_return_result: None,
             detached_remainder: crate::types::ability::DetachedRemainder::NoProducer,
             effect: Effect::Double {
@@ -398,6 +403,8 @@ mod tests {
             may_trigger_origin: None,
             optional_targeting: false,
             optional: false,
+            printed_clause: Default::default(),
+            accepted_counter_placement: None,
             optional_player: None,
             optional_for: None,
             multi_target: None,
@@ -425,7 +432,7 @@ mod tests {
             target_reads: Default::default(),
             entry_onset: crate::types::ability::ContinuousEffectOnset::WhenFollowed,
             sibling_condition: crate::types::ability::SiblingCondition::Dependent,
-            instruction_join: crate::types::ability::InstructionJoin::Own,
+            instruction_join: Some(crate::types::ability::InstructionJoin::Own),
             modal: None,
             mode_abilities: vec![],
             parent_target_missing_reason: None,
@@ -475,20 +482,21 @@ mod tests {
         for id in ids {
             let obj = state.objects.get_mut(&id).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.counters.insert(CounterType::Plus1Plus1, 2);
+            obj.counters_mut(Reader::Outside)
+                .insert(CounterType::Plus1Plus1, 2);
         }
         state
             .objects
             .get_mut(&ids[0])
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Lore, 3);
         (state, ids)
     }
 
     fn plus1(state: &GameState, id: ObjectId) -> u32 {
         state.objects[&id]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or(0)
@@ -591,7 +599,7 @@ mod tests {
         assert_eq!(plus1(state, mine_a), 2, "zero targets ⇒ Mine A untouched");
         assert_eq!(
             state.objects[&mine_a]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Lore)
                 .copied()
                 .unwrap_or(0),
@@ -615,7 +623,7 @@ mod tests {
         );
         assert_eq!(
             state.objects[&mine_a]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Lore)
                 .copied()
                 .unwrap_or(0),
@@ -655,7 +663,7 @@ mod tests {
 
         assert_eq!(plus1(&state, ids[0]), 4, "a controlled creature is doubled");
         assert_eq!(
-            state.objects[&ids[0]].counters[&CounterType::Lore],
+            state.objects[&ids[0]].counters(Reader::Outside)[&CounterType::Lore],
             6,
             "CR 701.10e: every kind of counter is doubled, not just +1/+1"
         );
@@ -786,7 +794,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                state.objects[&ids[0]].counters[&CounterType::Lore],
+                state.objects[&ids[0]].counters(Reader::Outside)[&CounterType::Lore],
                 3,
                 "and no other counter kind moves either"
             );
@@ -823,7 +831,8 @@ mod tests {
             "Test".into(),
             Zone::Battlefield,
         );
-        obj.counters.insert(CounterType::Plus1Plus1, 3);
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Plus1Plus1, 3);
         state.objects.insert(obj_id, obj);
         state.battlefield.push_back(obj_id);
 
@@ -842,7 +851,7 @@ mod tests {
         // CR 701.10e: 3 counters doubled → 6 counters
         assert_eq!(
             state.objects[&obj_id]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -884,8 +893,10 @@ mod tests {
         obj.card_types
             .core_types
             .push(crate::types::card_type::CoreType::Creature);
-        obj.counters.insert(CounterType::Plus1Plus1, 1);
-        obj.counters.insert(CounterType::Stun, 1);
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Plus1Plus1, 1);
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Stun, 1);
         state.objects.insert(obj_id, obj);
         state.battlefield.push_back(obj_id);
 
@@ -948,7 +959,8 @@ mod tests {
         obj.card_types
             .core_types
             .push(crate::types::card_type::CoreType::Creature);
-        obj.counters.insert(CounterType::Plus1Plus1, 3);
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Plus1Plus1, 3);
         state.objects.insert(obj_id, obj);
         state.battlefield.push_back(obj_id);
 
@@ -966,7 +978,7 @@ mod tests {
 
         assert_eq!(
             state.objects[&obj_id]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -991,8 +1003,9 @@ mod tests {
             "Test".into(),
             Zone::Battlefield,
         );
-        obj.counters.insert(CounterType::Plus1Plus1, 2);
-        obj.counters
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Plus1Plus1, 2);
+        obj.counters_mut(Reader::Outside)
             .insert(CounterType::Generic("charge".to_string()), 1);
         state.objects.insert(obj_id, obj);
         state.battlefield.push_back(obj_id);
@@ -1010,14 +1023,14 @@ mod tests {
         // CR 701.10e: 2 +1/+1 → 4, 1 charge → 2
         let obj = &state.objects[&obj_id];
         assert_eq!(
-            obj.counters
+            obj.counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
             4
         );
         assert_eq!(
-            obj.counters
+            obj.counters(Reader::Outside)
                 .get(&CounterType::Generic("charge".to_string()))
                 .copied()
                 .unwrap_or(0),
@@ -1043,7 +1056,8 @@ mod tests {
             "Vorel".into(),
             Zone::Battlefield,
         );
-        obj.counters.insert(CounterType::Plus1Plus1, 4);
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Plus1Plus1, 4);
         state.objects.insert(obj_id, obj);
         state.battlefield.push_back(obj_id);
 
@@ -1077,7 +1091,7 @@ mod tests {
         // 4 base + (4 added, doubled to 8) = 12.
         assert_eq!(
             state.objects[&obj_id]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
