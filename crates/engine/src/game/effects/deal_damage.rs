@@ -16477,9 +16477,13 @@ Planeswalkers you control have \"[+2]: This planeswalker deals 1 damage to each 
             state.players[0].life, life_before_self,
             "controller must not take TargetPlayer damage"
         );
-        assert_eq!(state.objects[&opp_creature].damage_marked, 2);
         assert_eq!(
-            state.objects[&own_creature].damage_marked, 0,
+            state.objects[&opp_creature].damage_marked(Reader::Outside),
+            2
+        );
+        assert_eq!(
+            state.objects[&own_creature].damage_marked(Reader::Outside),
+            0,
             "controller's creature must not match TargetPlayer-scoped filter"
         );
 
@@ -16501,7 +16505,11 @@ Planeswalkers you control have \"[+2]: This planeswalker deals 1 damage to each 
             PlayerId(0),
         );
         // Reset markings so the empty-target run is observable.
-        state.objects.get_mut(&opp_creature).unwrap().damage_marked = 0;
+        state
+            .objects
+            .get_mut(&opp_creature)
+            .unwrap()
+            .set_damage_marked(0);
         state.players[1].life = life_before_opp;
         let mut events2 = Vec::new();
         resolve_all(&mut state, &no_target, &mut events2)
@@ -16511,7 +16519,8 @@ Planeswalkers you control have \"[+2]: This planeswalker deals 1 damage to each 
             "with no announced player, TargetPlayer must hit nobody"
         );
         assert_eq!(
-            state.objects[&opp_creature].damage_marked, 0,
+            state.objects[&opp_creature].damage_marked(Reader::Outside),
+            0,
             "with no announced player, TargetPlayer-scoped creatures match nobody"
         );
     }
