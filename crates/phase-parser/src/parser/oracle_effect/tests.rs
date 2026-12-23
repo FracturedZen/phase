@@ -27123,7 +27123,7 @@ fn damage_compound_second_segment_takes_up_to_one() {
             "Soul of Shandalar",
             "First strike\n{3}{R}{R}: This creature deals 3 damage to target player or planeswalker and 3 damage to up to one target creature that player or that planeswalker's controller controls.\n{3}{R}{R}, Exile this card from your graveyard: It deals 3 damage to target player or planeswalker and 3 damage to up to one target creature that player or that planeswalker's controller controls.",
             &["Creature"][..],
-            false,
+            true,
         ),
         (
             "Dragonspark Reactor",
@@ -27135,13 +27135,13 @@ fn damage_compound_second_segment_takes_up_to_one() {
             "Chandra, Pyromaster",
             "[+1]: Chandra deals 1 damage to target player or planeswalker and 1 damage to up to one target creature that player or that planeswalker's controller controls. That creature can't block this turn.\n[0]: Exile the top card of your library. You may play it this turn.\n[\u{2212}7]: Exile the top ten cards of your library. Choose an instant or sorcery card exiled this way and copy it three times. You may cast the copies without paying their mana costs.",
             &["Planeswalker"][..],
-            false,
+            true,
         ),
         (
             "Ravager of the Fells",
             "Trample\nWhenever this creature transforms into Ravager of the Fells, it deals 2 damage to target opponent or planeswalker and 2 damage to up to one target creature that player or that planeswalker's controller controls.\nAt the beginning of each upkeep, if a player cast two or more spells last turn, transform this creature.",
             &["Creature"][..],
-            false,
+            true,
         ),
     ] {
         let parsed = parse_card(text, name, &[], types);
@@ -27160,10 +27160,6 @@ fn damage_compound_second_segment_takes_up_to_one() {
             })
             .collect();
         assert!(!compounds.is_empty(), "{name}: {defs:#?}");
-        // The "that player or that planeswalker's controller controls"
-        // recipients (Soul of Shandalar, Chandra, Pyromaster, Ravager of the
-        // Fells) are parsed by a route that drops that qualifier; they keep a
-        // mandatory target until that route is fixed.
         let expected = stamped.then(|| MultiTargetSpec::fixed(0, 1));
         for (first, second) in compounds {
             assert_eq!(first.multi_target, None, "{name}: {first:#?}");
