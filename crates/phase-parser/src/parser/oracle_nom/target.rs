@@ -1666,12 +1666,10 @@ mod tests {
         );
         assert_eq!(phrase.form, ControllerForm::Passive);
         // Reversed order is a different sentence — fail closed.
-        assert!(
-            parse_controller_phrase(
-                "controlled by that planeswalker's controller or by that player"
-            )
-            .is_err()
-        );
+        assert!(parse_controller_phrase(
+            "controlled by that planeswalker's controller or by that player"
+        )
+        .is_err());
     }
 
     #[test]
