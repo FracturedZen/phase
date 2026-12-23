@@ -1,8 +1,8 @@
 use crate::game::filter::{matches_target_filter, FilterContext};
 use crate::game::quantity::resolve_quantity_with_targets;
 use crate::types::ability::{
-    ControllerRef, Effect, EffectError, EffectKind, EffectResolutionResult, QuantityExpr,
-    ResolvedAbility, TargetFilter, TargetRef, ThisWayCause,
+    ControllerRef, Effect, EffectError, EffectKind, EffectResolutionResult, FilterProp,
+    QuantityExpr, ResolvedAbility, TargetFilter, TargetRef, ThisWayCause,
 };
 use crate::types::events::GameEvent;
 use crate::types::game_state::{GameState, PendingPlayerScopeSacrificeCompletion, WaitingFor};
@@ -91,8 +91,12 @@ fn resolve_sacrifice_scope(
             .map(|pid| vec![pid])
             .unwrap_or_default()
         }
-        Some(ControllerRef::DefendingPlayer) => {
-            crate::game::combat::resolve_defending_player(state, ability.source_id)
+        // CR 508.5: the attacker's current defending player, including the one
+        // it was attacking when it was removed from combat (Annihilator,
+        // CR 702.86a); CR 508.7a: the player the triggering attack declared. No
+        // referent means no sacrificing player.
+        Some(ControllerRef::DefendingPlayer { reading }) => {
+            crate::game::combat::ability_defending_player(state, ability, reading)
                 .map(|pid| vec![pid])
                 .unwrap_or_default()
         }
@@ -134,6 +138,76 @@ fn resolve_sacrifice_scope(
         // CR 109.4 + CR 611.2: a snapshotted id names exactly one sacrificer.
         Some(ControllerRef::SpecificPlayer { id }) => vec![id],
     }
+}
+
+/// CR 115.1d + CR 608.2h: admit only the saved, announced-player producer of
+/// an exact picker. Its fixed count is the one the prompt already advertised.
+pub(in crate::game) fn direct_optional_sacrifice_is_admitted(
+    state: &GameState,
+    root: &ResolvedAbility,
+) -> bool {
+    let WaitingFor::EffectZoneChoice {
+        player,
+        count: advertised_count,
+        source_id,
+        effect_kind: EffectKind::Sacrifice,
+        zone: Zone::Battlefield,
+        up_to: false,
+        is_cost_payment: false,
+        performed_by: None,
+        ..
+    } = &state.waiting_for
+    else {
+        return false;
+    };
+    let Effect::Sacrifice { target, count, .. } = &root.effect else {
+        return false;
+    };
+    let (TargetFilter::Typed(typed), Some(QuantityExpr::Fixed { value })) =
+        (target, count.count_expr())
+    else {
+        return false;
+    };
+    let [TargetRef::Player(announced)] = root.targets.as_slice() else {
+        return false;
+    };
+    if !root.optional
+        || root.source_id != *source_id
+        || *advertised_count == 0
+        || usize::try_from(*value) != Ok(*advertised_count)
+        || !matches!(
+            typed.controller,
+            Some(ControllerRef::TargetOpponent | ControllerRef::TargetPlayer)
+        )
+        || !typed
+            .properties
+            .iter()
+            .all(|property| matches!(property, FilterProp::NonToken))
+        || !sacrifice_filter_is_battlefield_population(target)
+        || sacrifice_filter_names_bound_object(target)
+        || !crate::game::ability_utils::node_has_stack_target_declaration(root)
+        || *announced != *player
+    {
+        return false;
+    }
+
+    // The offer must read this announcement, not fall back to a controller or
+    // an arbitrary opponent. The picker and the sacrifice resolver must agree.
+    match root.optional_player.as_ref() {
+        Some(TargetFilter::Player) => {}
+        Some(TargetFilter::Opponent)
+            if root
+                .context
+                .announcing_opponent
+                .is_none_or(|seat| seat == *player)
+                && crate::game::players::is_opponent(state, root.controller, *player) => {}
+        _ => return false,
+    }
+    // CR 800.4f: a departed chooser still names the same payer; the
+    // caller settles that cost as unpaid. A departed controller cannot resume.
+    crate::game::players::is_alive(state, root.controller)
+        && super::optional_prompt_player(state, root) == Some(*player)
+        && resolve_sacrifice_scope(state, root, target).as_slice() == [*player]
 }
 
 fn sacrifice_controller_scope(filter: &TargetFilter) -> Option<ControllerRef> {
@@ -575,6 +649,7 @@ fn sacrifice_filter_shape(filter: &TargetFilter) -> SacrificeFilterShape {
         | TargetFilter::ChosenCard
         | TargetFilter::TrackedSet { .. }
         | TargetFilter::TrackedSetFiltered { .. }
+        | TargetFilter::ChoiceResult
         | TargetFilter::ChoiceAssignment { .. }
         | TargetFilter::ExiledBySource
         | TargetFilter::ExiledCardByIndex { .. }
@@ -599,7 +674,7 @@ fn sacrifice_filter_shape(filter: &TargetFilter) -> SacrificeFilterShape {
         | TargetFilter::PostReplacementDamageSource
         | TargetFilter::PostReplacementDamageTarget
         | TargetFilter::PostReplacementDamageTargetOwner
-        | TargetFilter::DefendingPlayer
+        | TargetFilter::DefendingPlayer { .. }
         | TargetFilter::HasChosenName
         | TargetFilter::ChosenDamageSource { .. }
         | TargetFilter::Named { .. }
@@ -799,6 +874,9 @@ pub fn resolve(
                 .get(id)
                 .cloned()
                 .unwrap_or_default(),
+            TargetFilter::TrackedSetFiltered { .. } => {
+                crate::game::targeting::resolved_object_ids_for_filter(state, ability, filter)
+            }
             TargetFilter::None
             | TargetFilter::Any
             | TargetFilter::Player
@@ -828,7 +906,7 @@ pub fn resolve(
             | TargetFilter::CostPaidObject
             | TargetFilter::AmassedArmy
             | TargetFilter::ChosenCard
-            | TargetFilter::TrackedSetFiltered { .. }
+            | TargetFilter::ChoiceResult
             | TargetFilter::ChoiceAssignment { .. }
             | TargetFilter::ExiledBySource
             | TargetFilter::ExiledCardByIndex { .. }
@@ -853,7 +931,7 @@ pub fn resolve(
             | TargetFilter::PostReplacementDamageSource
             | TargetFilter::PostReplacementDamageTarget
             | TargetFilter::PostReplacementDamageTargetOwner
-            | TargetFilter::DefendingPlayer
+            | TargetFilter::DefendingPlayer { .. }
             | TargetFilter::HasChosenName
             | TargetFilter::ChosenDamageSource { .. }
             | TargetFilter::Named { .. }
@@ -1035,7 +1113,7 @@ pub fn resolve(
                 // CR 608.2c: A replacement pause may stash a Demonstrative /
                 // CostPaidObject rider before this auto-path completes; keep the
                 // same continuation stamp the EffectZoneChoice path uses.
-                publish_fresh_tracked_set: state.active_ability_continuation().is_some(),
+                publish_tracked_set: state.active_ability_continuation().is_some(),
                 propagate_parent_context: state.active_ability_continuation().is_some(),
                 ..Default::default()
             };
@@ -1060,7 +1138,8 @@ pub fn resolve(
         // which `count` permanents out of the eligible pool. Clamped to pool
         // size for safety; the branch above handles the mandatory-all case.
         let choice_count = count.min(eligible.len());
-        state.waiting_for = WaitingFor::EffectZoneChoice {
+        state.set_waiting_for(WaitingFor::EffectZoneChoice {
+            prior_choices: Default::default(),
             performed_by: None,
             player: chooser,
             cards: eligible,
@@ -1091,7 +1170,7 @@ pub fn resolve(
             enters_modified_if: None,
             duration: None,
             privacy_zones: None,
-        };
+        });
 
         // EffectResolved is emitted by the EffectZoneChoice handler after the player chooses
         // (matching the DiscardChoice pattern — single authority for the event).
@@ -1290,10 +1369,10 @@ mod tests {
         {
             let obj = state.objects.get_mut(&a).unwrap();
             obj.card_types.core_types = vec![CoreType::Creature];
-            obj.base_power = Some(1);
-            obj.base_toughness = Some(1);
-            obj.power = Some(2);
-            obj.toughness = Some(2);
+            obj.set_copiable_base_power(Some(1));
+            obj.set_copiable_base_toughness(Some(1));
+            obj.set_power(Some(2));
+            obj.set_toughness(Some(2));
         }
 
         // B: base 3/3, current 3/3. Base power 3 and base toughness 3 ⇒ NOT eligible.
@@ -1307,10 +1386,10 @@ mod tests {
         {
             let obj = state.objects.get_mut(&b).unwrap();
             obj.card_types.core_types = vec![CoreType::Creature];
-            obj.base_power = Some(3);
-            obj.base_toughness = Some(3);
-            obj.power = Some(3);
-            obj.toughness = Some(3);
+            obj.set_copiable_base_power(Some(3));
+            obj.set_copiable_base_toughness(Some(3));
+            obj.set_power(Some(3));
+            obj.set_toughness(Some(3));
         }
 
         // C: base 0/1 ⇒ eligible (base power 0 ≤ 1). A second eligible creature
@@ -1326,10 +1405,10 @@ mod tests {
         {
             let obj = state.objects.get_mut(&c).unwrap();
             obj.card_types.core_types = vec![CoreType::Creature];
-            obj.base_power = Some(0);
-            obj.base_toughness = Some(1);
-            obj.power = Some(0);
-            obj.toughness = Some(1);
+            obj.set_copiable_base_power(Some(0));
+            obj.set_copiable_base_toughness(Some(1));
+            obj.set_power(Some(0));
+            obj.set_toughness(Some(1));
         }
 
         let filter =
@@ -1487,7 +1566,7 @@ mod tests {
 
         resolve(&mut state, &ability, &mut events).unwrap();
 
-        assert!(events.iter().any(|e| matches!(e, GameEvent::PermanentSacrificed { object_id, player_id } if *object_id == obj_id && *player_id == PlayerId(0))));
+        assert!(events.iter().any(|e| matches!(e, GameEvent::PermanentSacrificed { object_id, player_id, .. } if *object_id == obj_id && *player_id == PlayerId(0))));
     }
 
     #[test]
@@ -1903,6 +1982,7 @@ mod tests {
             is_combat: false,
             excess: 0,
             source_incarnation: None,
+            target_incarnation: None,
         });
         let ability = make_scoped_sacrifice_ability(ControllerRef::ParentTargetController, vec![]);
         let mut events = Vec::new();
@@ -2558,7 +2638,7 @@ mod tests {
             );
             let obj = state.objects.get_mut(&id).expect("object exists");
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.power = Some(power);
+            obj.set_power(Some(power));
             id
         };
 
@@ -2785,10 +2865,10 @@ mod tests {
         crate::types::game_state::LKISnapshot {
             name: name.to_string(),
             token_image_ref: None,
-            power: Some(2),
-            toughness: Some(2),
-            base_power: Some(2),
-            base_toughness: Some(2),
+            power: (Some(2)).into(),
+            toughness: (Some(2)).into(),
+            base_power: (Some(2)).into(),
+            base_toughness: (Some(2)).into(),
             mana_value: 2,
             controller,
             owner: controller,
@@ -2798,10 +2878,11 @@ mod tests {
             keywords: vec![],
             colors: vec![],
             chosen_attributes: Vec::new(),
-            counters: std::collections::HashMap::new(),
+            counters: (std::collections::HashMap::new()).into(),
             tapped: false,
             is_suspected: false,
             was_prepared: false,
+            ring_bearer_of: None,
             attachments: Vec::new(),
             produceable_mana_types: Vec::new(),
             intensity: 0,
@@ -2823,10 +2904,10 @@ mod tests {
         );
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types = vec![CoreType::Creature];
-        obj.base_power = Some(2);
-        obj.base_toughness = Some(2);
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_copiable_base_power(Some(2));
+        obj.set_copiable_base_toughness(Some(2));
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
         id
     }
 
@@ -2856,12 +2937,16 @@ mod tests {
             controller,
         );
         ability.cost_paid_object = cost_paid.map(|(id, incarnation)| CostPaidObjectSnapshot {
+            resolution_read_zone: None,
+            cost_origin: Default::default(),
             object_id: id,
             lki: cost_paid_lki("Cost Paid Creature", controller),
             incarnation,
         });
         ability.effect_context_object =
             effect_context.map(|(id, incarnation)| CostPaidObjectSnapshot {
+                resolution_read_zone: None,
+                cost_origin: Default::default(),
                 object_id: id,
                 lki: cost_paid_lki("Context Creature", controller),
                 incarnation,
@@ -3368,10 +3453,10 @@ mod tests {
             obj.card_types.core_types = vec![CoreType::Creature];
             obj.card_types.subtypes = vec!["Human".to_string()];
             obj.base_card_types = obj.card_types.clone();
-            obj.power = Some(1);
-            obj.toughness = Some(2);
-            obj.base_power = Some(1);
-            obj.base_toughness = Some(2);
+            obj.set_power(Some(1));
+            obj.set_toughness(Some(2));
+            obj.set_copiable_base_power(Some(1));
+            obj.set_copiable_base_toughness(Some(2));
             obj.mana_cost = crate::types::mana::parse_mtgjson_mana_cost("{2}{R}");
             obj.base_mana_cost = obj.mana_cost.clone();
             obj.static_definitions

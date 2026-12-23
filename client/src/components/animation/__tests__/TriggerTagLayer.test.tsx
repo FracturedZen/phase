@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { GameEvent, GameObject, GameState, ObjectId } from "../../../adapter/types.ts";
@@ -146,7 +146,9 @@ describe("TriggerTagLayer", () => {
     expect(document.querySelector('[data-trigger-tag="80"]')?.textContent).toBe(TEXT);
   });
 
-  it("shows the same description StackEntry shows", () => {
+  // A stack ability's description shows in its bubble beside the panel (the card itself keeps
+  // only its art), so the tag matches the bubble's words.
+  it("shows the same description StackEntry's ability bubble shows", () => {
     const entry = triggerEntry();
     const stack = render(
       <StackEntry
@@ -158,10 +160,13 @@ describe("TriggerTagLayer", () => {
         }}
         index={0}
         isTop
+        calloutOpen
         cardSize={{ width: 120, height: 168 }}
       />,
     );
-    expect(screen.getAllByText(TEXT).length).toBeGreaterThan(0);
+    act(() => { vi.advanceTimersByTime(100); });
+    const bubble = screen.getByTestId("stack-callout");
+    expect(within(bubble).getAllByText(TEXT).length).toBeGreaterThan(0);
     stack.unmount();
 
     const state = stateWith(entry);
@@ -198,6 +203,31 @@ describe("TriggerTagLayer", () => {
     commit(state, [push(entry.id)]);
 
     expect(document.querySelector("[data-trigger-tag]")).toBeNull();
+  });
+
+  it("stands a tag on the seat's plate when that seat's card is not mounted", () => {
+    // An unfocused seat in a focused or tabbed layout renders no battlefield
+    // cards; its name plate still stands for the seat.
+    const entry = triggerEntry();
+    const onOtherSeat = { ...source(), controller: 1 };
+    const state = stateWith(entry, onOtherSeat);
+    const plate = document.createElement("div");
+    plate.setAttribute("data-player-hud", "1");
+    plate.getBoundingClientRect = () => rect(600, 20);
+    plate.animate = vi.fn(() => ({ cancel: vi.fn() }) as unknown as Animation);
+    document.body.appendChild(plate);
+    render(<TriggerTagLayer />);
+
+    commit(state, [push(entry.id)]);
+
+    const tag = document.querySelector<HTMLElement>('[data-trigger-tag="80"]');
+    expect(tag?.textContent).toBe(TEXT);
+    // Placed from the plate's box (below it in the top half of the screen).
+    expect(Number.parseFloat(tag!.style.top)).toBeGreaterThan(20);
+    // The plate is not outlined as if it were the card.
+    expect(plate.animate).not.toHaveBeenCalled();
+
+    plate.remove();
   });
 
   it("tags nothing for an entry no longer on the committed stack", () => {
@@ -318,13 +348,21 @@ describe("TriggerTagLayer", () => {
       expect(tags()).toHaveLength(0);
     });
 
-    it("still tags an ability that resolved before its card landed", () => {
+    it.each([
+      [undefined, [TEXT]],
+      ["Resolved", [TEXT]],
+      ["Countered", []],
+      ["AllTargetsIllegal", []],
+      ["InterveningIfFalse", []],
+      ["NoLegalTarget", []],
+    ] as const)("shows the expected tags after landing for outcome %s", (outcome, expectedTags) => {
       const { entry, land } = pendingTag();
+      expect(tags()).toHaveLength(0);
       commit(buildGameState({ objects: buildObjectMap(source()), battlefield: [7], stack: [] }), [
-        { type: "StackResolved", data: { object_id: entry.id } },
+        { type: "StackResolved", data: { object_id: entry.id, ...(outcome === undefined ? {} : { outcome }) } },
       ]);
       land();
-      expect(tags()).toHaveLength(1);
+      expect(Array.from(tags(), (tag) => tag.textContent)).toEqual(expectedTags);
     });
 
     it("drops a resolved ability if the state is then restored", () => {

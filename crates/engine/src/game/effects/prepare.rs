@@ -1,4 +1,5 @@
 use crate::game::game_object::ObjectIncarnationRefExt;
+use crate::game::object_reads::Reader;
 use crate::types::ability::{
     CastingPermission, Effect, EffectError, EffectKind, EffectScope, ResolvedAbility, TargetFilter,
     TargetRef,
@@ -316,26 +317,23 @@ pub(crate) fn open_copy_target_selection(
         effect_source_id: Some(copy_id),
         paradigm_remaining_offers,
         mode: CopyChoiceMode::Announce,
+        announcement_repair: None,
     };
     match super::copy_choice::walk_step(state, &walk, Vec::new()).map_err(|e| format!("{e:?}"))? {
         Some(super::copy_choice::CopyWalkStep::Prompt(prompt)) => {
-            state.waiting_for = *prompt;
+            state.set_waiting_for(*prompt);
             Ok(true)
         }
         Some(super::copy_choice::CopyWalkStep::Complete(picks)) if picks.is_empty() => Ok(false),
         Some(super::copy_choice::CopyWalkStep::Complete(picks)) => {
             // No slot needs a player choice (every slot auto-skipped): apply
             // the production announcement assignment directly.
-            let post = super::copy_choice::finalized_copy_ability(state, &walk, picks)
+            let post = super::copy_choice::finalized_copy_targets(state, &walk, picks)
                 .map_err(|e| format!("{e:?}"))?;
-            if let Some((post, ability)) = post.zip(
-                state
-                    .stack
-                    .iter_mut()
-                    .find(|e| e.id == copy_id)
-                    .and_then(|entry| entry.ability_mut()),
-            ) {
-                *ability = post;
+            if let Some(post) = post {
+                crate::game::stack::edit_stack_entry(state, copy_id, |entry| post.write_to(entry))
+                    .expect("the copy is still on the stack")
+                    .map_err(|e| format!("{e:?}"))?;
             }
             Ok(false)
         }
@@ -509,14 +507,14 @@ fn strip_non_copiable_state(copy: &mut GameObject) {
     copy.face_down = false;
     copy.face_down_cause = None;
     copy.phase_status = PhaseStatus::PhasedIn;
-    copy.counters.clear();
+    copy.counters_mut(Reader::Bookkeeping).clear();
     crate::game::stickers::remove_stickers_from_copy(copy);
 
     // CR 722.3c: only the prepare spell's characteristics — none of the
     // permanent's battlefield state (marked damage, attachment and pairing
     // relationships, entry bookkeeping, combat-assignment flags, face
     // orientation) and none of the alternative forms it was cast or exists in.
-    copy.damage_marked = 0;
+    copy.set_damage_marked(0);
     copy.dealt_deathtouch_damage = false;
     copy.attached_to = None;
     copy.attachments.clear();
@@ -530,7 +528,7 @@ fn strip_non_copiable_state(copy: &mut GameObject) {
     // CR 707.2: a per-permanent extra loyalty-activation grant is a "this turn"
     // effect on the permanent, not a copiable value, so the copy does not inherit it.
     copy.extra_loyalty_activations_this_turn = 0;
-    copy.assigns_damage_from_toughness = false;
+    copy.damage_assignment_basis = None;
     copy.assigns_damage_as_though_unblocked = false;
     copy.assigns_no_combat_damage = false;
     copy.transformed = false;
@@ -644,10 +642,10 @@ fn synthesize_prepared_copy_object(
             enters_with_modifications: Default::default(),
             mana_spend_permission: None,
             cast_cost_modifier: None,
+            single_use_group: None,
+            alt_ability_cost: None,
         });
-    state.objects.insert(copy_id, copy_obj);
-    // allow-raw-zone: registers CR 722.3c copy birth in exile; there is no source-zone move.
-    crate::game::zones::add_to_zone(state, copy_id, Zone::Exile, controller);
+    crate::game::zones::resolve_and_apply_copy_creation(state, copy_obj);
 
     Ok((copy_id, card_id))
 }
@@ -923,10 +921,10 @@ mod tests {
         );
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.base_power = Some(2);
-        obj.base_toughness = Some(2);
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_copiable_base_power(Some(2));
+        obj.set_copiable_base_toughness(Some(2));
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
         id
     }
 
@@ -950,10 +948,10 @@ mod tests {
         {
             let obj = state.objects.get_mut(&object_id).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.base_power = Some(2);
-            obj.base_toughness = Some(2);
-            obj.power = Some(2);
-            obj.toughness = Some(2);
+            obj.set_copiable_base_power(Some(2));
+            obj.set_copiable_base_toughness(Some(2));
+            obj.set_power(Some(2));
+            obj.set_toughness(Some(2));
             obj.back_face = Some(BackFaceForTest::prepare());
             obj.replacement_definitions.push(
                 ReplacementDefinition::new(ReplacementEvent::Moved)
@@ -1029,10 +1027,10 @@ mod tests {
         {
             let obj = state.objects.get_mut(&object_id).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.base_power = Some(2);
-            obj.base_toughness = Some(2);
-            obj.power = Some(2);
-            obj.toughness = Some(2);
+            obj.set_copiable_base_power(Some(2));
+            obj.set_copiable_base_toughness(Some(2));
+            obj.set_power(Some(2));
+            obj.set_toughness(Some(2));
             obj.back_face = Some(BackFaceForTest::prepare());
             obj.replacement_definitions.push(
                 ReplacementDefinition::new(ReplacementEvent::Moved)
@@ -1405,7 +1403,8 @@ mod tests {
         let mut state = GameState::new_two_player(42);
         let id = setup_creature(&mut state);
         let mut obj = state.objects[&id].clone();
-        obj.counters.insert(CounterType::Plus1Plus1, 2);
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Plus1Plus1, 2);
         obj.stickers.push(AppliedSticker::Name {
             locator: StickerLocator {
                 sheet: "Sheet".into(),
@@ -1415,7 +1414,7 @@ mod tests {
             position: 0,
             timestamp: 1,
         });
-        obj.damage_marked = 3;
+        obj.set_damage_marked(3);
         obj.dealt_deathtouch_damage = true;
         // Reach-guard: the clone carries a non-empty damage-kind latch in.
         assert!(obj.dealt_damage_kinds.record(true));
@@ -1461,9 +1460,9 @@ mod tests {
 
         strip_non_copiable_state(&mut obj);
 
-        assert!(obj.counters.is_empty());
+        assert!(obj.counters(Reader::Outside).is_empty());
         assert!(obj.stickers.is_empty());
-        assert_eq!(obj.damage_marked, 0);
+        assert_eq!(obj.damage_marked(Reader::Outside), 0);
         assert!(!obj.dealt_deathtouch_damage);
         // CR 400.7 + CR 120.2a: the damage-kind history is the permanent's.
         assert!(obj.dealt_damage_kinds.is_empty());
@@ -1633,10 +1632,26 @@ mod tests {
             .card_types
             .core_types
             .push(CoreType::Creature);
-        state.objects.get_mut(&creature_id).unwrap().base_power = Some(1);
-        state.objects.get_mut(&creature_id).unwrap().base_toughness = Some(1);
-        state.objects.get_mut(&creature_id).unwrap().power = Some(1);
-        state.objects.get_mut(&creature_id).unwrap().toughness = Some(1);
+        state
+            .objects
+            .get_mut(&creature_id)
+            .unwrap()
+            .set_copiable_base_power(Some(1));
+        state
+            .objects
+            .get_mut(&creature_id)
+            .unwrap()
+            .set_copiable_base_toughness(Some(1));
+        state
+            .objects
+            .get_mut(&creature_id)
+            .unwrap()
+            .set_power(Some(1));
+        state
+            .objects
+            .get_mut(&creature_id)
+            .unwrap()
+            .set_toughness(Some(1));
 
         let copy_id = create_object(
             &mut state,
@@ -1879,6 +1894,8 @@ mod tests {
                     enters_with_modifications: Default::default(),
                     mana_spend_permission: None,
                     cast_cost_modifier: None,
+                    single_use_group: None,
+                    alt_ability_cost: None,
                 });
             source.back_face = Some(BackFaceForTest::prepare_with_cost(ManaCost::Cost {
                 shards: vec![ManaCostShard::Red],
@@ -2097,10 +2114,10 @@ mod tests {
         );
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.base_power = Some(2);
-        obj.base_toughness = Some(2);
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_copiable_base_power(Some(2));
+        obj.set_copiable_base_toughness(Some(2));
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
         if with_face {
             obj.back_face = Some(BackFaceForTest::prepare());
         }
@@ -2740,6 +2757,7 @@ mod tests {
             is_combat: true,
             excess: 0,
             source_incarnation: Some(state.objects[&dealer].incarnation),
+            target_incarnation: None,
         };
 
         let stale = damage(&state);
@@ -2792,6 +2810,7 @@ mod tests {
             is_combat: true,
             excess: 0,
             source_incarnation: Some(dealer_epoch),
+            target_incarnation: None,
         };
         let ability = ResolvedAbility::new(
             Effect::BecomePrepared {
