@@ -4,6 +4,15 @@ use crate::types::ability::{
 use crate::types::events::GameEvent;
 use crate::types::game_state::GameState;
 use crate::types::game_state::RandomDraw;
+use crate::types::player::PlayerId;
+
+/// CR 101.2 + CR 609.3: A prohibition suppresses shuffling; any possible
+/// remainder of the instruction still happens. CR 800.4a: A departed player
+/// has no library to shuffle.
+pub(crate) fn library_shuffle_is_suppressed(state: &GameState, player: PlayerId) -> bool {
+    !crate::game::players::is_alive(state, player)
+        || crate::game::static_abilities::player_has_static_other(state, player, "CantShuffle")
+}
 
 /// CR 701.24a: Shuffle — randomize the cards in a library.
 pub fn resolve(
@@ -16,8 +25,8 @@ pub fn resolve(
     // context-ref filters (Controller, etc.) MUST NOT consult `ability.targets`
     // because chained sub-abilities inherit the parent's Player targets — a
     // `Shuffle { target: Controller }` chained off a Player-targeting parent
-    // would otherwise shuffle the wrong library. `Owner` ("its owner's library")
-    // resolves against `source_id`, not targets, so it is handled separately.
+    // would otherwise shuffle the wrong library. The shared player-reference
+    // authority resolves Owner from the source rather than inherited targets.
     let shuffle_target = match &ability.effect {
         Effect::Shuffle { target } => target.clone(),
         _ => TargetFilter::Controller,
@@ -36,16 +45,14 @@ pub fn resolve(
         crate::game::targeting::resolve_tracked_set_sentinel(state, shuffle_target.clone());
     if let TargetFilter::TrackedSet { id } = resolved_target {
         use rand::seq::SliceRandom;
-        let GameState {
-            tracked_object_sets,
-            rng,
-            ..
-        } = state;
-        let pile = tracked_object_sets.get_mut(&id).map(|set| {
-            set.shuffle(rng.draw(RandomDraw::Placement));
-            set.clone()
+        let pile = state.tracked_object_sets.get(&id).cloned().map(|mut pile| {
+            pile.shuffle(state.rng.draw(RandomDraw::Placement));
+            pile
         });
         if let Some(pile) = pile {
+            crate::game::ledger::rewrite_tracked_set(state, id, |row| {
+                row.members = Some(pile.clone());
+            });
             crate::game::exile_links::reset_look_latches(state, &pile);
         }
         events.push(GameEvent::EffectResolved {
@@ -57,12 +64,6 @@ pub fn resolve(
     }
 
     let target_player = match &shuffle_target {
-        // CR 400.3: "its owner's library" resolves to the owner of source_id.
-        TargetFilter::Owner => state
-            .objects
-            .get(&ability.source_id)
-            .map(|obj| obj.owner)
-            .unwrap_or(ability.controller),
         // CR 608.2b: a slot that was an illegal target names no player, so no library is shuffled.
         TargetFilter::ParentTargetSlot { index } => {
             match crate::game::targeting::resolve_live_parent_slot_from_root(state, ability, *index)
@@ -97,11 +98,7 @@ pub fn resolve(
         return Err(EffectError::PlayerNotFound);
     }
 
-    // CR 701.24: "Can't shuffle" suppresses library shuffling. Per CR 701.24d,
-    // if a player would shuffle their library and can't, they don't shuffle.
-    // The effect itself still resolves (EffectResolved fires below).
-    let suppressed =
-        crate::game::static_abilities::player_has_static_other(state, target_player, "CantShuffle");
+    let suppressed = library_shuffle_is_suppressed(state, target_player);
 
     events.push(GameEvent::EffectResolved {
         kind: EffectKind::Shuffle,
@@ -109,7 +106,7 @@ pub fn resolve(
         subject: None,
     });
 
-    if !suppressed {
+    if !suppressed && !crate::game::library::capture_rider_shuffle(state, ability, target_player) {
         // CR 701.24a: Keep the pre-existing EffectResolved → ShuffledLibrary
         // event order while the shared resolved-command authority owns the
         // semantic library permutation and entropy receipt.

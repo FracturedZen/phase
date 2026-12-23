@@ -1,6 +1,8 @@
+use crate::game::game_object::ObjectIncarnationRefExt;
 use crate::types::game_state::RandomDraw;
 use rand::seq::SliceRandom;
 
+use crate::game::effects::change_zone::publish_finalized_owner_library_subjects;
 use crate::game::quantity::resolve_quantity_with_targets;
 use crate::game::zone_pipeline::{self, ZoneMoveRequest};
 use crate::types::ability::{
@@ -56,16 +58,27 @@ pub fn resolve(
     ability: &ResolvedAbility,
     events: &mut Vec<GameEvent>,
 ) -> Result<(), EffectError> {
-    let (position, target_filter, count_expr) = match &ability.effect {
+    // CR 608.2c + CR 614.6: this instruction owns its library-arrival result.
+    // Start false so an early no-op return cannot inherit an earlier
+    // placement's arrival; a delivery batch overwrites it on completion.
+    state.last_put_at_library_position_arrived = false;
+    let (position, target_filter, count_expr, arranger_filter) = match &ability.effect {
         Effect::PutAtLibraryPosition {
             position,
             target,
             count,
-        } => (position.clone(), target.clone(), count.clone()),
+            arranger,
+        } => (
+            position.clone(),
+            target.clone(),
+            count.clone(),
+            arranger.clone(),
+        ),
         _ => (
             LibraryPosition::Top,
             TargetFilter::None,
             QuantityExpr::Fixed { value: 1 },
+            None,
         ),
     };
 
@@ -129,8 +142,8 @@ pub fn resolve(
     // for non-slot filters. A dig hand-keep binds `ParentTarget` on the exile
     // tail but must not pre-fill a `TrackedSet` bottom pick with the kept card.
     //
-    // CR 701.13a: A filter that references `ExiledBySource` — the bare Chaos
-    // Wand form or Jodah's `And { ExiledBySource, DistinctFrom { ParentTarget }
+    // CR 701.13a: A filter that references `ExiledBySource` — the bare linked
+    // form or Jodah's `And { ExiledBySource, DistinctFrom { ParentTarget }
     // }` — is a resolution-time EXILE-ZONE SCAN, not a pre-chosen target. On the
     // accept/decline path the cleanup INHERITS the cast's `ability.targets` (the
     // hit, so `DistinctFrom { ParentTarget }` can exclude it). Forwarding that
@@ -143,7 +156,7 @@ pub fn resolve(
         _ => crate::game::effects::effect_object_targets(&target_filter, &effective_targets),
     };
     // CR 701.13a + CR 608.2c: Any filter that references `ExiledBySource` — the
-    // bare form (Chaos Wand's "put the rest on the bottom") or an `And`-composed
+    // bare source-linked form or an `And`-composed
     // form (Jodah's "put the rest" = `And { ExiledBySource, DistinctFrom
     // { ParentTarget } }`, which excludes a declined-and-still-exiled hit) —
     // reads the exiled cards: the batch an exile-until loop handed down, or else
@@ -152,6 +165,10 @@ pub fn resolve(
     // evaluates the full filter, every `And` leg together.
     if collected_targets.is_empty() && target_filter.references_exiled_by_source() {
         let ctx = crate::game::filter::FilterContext::from_ability(ability);
+        // CR 607.2a: a pile filter's direct `ExiledBySource` membership reads the link
+        // store once for the exile scan, not once per exile card.
+        let pile = crate::game::filter::scan_linked_pile(state, &target_filter, &ctx);
+        let ctx = ctx.scoped_to(&pile);
         // CR 400.7j + CR 608.2c: after an "exile cards … until …" loop, "the
         // other cards exiled this way" (Invasion of Alara) and "put the rest"
         // (Jodah, the Unifier) are found among the exact batch that loop handed
@@ -163,12 +180,8 @@ pub fn resolve(
         //
         // CR 607.2a: Possibility Storm's "all cards exiled with this
         // enchantment" is every card currently exiled with the source, which
-        // adds the spell its trigger exiled before the loop. The other bare
-        // form, "the exiled cards that weren't cast this way" (Gríma,
-        // Saruman's Footman; CR 608.2c), names this resolution's cards; with
-        // the engine's per-source link ledger that is the same set, because no
-        // card of these forms leaves a linked card in exile, unlike a found
-        // card the rest-forms keep.
+        // adds the spell its trigger exiled before the loop. Current-batch
+        // cleanup uses a tracked mass move instead of this source-ledger read.
         let resolution_batch = (!ability.context.exile_until_batch.is_empty()).then(|| {
             ability
                 .context
@@ -201,20 +214,26 @@ pub fn resolve(
                     })
                     .collect(),
             },
-            None => state
-                .objects
-                .iter()
-                .filter(|(id, obj)| {
-                    obj.zone == Zone::Exile
-                        && crate::game::filter::matches_target_filter(
-                            state,
-                            **id,
-                            &target_filter,
-                            &ctx,
-                        )
-                })
-                .map(|(id, _)| *id)
-                .collect(),
+            None => {
+                let mut scanned: Vec<ObjectId> = state
+                    .objects
+                    .iter()
+                    .filter(|(id, obj)| {
+                        obj.zone == Zone::Exile
+                            && crate::game::filter::matches_target_filter(
+                                state,
+                                **id,
+                                &target_filter,
+                                &ctx,
+                            )
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                // CR 401.4 + CR 608.2f: the cards go into libraries together, so the
+                // scan takes the mass-move member order, not the object map's hash order.
+                crate::game::effects::change_zone::sort_mass_move_members(state, &mut scanned);
+                scanned
+            }
         };
         // CR 701.20e: Look-then-cast tails put uncast looked-at cards on the
         // bottom via `ExiledBySource`, but those cards remain in the library.
@@ -241,12 +260,24 @@ pub fn resolve(
         let effective_filter =
             crate::game::targeting::resolve_tracked_set_sentinel(state, target_filter.clone());
         let ctx = crate::game::filter::FilterContext::from_ability(ability);
+        // CR 730.3c: the members, then the components this reader finds (D2, D7, D4);
+        // the library retain below keeps the reader's own zone scope.
+        let scans_object_map = !matches!(
+            effective_filter,
+            TargetFilter::TrackedSet { .. } | TargetFilter::TrackedSetFiltered { .. }
+        );
         let candidate_ids: Vec<ObjectId> = match &effective_filter {
-            TargetFilter::TrackedSet { id } | TargetFilter::TrackedSetFiltered { id, .. } => state
-                .tracked_object_sets
-                .get(id)
-                .cloned()
-                .unwrap_or_default(),
+            TargetFilter::TrackedSet { id } => {
+                crate::game::merge::tracked_set_found_objects(state, *id, Some(ability), None)
+            }
+            TargetFilter::TrackedSetFiltered { id, caused_by, .. } => {
+                crate::game::merge::tracked_set_found_objects(
+                    state,
+                    *id,
+                    Some(ability),
+                    caused_by.as_ref(),
+                )
+            }
             _ => state.objects.keys().copied().collect(),
         };
         collected_targets = candidate_ids
@@ -264,6 +295,13 @@ pub fn resolve(
                     )
             })
             .collect();
+        // CR 401.4 + CR 608.2f: as the exile scan above.
+        if scans_object_map {
+            crate::game::effects::change_zone::sort_mass_move_members(
+                state,
+                &mut collected_targets,
+            );
+        }
     }
 
     // CR 115.1 + CR 400.2: When the filter specifies a private zone (hand/library)
@@ -337,13 +375,13 @@ pub fn resolve(
     // `Resolution` timing is excluded because those targets are empty by design
     // until the resolution-time choice is made.
     //
-    // This SUBSUMES `ability_utils::is_per_opponent_target_fanout`, whose three
+    // This SUBSUMES `ability_utils::per_player_target_fanout_population`, whose three
     // conjuncts are a strict superset of these two, so the fanout behaviour is
     // preserved rather than changed. That helper is left in place for its other
-    // callers (`grep -rn is_per_opponent_target_fanout crates/engine/src/`).
-    let expected = if ability.multi_target.is_some()
-        && ability.target_choice_timing == TargetChoiceTiming::Stack
-    {
+    // callers (`grep -rn per_player_target_fanout_population crates/engine/src/`).
+    let announced_target_set =
+        ability.multi_target.is_some() && ability.target_choice_timing == TargetChoiceTiming::Stack;
+    let expected = if announced_target_set {
         collected_targets.len()
     } else {
         expected
@@ -372,7 +410,9 @@ pub fn resolve(
                 });
                 return Ok(());
             }
-            state.waiting_for = WaitingFor::EffectZoneChoice {
+            state.set_waiting_for(WaitingFor::EffectZoneChoice {
+                prior_choices: Default::default(),
+                performed_by: None,
                 player: choosing_player,
                 cards: eligible,
                 count: expected.min(eligible_count),
@@ -396,15 +436,18 @@ pub fn resolve(
                 face_down_in_exile: crate::types::ability::ExileConcealment::Public,
                 // CR 708.2a: library-position selection is not a face-down entry.
                 face_down_profile: None,
+                with_entry_effect: None,
                 enter_with_counters: vec![],
                 conditional_enter_with_counters: vec![],
                 count_param: 0,
                 library_position: Some(position.clone()),
+                library_shuffle: crate::types::ability::LibraryShuffleMode::PerObject,
                 mass_library_order: None,
                 is_cost_payment: false,
                 enters_modified_if: None,
                 duration: None,
-            };
+                privacy_zones: None,
+            });
             return Ok(());
         }
         // CR 701.23b: A search/forward continuation that found nothing — fail to
@@ -430,7 +473,9 @@ pub fn resolve(
     // CR 115.1 + CR 608.2c: When more tracked-set library candidates exist
     // than the placement count allows, prompt before auto-picking the first.
     if collected_targets.len() > expected && expected > 0 {
-        state.waiting_for = WaitingFor::EffectZoneChoice {
+        state.set_waiting_for(WaitingFor::EffectZoneChoice {
+            prior_choices: Default::default(),
+            performed_by: None,
             player: ability.controller,
             cards: collected_targets,
             count: expected,
@@ -481,29 +526,33 @@ pub fn resolve(
             track_exiled_by_source: false,
             face_down_in_exile: crate::types::ability::ExileConcealment::Public,
             face_down_profile: None,
+            with_entry_effect: None,
             enter_with_counters: vec![],
             conditional_enter_with_counters: vec![],
             count_param: 0,
             library_position: Some(position.clone()),
+            library_shuffle: crate::types::ability::LibraryShuffleMode::PerObject,
             mass_library_order: None,
             is_cost_payment: false,
             enters_modified_if: None,
             duration: None,
-        };
+            privacy_zones: None,
+        });
         return Ok(());
     }
 
-    // `count` carries the cardinality of the placement. For multi-card
-    // placement, CR 401.4 lets the owner arrange cards put into the same
-    // library position. The runtime uses target/selection order for "in any
-    // order" effects; linked-exile bottom cleanup randomizes separately below.
+    // `count` carries the cardinality of the placement. CR 401.4 lets the owner
+    // arrange cards put into the same library position: a forwarded selection
+    // (a resolution-time pick or an ordered search) is placed in its chooser's
+    // order, an announced target set opens its owners' arrangement below, and
+    // linked-exile bottom cleanup is randomized here.
     let mut randomized_targets;
     let to_place = if expected == 0 {
         // CR 701.13a: Both the bare (`ExiledBySource`) and And-composed (Jodah's
         // `And { ExiledBySource, DistinctFrom { ParentTarget } }`) "put the rest
         // on the bottom" cleanups place their whole pool at once. Jodah's ruling
-        // requires a RANDOM order; the bare Chaos Wand form is likewise
-        // randomized. Detect either via `references_exiled_by_source`.
+        // requires a random order, as does Possibility Storm's source-linked
+        // placement. Detect either via `references_exiled_by_source`.
         if matches!(position, LibraryPosition::Bottom)
             && target_filter.references_exiled_by_source()
         {
@@ -530,6 +579,50 @@ pub fn resolve(
         },
         other => other,
     };
+    // Whether the owner can arrange a group placed at this position.
+    // `BeneathTop` is not: `EffectZoneChoice` delivery normalizes it to `Top`
+    // and no announced multi-target `BeneathTop` producer exists (Unexpectedly
+    // Absent is single-target). `RandomWithinTop` is a random placement, not an
+    // arrangement.
+    let position_can_be_arranged = match &position {
+        LibraryPosition::Top | LibraryPosition::Bottom | LibraryPosition::NthFromTop { .. } => true,
+        LibraryPosition::BeneathTop { .. } | LibraryPosition::RandomWithinTop { .. } => false,
+    };
+    // CR 401.4 + CR 601.2c + CR 608.2d: an announced target set arrives in the
+    // caster's announcement order, which is not an arrangement; the owner of two
+    // or more cards put into one position of their library orders them as the
+    // effect is applied (CR 101.4 APNAP across owners), unless the instruction
+    // itself names who orders them (CR 101.1: "… in any order" in the
+    // controller's instruction). One card per owner has nothing to arrange and
+    // is delivered below. A linked-exile pool is a resolution-time scan, not the
+    // announcement. Resolution-time selections and ordered searches already
+    // carry the chooser's own arrangement and never announce a target set.
+    if announced_target_set
+        && !target_filter.references_exiled_by_source()
+        && position_can_be_arranged
+    {
+        let owner_batches = super::change_zone::group_object_ids_by_owner_apnap(state, to_place);
+        if owner_batches.iter().any(|(_, cards)| cards.len() >= 2) {
+            // CR 401.4 + CR 101.1 + CR 608.2c + CR 608.2d: the arranger the
+            // instruction names is determined now, at resolution, and snapshotted
+            // onto each owner's batch. A named arranger that resolves to no player
+            // leaves the owner default standing; that fallback is unreachable for
+            // every current producer, whose `Controller` always resolves.
+            let arranger = arranger_filter
+                .as_ref()
+                .and_then(|filter| super::resolve_player_for_context_ref(state, ability, filter));
+            super::change_zone::open_owner_library_arrangement(
+                state,
+                owner_batches,
+                arranger,
+                ability.source_id,
+                position,
+                false,
+                ability.duration.clone(),
+            );
+            return Ok(());
+        }
+    }
     // CR 701.24a + CR 401.4: Top placement is reversed at request construction so the
     // selected order remains top-to-bottom after sequential delivery; every
     // other position preserves selection order. `move_objects_simultaneously`
@@ -553,12 +646,33 @@ pub fn resolve(
     } else {
         Vec::new()
     };
+    // CR 400.3 + CR 701.24c: Publish each moved object's owner as a library
+    // shuffle subject so a chained `Shuffle { target: ScopedPlayer }` with
+    // `TrackedSetPossessor` fans over every affected owner — e.g. Elixir of
+    // Immortality, where the artifact's owner differs from the graveyard
+    // cards' owner. Published BEFORE the move so the owners bind before
+    // replacement effects can redirect them; a no-op unless a downstream owner
+    // library shuffle consumer exists (tracked_set_publication_mode).
+    publish_finalized_owner_library_subjects(state, ability, &collected_targets);
+
+    let looked_at_bottom_selection =
+        match crate::game::targeting::resolve_tracked_set_sentinel(state, target_filter) {
+            TargetFilter::TrackedSet { id } | TargetFilter::TrackedSetFiltered { id, .. }
+                if matches!(position, LibraryPosition::Bottom)
+                    && state.chain_tracked_set_id == Some(id) =>
+            {
+                Some((id, to_place.to_vec()))
+            }
+            _ => None,
+        };
     zone_pipeline::move_objects_simultaneously_then(
         state,
         requests,
         Some(BatchCompletion::PutOnTopComplete {
             source_id: ability.source_id,
             removed_exile_links,
+            looked_at_bottom_selection,
+            settled_zone_changed_ids: None,
         }),
         events,
     );
@@ -638,6 +752,7 @@ mod tests {
                         target: filter,
                         count: QuantityExpr::Fixed { value: 1 },
                         position: LibraryPosition::Top,
+                        arranger: None,
                     },
                     if own_target {
                         vec![TargetRef::Object(own)]
@@ -693,6 +808,7 @@ mod tests {
                 target: TargetFilter::ParentTarget,
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::Top,
+                arranger: None,
             },
             vec![],
             source,
@@ -741,6 +857,7 @@ mod tests {
                 target: TargetFilter::Any,
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::Top,
+                arranger: None,
             },
             vec![TargetRef::Object(id2)],
             ObjectId(100),
@@ -787,6 +904,7 @@ mod tests {
                 target: TargetFilter::SelfRef,
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::Top,
+                arranger: None,
             },
             // Simulate chain target propagation from a parent that targeted
             // `other`. SelfRef must override and put the source on top.
@@ -843,6 +961,7 @@ mod tests {
                 target: TargetFilter::Any,
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::Top,
+                arranger: None,
             },
             vec![TargetRef::Object(id2)],
             ObjectId(100),
@@ -891,6 +1010,7 @@ mod tests {
                 target: TargetFilter::ExiledBySource,
                 count: QuantityExpr::Fixed { value: 0 },
                 position: LibraryPosition::Bottom,
+                arranger: None,
             },
             vec![],
             ObjectId(100),
@@ -945,6 +1065,7 @@ mod tests {
                 target: TargetFilter::Any,
                 count: QuantityExpr::Fixed { value: 0 },
                 position: LibraryPosition::Top,
+                arranger: None,
             },
             vec![
                 TargetRef::Object(third),
@@ -978,6 +1099,7 @@ mod tests {
                 target: TargetFilter::Any,
                 count: QuantityExpr::Fixed { value: 0 },
                 position: LibraryPosition::Top,
+                arranger: None,
             },
             vec![],
             ObjectId(100),
@@ -1022,6 +1144,7 @@ mod tests {
                 target: TargetFilter::Any,
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::Bottom,
+                arranger: None,
             },
             vec![TargetRef::Object(id1)],
             ObjectId(100),
@@ -1057,6 +1180,7 @@ mod tests {
                 target: TargetFilter::ParentTarget,
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::Top,
+                arranger: None,
             },
             vec![],
             obj_id,
@@ -1097,6 +1221,7 @@ mod tests {
                 target: TargetFilter::ParentTarget,
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::Top,
+                arranger: None,
             },
             vec![],
             obj_id,
@@ -1129,6 +1254,7 @@ mod tests {
                 target: TargetFilter::SelfRef,
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::Top,
+                arranger: None,
             },
             vec![],
             obj_id,
@@ -1158,6 +1284,7 @@ mod tests {
                 target: TargetFilter::None,
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::Top,
+                arranger: None,
             },
             vec![],
             obj_id,
@@ -1204,6 +1331,7 @@ mod tests {
                 target: TargetFilter::SelfRef,
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::Top,
+                arranger: None,
             },
             vec![TargetRef::Object(propagated_target)],
             obj_id,
@@ -1254,6 +1382,7 @@ mod tests {
                 target: TargetFilter::ParentTarget,
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::Top,
+                arranger: None,
             },
         )));
         state
@@ -1311,6 +1440,7 @@ mod tests {
                 target: TargetFilter::ParentTarget,
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::Top,
+                arranger: None,
             },
         )));
         state
@@ -1385,6 +1515,7 @@ mod tests {
                 target: TargetFilter::Any,
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::NthFromTop { n: 3 },
+                arranger: None,
             },
             vec![TargetRef::Object(id4)],
             ObjectId(100),
@@ -1442,6 +1573,7 @@ mod tests {
                 }),
                 count: QuantityExpr::Fixed { value: 2 },
                 position: LibraryPosition::Top,
+                arranger: None,
             },
             vec![], // No targets — resolution-time selection
             ObjectId(100),
@@ -1541,6 +1673,7 @@ mod tests {
                 },
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::Bottom,
+                arranger: None,
             },
             vec![],
             ObjectId(100),
@@ -1611,6 +1744,7 @@ mod tests {
                 exiled_id,
                 source_id: source,
                 kind: ExileLinkKind::TrackedBySource,
+                supplier: None,
             });
         }
 
@@ -1628,6 +1762,7 @@ mod tests {
                 },
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::Bottom,
+                arranger: None,
             },
             vec![],
             source,
@@ -1716,6 +1851,7 @@ mod tests {
                 target: TargetFilter::TrackedSet { id: set_id },
                 count: QuantityExpr::Fixed { value: 1 },
                 position: LibraryPosition::Bottom,
+                arranger: None,
             },
             vec![],
             ObjectId(100),

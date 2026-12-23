@@ -4,7 +4,7 @@ use super::ability::{LibraryPosition, TargetRef};
 use super::counter::CounterType;
 use super::game_state::{
     AutoMayChoice, AutoPassRequest, CastPaymentMode, CombatDamageAssignmentMode,
-    CompanionDeclaration, CounterCostChoice, CounterMoveChoice, CounterRemoveChoice,
+    CompanionDeclaration, CounterCostChoice, CounterMoveChoice, CounterRemovalResponse,
     MayTriggerAutoChoiceScope, MayTriggerAutoChoiceSelector, PriorityPassingMode,
     ReplacementAutoChoiceId, ShardChoice, YieldScope, YieldTarget,
 };
@@ -14,6 +14,7 @@ use super::mana::{ManaPipId, ManaSourceSelection, ManaType};
 use super::match_config::DeckCardCount;
 use super::phase::Phase;
 use super::player::{PlayerCounterKind, PlayerId};
+use super::un_actions::SayPhraseReport;
 use super::zones::Zone;
 use crate::analysis::decision_template::{
     AnnouncementSubject, DecisionSlot, DecisionTemplate, PinnedDecision, Ranking, TargetPin,
@@ -143,6 +144,16 @@ pub enum OutsideGameSelection {
     /// the only stable identity — and it keeps two identically named cards in
     /// the same pack distinguishable.
     BoosterPack { pack_slot: usize },
+    /// CR 702.139a + CR 400.11: the player's revealed, not-yet-used companion.
+    /// There is at most one per player, so the selection needs no identity.
+    Companion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LibraryTopArrangement {
+    pub holder: PlayerId,
+    pub top: Vec<ObjectId>,
+    pub bottom: Vec<ObjectId>,
 }
 
 #[derive(
@@ -153,7 +164,9 @@ pub enum OutsideGameSelection {
 // `GameAction::cmp_stable` to order actions by variant before comparing
 // payloads, so deterministic AI/legal-action sorting never depends on
 // `HashSet`/`HashMap` iteration order (previously ordered via `Debug` strings).
-#[strum_discriminants(name(GameActionKind), derive(PartialOrd, Ord))]
+// `EnumIter` lets the interaction-continuity test walk every kind (a new action fails it until
+// classified).
+#[strum_discriminants(name(GameActionKind), derive(PartialOrd, Ord, strum::EnumIter))]
 pub enum GameAction {
     PassPriority,
     /// CR 608.2d + CR 701.42: select the exact pair to process for meld.
@@ -161,8 +174,9 @@ pub enum GameAction {
         source_id: ObjectId,
         partner_id: ObjectId,
     },
-    /// CR 508.4a: select the engine-enumerated destination for a permanent
-    /// entering the battlefield attacking.
+    /// CR 508.4a / CR 508.7: select the engine-enumerated destination for a
+    /// permanent entering the battlefield attacking, or for an attacking
+    /// creature whose attacked player or permanent is reselected.
     ChooseEntryAttackTarget {
         target: AttackTarget,
     },
@@ -249,9 +263,10 @@ pub enum GameAction {
     ChooseAnnouncingOpponent {
         opponent: PlayerId,
     },
-    /// CR 702.174a: The spell controller's answer to
-    /// `WaitingFor::ChooseGiftRecipient` — which opponent receives the promised
-    /// gift. `opponent` must be one of that prompt's `candidates`.
+    /// CR 601.2 + CR 115.10a: the caster's answer to `WaitingFor::ChooseGiftRecipient`
+    /// — which opponent is chosen for the prompt's `purpose` (Gift recipient,
+    /// CR 702.174a, or an effect-as-cost's player, CR 601.2h). `opponent` must be
+    /// one of the prompt's `candidates`.
     ChooseGiftRecipient {
         opponent: PlayerId,
     },
@@ -286,6 +301,16 @@ pub enum GameAction {
     },
     TapLandForMana {
         selection: ManaSourceSelection,
+        /// CR 605.3a + CR 602.2b + CR 601.2g-h: the land mana ability's
+        /// mana-payment preference, the same opt-in as `ActivateAbility`'s.
+        /// `Manual` stops in the ability's own `ManaAbilityManaPayment` window
+        /// before its mana cost is paid; a land ability with no mana in its cost
+        /// has nothing to direct. Only a land ability whose mana cost is generic
+        /// only (Overflowing Basin's {1}) honours Manual; any other mana cost
+        /// (Sunken Ruins' {U/B}, Arena of Glory's {R}) is paid automatically in
+        /// every mode (see `casting::ManaAbilityPaymentModes::AutoOnly`).
+        #[serde(default, skip_serializing_if = "CastPaymentMode::is_auto")]
+        payment_mode: CastPaymentMode,
     },
     /// CR 605.3a: Activate one exact engine-authored mana-source capability.
     /// Unlike the legacy land-only action, this covers mana abilities on every
@@ -311,6 +336,9 @@ pub enum GameAction {
     /// pin is absent).
     UnspendPoolMana {
         pip_id: ManaPipId,
+    },
+    ArrangeLibraryTop {
+        arrangements: Vec<LibraryTopArrangement>,
     },
     SelectCards {
         cards: Vec<ObjectId>,
@@ -427,21 +455,19 @@ pub enum GameAction {
     ///
     /// CR 107.3d: "If a cost associated with a special action, such as a suspend cost or a
     /// morph cost, has an {X} or an X in it, the value of X is chosen by the player taking
-    /// the special action **immediately before they pay that cost**." Because the rules put
-    /// that choice inside the action itself — with no pause between choosing and paying —
-    /// X rides on the action rather than on a `WaitingFor` round-trip (which would model a
-    /// window the rules do not have).
+    /// the special action **immediately before they pay that cost**." `None` (explicit
+    /// null on the wire) requests a private announcement. Answering commits and pays
+    /// in one step, just like submitting an already chosen `Some(x)` directly.
     ///
-    /// `x` is ignored when the turn-face-up cost has no `{X}` (it must then be 0). For a cost
+    /// `x` must be `Some(0)` when the turn-face-up cost has no `{X}`. For a cost
     /// that does have one, `x` is the announced value bound by CR 702.37f (morph) /
     /// CR 702.168e (disguise): "other abilities of that permanent may also refer to X."
     ///
-    /// `#[serde(default)]`: a client that omits the field announces **X = 0**, which is a legal
-    /// choice under CR 107.3d — never an error.
+    /// A client that omits the field still announces **X = 0**.
     TurnFaceUp {
         object_id: ObjectId,
-        #[serde(default)]
-        x: u32,
+        #[serde(default = "default_turn_face_up_x")]
+        x: Option<u32>,
     },
     SubmitSideboard {
         main: Vec<DeckCardCount>,
@@ -449,6 +475,15 @@ pub enum GameAction {
     },
     ChoosePlayDraw {
         play_first: bool,
+    },
+    /// CR 103.1: answer to `WaitingFor::ChooseStartingPlayer` — the seat that takes the first turn.
+    ChooseStartingPlayer {
+        player: PlayerId,
+    },
+    /// CR 121.2d + CR 805.6a: answer to `WaitingFor::ChooseDrawStepOrder` —
+    /// the team member who draws next in the draw step.
+    ChooseDrawStepPlayer {
+        player: PlayerId,
     },
     ChooseOption {
         choice: String,
@@ -501,8 +536,13 @@ pub enum GameAction {
     SelectModes {
         indices: Vec<usize>,
     },
+    /// CR 601.2b: Resolve a `WaitingFor::OptionalCostChoice` by selecting an
+    /// option index. For `AdditionalCost::Optional`, index 0 = pay the cost,
+    /// index 1 = skip. For `AdditionalCost::Choice`, the index selects which
+    /// alternative cost to pay. For `AdditionalCost::Kicker`, index 0 = pay
+    /// kicker, index 1 = decline (handled separately for repeatable kicker).
     DecideOptionalCost {
-        pay: bool,
+        index: usize,
     },
     /// CR 715.3a: Choose creature face (true) or Adventure half (false).
     ChooseAdventureFace {
@@ -633,6 +673,30 @@ pub enum GameAction {
     PayUnlessCost {
         pay: bool,
     },
+    /// Un-card (no CR entry): one host-stamped saying of an in-flight spoken
+    /// unless-cost whose pace is timed (Toy Boat's "Say \"Toy Boat\" quickly").
+    ///
+    /// A timed payment is answered with this instead of
+    /// `PayUnlessCost { pay: true }`, because the engine validates each saying's
+    /// host-stamped instant against the window it stores
+    /// (`types::un_actions::SayPhrasePayment`). The division of responsibility
+    /// is the one `WaitingFor::PhysicalContest` uses: the host observes the
+    /// human's wall clock, the deterministic engine decides. `payment` names
+    /// the engine-authored instance (a delayed frame from an earlier payment is
+    /// ignored), `seq`/`at_ms` are the host's observation (epoch milliseconds),
+    /// and `report` says whether the host observed a saying or only that its
+    /// clock passed the window — an expiry can lapse the payment but never pay
+    /// it. A host that relays this action from a remote seat replaces `at_ms`
+    /// with its own clock ([`GameAction::stamped_by_host`]).
+    SayPhrase {
+        payment: u64,
+        #[serde(default)]
+        seq: u32,
+        #[serde(deserialize_with = "super::un_actions::deserialize_host_ms")]
+        at_ms: u64,
+        #[serde(default)]
+        report: SayPhraseReport,
+    },
     /// CR 118.12a: Choose **which** sub-cost branch to pay from a disjunctive
     /// unless-cost ("unless they X or Y"). The `UnlessCostBranch` discriminant
     /// is `Decline` (fall through to the effect) or `Pay { index }` (re-enter
@@ -696,6 +760,12 @@ pub enum GameAction {
     /// None = skip (decline the cost reduction).
     HarmonizeTap {
         creature_id: Option<ObjectId>,
+    },
+    /// CR 702.106a / CR 702.106f: Answer a secret pregame agenda prompt with all
+    /// of the conspiracy's names at once, so nothing observable distinguishes a
+    /// double agenda from a hidden agenda.
+    ChooseSecretAgendaNames {
+        names: Vec<String>,
     },
     /// CR 702.139a: Declare a companion during pre-game reveal (or decline).
     DeclareCompanion {
@@ -776,8 +846,19 @@ pub enum GameAction {
     },
     /// Set the acting player's standing priority-passing preference. Legal in
     /// every `WaitingFor` state and actor-scoped, like `SetPhaseStops`.
+    ///
+    /// A pick of `AutoPass` names the expiry boundary it was made against
+    /// (`GameState::auto_pass_boundary` of the board the player chose on), and the
+    /// engine takes it only while that boundary is still the seat's latest. A pick
+    /// that crossed the start of its owner's turn, or the opening mulligans or
+    /// begin-game abilities, on its way to the engine is dropped without effect,
+    /// since the mode it would have started was due to end at that boundary. An
+    /// `AutoPass` pick without a boundary is refused. The boundary means nothing for
+    /// any other mode.
     SetPriorityPassingMode {
         mode: PriorityPassingMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boundary: Option<u32>,
     },
     /// CR 117.3d: Update the acting player's standing priority-yield preferences —
     /// a pre-committed decision to pass priority while a class of triggered
@@ -793,6 +874,13 @@ pub enum GameAction {
     /// mirroring `SetPriorityYield`. Pure preference propagation.
     SetMayTriggerAutoChoice {
         op: MayTriggerAutoChoiceOp,
+    },
+    /// Un-card actions (Unglued/Unhinged/Unstable/Unfinity silver-border cards):
+    /// opt in or out, perform a gesture from the Un-actions menu, or call
+    /// "Gotcha!". Legal in any `WaitingFor` state and actor-scoped, like the
+    /// preference actions — a gesture never changes game progression by itself.
+    UnAction {
+        action: super::un_actions::UnAction,
     },
     /// CR 603.3b: Update the acting player's saved trigger-ordering templates.
     /// Legal in any WaitingFor state and routed to the acting player (who may only
@@ -830,12 +918,12 @@ pub enum GameAction {
     ChooseCounterMoveDistribution {
         selections: Vec<CounterMoveChoice>,
     },
-    /// CR 107.1c + CR 608.2d: Submit the resolution-time "remove any number of
-    /// counters" selection (Rhys, the Evermore; Tetravus). Answers a
-    /// `WaitingFor::RemoveCountersChoice`. An empty `selections` vector removes
-    /// nothing (CR 107.1c: choosing zero is always legal).
+    /// CR 107.1c + CR 608.2d: Submit the resolution-time counter-removal
+    /// selection (Rhys, the Evermore; Tetravus; Thrull Parasite). Answers a
+    /// `WaitingFor::RemoveCountersChoice`. Removing zero is a legal election
+    /// only when the effect lets the player choose how many to remove.
     ChooseCountersToRemove {
-        selections: Vec<CounterRemoveChoice>,
+        response: CounterRemovalResponse,
     },
     /// CR 107.1c + CR 107.14: Submit the chosen amount for a
     /// `WaitingFor::PayAmountChoice` prompt ("pay any amount of {E}" and
@@ -967,10 +1055,9 @@ pub enum GameAction {
         player_id: PlayerId,
     },
     /// CR 732.2a: the proposer (the loop's determinate winner, holding priority)
-    /// declares the loop shortcut. `count` is the repeat count — Phase 3 only produces
-    /// [`IterationCount::UntilLethal`]. `template` pins the per-iteration choices for a
-    /// choice-bearing loop, and `Some` IS accepted and consumed: the declare handler binds
-    /// `template.owner` to the engine-issued `offer.proposer` (CR 603.5 — a proposer may pin only
+    /// declares the loop shortcut. `count` is the repeat count. `template` pins the
+    /// per-iteration choices for a choice-bearing loop, and `Some` IS accepted and consumed: the
+    /// declare handler binds `template.owner` to the engine-issued `offer.proposer` (CR 603.5 — a proposer may pin only
     /// their own choices) and, for a non-empty schema, requires
     /// `decision_template::{predictability_gate, validate_pins}` to pass before the pins drive the
     /// cycle; any failure rejects the declaration and hands back to manual play. That owner binding
@@ -1158,6 +1245,21 @@ fn default_true() -> bool {
 /// can still be multiplied by ordinary token replacement effects.
 pub const MAX_DEBUG_CREATE_COUNT: u32 = 100;
 
+/// Maximum amount for one sandbox `GainLife` / `LoseLife` debug action. A sanity
+/// bound on the request, not the representability authority: it leaves about 2^11
+/// headroom under `i32::MAX` for doubling replacements, but a stack of replacements
+/// can still carry the result past `i32::MAX`. A life amount past `u32::MAX` lands on
+/// `u32::MAX`, and a life total stops at the `i32` limit it moves toward.
+pub const MAX_DEBUG_LIFE_AMOUNT: u32 = 1_000_000;
+
+/// Maximum count for one sandbox `GivePlayerCounters` / `GiveEnergy` debug
+/// action. A sanity bound on the request, not the representability
+/// authority: count replacements can still carry the result past what the
+/// engine represents. That result is never clamped: the checked
+/// `Times` / `Plus` appliers and the checked settle step report it as an
+/// unrepresentable player-resource change and the action is rejected unchanged.
+pub const MAX_DEBUG_COUNTER_AMOUNT: u32 = 1_000_000;
+
 /// Serde default for debug create counts: legacy payloads create one object.
 fn default_debug_create_count() -> u32 {
     1
@@ -1176,7 +1278,12 @@ pub enum DebugCardCreationKind {
 
 /// Direct game-state manipulation actions for debugging, testing, and remediation.
 /// Bypasses `WaitingFor` validation — fires from any game state without disrupting
-/// the current prompt. Gated on `GameState::debug_mode`.
+/// the current prompt, except the player-resource variants that
+/// [`DebugAction::requires_settled_priority`] gates to a Priority window, and the
+/// payload-dependent checks (`CreateCard { zone: Battlefield, run_etb: true }`,
+/// `MoveToZone { simulate: true }`) that `preflight_debug_action` gates the same
+/// way.
+/// Gated on `GameState::debug_mode`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum DebugAction {
@@ -1184,8 +1291,14 @@ pub enum DebugAction {
     /// Move an existing object to a different zone.
     /// When `simulate` is true, runs the full pipeline (triggers placed on stack, SBAs);
     /// a `Battlefield` destination also consults ETB replacements (enters tapped,
-    /// enters with counters, "as enters" choices), like `CreateCard { run_etb: true }`.
-    /// When false, raw placement with no replacements, triggers, or SBAs.
+    /// enters with counters, "as enters" choices), like `CreateCard { run_etb: true }`;
+    /// an object already on the battlefield, or a token that has left it (CR 111.8),
+    /// is not put onto the battlefield, so no replacement is consulted and nothing
+    /// enters; triggers and state-based actions are still checked, as for every
+    /// simulated move.
+    /// When false, raw placement with no replacements, triggers, or SBAs; a
+    /// planeswalker or battle still arrives with its printed loyalty / defense
+    /// counters (CR 306.5b + CR 306.5c, CR 310.4b + CR 310.4c).
     MoveToZone {
         object_id: ObjectId,
         to_zone: Zone,
@@ -1214,7 +1327,9 @@ pub enum DebugAction {
         attach_to: Option<AttachTarget>,
         /// When `true`, route a `Battlefield` spawn through the real ETB pipeline
         /// (replacements → ETB triggers → SBAs). When `false`, place the card raw
-        /// with no entry effects — mirrors `MoveToZone { simulate: false }`. Only
+        /// with no entry effects — mirrors `MoveToZone { simulate: false }`; a
+        /// planeswalker or battle still arrives with its printed loyalty / defense
+        /// counters (CR 306.5b + CR 306.5c, CR 310.4b + CR 310.4c). Only
         /// consulted for `zone == Battlefield`; ignored for other destinations.
         #[serde(default = "default_true")]
         run_etb: bool,
@@ -1313,6 +1428,12 @@ pub enum DebugAction {
     // ── Player State Manipulation ─────────────────────────────────────────
     /// Set a player's life total directly.
     SetLife { player_id: PlayerId, life: i32 },
+    /// Gain life through the real CR 119.3 life-gain event (replacements, can't-gain statics, life-gain triggers apply).
+    /// Requires a Priority window, so an open prompt (e.g. a CR 616.1 replacement choice) keeps its owner.
+    GainLife { player_id: PlayerId, amount: u32 },
+    /// Lose life through the real CR 119.3 life-loss event.
+    /// Requires a Priority window, like `GainLife`.
+    LoseLife { player_id: PlayerId, amount: u32 },
     /// Modify a non-energy player counter. Positive delta adds, negative removes.
     ModifyPlayerCounters {
         player_id: PlayerId,
@@ -1321,6 +1442,18 @@ pub enum DebugAction {
     },
     /// Modify energy counters, which are stored separately from `PlayerCounterKind`.
     ModifyEnergy { player_id: PlayerId, delta: i32 },
+    /// CR 122.1: Give a non-energy player counter through the real counter-placement
+    /// event, so can't effects, count replacements (scoped by the requesting seat, the
+    /// player who puts them), CR 616.1 ordering, counter triggers and state-based
+    /// actions apply. Requires a Priority window, like `GainLife`.
+    GivePlayerCounters {
+        player_id: PlayerId,
+        counter_kind: PlayerCounterKind,
+        count: u32,
+    },
+    /// CR 107.14 + CR 122.1: Give energy counters through the real counter-placement
+    /// event. Requires a Priority window, like `GainLife`.
+    GiveEnergy { player_id: PlayerId, count: u32 },
     /// Add mana to a player's pool (mixed types in one action).
     AddMana {
         player_id: PlayerId,
@@ -1458,8 +1591,12 @@ impl DebugAction {
             | Self::ShuffleLibrary { .. }
             | Self::Proliferate { .. }
             | Self::SetLife { .. }
+            | Self::GainLife { .. }
+            | Self::LoseLife { .. }
             | Self::ModifyPlayerCounters { .. }
             | Self::ModifyEnergy { .. }
+            | Self::GivePlayerCounters { .. }
+            | Self::GiveEnergy { .. }
             | Self::AddMana { .. }
             | Self::SetInfiniteMana { .. }
             | Self::SetPhase { .. }
@@ -1495,6 +1632,102 @@ impl DebugAction {
             ));
         }
         Ok(())
+    }
+
+    /// Whether this debug action is a real player-resource event whose
+    /// replacements can park a CR 616.1 ordering choice, so it is admitted only
+    /// at a settled Priority boundary. Both payload-dependent checks
+    /// (`CreateCard`'s battlefield-ETB entry and `MoveToZone`'s simulated
+    /// processing) live in `preflight_debug_action`.
+    pub fn requires_settled_priority(&self) -> bool {
+        match self {
+            Self::GainLife { .. }
+            | Self::LoseLife { .. }
+            | Self::GivePlayerCounters { .. }
+            | Self::GiveEnergy { .. } => true,
+            Self::MoveToZone { .. }
+            | Self::CreateCard { .. }
+            | Self::RemoveObject { .. }
+            | Self::Sacrifice { .. }
+            | Self::DrawCards { .. }
+            | Self::Mill { .. }
+            | Self::Reveal { .. }
+            | Self::ShuffleLibrary { .. }
+            | Self::Proliferate { .. }
+            | Self::SetBasePowerToughness { .. }
+            | Self::ModifyCounters { .. }
+            | Self::SetTapped { .. }
+            | Self::SetPrepared { .. }
+            | Self::SetController { .. }
+            | Self::SetSummoningSickness { .. }
+            | Self::SetFaceState { .. }
+            | Self::Attach { .. }
+            | Self::Detach { .. }
+            | Self::GrantKeyword { .. }
+            | Self::RemoveKeyword { .. }
+            | Self::SetLife { .. }
+            | Self::ModifyPlayerCounters { .. }
+            | Self::ModifyEnergy { .. }
+            | Self::AddMana { .. }
+            | Self::SetInfiniteMana { .. }
+            | Self::SetPhase { .. }
+            | Self::RunStateBasedActions
+            | Self::CreateToken { .. }
+            | Self::CreateTokenCopy { .. } => false,
+        }
+    }
+
+    /// Rejects sandbox life-change amounts above `MAX_DEBUG_LIFE_AMOUNT` and
+    /// player-counter/energy gain counts above `MAX_DEBUG_COUNTER_AMOUNT` before
+    /// any state change (no silent wrap or clamp).
+    pub fn validate_player_resource_amount(&self) -> Result<(), String> {
+        match self {
+            Self::GainLife { amount, .. } | Self::LoseLife { amount, .. } => {
+                if *amount > MAX_DEBUG_LIFE_AMOUNT {
+                    return Err(format!(
+                        "Debug life change amount {amount} exceeds the maximum {MAX_DEBUG_LIFE_AMOUNT}"
+                    ));
+                }
+                Ok(())
+            }
+            Self::GivePlayerCounters { count, .. } | Self::GiveEnergy { count, .. } => {
+                if *count > MAX_DEBUG_COUNTER_AMOUNT {
+                    return Err(format!(
+                        "Debug counter gain count {count} exceeds the maximum {MAX_DEBUG_COUNTER_AMOUNT}"
+                    ));
+                }
+                Ok(())
+            }
+            Self::MoveToZone { .. }
+            | Self::CreateCard { .. }
+            | Self::RemoveObject { .. }
+            | Self::Sacrifice { .. }
+            | Self::DrawCards { .. }
+            | Self::Mill { .. }
+            | Self::Reveal { .. }
+            | Self::ShuffleLibrary { .. }
+            | Self::Proliferate { .. }
+            | Self::SetBasePowerToughness { .. }
+            | Self::ModifyCounters { .. }
+            | Self::SetTapped { .. }
+            | Self::SetPrepared { .. }
+            | Self::SetController { .. }
+            | Self::SetSummoningSickness { .. }
+            | Self::SetFaceState { .. }
+            | Self::Attach { .. }
+            | Self::Detach { .. }
+            | Self::GrantKeyword { .. }
+            | Self::RemoveKeyword { .. }
+            | Self::SetLife { .. }
+            | Self::ModifyPlayerCounters { .. }
+            | Self::ModifyEnergy { .. }
+            | Self::AddMana { .. }
+            | Self::SetInfiniteMana { .. }
+            | Self::SetPhase { .. }
+            | Self::RunStateBasedActions
+            | Self::CreateToken { .. }
+            | Self::CreateTokenCopy { .. } => Ok(()),
+        }
     }
 
     /// Human-readable description of this debug action, used by the sandbox
@@ -1685,6 +1918,27 @@ impl DebugAction {
             DebugAction::SetLife { player_id, life } => {
                 format!("SetLife ({} → {})", player_label(*player_id), life)
             }
+            DebugAction::GainLife { player_id, amount } => {
+                format!("GainLife ({} gains {})", player_label(*player_id), amount)
+            }
+            DebugAction::LoseLife { player_id, amount } => {
+                format!("LoseLife ({} loses {})", player_label(*player_id), amount)
+            }
+            DebugAction::GivePlayerCounters {
+                player_id,
+                counter_kind,
+                count,
+            } => format!(
+                "GivePlayerCounters ({} gets {} {} counters)",
+                player_label(*player_id),
+                count,
+                counter_kind
+            ),
+            DebugAction::GiveEnergy { player_id, count } => format!(
+                "GiveEnergy ({} gets {} energy)",
+                player_label(*player_id),
+                count
+            ),
             DebugAction::AddMana { player_id, mana } => {
                 format!("AddMana ({} gains {:?})", player_label(*player_id), mana)
             }
@@ -1759,6 +2013,10 @@ impl DebugAction {
             ),
         }
     }
+}
+
+fn default_turn_face_up_x() -> Option<u32> {
+    Some(0)
 }
 
 /// Serde default for `GameAction::ChooseManaColor::count` — a single activation
@@ -1861,6 +2119,7 @@ fn push_decision_template(ids: &mut Vec<ObjectId>, template: &DecisionTemplate) 
             | PinnedDecision::MayChoice { slot, .. }
             | PinnedDecision::UnlessBreak { slot, .. }
             | PinnedDecision::ConvokeTaps { slot }
+            | PinnedDecision::CleanupDiscard { slot }
             | PinnedDecision::ManaColor { slot, .. } => {
                 push_decision_slot(ids, slot);
             }
@@ -1869,16 +2128,56 @@ fn push_decision_template(ids: &mut Vec<ObjectId>, template: &DecisionTemplate) 
 }
 
 impl GameAction {
+    /// Un-card (no CR entry): stamp a host-observed action with the host's own
+    /// clock (epoch milliseconds).
+    ///
+    /// The instant of a spoken observation is evidence the engine judges, so a
+    /// host must never trust one supplied by a remote seat: it relays the
+    /// action stamped at its own receipt, exactly as a contest click is
+    /// stamped at the host. Every other action carries no host instant and is
+    /// returned unchanged.
+    pub fn stamped_by_host(self, now_ms: u64) -> Self {
+        match self {
+            Self::SayPhrase {
+                payment,
+                seq,
+                report,
+                ..
+            } => Self::SayPhrase {
+                payment,
+                seq,
+                at_ms: now_ms,
+                report,
+            },
+            other => other,
+        }
+    }
+
     /// Returns the enum variant name as a static string (e.g., `"CastSpell"`, `"PassPriority"`).
     /// Useful for structured logging without the full `Debug` representation.
     pub fn variant_name(&self) -> &'static str {
         self.into()
     }
 
+    /// The pick of `mode` for `actor` as a client makes it on `board`: an
+    /// `AutoPass` pick names the boundary `board` is at, so the engine takes it
+    /// only while no later boundary has begun (see `SetPriorityPassingMode`).
+    pub fn pick_priority_passing_mode(
+        board: &super::game_state::GameState,
+        actor: PlayerId,
+        mode: PriorityPassingMode,
+    ) -> Self {
+        GameAction::SetPriorityPassingMode {
+            mode,
+            boundary: (mode == PriorityPassingMode::AutoPass)
+                .then(|| board.auto_pass_boundary(actor)),
+        }
+    }
+
     /// Whether this is an actor-scoped UI preference action.
     ///
-    /// These mutations are legal in every `WaitingFor` state, do not change game
-    /// progression, and must not trigger auto-pass advancement at the engine
+    /// These mutations are legal in every `WaitingFor` state, do not change
+    /// game progression, and must not trigger auto-pass advancement at the engine
     /// boundary. The authenticated actor is the only preference owner.
     pub fn is_actor_scoped_preference(&self) -> bool {
         matches!(
@@ -1889,6 +2188,9 @@ impl GameAction {
                 | GameAction::SetPriorityYield { .. }
                 | GameAction::SetMayTriggerAutoChoice { .. }
                 | GameAction::SetReplacementAutoChoice { .. }
+                | GameAction::UnAction {
+                    action: super::un_actions::UnAction::SetEnabled { .. },
+                }
                 | GameAction::SetTriggerOrderTemplate { .. }
                 | GameAction::ReorderHand { .. }
         )
@@ -1903,10 +2205,11 @@ impl GameAction {
     /// capability grant authorizes the submitting connection — neither is such
     /// a choice, so controlling a player must not redirect either one.
     ///
-    /// Not `game::interaction::action_preserves_interaction`, whose
-    /// near-identical list answers a different question: this one decides
-    /// whether an action may skip the seat check, that one whether an action
-    /// leaves an open interaction standing. The two lists may diverge.
+    /// The non-`Fresh` entries in `game::interaction::kind_continuity` are
+    /// submitter-scoped (`continuity_table_is_exhaustive_and_exact`). At a
+    /// declaration, `SetAutoPass` can preserve the open interaction while
+    /// still requiring the normal seat check. `Debug`, `SayGotcha`, and
+    /// `TouchObject` at Priority are submitter-scoped with `Fresh` continuity.
     pub fn is_submitter_scoped(&self) -> bool {
         self.is_actor_scoped_preference()
             || matches!(
@@ -1914,6 +2217,7 @@ impl GameAction {
                 GameAction::Debug(_)
                     | GameAction::GrantDebugPermission { .. }
                     | GameAction::RevokeDebugPermission { .. }
+                    | GameAction::UnAction { .. }
             )
     }
 
@@ -1948,11 +2252,13 @@ impl GameAction {
     }
 
     /// The payment preference carried by this action, if it is one of the
-    /// cast-family variants (CR 601.2g) or an activation (CR 602.2b).
+    /// cast-family variants (CR 601.2g) or an activation (CR 602.2b), including
+    /// a land's mana ability (CR 605.3a).
     pub(crate) fn payment_mode_mut(&mut self) -> Option<&mut CastPaymentMode> {
         match self {
             GameAction::CastSpell { payment_mode, .. }
             | GameAction::ActivateAbility { payment_mode, .. }
+            | GameAction::TapLandForMana { payment_mode, .. }
             | GameAction::CastSpellForFree { payment_mode, .. }
             | GameAction::CastSpellAsMiracle { payment_mode, .. }
             | GameAction::CastSpellAsMadness { payment_mode, .. }
@@ -1991,6 +2297,8 @@ impl GameAction {
             | Self::CancelCast
             | Self::SubmitSideboard { .. }
             | Self::ChoosePlayDraw { .. }
+            | Self::ChooseStartingPlayer { .. }
+            | Self::ChooseDrawStepPlayer { .. }
             | Self::ChooseOption { .. }
             | Self::SubmitVoteCandidate { .. }
             | Self::SubmitSpellbookDraft { .. }
@@ -2009,12 +2317,14 @@ impl GameAction {
             | Self::ChooseResolutionOptionalPaymentBranch { .. }
             | Self::DecideOptionalEffectAndRemember { .. }
             | Self::PayUnlessCost { .. }
+            | Self::SayPhrase { .. }
             | Self::ChooseUnlessCostBranch { .. }
             | Self::ChooseActivationCostBranch { .. }
             | Self::PayCombatTax { .. }
             | Self::ChooseDungeon { .. }
             | Self::ChooseDungeonRoom { .. }
             | Self::RollPlanarDie
+            | Self::ChooseSecretAgendaNames { .. }
             | Self::DeclareCompanion { .. }
             | Self::CompanionToHand
             | Self::DiscoverChoice { .. }
@@ -2028,6 +2338,7 @@ impl GameAction {
             | Self::CancelAutoPass
             | Self::SetPhaseStops { .. }
             | Self::SetPriorityPassingMode { .. }
+            | Self::UnAction { .. }
             | Self::SetTriggerOrderTemplate { .. }
             | Self::ChooseCountersToRemove { .. }
             | Self::SubmitPayAmount { .. }
@@ -2117,6 +2428,14 @@ impl GameAction {
                     push_related_object_id(&mut ids, *object_id);
                 }
             }
+            Self::ArrangeLibraryTop { arrangements } => {
+                for id in arrangements
+                    .iter()
+                    .flat_map(|entry| entry.top.iter().chain(&entry.bottom))
+                {
+                    push_related_object_id(&mut ids, *id);
+                }
+            }
             Self::ReorderHand { order }
             | Self::SelectCards { cards: order }
             | Self::SubmitPilePartition { pile_a: order }
@@ -2126,7 +2445,7 @@ impl GameAction {
                     push_related_object_id(&mut ids, *object_id);
                 }
             }
-            Self::TapLandForMana { selection } | Self::ActivateManaSource { selection } => {
+            Self::TapLandForMana { selection, .. } | Self::ActivateManaSource { selection } => {
                 push_related_object_id(&mut ids, selection.source.object_id);
             }
             Self::ChooseRemoveCounterCostDistribution { distribution } => {
@@ -2263,7 +2582,7 @@ impl GameAction {
 
     /// Engine-side authoritative mapping from action → permanent it acts on.
     ///
-    /// Used by `legal_actions_with_costs` to group `legal_actions` by source
+    /// Used by `legal_actions_full` to group legal actions by source
     /// permanent so the frontend can look up "what can I do with this card?"
     /// via a single map lookup instead of introspecting `GameAction` variants
     /// (which would push engine-owned structural knowledge into the client).
@@ -2291,7 +2610,7 @@ impl GameAction {
             | GameAction::CastSpellAsMiracle { object_id, .. }
             | GameAction::CastSpellAsMadness { object_id, .. } => Some(*object_id),
             GameAction::ActivateAbility { source_id, .. } => Some(*source_id),
-            GameAction::TapLandForMana { selection } => Some(selection.source.object_id),
+            GameAction::TapLandForMana { selection, .. } => Some(selection.source.object_id),
             GameAction::ActivateManaSource { selection } => Some(selection.source.object_id),
             GameAction::UntapLandForMana { object_id } => Some(*object_id),
             // CR 118.3a: act on a pool pip, not a battlefield object.
@@ -2321,6 +2640,7 @@ impl GameAction {
             | GameAction::DeclareBlockers { .. }
             | GameAction::MulliganDecision { .. }
             | GameAction::ReorderHand { .. }
+            | GameAction::ArrangeLibraryTop { .. }
             | GameAction::SelectCards { .. }
             | GameAction::ChooseRemoveCounterCostDistribution { .. }
             | GameAction::SelectCoinFlips { .. }
@@ -2337,6 +2657,8 @@ impl GameAction {
             | GameAction::BackToManaPayment
             | GameAction::SubmitSideboard { .. }
             | GameAction::ChoosePlayDraw { .. }
+            | GameAction::ChooseStartingPlayer { .. }
+            | GameAction::ChooseDrawStepPlayer { .. }
             | GameAction::ChooseOption { .. }
             | GameAction::SubmitVoteCandidate { .. }
             | GameAction::SubmitSpellbookDraft { .. }
@@ -2357,6 +2679,7 @@ impl GameAction {
             | GameAction::ChooseResolutionOptionalPaymentBranch { .. }
             | GameAction::DecideOptionalEffectAndRemember { .. }
             | GameAction::PayUnlessCost { .. }
+            | GameAction::SayPhrase { .. }
             | GameAction::ChooseUnlessCostBranch { .. }
             | GameAction::PayCombatTax { .. }
             | GameAction::ChooseDungeon { .. }
@@ -2364,6 +2687,7 @@ impl GameAction {
             | GameAction::RollPlanarDie
             | GameAction::ChooseSpecializeColor { .. }
             | GameAction::HarmonizeTap { .. }
+            | GameAction::ChooseSecretAgendaNames { .. }
             | GameAction::DeclareCompanion { .. }
             | GameAction::CompanionToHand
             | GameAction::DiscoverChoice { .. }
@@ -2389,6 +2713,7 @@ impl GameAction {
             | GameAction::SetPriorityYield { .. }
             | GameAction::SetMayTriggerAutoChoice { .. }
                 | GameAction::SetReplacementAutoChoice { .. }
+            | GameAction::UnAction { .. }
             | GameAction::SetTriggerOrderTemplate { .. }
             | GameAction::AssignCombatDamage { .. }
             | GameAction::AssignBlockerDamage { .. }
@@ -2431,6 +2756,39 @@ impl GameAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U1: the wire shape of the sandbox give actions, pinned for the phase-3
+    /// TypeScript mirror.
+    #[test]
+    fn u1_give_actions_wire_shape() {
+        let give_counters = DebugAction::GivePlayerCounters {
+            player_id: PlayerId(1),
+            counter_kind: PlayerCounterKind::Rad,
+            count: 3,
+        };
+        assert_eq!(
+            serde_json::to_value(&give_counters).unwrap(),
+            serde_json::json!({
+                "type": "GivePlayerCounters",
+                "data": { "player_id": 1, "counter_kind": "Rad", "count": 3 }
+            })
+        );
+        let give_energy = DebugAction::GiveEnergy {
+            player_id: PlayerId(0),
+            count: 2,
+        };
+        assert_eq!(
+            serde_json::to_value(&give_energy).unwrap(),
+            serde_json::json!({
+                "type": "GiveEnergy",
+                "data": { "player_id": 0, "count": 2 }
+            })
+        );
+        for action in [give_counters, give_energy] {
+            let json = serde_json::to_string(&action).unwrap();
+            assert_eq!(serde_json::from_str::<DebugAction>(&json).unwrap(), action);
+        }
+    }
 
     #[test]
     fn pass_priority_serializes_as_tagged_union() {
@@ -2547,6 +2905,7 @@ mod tests {
     fn set_priority_passing_mode_roundtrips_with_bounded_scalar_payload() {
         let action = GameAction::SetPriorityPassingMode {
             mode: crate::types::game_state::PriorityPassingMode::SkipLowUseWindows,
+            boundary: None,
         };
         let json = serde_json::to_value(&action).unwrap();
         assert_eq!(
@@ -2558,6 +2917,42 @@ mod tests {
         );
         assert_eq!(serde_json::from_value::<GameAction>(json).unwrap(), action);
         assert_eq!(action.source_object(), None);
+    }
+
+    /// An Auto-pass pick carries its expiry boundary on the wire, and a pick
+    /// written before the boundary existed still decodes (without one).
+    #[test]
+    fn set_priority_passing_mode_carries_the_boundary_an_auto_pass_pick_names() {
+        use crate::types::game_state::PriorityPassingMode::{AutoPass, FullControl};
+
+        let pick = GameAction::SetPriorityPassingMode {
+            mode: AutoPass,
+            boundary: Some(2),
+        };
+        let json = serde_json::to_value(&pick).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "SetPriorityPassingMode",
+                "data": { "mode": "AutoPass", "boundary": 2 }
+            })
+        );
+        assert_eq!(serde_json::from_value::<GameAction>(json).unwrap(), pick);
+
+        for (mode, text) in [(FullControl, "FullControl"), (AutoPass, "AutoPass")] {
+            let legacy = serde_json::json!({
+                "type": "SetPriorityPassingMode",
+                "data": { "mode": text }
+            });
+            assert_eq!(
+                serde_json::from_value::<GameAction>(legacy).unwrap(),
+                GameAction::SetPriorityPassingMode {
+                    mode,
+                    boundary: None
+                },
+                "a pick without a boundary decodes as one that names none"
+            );
+        }
     }
 
     #[test]
@@ -2631,6 +3026,7 @@ mod tests {
                         penalty: crate::types::mana::ManaSourcePenalty::None,
                         taps_for_mana: Vec::new(),
                     },
+                    payment_mode: CastPaymentMode::Auto,
                 },
                 Some(oid),
             ),
@@ -2674,7 +3070,7 @@ mod tests {
             (
                 GameAction::TurnFaceUp {
                     object_id: oid,
-                    x: 0,
+                    x: Some(0),
                 },
                 Some(oid),
             ),
@@ -2709,6 +3105,7 @@ mod tests {
             (
                 GameAction::SetPriorityPassingMode {
                     mode: crate::types::game_state::PriorityPassingMode::SkipLowUseWindows,
+                    boundary: None,
                 },
                 None,
             ),

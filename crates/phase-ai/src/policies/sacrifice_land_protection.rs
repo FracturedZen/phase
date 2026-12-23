@@ -57,6 +57,17 @@ impl TacticalPolicy for SacrificeLandProtectionPolicy {
     }
 
     fn verdict(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
+        self.verdict_in_sweep(
+            ctx,
+            &mut super::context::PolicySweep::new(ctx.state, ctx.decision),
+        )
+    }
+
+    fn verdict_in_sweep(
+        &self,
+        ctx: &PolicyContext<'_>,
+        sweep: &mut super::context::PolicySweep<'_>,
+    ) -> PolicyVerdict {
         let (source_id, ability) = match activation_ability(ctx) {
             Some(activation) => activation,
             None => {
@@ -69,10 +80,10 @@ impl TacticalPolicy for SacrificeLandProtectionPolicy {
         }
 
         let exact_payoff =
-            self_protection_activation_payoff(ctx.state, ctx.ai_player, source_id, &ability);
+            self_protection_activation_payoff(&mut sweep.stack, ctx.ai_player, source_id, &ability);
         if exact_payoff == Some(true)
             || (exact_payoff.is_none()
-                && any_land_sacrifice_protection_payoff(ctx.state, ctx.ai_player, &ability))
+                && any_land_sacrifice_protection_payoff(&mut sweep.stack, ctx.ai_player, &ability))
         {
             return PolicyVerdict::neutral(PolicyReason::new(
                 "sacrifice_land_protection_answerable_threat",
@@ -345,8 +356,8 @@ mod tests {
         );
         let obj = state.objects.get_mut(&threat).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(14);
-        obj.toughness = Some(14);
+        obj.set_power(Some(14));
+        obj.set_toughness(Some(14));
         assert!(threat_level(&state, AI, opp) >= THREAT_FLOOR);
 
         let id = safekeeper_on_battlefield(&mut state);
@@ -514,6 +525,9 @@ mod tests {
     }
 
     const SYLVAN_SAFEKEEPER: &str = "Sacrifice a land: Target creature you control gains shroud until end of turn. (It can't be the target of spells or abilities.)";
+    const SHOCK: &str = "Shock deals 2 damage to any target.";
+    const SCAVENGING_OOZE: &str = "{G}: Exile target card from a graveyard. If it was a creature card, put a +1/+1 counter on this creature and you gain 1 life.";
+    const CREMATE: &str = "Exile target card from a graveyard.\nDraw a card.";
 
     /// Which `PolicyVerdict` variant a policy returned.
     #[derive(Debug, PartialEq)]
@@ -666,5 +680,117 @@ mod tests {
                 (VerdictVariant::Reject, "reactive_self_protection_no_payoff")
             ]
         );
+    }
+
+    #[test]
+    fn safekeeper_rejected_when_an_opponent_exiles_the_card_of_a_creature_that_died() {
+        use crate::policies::stack_awareness::{chain_has_effect, is_harmful};
+        use engine::game::effects::stack_reach::stack_entry_node_reach;
+        use engine::game::scenario::{GameRunner, P1};
+        use engine::types::ability::TargetRef;
+        use engine::types::card_type::CoreType;
+        use engine::types::mana::{ManaColor, ManaCost};
+        let p1_priority = |runner: &mut GameRunner| {
+            let state = runner.state_mut();
+            state.active_player = P1;
+            state.priority_player = P1;
+            state.waiting_for = WaitingFor::Priority { player: P1 };
+        };
+        // The Ooze's "if it was a creature card" node leaves the exact payoff
+        // undecided, so the fallback decides; the Cremate is decided exactly.
+        for (exiler, exact_payoff) in [("Scavenging Ooze", None), ("Cremate", Some(false))] {
+            // P1's Shock kills P0's 2/2, then P1's Scavenging Ooze or Cremate
+            // aims at its card in P0's graveyard.
+            let (mut scenario, bear, safekeeper) = safekeeper_board();
+            let shock = scenario
+                .add_spell_to_hand_from_oracle(P1, "Shock", true, SHOCK)
+                .with_mana_cost(ManaCost::zero())
+                .id();
+            let ooze = scenario
+                .add_creature_from_oracle(P1, "Scavenging Ooze", 2, 2, SCAVENGING_OOZE)
+                .id();
+            let cremate = scenario
+                .add_spell_to_hand_from_oracle(P1, "Cremate", true, CREMATE)
+                .with_mana_cost(ManaCost::zero())
+                .id();
+            scenario.add_basic_land(P1, ManaColor::Green);
+            let mut runner = scenario.build();
+            p1_priority(&mut runner);
+            runner.cast(shock).target_objects(&[bear]).commit();
+            runner.advance_until_stack_empty();
+            let card = runner
+                .state()
+                .objects
+                .values()
+                .find(|object| {
+                    object.name == "Bear" && object.owner == AI && object.zone == Zone::Graveyard
+                })
+                .map(|object| object.id)
+                .expect("the 2/2 died to the Shock");
+            p1_priority(&mut runner);
+            if exiler == "Scavenging Ooze" {
+                runner
+                    .act(GameAction::ActivateAbility {
+                        source_id: ooze,
+                        ability_index: 0,
+                        payment_mode: engine::types::game_state::CastPaymentMode::Auto,
+                    })
+                    .expect("activate the Ooze");
+                runner
+                    .act(GameAction::ChooseTarget {
+                        target: Some(TargetRef::Object(card)),
+                    })
+                    .expect("aim at the card");
+            } else {
+                runner.cast(cremate).target_objects(&[card]).commit();
+            }
+            let state = runner.state();
+            let entry = state.stack.back().expect("the entry aimed at the card");
+            let dead = &state.objects[&card];
+            assert!(
+                dead.zone == Zone::Graveyard
+                    && dead.controller == AI
+                    && dead.card_types.core_types.contains(&CoreType::Creature),
+                "reach guard: the AI's creature card"
+            );
+            assert!(
+                entry.controller == P1
+                    && chain_has_effect(entry, is_harmful)
+                    && stack_entry_node_reach(state, entry)
+                        .iter()
+                        .any(|reach| reach.acted_on.contains(&TargetRef::Object(card))),
+                "reach guard: P1's harmful {exiler} acts on the card"
+            );
+            let ability = &state.objects[&safekeeper].abilities[0];
+            assert_eq!(
+                self_protection_activation_payoff(
+                    &mut crate::policies::stack_awareness::StackForecast::new(state),
+                    AI,
+                    safekeeper,
+                    ability
+                ),
+                exact_payoff,
+                "reach guard: {exiler}"
+            );
+            // CR 109.2 + CR 400.7: Sylvan Safekeeper's "target creature you
+            // control" is a creature permanent, and the card is a new object,
+            // so shroud cannot stop the exile.
+            assert!(
+                !any_land_sacrifice_protection_payoff(
+                    &mut crate::policies::stack_awareness::StackForecast::new(state),
+                    AI,
+                    ability
+                ),
+                "{exiler}"
+            );
+            assert_eq!(
+                verdict_kinds(state, safekeeper)[0],
+                (
+                    VerdictVariant::Reject,
+                    "sacrifice_land_protection_no_payoff"
+                ),
+                "{exiler}"
+            );
+        }
     }
 }

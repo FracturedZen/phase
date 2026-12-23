@@ -1,15 +1,24 @@
 use crate::game::filter;
-use crate::game::layers::evaluate_condition;
-use crate::game::quantity::{quantity_expr_uses_recipient, resolve_quantity_with_targets};
+use crate::game::game_object::ObjectIncarnationRefExt;
+use crate::game::layers::{evaluate_condition_with_context, ConditionContext};
+use crate::game::quantity::{
+    resolve_quantity_with_targets, resolve_quantity_with_targets_and_recipient,
+};
 use crate::types::ability::{
-    ContinuousModification, ControllerRef, Duration, Effect, EffectError, EffectKind, QuantityExpr,
-    QuantityRef, ResolvedAbility, StaticCondition, StaticDefinition, TargetFilter, TargetRef,
-    TypedFilter,
+    quantity_expr_uses_recipient, ContinuousModification, ControllerRef, Duration, Effect,
+    EffectError, EffectKind, QuantityExpr, QuantityRef, ResolvedAbility, StaticCondition,
+    StaticDefinition, TargetFilter, TargetRef, TypedFilter,
 };
 use crate::types::events::GameEvent;
 use crate::types::game_state::{EndEffectPermission, GameState, TransientContinuousEffectBindings};
-use crate::types::identifiers::ObjectId;
+use crate::types::identifiers::{ObjectId, ObjectIncarnationRef};
 use crate::types::player::PlayerId;
+use crate::types::statics::StaticMode;
+
+pub use crate::types::ability::{
+    generic_effect_affected_uses_inherited_targets, generic_effect_application_filter,
+    generic_effect_population_filter,
+};
 
 /// Effect handler: creates transient continuous effects from a GenericEffect.
 ///
@@ -97,59 +106,64 @@ pub fn resolve(
         });
 
         for static_def in static_abilities {
-            // CR 611.2d: A continuous effect's variable (X) is determined once,
-            // on resolution. Snapshot resolution-context quantity refs (e.g.
-            // "where X is the result" of the preceding die roll) to constants
-            // before registration, so the layer system never re-resolves them
-            // against game state that no longer carries the resolution context.
             let mut static_def = static_def.clone();
             for modification in &mut static_def.modifications {
-                match modification {
-                    ContinuousModification::AddDynamicPower { value }
-                    | ContinuousModification::AddDynamicToughness { value }
-                    | ContinuousModification::AddDynamicKeyword { value, .. } => {
-                        *value = snapshot_resolution_context_quantity(value, events);
-                    }
-                    // CR 611.2d: A resolution-created continuous effect that
-                    // grants a `ModifyCost` static keyed to a variable X (Rowan,
-                    // Scion of War / Will, Scion of Peace: "cost {X} less … where
-                    // X is the amount of life you lost/gained this turn") fixes X
-                    // once, here, on resolution. Without this, the granted
-                    // static's `dynamic_count` would be re-resolved at every
-                    // later cast (casting.rs::collect_self_cost_modifiers),
-                    // letting same-turn life changes retroactively move the
-                    // already-locked reduction. Snapshot the dynamic count into a
-                    // concrete `amount` so the grant behaves as a fixed-X
-                    // continuous effect for the rest of the turn (CR 611.2c).
-                    ContinuousModification::GrantStaticAbility { definition } => {
-                        snapshot_granted_cost_modifier(state, ability, definition);
-                        // CR 109.5 + CR 508.1c + CR 611.2c: A resolving
-                        // one-shot effect that grants a bare recipient-local
-                        // attack prohibition fixes the installing player as
-                        // the meaning of controller-relative defended scopes.
-                        // A quoted static ability can also arrive as
-                        // GrantStaticAbility, but its own nontrivial scope or
-                        // condition keeps "you" relative to the recipient's
-                        // controller (CR 109.5). Owner-relative and dynamic
-                        // monarch scopes also remain unstamped.
-                        if definition.source_controller.is_none()
-                            && definition.affected == Some(TargetFilter::SelfRef)
-                            && definition.condition.is_none()
-                            && definition.modifications.is_empty()
-                            && definition
-                                .attack_defended
-                                .as_ref()
-                                .is_some_and(defended_scope_uses_source_controller_anchor)
-                            && matches!(
-                                definition.mode,
-                                crate::types::statics::StaticMode::CantAttack
-                                    | crate::types::statics::StaticMode::CantAttackOrBlock
+                // CR 611.2d: A resolution-created continuous effect that
+                // grants a `ModifyCost` static keyed to a variable X (Rowan,
+                // Scion of War / Will, Scion of Peace: "cost {X} less … where
+                // X is the amount of life you lost/gained this turn") fixes X
+                // once, here, on resolution. Without this, the granted
+                // static's `dynamic_count` would be re-resolved at every
+                // later cast (casting.rs::collect_self_cost_modifiers),
+                // letting same-turn life changes retroactively move the
+                // already-locked reduction. Snapshot the dynamic count into a
+                // concrete `amount` so the grant behaves as a fixed-X
+                // continuous effect for the rest of the turn (CR 611.2c).
+                if let ContinuousModification::GrantStaticAbility { definition } = modification {
+                    snapshot_granted_cost_modifier(state, ability, definition);
+                    // CR 611.2c + CR 608.2h: a granted graveyard cast
+                    // permission modifies the rules of the game, so its
+                    // card set stays live — but the information its filter
+                    // reads (the players it names, e.g. "from that player's
+                    // graveyard" — Whispersteel Dagger, and any quantity
+                    // bound) is determined once, now, while the resolving
+                    // ability's context (for Whispersteel Dagger, its
+                    // trigger event — CR 608.2c) still exists.
+                    if matches!(
+                        definition.mode,
+                        crate::types::statics::StaticMode::GraveyardCastPermission { .. }
+                    ) {
+                        definition.affected = definition.affected.take().map(|affected| {
+                            crate::game::effects::cast_from_zone::freeze_resolution_cast_filter(
+                                state, ability, affected, None,
                             )
-                        {
-                            definition.source_controller = Some(ability.controller);
-                        }
+                        });
                     }
-                    _ => {}
+                    // CR 109.5 + CR 508.1c + CR 611.2c: A resolving
+                    // one-shot effect that grants a bare recipient-local
+                    // attack prohibition fixes the installing player as
+                    // the meaning of controller-relative defended scopes.
+                    // A quoted static ability can also arrive as
+                    // GrantStaticAbility, but its own nontrivial scope or
+                    // condition keeps "you" relative to the recipient's
+                    // controller (CR 109.5). Owner-relative and dynamic
+                    // monarch scopes also remain unstamped.
+                    if definition.source_controller.is_none()
+                        && definition.affected == Some(TargetFilter::SelfRef)
+                        && definition.condition.is_none()
+                        && definition.modifications.is_empty()
+                        && definition
+                            .attack_defended
+                            .as_ref()
+                            .is_some_and(defended_scope_uses_source_controller_anchor)
+                        && matches!(
+                            definition.mode,
+                            crate::types::statics::StaticMode::CantAttack
+                                | crate::types::statics::StaticMode::CantAttackOrBlock
+                        )
+                    {
+                        definition.source_controller = Some(ability.controller);
+                    }
                 }
             }
             let static_def = &static_def;
@@ -242,15 +256,56 @@ fn evaluate_static_condition_for_ability(
         StaticCondition::Not { condition } => {
             !evaluate_static_condition_for_ability(state, condition, ability)
         }
-        _ => evaluate_condition(state, condition, ability.controller, ability.source_id),
+        _ => evaluate_condition_with_context(
+            state,
+            condition,
+            ability.controller,
+            ability.source_id,
+            ConditionContext::ability_holder(ability.controller),
+        ),
     }
+}
+
+/// CR 611.2c + CR 613.11: these resolved effects modify the rules. Their
+/// enforcement reads the transient effect directly and can reach new objects.
+pub(crate) fn is_live_object_rule_effect(modification: &ContinuousModification) -> bool {
+    matches!(
+        modification,
+        ContinuousModification::AddStaticMode {
+            mode: StaticMode::CantBeTargeted { .. }
+                | StaticMode::CantBeCountered
+                | StaticMode::RuleModExemption { .. }
+                | StaticMode::CantUntap,
+        }
+    )
+}
+
+/// CR 611.2c + CR 400.7: single admission authority for the resolved-rule arms of
+/// `bind_transient_effect` that keep `affected` INTACT on one TCE so later objects
+/// can qualify (the `MustAttackAwayFromSource` arm and the live-object-rule arm).
+///
+/// The question is "does `affected` DESCRIBE objects, or REFER to particular
+/// ones?". A description stays live: a battlefield class (`Typed`), a stack
+/// population (Veil of Summer's `And(StackSpell, Typed { controller: You })`,
+/// Domri, Anarch of Bolas's `StackSpell` + `CastThisTurn`), or any composite of
+/// them — these legs need not be battlefield-enumerable, which is why
+/// `names_enumerable_population` is the wrong gate here. A reference
+/// (`TargetFilter::is_context_ref`: `SelfRef`, `EventTarget`, `ParentTarget`,
+/// `TriggeringSource`, `CostPaidObject`, ...) names a resolution-local object and
+/// falls through to its incarnation-binding arm, so a blinked recipient is a new
+/// object that the rule no longer reaches (CR 400.7). `is_context_ref` subsumes
+/// `generic_effect_affected_uses_inherited_targets`.
+fn affected_keeps_live_filter(affected: &TargetFilter) -> bool {
+    !affected.is_context_ref()
 }
 
 /// CR 116.2c: single install point for this module. Threads the (optional)
 /// pay-to-end permission into the state-level construction authority so the
 /// field rides INSIDE the journaled `ResolvedContinuousEffectCommand` rather
 /// than being post-stamped after the fact (which is what `duration_subject`
-/// does, and which a journal replay would lose).
+/// does, and which a journal replay would lose). It also passes the creating
+/// ability, so an `UntilEvent` deadline is bound to that ability's own source
+/// (`ResolvedAbility::effect_source_ref`).
 ///
 /// Every `register_transient_effect` branch installs through here, so a branch
 /// that forgets the permission is impossible to write: the parameter is
@@ -264,7 +319,16 @@ fn install_transient(
     affected: TargetFilter,
     modifications: Vec<ContinuousModification>,
     condition: Option<StaticCondition>,
+    bound_actor: Option<PlayerId>,
+    fixed_affected_set: Option<Vec<ObjectIncarnationRef>>,
 ) -> Option<u64> {
+    // CR 611.2c: if the fixed affected set is empty at resolution time, there
+    // are no objects to affect, so no continuous effect is installed.
+    if let Some(set) = fixed_affected_set.as_ref() {
+        if set.is_empty() {
+            return None;
+        }
+    }
     let mut modifications = modifications;
     // CR 201.5a + CR 400.7 + CR 113.7: a grant names the object whose ability resolved, as
     // it was then; a resolving spell is still on the stack (CR 608.2n).
@@ -280,6 +344,29 @@ fn install_transient(
                 .map(|occurrence| occurrence.caster),
         );
     }
+    // CR 400.7 + CR 611.2c: These object rules and keyword removals apply to
+    // the recipient's incarnation at resolution, including when the
+    // recipient was selected as part of a battlefield-wide effect.
+    // For broadcast effects with a fixed affected set, `affected` is a Typed/Or/And
+    // filter (never SpecificObject), so affected_recipient is None.
+    // For split RemoveKeyword broadcasts, `affected` is SpecificObject and we bind
+    // the recipient for the cast-offer fast path.
+    let affected_recipient = match &affected {
+        TargetFilter::SpecificObject { id }
+            if modifications.iter().any(|modification| {
+                is_live_object_rule_effect(modification)
+                    || matches!(modification, ContinuousModification::RemoveKeyword { .. })
+                    || crate::game::layers::transient_relative_blocker_filter(modification)
+                        .is_some()
+            }) =>
+        {
+            state
+                .objects
+                .get(id)
+                .map(crate::types::identifiers::ObjectIncarnationRef::from_object)
+        }
+        _ => None,
+    };
     state.add_transient_continuous_effect_inner(
         ability.source_id,
         ability.controller,
@@ -291,8 +378,14 @@ fn install_transient(
         // CR 201.5a: a granted ability's effect names the object that granted it.
         TransientContinuousEffectBindings {
             granting_object: ability.context.granting_object,
+            affected_recipient,
+            fixed_affected_set,
             ..TransientContinuousEffectBindings::default()
         },
+        bound_actor,
+        // CR 113.7a: an event deadline is bound to the creating ability's own
+        // source (or its last known information), not to whatever now holds the id.
+        Some(ability),
     )
 }
 
@@ -305,6 +398,11 @@ fn register_transient_effect(
     end_permission: Option<&EndEffectPermission>,
 ) {
     let modifications = snapshot_transient_modifications(state, ability, &static_def.modifications);
+    // CR 609.3: a latch that resolved every modification to nothing (protection
+    // from the colors of a colorless referent) leaves no effect to install.
+    if modifications.is_empty() && !static_def.modifications.is_empty() {
+        return;
+    }
     let modifications = latch_chosen_text_words(state, modifications);
     bind_transient_effect(
         state,
@@ -326,6 +424,88 @@ fn bind_transient_effect(
     end_permission: Option<&EndEffectPermission>,
     modifications: Vec<ContinuousModification>,
 ) {
+    // CR 608.2c + CR 500.7: "that turn" names the extra turn the preceding
+    // instruction of this resolution granted
+    // (`last_granted_extra_turn_ids`). When none was granted (no recipient,
+    // a count of zero) no such turn exists and no prohibition is installed.
+    // The anaphor is singular, so several granted turns are not a reading of
+    // the text either, and also install nothing. An already-bound window
+    // (defensive; the parser never emits one) passes through.
+    let bound_duration: Duration;
+    let duration: &Duration = match duration {
+        Duration::UntilEndOfGrantedTurn { turn: None } => {
+            let [granted] = state.last_granted_extra_turn_ids.as_slice() else {
+                return;
+            };
+            bound_duration = Duration::UntilEndOfGrantedTurn {
+                turn: Some(*granted),
+            };
+            &bound_duration
+        }
+        _ => duration,
+    };
+    // CR 109.5: resolve the def's bound subject role once — every arm below
+    // installs the same def, so the resolved actor is identical for all of
+    // them. `controller_ref_player` is the shared single-ref resolver; an
+    // unresolvable role fails closed to `None` (object-wide bar).
+    let bound_actor = static_def.bound_actor.as_ref().and_then(|role| {
+        crate::game::filter::controller_ref_player(
+            state,
+            ability.source_id,
+            Some(ability.controller),
+            Some(ability),
+            role,
+        )
+    });
+
+    // CR 608.2b + CR 611.2c: bind the library owner while the announced
+    // target is available. The grantee and duration live on the player-scoped
+    // effect, whose permission follows the top card even after the source leaves.
+    let mut modifications = modifications;
+    let original_modification_count = modifications.len();
+    let mut has_library_permission = false;
+    modifications.retain_mut(|modification| {
+        let ContinuousModification::AddStaticMode {
+            mode:
+                StaticMode::MayLookAtTopOfLibrary { library }
+                | StaticMode::TopOfLibraryCastPermission { library, .. },
+        } = modification
+        else {
+            return true;
+        };
+        let Some(id) = filter::controller_ref_player(
+            state,
+            ability.source_id,
+            Some(ability.controller),
+            Some(ability),
+            library,
+        ) else {
+            return false;
+        };
+        *library = ControllerRef::SpecificPlayer { id };
+        has_library_permission = true;
+        true
+    });
+    if modifications.is_empty() && original_modification_count != 0 {
+        return;
+    }
+    if has_library_permission {
+        install_transient(
+            state,
+            end_permission,
+            ability,
+            duration.clone(),
+            TargetFilter::SpecificPlayer {
+                id: ability.controller,
+            },
+            modifications,
+            static_def.condition.clone(),
+            bound_actor,
+            None,
+        );
+        return;
+    }
+
     // CR 708.5: A duration-bound "you may look at face-down [permanents] you don't
     // control any time" permission (Lumbering Laundry) is a *player-scoped* look
     // permission, not an object grant. Unlike a pump or keyword grant, the set of
@@ -355,6 +535,8 @@ fn bind_transient_effect(
                 affected,
                 modifications,
                 static_def.condition.clone(),
+                bound_actor,
+                None,
             );
             return;
         }
@@ -392,6 +574,8 @@ fn bind_transient_effect(
                 affected,
                 modifications,
                 static_def.condition.clone(),
+                bound_actor,
+                None,
             );
             return;
         }
@@ -425,6 +609,8 @@ fn bind_transient_effect(
                 affected,
                 modifications,
                 static_def.condition.clone(),
+                bound_actor,
+                None,
             );
             return;
         }
@@ -454,13 +640,14 @@ fn bind_transient_effect(
     // current controller, so a Kardur that changes controller mid-window does
     // not flip the bound population onto its new controller's opponents.
     //
-    // The inherited-target guard is a shape check, not a card check: no printed
-    // card reaches it today (both members carry a broadcast `Typed` filter), but
+    // Admission is `affected_keeps_live_filter`, a shape check, not a card check:
+    // both printed members carry a broadcast `Typed` filter, but
     // `subject::static_affected_for_application` returns `TargetFilter::ParentTarget`
     // whenever the subject is a chosen target, and a `ParentTarget` TCE is
     // exactly what the broadcast arm below refuses. Falling through lets the
     // chosen-targets arms bind the single named object — correct for a targeted
     // grant, where CR 611.2c's dynamic-population concern does not arise.
+    // Shares its admission with the live-object-rule branch below.
     if modifications.iter().any(|m| {
         matches!(
             m,
@@ -470,7 +657,7 @@ fn bind_transient_effect(
         )
     }) {
         if let Some(affected) = static_def.affected.clone() {
-            if !generic_effect_affected_uses_inherited_targets(&affected) {
+            if affected_keeps_live_filter(&affected) {
                 install_transient(
                     state,
                     end_permission,
@@ -479,9 +666,181 @@ fn bind_transient_effect(
                     affected,
                     modifications,
                     static_def.condition.clone(),
+                    bound_actor,
+                    None,
                 );
                 return;
             }
+        }
+    }
+
+    // CR 611.2c + CR 509.1b: bare "can't be blocked" over a broadcast
+    // population (overloaded Teleportal: "Each creature you control ... can't
+    // be blocked this turn") modifies the rules of the game rather than any
+    // characteristic, so it can reach creatures that enter after resolution
+    // (the printed ruling: creatures controlled when blockers are chosen
+    // can't be blocked). Keep the affected filter INTACT on one TCE so the
+    // layer pass re-evaluates WHICH OBJECTS it matches every derivation,
+    // instead of letting the broadcast branch below freeze it to a
+    // resolution-time `SpecificObject` set. Mirrors the
+    // `MustAttackAwayFromSource` branch above; like it, this one IS grafted
+    // onto objects (bare `CantBeBlocked` is not in the layer skip list), so
+    // combat keeps reading the grafted statics and no combat change is
+    // needed.
+    //
+    // The admission is POSITIVE (`names_enumerable_population`): only a
+    // genuine broadcast population keeps its filter intact. Targeted
+    // (Distortion Strike, Invisible Woman: `affected: ParentTarget`) and
+    // self (Devourer of Memory, Aetherling, Ghostly Pilferer, Kappa
+    // Cannoneer, Lochmere Serpent, Prismari Apprentice: `affected:
+    // SelfRef`) grants name no enumerable population and fall through to
+    // their existing arms, as do the `CantBeBlockedBy` /
+    // `CantBeBlockedExceptBy` family (whose opponent-relative members keep
+    // their own live read in `combat.rs`). The positive form is
+    // load-bearing for SelfRef in particular: the inherited-targets guard
+    // does NOT list SelfRef, so a negated guard would install the self
+    // grant intact and bypass the dedicated self-reference installer
+    // below — whose `SpecificObject` binding is what zone-exit pruning
+    // removes (CR 400.7: a blinked Devourer is a new object), while the
+    // layer matcher would keep resolving an intact SelfRef by storage id.
+    if modifications.iter().any(|m| {
+        matches!(
+            m,
+            ContinuousModification::AddStaticMode {
+                mode: crate::types::statics::StaticMode::CantBeBlocked,
+            }
+        )
+    }) {
+        if let Some(affected) = static_def.affected.clone() {
+            if affected.names_enumerable_population() {
+                // CR 611.2c: a broadcast definition mixing bare evasion with
+                // characteristic/keyword grants (Glaring Spotlight: "Creatures
+                // you control gain hexproof until end of turn and can't be
+                // blocked this turn"; 2013-01-24 ruling: later creatures "won't
+                // have hexproof but they can't be blocked that turn") determines
+                // the two object sets independently. Only the evasion half keeps
+                // its filter intact for the live layer re-read; the remainder
+                // re-enters `bind_transient_effect` for resolution-time binding.
+                // Mirrors the rule/characteristic partition in the
+                // `is_live_object_rule_effect` branch below. A pure-evasion
+                // definition leaves `rest` empty and behaves as before.
+                let (live, rest): (Vec<_>, Vec<_>) = modifications.into_iter().partition(|m| {
+                    matches!(
+                        m,
+                        ContinuousModification::AddStaticMode {
+                            mode: crate::types::statics::StaticMode::CantBeBlocked,
+                        }
+                    )
+                });
+                install_transient(
+                    state,
+                    end_permission,
+                    ability,
+                    duration.clone(),
+                    affected,
+                    live,
+                    static_def.condition.clone(),
+                    bound_actor,
+                    None,
+                );
+                if !rest.is_empty() {
+                    bind_transient_effect(
+                        state,
+                        ability,
+                        static_def,
+                        target_filter,
+                        duration,
+                        end_permission,
+                        rest,
+                    );
+                }
+                return;
+            }
+        }
+    }
+
+    // CR 611.2c + CR 613.11: Keep the affected filter intact on one TCE for
+    // direct rules such as Veilstone Amulet's targeting prohibition and Hall of
+    // Echoes's legend-rule exemption. Their enforcement re-evaluates the filter
+    // so objects that enter later can qualify. CR 109.5: "you" uses the ability
+    // controller stored on the TCE. A targeted version (Vines of Vastwood) takes
+    // the chosen-target path below and binds the recipient's incarnation.
+    // Admission is `affected_keeps_live_filter`: a stack-spell description
+    // (Veil of Summer, Domri, Anarch of Bolas) stays live so spells cast after
+    // resolution are protected, while a reference recipient falls through to
+    // its incarnation-binding arm — `EventTarget` (Kashi-Tribe Warriors' "it
+    // doesn't untap during its controller's next untap step", CR 608.2k +
+    // CR 400.7) and `SelfRef` (Exert) with a `CantUntap` modification included,
+    // so a blinked recipient is not matched by storage id.
+    if let Some(affected) = static_def.affected.clone() {
+        if affected_keeps_live_filter(&affected)
+            && modifications.iter().any(is_live_object_rule_effect)
+        {
+            // CR 611.2c: determine rule-changing and characteristic-changing
+            // populations independently, even when one definition contains both.
+            let (rules, characteristics): (Vec<_>, Vec<_>) = modifications
+                .into_iter()
+                .partition(is_live_object_rule_effect);
+            install_transient(
+                state,
+                end_permission,
+                ability,
+                duration.clone(),
+                affected,
+                rules,
+                static_def.condition.clone(),
+                bound_actor,
+                None,
+            );
+            if !characteristics.is_empty() {
+                bind_transient_effect(
+                    state,
+                    ability,
+                    static_def,
+                    target_filter,
+                    duration,
+                    end_permission,
+                    characteristics,
+                );
+            }
+            return;
+        }
+    }
+
+    // CR 701.32a + CR 904.9 + CR 611.2c: A duration-bound "schemes can't be
+    // set in motion" prohibition (All in Good Time) modifies the rules of the
+    // game, and its population — the scheme deck plus the face-up scheme —
+    // lives in the command zone, which the battlefield broadcast below cannot
+    // reach (it would match zero objects and install nothing). Keep the
+    // affected filter INTACT on one TCE so the archenemy gate
+    // (`scheme_setting_in_motion_prohibited`) reads it via
+    // `transient_grants_static_mode_to_object`, which evaluates intact
+    // filters against the queried object. Mirrors the
+    // `MustAttackAwayFromSource` branch above; like `ReduceAbilityCost` (and
+    // unlike `MustAttackAwayFromSource`) it is never grafted onto objects —
+    // schemes sit outside the layer population — so it stays out of the layer
+    // skip list for the opposite reason: there is nothing to graft to.
+    if modifications.iter().any(|m| {
+        matches!(
+            m,
+            ContinuousModification::AddStaticMode {
+                mode: crate::types::statics::StaticMode::CantSetSchemeInMotion,
+            }
+        )
+    }) {
+        if let Some(affected) = static_def.affected.clone() {
+            install_transient(
+                state,
+                end_permission,
+                ability,
+                duration.clone(),
+                affected,
+                modifications,
+                static_def.condition.clone(),
+                bound_actor,
+                None,
+            );
+            return;
         }
     }
 
@@ -527,6 +886,8 @@ fn bind_transient_effect(
             },
             modifications,
             static_def.condition.clone(),
+            bound_actor,
+            None,
         );
         return;
     }
@@ -547,6 +908,8 @@ fn bind_transient_effect(
                 TargetFilter::SpecificObject { id: obj_id },
                 modifications.clone(),
                 static_def.condition.clone(),
+                bound_actor,
+                None,
             );
         }
         return;
@@ -568,12 +931,10 @@ fn bind_transient_effect(
     if matches!(target_filter, Some(TargetFilter::TriggeringSource))
         || (affected_is_triggering_source && ability.targets.is_empty())
     {
-        if let Some(TargetRef::Object(obj_id)) =
-            crate::game::targeting::resolve_event_context_target(
-                state,
-                &TargetFilter::TriggeringSource,
-                ability.source_id,
-            )
+        // CR 400.7 + CR 608.2k: a grant mutates its referent, so it binds only
+        // the incarnation the trigger event recorded (the shared authority).
+        if let Some(obj_id) =
+            crate::game::targeting::triggering_source_mutation_referent(state, ability)
         {
             install_transient(
                 state,
@@ -583,6 +944,8 @@ fn bind_transient_effect(
                 TargetFilter::SpecificObject { id: obj_id },
                 modifications,
                 static_def.condition.clone(),
+                bound_actor,
+                None,
             );
         }
         return;
@@ -597,13 +960,17 @@ fn bind_transient_effect(
     // (issue #2922: Mu Yanling +2).
     let application_filter =
         generic_effect_application_filter(target_filter, static_def.affected.as_ref());
+    // CR 608.2c: A chosen-group reader uses its restamped occurrences even
+    // when no targets survived announcement or validation.
+    let chosen_group_binding = ability.reads_chosen_group.is_some()
+        && matches!(application_filter, Some(TargetFilter::ParentTarget));
     let static_affected_references_target_player = target_filter.is_none()
         && static_def
             .affected
             .as_ref()
-            .is_some_and(crate::game::ability_utils::filter_references_target_player);
+            .is_some_and(crate::types::ability::filter_references_target_player);
     let forwarded_parent_target = ability.context.forwarded_result_context.is_some()
-        && application_filter.is_some_and(crate::game::effects::filter_refs_parent_target);
+        && application_filter.is_some_and(crate::types::ability::filter_refs_parent_target);
     let inherited_object_target = (static_def
         .affected
         .as_ref()
@@ -654,19 +1021,20 @@ fn bind_transient_effect(
     // that scan `state.transient_continuous_effects` directly.
     // A `ControllerRef::TargetPlayer` affected filter is different: its player
     // target parameterizes a broadcast object filter and is resolved below.
-    if (!ability.targets.is_empty() || forwarded_parent_target || slot_anaphor_binding)
-        && direct_binding_uses_targets
-        && !static_affected_references_target_player
+    if chosen_group_binding
+        || ((!ability.targets.is_empty() || forwarded_parent_target || slot_anaphor_binding)
+            && direct_binding_uses_targets
+            && !static_affected_references_target_player)
     {
         let skip_companion_player_target = target_filter
-            .is_some_and(crate::game::ability_utils::filter_references_target_player)
+            .is_some_and(crate::types::ability::filter_references_target_player)
             && matches!(ability.targets.first(), Some(TargetRef::Player(_)));
         for bound_filter in transient_bound_filters(
             state,
             ability,
             application_filter,
             skip_companion_player_target,
-            inherited_object_target,
+            inherited_object_target || chosen_group_binding,
         ) {
             install_transient(
                 state,
@@ -676,6 +1044,8 @@ fn bind_transient_effect(
                 bound_filter,
                 modifications.clone(),
                 static_def.condition.clone(),
+                bound_actor,
+                None,
             );
         }
         return;
@@ -694,25 +1064,24 @@ fn bind_transient_effect(
                 TargetFilter::SpecificPlayer { id: player_id },
                 modifications.clone(),
                 static_def.condition.clone(),
+                bound_actor,
+                None,
             );
         }
     };
 
     // CR 109.5 + CR 702.11c: "You and permanents you control gain hexproof" — the
     // object broadcast below cannot bind a player, so each player member of an
-    // `Or` binds through its player arm and the object members broadcast together.
+    // `Or` binds through its player arm. Object members are split per object
+    // (not grouped) to preserve the fixed affected set semantics for each recipient.
     if let Some(TargetFilter::Or { filters }) = application_filter {
-        let (players, mut objects): (Vec<_>, Vec<_>) =
+        let (players, objects): (Vec<_>, Vec<_>) =
             filters.iter().cloned().partition(binds_as_player);
         if !players.is_empty() {
-            let objects = match objects.len() {
-                0 => None,
-                1 => objects.pop(),
-                _ => Some(TargetFilter::Or { filters: objects }),
-            };
-            for member in players.into_iter().chain(objects) {
+            // Install player-scoped effects
+            for player_filter in players {
                 let split = StaticDefinition {
-                    affected: Some(member),
+                    affected: Some(player_filter),
                     ..static_def.clone()
                 };
                 bind_transient_effect(
@@ -724,6 +1093,29 @@ fn bind_transient_effect(
                     end_permission,
                     modifications.clone(),
                 );
+            }
+            // Install object-scoped effects: split each object filter per object
+            // to preserve CR 611.2c fixed affected set per recipient.
+            if !objects.is_empty() {
+                let ctx = filter::FilterContext::from_ability(ability);
+                for object_filter in objects {
+                    let object_ids = affected_object_ids(state, &object_filter, &ctx);
+                    for obj_id in object_ids {
+                        let split = StaticDefinition {
+                            affected: Some(TargetFilter::SpecificObject { id: obj_id }),
+                            ..static_def.clone()
+                        };
+                        bind_transient_effect(
+                            state,
+                            ability,
+                            &split,
+                            None,
+                            duration,
+                            end_permission,
+                            modifications.clone(),
+                        );
+                    }
+                }
             }
             return;
         }
@@ -746,21 +1138,42 @@ fn bind_transient_effect(
                 },
                 modifications.clone(),
                 static_def.condition.clone(),
+                bound_actor,
+                None,
             );
         }
-        // Pass-through: the caller already pinned a specific player.
-        // CR 800.4a: a player who left the game holds no objects.
-        Some(TargetFilter::SpecificPlayer { id }) => {
-            if crate::game::players::is_alive(state, *id) {
-                install_transient(
-                    state,
-                    end_permission,
-                    ability,
-                    duration.clone(),
-                    TargetFilter::SpecificPlayer { id: *id },
-                    modifications.clone(),
-                    static_def.condition.clone(),
-                );
+        // CR 608.2c + CR 102.1: a reference that names exactly one player binds that
+        // player. `SpecificPlayer` is already pinned. `ScopedPlayer` is "that player"
+        // of a player-iterating frame, stamped on the ability as `scoped_player`: the
+        // active player of an "on each player's turn" phase trigger (Peace in Our
+        // Time: "If they do, they can't attack this turn") or the seat of a
+        // per-player iteration. `resolve_effect_player_ref` resolves it and, unlike
+        // `effects::resolve_player_for_context_ref`, never falls back to the
+        // controller, so an unbound scope names no one and installs nothing.
+        // CR 800.4a: a player who left the game is not bound.
+        Some(player_ref @ (TargetFilter::SpecificPlayer { .. } | TargetFilter::ScopedPlayer)) => {
+            let bound =
+                crate::game::targeting::resolve_effect_player_ref(state, ability, player_ref)
+                    .filter(|id| crate::game::players::is_alive(state, *id));
+            match bound {
+                Some(id) => {
+                    install_transient(
+                        state,
+                        end_permission,
+                        ability,
+                        duration.clone(),
+                        TargetFilter::SpecificPlayer { id },
+                        modifications.clone(),
+                        static_def.condition.clone(),
+                        bound_actor,
+                        None,
+                    );
+                }
+                None => tracing::debug!(
+                    source_id = ?ability.source_id,
+                    affected = ?player_ref,
+                    "a single-player reference names no live player, so the player-scoped effect installs nothing"
+                ),
             }
         }
         // CR 104.3: "There are several ways to lose the game." + CR 119.7: "If an
@@ -844,6 +1257,8 @@ fn bind_transient_effect(
                     TargetFilter::SpecificObject { id },
                     modifications.clone(),
                     static_def.condition.clone(),
+                    bound_actor,
+                    None,
                 );
             }
         }
@@ -878,14 +1293,20 @@ fn bind_transient_effect(
                     TargetFilter::SpecificObject { id },
                     modifications.clone(),
                     static_def.condition.clone(),
+                    bound_actor,
+                    None,
                 );
             }
         }
         // TriggeringSource is handled via early short-circuit to avoid target propagation bugs.
+        // CR 730.3c: the parent's chain set as its finder reads it: the members,
+        // then the components this reader finds (D2, D7).
         Some(TargetFilter::ParentTarget) if ability.targets.is_empty() => {
             let tracked = state
                 .chain_tracked_set_id
-                .and_then(|id| state.tracked_object_sets.get(&id).cloned())
+                .map(|id| {
+                    crate::game::merge::tracked_set_found_objects(state, id, Some(ability), None)
+                })
                 .unwrap_or_default();
             for obj_id in tracked {
                 install_transient(
@@ -896,6 +1317,8 @@ fn bind_transient_effect(
                     TargetFilter::SpecificObject { id: obj_id },
                     modifications.clone(),
                     static_def.condition.clone(),
+                    bound_actor,
+                    None,
                 );
             }
         }
@@ -907,10 +1330,10 @@ fn bind_transient_effect(
         // trigger that pinned its referent into `targets` (CR 603.7c) keeps the
         // existing path.
         Some(TargetFilter::EventTarget) if ability.targets.is_empty() => {
-            for obj_id in crate::game::targeting::resolve_event_referent_permanents(
+            for obj_id in crate::game::targeting::resolve_event_referent_permanents_for(
                 state,
+                ability,
                 &TargetFilter::EventTarget,
-                ability.source_id,
             ) {
                 install_transient(
                     state,
@@ -920,6 +1343,8 @@ fn bind_transient_effect(
                     TargetFilter::SpecificObject { id: obj_id },
                     modifications.clone(),
                     static_def.condition.clone(),
+                    bound_actor,
+                    None,
                 );
             }
         }
@@ -929,36 +1354,147 @@ fn bind_transient_effect(
             }
             let filter = crate::game::effects::resolved_object_filter(state, ability, filter);
             let filter = crate::game::targeting::resolve_tracked_set_sentinel(state, filter);
-            // Broadcast filter: find matching objects at resolution time and bind each.
-            // CR 107.3a + CR 601.2b: ability-context filter evaluation.
-            let ctx = filter::FilterContext::from_ability(ability);
-            let matching: Vec<ObjectId> = state
-                .battlefield
+            // CR 611.2c: Freeze recipients when the characteristic-changing
+            // effect starts. Simple untargeted all-type grants can keep their
+            // original filter on one transient effect with a fixed recipient
+            // set. That preserves membership across layers and one identity
+            // for dependency ordering (CR 613.6 + CR 613.8b).
+            // Other grants enumerate their recipients at resolution and bind
+            // each one through SpecificObject. Keyword removal also needs that
+            // exact recipient for the cast-offer fast path.
+            let is_remove_keyword = modifications
                 .iter()
-                .filter(|obj_id| filter::matches_target_filter(state, **obj_id, &filter, &ctx))
-                .copied()
-                .collect();
-            for obj_id in matching {
-                install_transient(
-                    state,
-                    end_permission,
-                    ability,
-                    duration.clone(),
-                    TargetFilter::SpecificObject { id: obj_id },
-                    modifications.clone(),
-                    static_def.condition.clone(),
-                );
+                .any(|m| matches!(m, ContinuousModification::RemoveKeyword { .. }));
+            let has_live_object_rule = modifications.iter().any(is_live_object_rule_effect);
+            let has_all_types_grant = modifications.iter().any(|m| {
+                matches!(
+                    m,
+                    ContinuousModification::AddAllCreatureTypes
+                        | ContinuousModification::AddAllBasicLandTypes
+                        | ContinuousModification::AddAllLandTypes
+                )
+            });
+            if ability.targets.is_empty()
+                && is_simple_broadcast_filter(&filter)
+                && !has_live_object_rule
+                && has_all_types_grant
+            {
+                let ctx = filter::FilterContext::from_ability(ability);
+                let affected_ids = affected_object_ids(state, &filter, &ctx);
+                let fixed_affected_set: Vec<ObjectIncarnationRef> = affected_ids
+                    .iter()
+                    .filter_map(|id| state.objects.get(id).map(ObjectIncarnationRef::from_object))
+                    .collect();
+                if is_remove_keyword {
+                    // RemoveKeyword broadcast: split to SpecificObject for affected_recipient binding
+                    // (cast-offer fast path requires SpecificObject + affected_recipient).
+                    for obj_id in affected_ids {
+                        install_transient(
+                            state,
+                            end_permission,
+                            ability,
+                            duration.clone(),
+                            TargetFilter::SpecificObject { id: obj_id },
+                            modifications.clone(),
+                            static_def.condition.clone(),
+                            bound_actor,
+                            None,
+                        );
+                    }
+                } else {
+                    // All-creature-types (and sibling all-X types) grants:
+                    // keep filter intact on one TCE with fixed affected set.
+                    install_transient(
+                        state,
+                        end_permission,
+                        ability,
+                        duration.clone(),
+                        filter,
+                        modifications.clone(),
+                        static_def.condition.clone(),
+                        bound_actor,
+                        Some(fixed_affected_set),
+                    );
+                }
+            } else {
+                let ctx = filter::FilterContext::from_ability(ability);
+                for obj_id in affected_object_ids(state, &filter, &ctx) {
+                    install_transient(
+                        state,
+                        end_permission,
+                        ability,
+                        duration.clone(),
+                        TargetFilter::SpecificObject { id: obj_id },
+                        modifications.clone(),
+                        static_def.condition.clone(),
+                        bound_actor,
+                        None,
+                    );
+                }
             }
         }
     }
 }
 
+/// Classifies filters that the grouped all-type grant path can retain.
+/// Accepts `Typed` filters with `You`, `Opponent`, or no controller restriction
+/// and `Or`/`And` compositions whose children are all simple.
+fn is_simple_broadcast_filter(filter: &TargetFilter) -> bool {
+    match filter {
+        TargetFilter::Typed(tf) => matches!(
+            tf.controller,
+            Some(ControllerRef::You) | Some(ControllerRef::Opponent) | None
+        ),
+        TargetFilter::Or { filters } | TargetFilter::And { filters } => {
+            filters.iter().all(is_simple_broadcast_filter)
+        }
+        _ => false,
+    }
+}
+
+/// CR 611.2c + CR 109.2a: the objects `filter` names when an untargeted continuous effect begins.
+fn affected_object_ids(
+    state: &GameState,
+    filter: &TargetFilter,
+    ctx: &filter::FilterContext<'_>,
+) -> Vec<ObjectId> {
+    let permanents = state
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|obj_id| filter::matches_target_filter(state, *obj_id, filter, ctx));
+    // CR 400.1: only the per-player zones whose keyword grants the layer pass does not
+    // materialize (library, graveyard); the pass owns the rest and resets them each pass.
+    let cards = filter
+        .population_zones()
+        .into_iter()
+        .filter(|zone| {
+            filter::is_owner_scoped_zone(*zone)
+                && !crate::game::layers::layer_pass_materializes_keywords(*zone)
+        })
+        .flat_map(|zone| {
+            // CR 109.2a: only a clause that names this zone can admit a card in it, so a
+            // bare sibling clause ("creatures you control") never admits a graveyard card.
+            let clauses = filter.clauses_naming_zone(zone);
+            crate::game::targeting::zone_object_ids(state, zone)
+                .into_iter()
+                .filter(move |obj_id| {
+                    clauses.iter().any(|clause| {
+                        filter::matches_target_filter_for_zone(state, *obj_id, zone, clause, ctx)
+                    })
+                })
+        });
+    permanents.chain(cards).collect()
+}
+
 /// An application filter that `bind_transient_effect`'s non-targeted match binds to players.
+/// `ScopedPlayer` binds through the single-player arm, which it shares with `SpecificPlayer`.
 fn binds_as_player(filter: &TargetFilter) -> bool {
     match filter {
-        TargetFilter::Controller | TargetFilter::SpecificPlayer { .. } | TargetFilter::Player => {
-            true
-        }
+        TargetFilter::Controller
+        | TargetFilter::SpecificPlayer { .. }
+        | TargetFilter::ScopedPlayer
+        | TargetFilter::Player => true,
         TargetFilter::Typed(tf) => is_bare_player_typed(tf),
         TargetFilter::None
         | TargetFilter::Any
@@ -977,7 +1513,6 @@ fn binds_as_player(filter: &TargetFilter) -> bool {
         | TargetFilter::PlayerWhoChoseLabel { .. }
         | TargetFilter::PlayerMatching { .. }
         | TargetFilter::Neighbor { .. }
-        | TargetFilter::ScopedPlayer
         | TargetFilter::AttachedTo
         | TargetFilter::LastCreated
         | TargetFilter::LastRevealed
@@ -986,13 +1521,17 @@ fn binds_as_player(filter: &TargetFilter) -> bool {
         | TargetFilter::AmassedArmy
         | TargetFilter::ChosenCard
         | TargetFilter::TrackedSet { .. }
+        | TargetFilter::ChoiceResult
+        | TargetFilter::ChoiceAssignment { .. }
         | TargetFilter::TrackedSetFiltered { .. }
         | TargetFilter::ExiledBySource
         | TargetFilter::ExiledCardByIndex { .. }
         | TargetFilter::TriggeringSpellController
         | TargetFilter::TriggeringSpellOwner
+        | TargetFilter::AffectedObjectOwner
         | TargetFilter::TriggeringPlayer
         | TargetFilter::TriggeringSource
+        | TargetFilter::CastingSpell
         | TargetFilter::AttackedPlayerOrPlaneswalker
         | TargetFilter::EventTarget
         | TargetFilter::TriggeringSourceController
@@ -1009,7 +1548,7 @@ fn binds_as_player(filter: &TargetFilter) -> bool {
         | TargetFilter::PostReplacementDamageSource
         | TargetFilter::PostReplacementDamageTarget
         | TargetFilter::PostReplacementDamageTargetOwner
-        | TargetFilter::DefendingPlayer
+        | TargetFilter::DefendingPlayer { .. }
         | TargetFilter::HasChosenName
         | TargetFilter::ChosenDamageSource { .. }
         | TargetFilter::Named { .. }
@@ -1057,7 +1596,14 @@ fn transient_bound_filters(
         let Some(filter) = resolved_filter else {
             return Vec::new();
         };
-        if let Some(objects) = forwarded_result_object_targets(state, ability, filter) {
+        let forwarded_objects = if ability.reads_chosen_group.is_some()
+            && matches!(filter, TargetFilter::ParentTarget)
+        {
+            None
+        } else {
+            forwarded_result_object_targets(state, ability, filter)
+        };
+        if let Some(objects) = forwarded_objects {
             // CR 608.2c: A forward-result antecedent is independent of the
             // ability's declared targets. `ParentTargetSlot` indexes the raw
             // event-order list; broad `ParentTarget` filters only live objects
@@ -1088,6 +1634,14 @@ fn transient_bound_filters(
         // dropped (CR 400.7).
         return crate::game::effects::effect_object_targets(filter, &live_targets)
             .into_iter()
+            // CR 702.26e + CR 611.2c: a phased-out referent cannot enter the
+            // affected population when a characteristic grant begins.
+            .filter(|id| {
+                state
+                    .objects
+                    .get(id)
+                    .is_some_and(|object| object.is_phased_in())
+            })
             .map(|id| TargetFilter::SpecificObject { id })
             .collect();
     }
@@ -1167,77 +1721,6 @@ fn forwarded_result_object_targets(
         })
 }
 
-pub fn generic_effect_affected_uses_inherited_targets(filter: &TargetFilter) -> bool {
-    matches!(
-        filter,
-        TargetFilter::TriggeringSource
-            | TargetFilter::ParentTarget
-            | TargetFilter::ParentTargetSlot { .. }
-            | TargetFilter::CostPaidObject
-            // CR 701.47c: "the amassed Army" is a resolution-local single-object
-            // reference (`ResolvedAbility.amassed_army_object`), not a broadcast
-            // population — mirrors `CostPaidObject` immediately above. This
-            // routes a future "amass N, then the amassed Army gains/gets ..."
-            // continuous grant to the dedicated `amassed_army_object` arm below
-            // (mirroring the `CostPaidObject` arm) and to the matching
-            // early-return guard in the broadcast-scan arm, instead of relying
-            // on the battlefield re-scan happening to narrow to one object.
-            | TargetFilter::AmassedArmy
-    )
-}
-
-/// CR 608.2c: Choose the filter that governs *where modifications land* at
-/// resolution. The outer `GenericEffect.target` slot names what the player
-/// chose; `static_def.affected` names how that choice is bound onto objects.
-/// Inherited-reference `affected` values (`ParentTarget`, …) win over the
-/// targeting descriptor so a `target: Typed(Creature)` + `affected:
-/// ParentTarget` pair binds to the chosen creature, not every creature.
-pub fn generic_effect_application_filter<'a>(
-    target_filter: Option<&'a TargetFilter>,
-    static_affected: Option<&'a TargetFilter>,
-) -> Option<&'a TargetFilter> {
-    if static_affected.is_some_and(generic_effect_affected_uses_inherited_targets) {
-        static_affected
-    } else {
-        target_filter.or(static_affected)
-    }
-}
-
-/// CR 508.1a + CR 608.2c + CR 611.2c: SINGLE AUTHORITY for "which static on this
-/// `GenericEffect` names the population `those creatures` freezes" — shared by the
-/// parser's population-publisher routing (`oracle_effect::lower`) and the runtime's
-/// publish arm (`effects::affected_objects_from_events`) so lowering can never mark
-/// a head a publisher that resolution then declines to publish.
-///
-/// Eligible modes are the ones whose population is FROZEN at resolution rather than
-/// re-evaluated live at each future check: a coercion requirement (`MustAttack` /
-/// `MustAttackDefender`, CR 508.1a/d) or a `Continuous` grant.
-///
-/// Selection is `find_map`, NOT `find`-then-ask: a chain may carry an earlier
-/// eligible static with no application filter (a `Continuous` coercion with neither
-/// an outer `target` nor an `affected`), and taking it would suppress a later
-/// application-bearing broadcast static — so neither routing nor publishing would
-/// see the actual population. Shape mirrors the `any`-quantified sibling
-/// `is_mass_coerce_static` (`oracle_effect/mod.rs`) rather than a first-wins scan.
-pub fn generic_effect_population_filter<'a>(
-    target_filter: Option<&'a TargetFilter>,
-    static_abilities: &'a [StaticDefinition],
-) -> Option<&'a TargetFilter> {
-    static_abilities
-        .iter()
-        .filter(|static_def| {
-            matches!(
-                static_def.mode,
-                crate::types::statics::StaticMode::MustAttack
-                    | crate::types::statics::StaticMode::MustAttackDefender { .. }
-                    | crate::types::statics::StaticMode::Continuous
-            )
-        })
-        .find_map(|static_def| {
-            generic_effect_application_filter(target_filter, static_def.affected.as_ref())
-        })
-}
-
 /// CR 608.2d + CR 611.2c: the pending `Chosen` modification latches to the `Fixed` pair the controller just named, and the answer is taken so a skipped prompt can never latch a stale earlier one.
 fn latch_chosen_text_words(
     state: &mut GameState,
@@ -1281,14 +1764,31 @@ fn latch_chosen_text_words(
         .collect()
 }
 
-fn snapshot_transient_modifications(
+/// CR 608.2h + CR 611.2d: the modifications a resolution-created transient effect
+/// installs, with resolution-time values fixed. The single authority shared by
+/// `register_transient_effect` and the CR 611.2e with-entry carrier
+/// (`effects::with_entry_effect`).
+pub(crate) fn snapshot_transient_modifications(
     state: &GameState,
     ability: &ResolvedAbility,
     modifications: &[ContinuousModification],
 ) -> Vec<ContinuousModification> {
+    // The one object this effect was applied to, when that is the effect's only
+    // target. A recipient-relative quantity read against it is the quantity the
+    // effect gives that object (CR 608.2h).
+    let single_target = ability
+        .targets
+        .iter()
+        .find_map(|t| match t {
+            TargetRef::Object(id) => Some(*id),
+            TargetRef::Player(_) => None,
+        })
+        .filter(|_| ability.targets.len() == 1);
+
     modifications
         .iter()
-        .map(|modification| match modification {
+        .flat_map(|modification| latch_referent_color_protection(state, ability, modification))
+        .map(|modification| match &modification {
             ContinuousModification::AddDynamicPower { value }
                 if !quantity_expr_uses_recipient(value) =>
             {
@@ -1315,6 +1815,114 @@ fn snapshot_transient_modifications(
             {
                 ContinuousModification::SetToughness {
                     value: resolve_quantity_with_targets(state, value, ability),
+                }
+            }
+            // CR 608.2h: an effect that requires information from the game (such
+            // as the number of creatures on the battlefield) determines that
+            // answer only once, when the effect is applied. A recipient-relative
+            // dynamic P/T quantity ("+1/+1 for each OTHER attacking creature",
+            // Paladin Class level 3) is counted against the single object the
+            // effect targets here, at resolution, and fixed for the rest of the
+            // duration: a later change to the counted set does not move the
+            // bonus. This function is reached only by transient, resolution-
+            // created effects (CR 611.2d), so a printed static ability's dynamic
+            // P/T stays live and is recomputed per recipient in `game/layers.rs`.
+            // CR 608.2h
+            ContinuousModification::AddDynamicPower { value }
+                if quantity_expr_uses_recipient(value) =>
+            {
+                match single_target {
+                    Some(recipient) => ContinuousModification::AddPower {
+                        value: resolve_quantity_with_targets_and_recipient(
+                            state, value, ability, recipient,
+                        ),
+                    },
+                    // CR 611.2d: layers still need the recipient, but the
+                    // event that supplied X is available only at registration.
+                    None => ContinuousModification::AddDynamicPower {
+                        value: snapshot_resolution_context_quantity(value, state, ability),
+                    },
+                }
+            }
+            // CR 608.2h
+            ContinuousModification::AddDynamicToughness { value }
+                if quantity_expr_uses_recipient(value) =>
+            {
+                match single_target {
+                    Some(recipient) => ContinuousModification::AddToughness {
+                        value: resolve_quantity_with_targets_and_recipient(
+                            state, value, ability, recipient,
+                        ),
+                    },
+                    None => ContinuousModification::AddDynamicToughness {
+                        value: snapshot_resolution_context_quantity(value, state, ability),
+                    },
+                }
+            }
+            // CR 608.2h
+            ContinuousModification::SetPowerDynamic { value }
+                if quantity_expr_uses_recipient(value) =>
+            {
+                match single_target {
+                    Some(recipient) => ContinuousModification::SetPower {
+                        value: resolve_quantity_with_targets_and_recipient(
+                            state, value, ability, recipient,
+                        ),
+                    },
+                    None => ContinuousModification::SetPowerDynamic {
+                        value: snapshot_resolution_context_quantity(value, state, ability),
+                    },
+                }
+            }
+            // CR 608.2h
+            ContinuousModification::SetToughnessDynamic { value }
+                if quantity_expr_uses_recipient(value) =>
+            {
+                match single_target {
+                    Some(recipient) => ContinuousModification::SetToughness {
+                        value: resolve_quantity_with_targets_and_recipient(
+                            state, value, ability, recipient,
+                        ),
+                    },
+                    None => ContinuousModification::SetToughnessDynamic {
+                        value: snapshot_resolution_context_quantity(value, state, ability),
+                    },
+                }
+            }
+            ContinuousModification::AddDynamicKeyword { kind, value } => {
+                ContinuousModification::AddDynamicKeyword {
+                    kind: kind.clone(),
+                    value: snapshot_resolution_context_quantity(value, state, ability),
+                }
+            }
+            // CR 702.16k + CR 608.2c + CR 608.2h: "you gain protection from that
+            // player" (Eon Frolicker) names the player targeted by the enclosing
+            // ability. The declared-target anaphor is fixed to that concrete
+            // player when the effect is applied, so the grant stops depending on
+            // the resolving ability's target list afterwards. No player target
+            // (or a player target that was illegal on resolution, CR 608.2b)
+            // leaves the payload unchanged: it matches nothing, per CR 609.3.
+            ContinuousModification::AddKeyword {
+                keyword:
+                    crate::types::keywords::Keyword::Protection(
+                        crate::types::keywords::ProtectionTarget::FromPlayer(
+                            crate::types::ability::ControllerRef::TargetPlayer
+                            | crate::types::ability::ControllerRef::TargetOpponent,
+                        ),
+                    ),
+            } => {
+                match crate::game::filter::target_player_from_ability_or_root(state, Some(ability))
+                {
+                    Some(player_id) => ContinuousModification::AddKeyword {
+                        keyword: crate::types::keywords::Keyword::Protection(
+                            crate::types::keywords::ProtectionTarget::FromPlayer(
+                                crate::types::ability::ControllerRef::SpecificPlayer {
+                                    id: player_id,
+                                },
+                            ),
+                        ),
+                    },
+                    None => modification.clone(),
                 }
             }
             // CR 613.1f + CR 608.2c: the reanimator-Aura's granted Enchant restriction
@@ -1445,51 +2053,85 @@ fn snapshot_transient_modifications(
         .collect()
 }
 
+/// CR 702.16i + CR 608.2h: "protection from each of that creature's colors"
+/// (Éowyn, Fearless Knight; Samite Elder) is one protection ability per color
+/// the referenced object has, determined once, when the effect is applied. The
+/// referent is read as announced: still on the battlefield, its current colors
+/// (Samite Elder); gone, its colors as it last existed there (Éowyn's ruling).
+/// A referent with no colors, or none at all, adds nothing (CR 609.3). Every
+/// other modification passes through unchanged.
+fn latch_referent_color_protection(
+    state: &GameState,
+    ability: &ResolvedAbility,
+    modification: &ContinuousModification,
+) -> Vec<ContinuousModification> {
+    let ContinuousModification::AddKeyword {
+        keyword:
+            crate::types::keywords::Keyword::Protection(
+                crate::types::keywords::ProtectionTarget::EachColor(
+                    crate::types::keywords::ProtectionColorSet::ColorsOf(referent),
+                ),
+            ),
+    } = modification
+    else {
+        return vec![modification.clone()];
+    };
+    let ids = forwarded_result_object_targets(state, ability, referent).unwrap_or_else(|| {
+        crate::game::targeting::resolved_object_ids_for_filter(state, ability, referent)
+    });
+    let Some(&id) = ids.first() else {
+        return Vec::new();
+    };
+    let grants = |colors: &[crate::types::mana::ManaColor]| {
+        colors
+            .iter()
+            .map(|&color| ContinuousModification::AddKeyword {
+                keyword: crate::types::keywords::Keyword::Protection(
+                    crate::types::keywords::ProtectionTarget::Color(color),
+                ),
+            })
+            .collect()
+    };
+    match ability.occurrence_pin_for(id) {
+        // A targeted referent: the incarnation announced for it, live while it
+        // is still that object, else its exit snapshot.
+        Some(pin) => {
+            crate::game::keywords::protection_source(state, Some(id), Some(pin.incarnation))
+                .with_colors(grants)
+        }
+        // An unpinned referent (a forwarded result) is read live only while it
+        // is still on the battlefield; once gone, from its last known colors.
+        None => match state.objects.get(&id) {
+            Some(object) if object.zone == crate::types::zones::Zone::Battlefield => {
+                object.with_effective_colors(grants)
+            }
+            _ => state
+                .lki_cache
+                .get(&id)
+                .map(|lki| grants(&lki.colors))
+                .unwrap_or_default(),
+        },
+    }
+}
+
 /// CR 611.2d: A resolving spell/ability that creates a continuous effect with a
 /// variable X determines that variable's value only once, on resolution.
 ///
-/// Walks a `QuantityExpr` tree and replaces every resolution-context leaf —
-/// currently only `QuantityRef::EventContextAmount`, which "where X is the
-/// result" of a preceding die roll (CR 706.2) compiles to — with a constant
-/// `Fixed`. The amount is read from the most recent amount-yielding event in
-/// this resolution's `events` slice (the `RollDie` sub-ability resolved one
-/// step earlier, so its `GameEvent::DieRolled` is present).
-///
-/// Persistent game-state refs (`ObjectCount`, `LifeTotal`, `Power`, …) are left
-/// UNTOUCHED so CDA-style "+1/+1 for each X" continuous mods keep their dynamic
-/// behavior — only resolution-context refs, which read transient context that
-/// is gone by the next layer recompute, are snapshotted.
-///
-/// ORDERING INVARIANT — read before re-timing die-roll emission. The "resolved
-/// one step earlier" assumption above is NOT free once a CR 706.6 ignore
-/// replacement (Barbarian Class, Pixie Guide, Wyll) is in play: emission is then
-/// deferred past a `SelectDieRolls` action boundary, and this scan runs against
-/// whatever the vec holds at registration time.
-///
-/// What preserves it is `WaitingFor::DieKeepChoice`'s membership in
-/// `waits_for_resolution_choice` (`game/effects/mod.rs`): the effect chain
-/// suspends at the keep-choice, so this `GenericEffect` registration is stashed
-/// and drained only AFTER `resume_after_ignore` has pushed the survivors'
-/// `DieRolled` events. Remove that arm and the `debug_assert!` below trips in
-/// debug — while RELEASE builds silently register a permanent +0/+0, because
-/// CR 611.2d freezes X once on resolution and the layer system never re-resolves
-/// it.
-///
-/// NOTE FOR CENSUS-TAKERS: this consumer reads `DieRolled` INDIRECTLY, through
-/// `extract_amount_from_event` (`game/targeting.rs`). A `grep -rn 'DieRolled'`
-/// CANNOT see it. Enumerate die-result readers by the predicate "reads a die
-/// result out of an events slice", and grep `extract_amount_from_event` call
-/// sites as a second axis. Sibling consumer at `game/contraptions.rs`
-/// (`recent_roll_difference`).
-fn snapshot_resolution_context_quantity(expr: &QuantityExpr, events: &[GameEvent]) -> QuantityExpr {
+/// CR 608.2h + CR 706.4: snapshot only transient leaves. The resolution
+/// context owns the triggering event and any preceding die result, even
+/// across a priority pass. A die keep choice must suspend registration
+/// until the kept result is published. Output events may be unrelated.
+/// Persistent and recipient-dependent leaves remain available to layers.
+fn snapshot_resolution_context_quantity(
+    expr: &QuantityExpr,
+    state: &GameState,
+    ability: &ResolvedAbility,
+) -> QuantityExpr {
     match expr {
         QuantityExpr::Ref {
             qty: QuantityRef::EventContextAmount,
         } => {
-            let amount = events
-                .iter()
-                .rev()
-                .find_map(crate::game::targeting::extract_amount_from_event);
+            let amount = crate::game::quantity::determined_event_context_amount(state, ability);
             // GAP-3 silent-failure guard: an `EventContextAmount` leaf with no
             // source event in this resolution would snapshot to 0 and silently
             // produce a +0/+0 pump. On a silent-failure-remediation branch that
@@ -1497,56 +2139,66 @@ fn snapshot_resolution_context_quantity(expr: &QuantityExpr, events: &[GameEvent
             debug_assert!(
                 amount.is_some(),
                 "snapshot_resolution_context_quantity: EventContextAmount leaf found no \
-                 source event in the resolution events slice",
+                 source event in the resolution context",
             );
             QuantityExpr::Fixed {
                 value: amount.unwrap_or(0),
             }
         }
+        QuantityExpr::Ref {
+            qty:
+                QuantityRef::LifeGained {
+                    basis: crate::types::ability::LifeGainBasis::TriggeringEvent,
+                },
+        } => QuantityExpr::Fixed {
+            value: resolve_quantity_with_targets(state, expr, ability),
+        },
         QuantityExpr::Ref { .. } | QuantityExpr::Fixed { .. } => expr.clone(),
         QuantityExpr::DivideRounded {
             inner,
             divisor,
             rounding,
         } => QuantityExpr::DivideRounded {
-            inner: Box::new(snapshot_resolution_context_quantity(inner, events)),
+            inner: Box::new(snapshot_resolution_context_quantity(inner, state, ability)),
             divisor: *divisor,
             rounding: *rounding,
         },
         QuantityExpr::Offset { inner, offset } => QuantityExpr::Offset {
-            inner: Box::new(snapshot_resolution_context_quantity(inner, events)),
+            inner: Box::new(snapshot_resolution_context_quantity(inner, state, ability)),
             offset: *offset,
         },
         QuantityExpr::ClampMin { inner, minimum } => QuantityExpr::ClampMin {
-            inner: Box::new(snapshot_resolution_context_quantity(inner, events)),
+            inner: Box::new(snapshot_resolution_context_quantity(inner, state, ability)),
             minimum: *minimum,
         },
         QuantityExpr::Multiply { factor, inner } => QuantityExpr::Multiply {
             factor: *factor,
-            inner: Box::new(snapshot_resolution_context_quantity(inner, events)),
+            inner: Box::new(snapshot_resolution_context_quantity(inner, state, ability)),
         },
         QuantityExpr::Sum { exprs } => QuantityExpr::Sum {
             exprs: exprs
                 .iter()
-                .map(|e| snapshot_resolution_context_quantity(e, events))
+                .map(|e| snapshot_resolution_context_quantity(e, state, ability))
                 .collect(),
         },
         QuantityExpr::Max { exprs } => QuantityExpr::Max {
             exprs: exprs
                 .iter()
-                .map(|e| snapshot_resolution_context_quantity(e, events))
+                .map(|e| snapshot_resolution_context_quantity(e, state, ability))
                 .collect(),
         },
         QuantityExpr::UpTo { max } => QuantityExpr::UpTo {
-            max: Box::new(snapshot_resolution_context_quantity(max, events)),
+            max: Box::new(snapshot_resolution_context_quantity(max, state, ability)),
         },
         QuantityExpr::Power { base, exponent } => QuantityExpr::Power {
             base: *base,
-            exponent: Box::new(snapshot_resolution_context_quantity(exponent, events)),
+            exponent: Box::new(snapshot_resolution_context_quantity(
+                exponent, state, ability,
+            )),
         },
         QuantityExpr::Difference { left, right } => QuantityExpr::Difference {
-            left: Box::new(snapshot_resolution_context_quantity(left, events)),
-            right: Box::new(snapshot_resolution_context_quantity(right, events)),
+            left: Box::new(snapshot_resolution_context_quantity(left, state, ability)),
+            right: Box::new(snapshot_resolution_context_quantity(right, state, ability)),
         },
     }
 }
@@ -1560,7 +2212,7 @@ fn snapshot_resolution_context_quantity(expr: &QuantityExpr, events: &[GameEvent
 /// cost {X} less … where X is the amount of life you lost/gained this turn"),
 /// CR 611.2d requires X to be determined exactly once, on resolution — not
 /// re-read at each later cast. The parser lowers X as
-/// `ModifyCost { amount, dynamic_count: Some(LifeLostThisTurn/…), .. }`, where
+/// `ModifyCost { amount, dynamic_count: Some(LifeLost/…), .. }`, where
 /// the effective reduction is `amount * resolve_quantity(dynamic_count)`
 /// (casting.rs::collect_self_cost_modifiers). We resolve that multiplier here
 /// and fold it into a concrete `amount` (via [`ManaCost::scaled`], matching the
@@ -1597,12 +2249,15 @@ fn defended_scope_uses_source_controller_anchor(
 
     match filter {
         AttackTargetFilter::Player
-        | AttackTargetFilter::Planeswalker
+        | AttackTargetFilter::Planeswalker { .. }
         | AttackTargetFilter::PlayerOrPlaneswalker
         | AttackTargetFilter::Battle
         | AttackTargetFilter::PlayerOrPermanents => true,
         AttackTargetFilter::Owner
         | AttackTargetFilter::OwnerOrPlaneswalker
+        // CR 508.6: source-OBJECT relative like `Owner` — the history belongs to
+        // the permanent carrying the restriction, not to its controller.
+        | AttackTargetFilter::PlayerAttackedBySourceThisTurn
         | AttackTargetFilter::Monarch => false,
     }
 }
@@ -1610,18 +2265,121 @@ fn defended_scope_uses_source_controller_anchor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::game_object::ObjectIncarnationRefExt;
+    use crate::game::object_reads::Reader;
     use crate::game::zones::create_object;
     use crate::types::ability::{
         BasicLandType, ChoiceValue, ChosenSubtypeKind, ContinuousModification, ControllerRef,
-        Duration, QuantityExpr, QuantityRef, StaticDefinition, TargetFilter, TypedFilter,
+        Duration, QuantityExpr, QuantityRef, StaticDefinition, TargetFilter, TargetRef,
+        TypedFilter,
     };
     use crate::types::card_type::{CoreType, SubtypeSet};
     use crate::types::events::GameEvent;
     use crate::types::game_state::{StackEntry, StackEntryKind};
     use crate::types::identifiers::{CardId, ObjectIncarnationRef, TrackedSetId};
-    use crate::types::keywords::Keyword;
+    use crate::types::keywords::{Keyword, ProtectionTarget};
     use crate::types::player::PlayerId;
+    use crate::types::triggers::AttackTargetFilter;
     use crate::types::zones::Zone;
+
+    /// CR 611.2c + CR 400.7: the live-filter admission keeps every DESCRIPTION
+    /// intact — battlefield classes and stack-spell populations alike, whose
+    /// legs need not be battlefield-enumerable — and routes every REFERENCE to
+    /// its incarnation-binding arm.
+    #[test]
+    fn live_filter_admission_keeps_descriptions_and_binds_references() {
+        let you = || TargetFilter::Typed(TypedFilter::default().controller(ControllerRef::You));
+        let descriptions = [
+            // Veil of Summer: "Spells you control can't be countered this turn."
+            TargetFilter::And {
+                filters: vec![TargetFilter::StackSpell, you()],
+            },
+            TargetFilter::StackSpell,
+            you(),
+            // Rhonas's Last Stand: "Lands you control don't untap ..."
+            TargetFilter::Typed(TypedFilter::land().controller(ControllerRef::You)),
+            TargetFilter::Typed(TypedFilter::creature()),
+        ];
+        for affected in &descriptions {
+            assert!(
+                affected_keeps_live_filter(affected),
+                "{affected:?} describes objects and must stay live"
+            );
+        }
+        let references = [
+            TargetFilter::SelfRef,
+            TargetFilter::EventTarget,
+            TargetFilter::ParentTarget,
+            TargetFilter::TriggeringSource,
+            TargetFilter::CostPaidObject,
+            TargetFilter::AmassedArmy,
+        ];
+        for affected in &references {
+            assert!(
+                !affected_keeps_live_filter(affected),
+                "{affected:?} refers to a resolution-local object and must bind"
+            );
+        }
+    }
+
+    /// CR 508.1c: the subtype-defended scope is controller-anchored
+    /// (the matcher compares against `source_controller`), not
+    /// owner-anchored like `Owner`.
+    #[test]
+    fn subtype_planeswalkers_scope_uses_source_controller_anchor() {
+        assert!(
+            defended_scope_uses_source_controller_anchor(&AttackTargetFilter::Planeswalker {
+                subtype: Some("Jace".to_string())
+            }),
+            "Planeswalker {{ subtype: Some }} compares against source_controller"
+        );
+        // Reach-guards: the anchor classifier still separates the two families.
+        assert!(defended_scope_uses_source_controller_anchor(
+            &AttackTargetFilter::Planeswalker { subtype: None }
+        ));
+        assert!(!defended_scope_uses_source_controller_anchor(
+            &AttackTargetFilter::Owner
+        ));
+    }
+
+    /// CR 702.16k + CR 608.2c + CR 608.2h: "you gain protection from that
+    /// player" is fixed to the declared player target when the effect is
+    /// applied; with no player target (or only an object target) the payload is
+    /// left unchanged and matches nothing (CR 609.3).
+    #[test]
+    fn player_protection_from_that_player_latches_the_declared_target() {
+        let state = GameState::new_two_player(42);
+        let modifications = [ContinuousModification::AddKeyword {
+            keyword: Keyword::Protection(ProtectionTarget::FromPlayer(ControllerRef::TargetPlayer)),
+        }];
+
+        let mut ability = ResolvedAbility::new(
+            Effect::NoOp,
+            vec![TargetRef::Player(PlayerId(1))],
+            ObjectId(100),
+            PlayerId(0),
+        );
+        let latched = snapshot_transient_modifications(&state, &ability, &modifications);
+        assert!(matches!(
+            latched[0],
+            ContinuousModification::AddKeyword {
+                keyword: Keyword::Protection(ProtectionTarget::FromPlayer(
+                    ControllerRef::SpecificPlayer { id: PlayerId(1) }
+                ))
+            }
+        ));
+
+        ability.targets = vec![TargetRef::Object(ObjectId(7))];
+        let unchanged = snapshot_transient_modifications(&state, &ability, &modifications);
+        assert!(matches!(
+            unchanged[0],
+            ContinuousModification::AddKeyword {
+                keyword: Keyword::Protection(ProtectionTarget::FromPlayer(
+                    ControllerRef::TargetPlayer
+                ))
+            }
+        ));
+    }
 
     #[test]
     fn quantity_quality_static_condition_for_ability_resolves_targets() {
@@ -1848,10 +2606,10 @@ mod tests {
             let creature = state.objects.get_mut(&recipient).unwrap();
             creature.card_types.core_types.push(CoreType::Creature);
             creature.base_card_types = creature.card_types.clone();
-            creature.power = Some(2);
-            creature.toughness = Some(2);
-            creature.base_power = Some(2);
-            creature.base_toughness = Some(2);
+            creature.set_power(Some(2));
+            creature.set_toughness(Some(2));
+            creature.set_copiable_base_power(Some(2));
+            creature.set_copiable_base_toughness(Some(2));
             creature.summoning_sick = false;
         }
 
@@ -2033,10 +2791,10 @@ mod tests {
             let creature = state.objects.get_mut(&attacker).unwrap();
             creature.card_types.core_types.push(CoreType::Creature);
             creature.base_card_types = creature.card_types.clone();
-            creature.power = Some(2);
-            creature.toughness = Some(2);
-            creature.base_power = Some(2);
-            creature.base_toughness = Some(2);
+            creature.set_power(Some(2));
+            creature.set_toughness(Some(2));
+            creature.set_copiable_base_power(Some(2));
+            creature.set_copiable_base_toughness(Some(2));
             creature.base_keywords.push(Keyword::Flying);
             creature.keywords.push(Keyword::Flying);
             creature.summoning_sick = false;
@@ -2138,6 +2896,8 @@ mod tests {
             Zone::Battlefield,
         );
         let snapshot = crate::types::ability::CostPaidObjectSnapshot {
+            resolution_read_zone: None,
+            cost_origin: Default::default(),
             object_id: army,
             lki: state.objects[&army].snapshot_public_characteristics(),
             incarnation: 0,
@@ -2200,6 +2960,8 @@ mod tests {
             Zone::Exile,
         );
         let snapshot = crate::types::ability::CostPaidObjectSnapshot {
+            resolution_read_zone: None,
+            cost_origin: Default::default(),
             object_id: paid,
             lki: state.objects[&paid].snapshot_public_characteristics(),
             incarnation: 0,
@@ -2233,6 +2995,200 @@ mod tests {
         assert_eq!(
             state.transient_continuous_effects[0].affected,
             TargetFilter::SpecificObject { id: paid }
+        );
+    }
+
+    // Resolver seam witnesses. These supply competing referents explicitly;
+    // the public Kitesail tests exercise real announcement and validation.
+    // The ability is synthetic: no printed card is known to give a chosen-group
+    // rider these competing referents. The nearest is Kitesail Larcenist, whose
+    // rider lasts for as long as it remains on the battlefield.
+    fn chosen_group_binding_witness(
+        with_cost: bool,
+        with_tracked_set: bool,
+        with_forwarding: bool,
+    ) {
+        use crate::types::ability::{
+            ChosenGroupId, CostPaidObjectSnapshot, ForwardedResultContext,
+        };
+
+        let mut state = GameState::new_two_player(42);
+        let [source, chosen, competing] =
+            ["Kitesail Larcenist", "Grizzly Bears", "Sol Ring"].map(|name| {
+                create_object(
+                    &mut state,
+                    CardId(1),
+                    PlayerId(0),
+                    name.to_string(),
+                    Zone::Battlefield,
+                )
+            });
+        let mut ability = ResolvedAbility::new(
+            Effect::GenericEffect {
+                static_abilities: vec![StaticDefinition::continuous()
+                    .affected(TargetFilter::ParentTarget)
+                    .modifications(vec![ContinuousModification::AddSubtype {
+                        subtype: "Treasure".to_string(),
+                    }])],
+                duration: Some(Duration::UntilEndOfTurn),
+                target: None,
+                end_cost: None,
+            },
+            with_forwarding
+                .then_some(TargetRef::Object(chosen))
+                .into_iter()
+                .collect(),
+            source,
+            PlayerId(0),
+        );
+        ability.reads_chosen_group = Some(ChosenGroupId(1));
+        if with_cost {
+            ability.set_cost_paid_object_recursive(CostPaidObjectSnapshot {
+                resolution_read_zone: None,
+                cost_origin: Default::default(),
+                object_id: competing,
+                lki: state.objects[&competing].snapshot_public_characteristics(),
+                incarnation: 0,
+            });
+        }
+        if with_tracked_set {
+            state
+                .tracked_object_sets
+                .insert(TrackedSetId(7), vec![competing]);
+            state.chain_tracked_set_id = Some(TrackedSetId(7));
+        }
+        if with_forwarding {
+            ability.context.forwarded_result_context = Some(Box::new(
+                ForwardedResultContext::from_object_ids(&state, &[competing]),
+            ));
+        }
+
+        resolve(&mut state, &ability, &mut Vec::new()).unwrap();
+        let affected = state
+            .transient_continuous_effects
+            .iter()
+            .map(|effect| effect.affected.clone())
+            .collect::<Vec<_>>();
+        let expected = with_forwarding
+            .then_some(TargetFilter::SpecificObject { id: chosen })
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            affected, expected,
+            "the chosen group owns the rider population"
+        );
+    }
+
+    #[test]
+    fn generic_effect_chosen_group_empty_shadows_cost_paid_object() {
+        chosen_group_binding_witness(true, false, false);
+    }
+
+    #[test]
+    fn generic_effect_chosen_group_empty_shadows_tracked_set() {
+        chosen_group_binding_witness(false, true, false);
+    }
+
+    #[test]
+    fn generic_effect_chosen_group_shadows_forwarded_result() {
+        chosen_group_binding_witness(false, false, true);
+    }
+
+    /// CR 611.2c + CR 109.5 + CR 608.2k: a top-level `Or` affected union is SPLIT and each
+    /// member is recursed as its own transient effect, so the set the effect applies to is
+    /// fixed member by member when it begins. This executes the `bind_transient_effect` split
+    /// the recipient-read gate is built on: the player member ("you", CR 109.5) binds to the
+    /// controller, and the `EventTarget` member resolves against the trigger event's damage
+    /// recipient (CR 608.2k).
+    ///
+    /// SYNTHETIC FIXTURE: no printed card grants one keyword to "you and that creature". The
+    /// nearest printed text is Shalai, Voice of Plenty's "You, planeswalkers you control, and
+    /// other creatures you control have hexproof.", whose separate "You ... have hexproof"
+    /// member is the player half (CR 702.11c) and whose permanent members are the object
+    /// half (CR 702.11b). The fixture keeps that keyword and replaces the object members with
+    /// the event recipient, which isolates the one thing under test: the split binds BOTH
+    /// members instead of dropping either.
+    #[test]
+    fn transient_effect_split_binds_each_union_member_including_event_target() {
+        use crate::types::game_state::DamageRecord;
+
+        let mut state = GameState::new_two_player(42);
+        let source = create_object(
+            &mut state,
+            CardId(1),
+            PlayerId(0),
+            "Union Source".to_string(),
+            Zone::Battlefield,
+        );
+        let recipient = create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(1),
+            "Union Recipient".to_string(),
+            Zone::Battlefield,
+        );
+        for _ in 0..3 {
+            state.objects.get_mut(&source).unwrap().bump_incarnation();
+        }
+        let source_epoch = state.objects[&source].incarnation;
+        let recipient_epoch = state.objects[&recipient].incarnation;
+        state.damage_dealt_this_turn.push_back(DamageRecord {
+            source_id: source,
+            source_incarnation: Some(source_epoch),
+            target: TargetRef::Object(recipient),
+            target_incarnation: Some(recipient_epoch),
+            amount: 2,
+            is_combat: true,
+            ..Default::default()
+        });
+        state.current_trigger_event = Some(GameEvent::DamageDealt {
+            source_id: source,
+            target: TargetRef::Object(recipient),
+            amount: 2,
+            is_combat: true,
+            excess: 0,
+            source_incarnation: Some(source_epoch),
+            target_incarnation: None,
+        });
+
+        let static_def = StaticDefinition::continuous()
+            .affected(TargetFilter::Or {
+                filters: vec![TargetFilter::Controller, TargetFilter::EventTarget],
+            })
+            // CR 702.11b + CR 702.11c: hexproof is a keyword both a player and a permanent
+            // can have, so one payload is meaningful for both members of the union.
+            .modifications(vec![ContinuousModification::AddKeyword {
+                keyword: Keyword::Hexproof,
+            }]);
+        let ability = ResolvedAbility::new(
+            Effect::GenericEffect {
+                static_abilities: vec![static_def],
+                duration: Some(Duration::UntilEndOfTurn),
+                target: None,
+                end_cost: None,
+            },
+            vec![],
+            source,
+            PlayerId(0),
+        )
+        .duration(Duration::UntilEndOfTurn);
+
+        let mut events = Vec::new();
+        resolve(&mut state, &ability, &mut events).unwrap();
+
+        let affected: Vec<_> = state
+            .transient_continuous_effects
+            .iter()
+            .map(|effect| effect.affected.clone())
+            .collect();
+        assert!(
+            affected.contains(&TargetFilter::SpecificPlayer { id: PlayerId(0) }),
+            "the controller member binds through its player arm: {affected:?}"
+        );
+        assert!(
+            affected.contains(&TargetFilter::SpecificObject { id: recipient }),
+            "the event-recipient member binds through the split to the damage recipient: \
+             {affected:?}"
         );
     }
 
@@ -2406,6 +3362,123 @@ mod tests {
             state.transient_continuous_effects[0].affected,
             TargetFilter::SpecificObject { id: your_creature }
         );
+    }
+
+    /// CR 611.2c + CR 109.2a + CR 400.1: a broadcast over an `Or` binds the permanents the
+    /// whole filter names and, per clause, the cards of a per-player zone the layer pass
+    /// does not own; a bare clause never admits a graveyard card, and hand, exile and
+    /// the opponent's graveyard bind nothing. SYNTHETIC: no printed card mixes a zone-less
+    /// branch with a zone-naming one in a `GenericEffect`; the nearest is Past in Flames,
+    /// whose branches both name the graveyard.
+    #[test]
+    fn broadcast_binds_each_clause_only_in_the_zone_it_names() {
+        use crate::types::ability::{FilterProp, TypeFilter};
+
+        let mut state = GameState::new_two_player(42);
+        let source = create_object(
+            &mut state,
+            CardId(1),
+            PlayerId(0),
+            "Source".to_string(),
+            Zone::Stack,
+        );
+        let mut add = |card: u64, owner: u8, zone: Zone, core_type: CoreType| {
+            let id = create_object(
+                &mut state,
+                CardId(card),
+                PlayerId(owner),
+                format!("Card {card}"),
+                zone,
+            );
+            state
+                .objects
+                .get_mut(&id)
+                .unwrap()
+                .card_types
+                .core_types
+                .push(core_type);
+            id
+        };
+        let creature = add(2, 0, Zone::Battlefield, CoreType::Creature);
+        let battlefield_instant = add(3, 0, Zone::Battlefield, CoreType::Instant);
+        let graveyard_creature = add(4, 0, Zone::Graveyard, CoreType::Creature);
+        let graveyard_instant = add(5, 0, Zone::Graveyard, CoreType::Instant);
+        let opposing_instant = add(6, 1, Zone::Graveyard, CoreType::Instant);
+        let hand_card = add(7, 0, Zone::Hand, CoreType::Creature);
+        let exile_card = add(8, 0, Zone::Exile, CoreType::Creature);
+        assert!(
+            state.exile.contains(&exile_card),
+            "the exile card is in exile"
+        );
+        assert!(
+            state.players[0].hand.contains(&hand_card),
+            "the hand card is in hand"
+        );
+
+        let in_zone = |zone| vec![FilterProp::InZone { zone }];
+        let affected = TargetFilter::Or {
+            filters: vec![
+                TargetFilter::Typed(TypedFilter::creature().controller(ControllerRef::You)),
+                TargetFilter::Typed(
+                    TypedFilter::new(TypeFilter::Instant)
+                        .controller(ControllerRef::You)
+                        .properties(in_zone(Zone::Graveyard)),
+                ),
+                TargetFilter::Typed(
+                    TypedFilter::card()
+                        .controller(ControllerRef::You)
+                        .properties(in_zone(Zone::Hand)),
+                ),
+                TargetFilter::Typed(TypedFilter::card().properties(in_zone(Zone::Exile))),
+            ],
+        };
+        let ability = ResolvedAbility::new(
+            Effect::GenericEffect {
+                static_abilities: vec![StaticDefinition::continuous()
+                    .affected(affected)
+                    .modifications(vec![ContinuousModification::AddKeyword {
+                        keyword: Keyword::Trample,
+                    }])],
+                duration: Some(Duration::UntilEndOfTurn),
+                target: None,
+                end_cost: None,
+            },
+            vec![],
+            source,
+            PlayerId(0),
+        )
+        .duration(Duration::UntilEndOfTurn);
+
+        resolve(&mut state, &ability, &mut Vec::new()).unwrap();
+
+        let mut bound: Vec<_> = state
+            .transient_continuous_effects
+            .iter()
+            .map(|effect| effect.affected.clone())
+            .collect();
+        let mut expected = vec![
+            TargetFilter::SpecificObject { id: creature },
+            TargetFilter::SpecificObject {
+                id: graveyard_instant,
+            },
+        ];
+        let key = |filter: &TargetFilter| format!("{filter:?}");
+        bound.sort_by_key(key);
+        expected.sort_by_key(key);
+        // Reach-guards: the battlefield pass and the graveyard clause both bound a card.
+        assert_eq!(bound, expected, "bound: {bound:?}");
+        for unbound in [
+            battlefield_instant,
+            graveyard_creature,
+            opposing_instant,
+            hand_card,
+            exile_card,
+        ] {
+            assert!(
+                !bound.contains(&TargetFilter::SpecificObject { id: unbound }),
+                "{unbound:?} must not be bound"
+            );
+        }
     }
 
     #[test]
@@ -2874,6 +3947,9 @@ mod tests {
             controller: PlayerId(0),
             object_id: cast_spell,
             cast_mana_value: None,
+            cast_mana_spent: None,
+            cast_incarnation: None,
+            linked_exile: Vec::new(),
         });
 
         let static_def = StaticDefinition::continuous()
@@ -3049,6 +4125,7 @@ mod tests {
                 is_combat: true,
                 excess: 0,
                 source_incarnation: Some(source_epoch),
+                target_incarnation: None,
             });
             if blink_recipient {
                 let mut zone_events = Vec::new();
@@ -3160,6 +4237,9 @@ mod tests {
             controller: PlayerId(0),
             object_id: cast_spell,
             cast_mana_value: None,
+            cast_mana_spent: None,
+            cast_incarnation: None,
+            linked_exile: Vec::new(),
         });
 
         let static_def = StaticDefinition::continuous()
@@ -3416,10 +4496,10 @@ mod tests {
         for id in [target_creature, other_creature] {
             let obj = state.objects.get_mut(&id).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.base_power = Some(3);
-            obj.base_toughness = Some(3);
-            obj.power = Some(3);
-            obj.toughness = Some(3);
+            obj.set_copiable_base_power(Some(3));
+            obj.set_copiable_base_toughness(Some(3));
+            obj.set_power(Some(3));
+            obj.set_toughness(Some(3));
             obj.keywords.push(Keyword::Flying);
         }
 
@@ -3466,7 +4546,11 @@ mod tests {
 
         crate::game::layers::evaluate_layers(&mut state);
         assert_eq!(
-            state.objects.get(&target_creature).unwrap().power,
+            state
+                .objects
+                .get(&target_creature)
+                .unwrap()
+                .power(Reader::Outside),
             Some(1),
             "chosen creature gets -2/-0"
         );
@@ -3480,7 +4564,11 @@ mod tests {
             "chosen creature loses flying"
         );
         assert_eq!(
-            state.objects.get(&other_creature).unwrap().power,
+            state
+                .objects
+                .get(&other_creature)
+                .unwrap()
+                .power(Reader::Outside),
             Some(3),
             "non-target creature must not be debuffed"
         );
@@ -3524,8 +4612,8 @@ mod tests {
         for id in [creature_a, creature_b] {
             let obj = state.objects.get_mut(&id).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.base_power = Some(2);
-            obj.power = Some(2);
+            obj.set_copiable_base_power(Some(2));
+            obj.set_power(Some(2));
         }
 
         let static_def = StaticDefinition::continuous()
@@ -3554,8 +4642,22 @@ mod tests {
             "zero targets must not register battlefield-wide debuffs"
         );
         crate::game::layers::evaluate_layers(&mut state);
-        assert_eq!(state.objects.get(&creature_a).unwrap().power, Some(2));
-        assert_eq!(state.objects.get(&creature_b).unwrap().power, Some(2));
+        assert_eq!(
+            state
+                .objects
+                .get(&creature_a)
+                .unwrap()
+                .power(Reader::Outside),
+            Some(2)
+        );
+        assert_eq!(
+            state
+                .objects
+                .get(&creature_b)
+                .unwrap()
+                .power(Reader::Outside),
+            Some(2)
+        );
     }
 
     /// Issue #2922 end-to-end: parser output for Mu Yanling's +2 resolves onto
@@ -3591,10 +4693,10 @@ mod tests {
         for id in [target_creature, bystander] {
             let obj = state.objects.get_mut(&id).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.base_power = Some(4);
-            obj.base_toughness = Some(4);
-            obj.power = Some(4);
-            obj.toughness = Some(4);
+            obj.set_copiable_base_power(Some(4));
+            obj.set_copiable_base_toughness(Some(4));
+            obj.set_power(Some(4));
+            obj.set_toughness(Some(4));
             obj.keywords.push(Keyword::Flying);
         }
 
@@ -3640,14 +4742,28 @@ mod tests {
         );
 
         evaluate_layers(&mut state);
-        assert_eq!(state.objects.get(&target_creature).unwrap().power, Some(2));
+        assert_eq!(
+            state
+                .objects
+                .get(&target_creature)
+                .unwrap()
+                .power(Reader::Outside),
+            Some(2)
+        );
         assert!(!state
             .objects
             .get(&target_creature)
             .unwrap()
             .keywords
             .contains(&Keyword::Flying));
-        assert_eq!(state.objects.get(&bystander).unwrap().power, Some(4));
+        assert_eq!(
+            state
+                .objects
+                .get(&bystander)
+                .unwrap()
+                .power(Reader::Outside),
+            Some(4)
+        );
         assert!(state
             .objects
             .get(&bystander)
@@ -3696,10 +4812,10 @@ mod tests {
         for id in [kithkin, non_kithkin] {
             let obj = state.objects.get_mut(&id).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.base_power = Some(2);
-            obj.base_toughness = Some(2);
-            obj.power = Some(2);
-            obj.toughness = Some(2);
+            obj.set_copiable_base_power(Some(2));
+            obj.set_copiable_base_toughness(Some(2));
+            obj.set_power(Some(2));
+            obj.set_toughness(Some(2));
         }
         // Only the first creature is a Kithkin.
         state
@@ -3742,12 +4858,16 @@ mod tests {
 
         // Both controlled creatures gain +1/+0 from the PumpAll clause.
         assert_eq!(
-            state.objects.get(&kithkin).unwrap().power,
+            state.objects.get(&kithkin).unwrap().power(Reader::Outside),
             Some(3),
             "Kithkin must get +1/+0"
         );
         assert_eq!(
-            state.objects.get(&non_kithkin).unwrap().power,
+            state
+                .objects
+                .get(&non_kithkin)
+                .unwrap()
+                .power(Reader::Outside),
             Some(3),
             "non-Kithkin must also get +1/+0"
         );
@@ -4161,6 +5281,203 @@ mod tests {
                 &state,
                 PlayerId(0)
             )
+        );
+    }
+
+    /// CR 608.2c + CR 102.1: Peace in Our Time ("At the beginning of combat on each
+    /// player's turn, that player may draw a card. If they do, they can't attack this
+    /// turn and you put a peace counter on this enchantment.") lowers "they can't
+    /// attack this turn" to a `GenericEffect` whose static's `affected` is
+    /// `ScopedPlayer`. It binds the player the trigger stamped as `scoped_player`, as
+    /// `SpecificPlayer`, and never the controller. The shared single-player arm still
+    /// binds a pinned live `SpecificPlayer`. CR 800.4a: a player who left the game is
+    /// bound by neither reference.
+    ///
+    /// REVERT-FAIL: case (b) installs nothing without the `ScopedPlayer` member of the
+    /// shared arm. Cases (a), (d) and (e) are negatives whose positive guards are (b)
+    /// and (c). Cases (c) and (d) preserve the `SpecificPlayer` arm the shared arm
+    /// replaced.
+    #[test]
+    fn generic_effect_scoped_player_affected_binds_to_that_player() {
+        use crate::game::static_abilities::player_transient_static_modes;
+
+        /// Resolve Peace in Our Time's ban on a fresh two-player board. P0 controls the
+        /// source, `scoped_player` is the stamp the phase trigger writes, and
+        /// `p1_eliminated` removes P1 from the game first.
+        fn resolve_ban(
+            affected: TargetFilter,
+            scoped_player: Option<PlayerId>,
+            p1_eliminated: bool,
+        ) -> (GameState, ObjectId) {
+            let mut state = GameState::new_two_player(42);
+            state.players[1].is_eliminated = p1_eliminated;
+            let source = create_object(
+                &mut state,
+                CardId(1),
+                PlayerId(0),
+                "Peace in Our Time".to_string(),
+                Zone::Battlefield,
+            );
+            let ban = StaticDefinition::new(StaticMode::CantAttack)
+                .affected(affected)
+                .modifications(vec![ContinuousModification::AddStaticMode {
+                    mode: StaticMode::CantAttack,
+                }]);
+            let mut ability = ResolvedAbility::new(
+                Effect::GenericEffect {
+                    static_abilities: vec![ban],
+                    duration: Some(Duration::UntilEndOfTurn),
+                    target: None,
+                    end_cost: None,
+                },
+                vec![],
+                source,
+                PlayerId(0),
+            )
+            .duration(Duration::UntilEndOfTurn);
+            ability.scoped_player = scoped_player;
+
+            let mut events = Vec::new();
+            resolve(&mut state, &ability, &mut events).unwrap();
+            (state, source)
+        }
+
+        // (b) The scoped player is bound, and the controller is not.
+        let (state, source) = resolve_ban(TargetFilter::ScopedPlayer, Some(PlayerId(1)), false);
+        assert_eq!(state.transient_continuous_effects.len(), 1);
+        assert_eq!(
+            state.transient_continuous_effects[0].affected,
+            TargetFilter::SpecificPlayer { id: PlayerId(1) },
+            "CR 102.1: \"they\" is the scoped player, whose ban binds to them"
+        );
+        assert!(
+            player_transient_static_modes(&state, PlayerId(1))
+                .any(|(carrier, mode)| carrier == source && matches!(mode, StaticMode::CantAttack)),
+            "the scoped player's CantAttack is read back with its source"
+        );
+        assert!(
+            player_transient_static_modes(&state, PlayerId(0))
+                .next()
+                .is_none(),
+            "CR 109.5: the controller is \"you\", not \"they\", so it is not banned"
+        );
+
+        // (a) An unbound scope names no one: there is no controller fallback.
+        let (state, _) = resolve_ban(TargetFilter::ScopedPlayer, None, false);
+        assert!(
+            state.transient_continuous_effects.is_empty(),
+            "an unbound scoped player installs nothing, not a ban on the controller"
+        );
+
+        // (c) Preservation: a pinned live player is still bound.
+        let (state, _) = resolve_ban(
+            TargetFilter::SpecificPlayer { id: PlayerId(1) },
+            None,
+            false,
+        );
+        assert_eq!(state.transient_continuous_effects.len(), 1);
+        assert_eq!(
+            state.transient_continuous_effects[0].affected,
+            TargetFilter::SpecificPlayer { id: PlayerId(1) }
+        );
+
+        // (d) Preservation: a pinned player who left the game is not bound.
+        let (state, _) = resolve_ban(TargetFilter::SpecificPlayer { id: PlayerId(1) }, None, true);
+        assert!(
+            state.transient_continuous_effects.is_empty(),
+            "CR 800.4a: a pinned player who left the game is not bound"
+        );
+
+        // (e) A scoped player who left the game is not bound either. The liveness
+        // filter decides this case, because the resolver's `ScopedPlayer` arm returns
+        // the stamp unchecked.
+        let (state, _) = resolve_ban(TargetFilter::ScopedPlayer, Some(PlayerId(1)), true);
+        assert!(
+            state.transient_continuous_effects.is_empty(),
+            "CR 800.4a: a scoped player who left the game is not bound"
+        );
+    }
+
+    /// CR 109.5 + CR 702.11c: a `ScopedPlayer` member of an `Or` affected filter binds as
+    /// a player. The split hands it to the single-player arm instead of broadcasting the
+    /// whole union over objects, where a player matches nothing and the member would be
+    /// dropped silently.
+    ///
+    /// SYNTHETIC: no printed card puts `ScopedPlayer` in an `Or`. The nearest printed
+    /// card is Dawn's Truce, whose `Or { Controller, Typed }` takes the same split arm:
+    /// "Gift a card (You may promise an opponent a gift as you cast this spell. If you
+    /// do, they draw a card before its other effects.) You and permanents you control
+    /// gain hexproof until end of turn. If the gift was promised, permanents you control
+    /// also gain indestructible until end of turn."
+    ///
+    /// REVERT-FAIL: with `ScopedPlayer` back among the non-player filters in
+    /// `binds_as_player`, the `Or` has no player member, the whole union is broadcast,
+    /// and no `SpecificPlayer` effect is installed.
+    #[test]
+    fn or_split_binds_a_scoped_player_member_as_a_player() {
+        let mut state = GameState::new_two_player(42);
+        let source = create_object(
+            &mut state,
+            CardId(1),
+            PlayerId(0),
+            "Source".to_string(),
+            Zone::Battlefield,
+        );
+        let creature = create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(0),
+            "Ally".to_string(),
+            Zone::Battlefield,
+        );
+        state
+            .objects
+            .get_mut(&creature)
+            .unwrap()
+            .card_types
+            .core_types
+            .push(CoreType::Creature);
+
+        let static_def = StaticDefinition::continuous()
+            .affected(TargetFilter::Or {
+                filters: vec![
+                    TargetFilter::ScopedPlayer,
+                    TargetFilter::Typed(TypedFilter::creature().controller(ControllerRef::You)),
+                ],
+            })
+            .modifications(vec![ContinuousModification::AddKeyword {
+                keyword: Keyword::Hexproof,
+            }]);
+        let mut ability = ResolvedAbility::new(
+            Effect::GenericEffect {
+                static_abilities: vec![static_def],
+                duration: Some(Duration::UntilEndOfTurn),
+                target: None,
+                end_cost: None,
+            },
+            vec![],
+            source,
+            PlayerId(0),
+        )
+        .duration(Duration::UntilEndOfTurn);
+        ability.scoped_player = Some(PlayerId(1));
+
+        let mut events = Vec::new();
+        resolve(&mut state, &ability, &mut events).unwrap();
+
+        let affected: Vec<_> = state
+            .transient_continuous_effects
+            .iter()
+            .map(|effect| effect.affected.clone())
+            .collect();
+        assert!(
+            affected.contains(&TargetFilter::SpecificObject { id: creature }),
+            "reach guard: the resolution reached the union and bound its object member: \
+             {affected:?}"
+        );
+        assert!(
+            affected.contains(&TargetFilter::SpecificPlayer { id: PlayerId(1) }),
+            "the scoped-player member binds through its player arm: {affected:?}"
         );
     }
 
@@ -4717,28 +6034,55 @@ mod tests {
 
     // ── CR 611.2d: resolution-context quantity snapshot (Hammer Helper) ──
 
-    /// CR 706.2 + CR 611.2d: an `EventContextAmount` leaf is snapshotted to the
-    /// most recent amount-yielding event — the preceding `DieRolled`'s result.
+    fn snapshot_ability() -> ResolvedAbility {
+        ResolvedAbility::new(Effect::NoOp, vec![], ObjectId(1), PlayerId(0))
+    }
+
+    /// CR 706.4 + CR 611.2d: use the published die result.
     #[test]
     fn snapshot_replaces_event_context_amount_with_die_result() {
-        let events = vec![
-            GameEvent::DieRolled {
-                player_id: PlayerId(0),
-                sides: 6,
-                result: Some(4),
-            },
-            GameEvent::EffectResolved {
-                kind: EffectKind::RollDie,
-                source_id: ObjectId(1),
-                subject: None,
-            },
-        ];
+        let mut state = GameState::new_two_player(42);
+        state.current_trigger_event = Some(GameEvent::LifeChanged {
+            player_id: PlayerId(0),
+            amount: 3,
+            new_total: Default::default(),
+            damage_source: Default::default(),
+        });
         let expr = QuantityExpr::Ref {
             qty: QuantityRef::EventContextAmount,
         };
         assert_eq!(
-            snapshot_resolution_context_quantity(&expr, &events),
+            snapshot_resolution_context_quantity(&expr, &state, &snapshot_ability()),
+            QuantityExpr::Fixed { value: 3 },
+        );
+        state.die_result_this_resolution = Some(4);
+        assert_eq!(
+            snapshot_resolution_context_quantity(&expr, &state, &snapshot_ability()),
             QuantityExpr::Fixed { value: 4 },
+        );
+    }
+
+    // CR 611.2d: only the recipient-dependent part stays live for layers.
+    #[test]
+    fn snapshot_freezes_event_in_multi_recipient_power() {
+        let mut state = GameState::new_two_player(42);
+        state.die_result_this_resolution = Some(4);
+        let recipient = QuantityExpr::Ref {
+            qty: QuantityRef::ObjectManaValue {
+                scope: crate::types::ability::ObjectScope::Recipient,
+            },
+        };
+        let pump = |amount| ContinuousModification::AddDynamicPower {
+            value: QuantityExpr::Sum {
+                exprs: vec![recipient.clone(), amount],
+            },
+        };
+        let input = pump(QuantityExpr::Ref {
+            qty: QuantityRef::EventContextAmount,
+        });
+        assert_eq!(
+            snapshot_transient_modifications(&state, &snapshot_ability(), &[input]),
+            vec![pump(QuantityExpr::Fixed { value: 4 })],
         );
     }
 
@@ -4746,17 +6090,16 @@ mod tests {
     /// context refs are snapshotted.
     #[test]
     fn snapshot_leaves_persistent_refs_unchanged() {
-        let events = vec![GameEvent::DieRolled {
-            player_id: PlayerId(0),
-            sides: 6,
-            result: Some(4),
-        }];
+        let state = GameState::new_two_player(42);
         let expr = QuantityExpr::Ref {
             qty: QuantityRef::ObjectCount {
                 filter: TargetFilter::Typed(TypedFilter::creature()),
             },
         };
-        assert_eq!(snapshot_resolution_context_quantity(&expr, &events), expr,);
+        assert_eq!(
+            snapshot_resolution_context_quantity(&expr, &state, &snapshot_ability()),
+            expr,
+        );
     }
 
     /// GAP-3 silent-failure guard: an `EventContextAmount` leaf with no source
@@ -4764,11 +6107,11 @@ mod tests {
     #[test]
     #[should_panic(expected = "EventContextAmount leaf found no source event")]
     fn snapshot_panics_on_event_context_amount_without_source_event() {
-        let events: Vec<GameEvent> = Vec::new();
+        let state = GameState::new_two_player(42);
         let expr = QuantityExpr::Ref {
             qty: QuantityRef::EventContextAmount,
         };
-        let _ = snapshot_resolution_context_quantity(&expr, &events);
+        let _ = snapshot_resolution_context_quantity(&expr, &state, &snapshot_ability());
     }
 
     /// CR 706.2 + CR 611.2d end-to-end: roll a die, then register a continuous
@@ -4794,10 +6137,10 @@ mod tests {
         {
             let obj = state.objects.get_mut(&creature).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.base_power = Some(2);
-            obj.base_toughness = Some(2);
-            obj.power = Some(2);
-            obj.toughness = Some(2);
+            obj.set_copiable_base_power(Some(2));
+            obj.set_copiable_base_toughness(Some(2));
+            obj.set_power(Some(2));
+            obj.set_toughness(Some(2));
         }
 
         // Chain: RollDie (six-sided) → GenericEffect (+X/+0, X = the result).
@@ -4845,7 +6188,7 @@ mod tests {
         assert!((1..=6).contains(&roll), "d6 result out of range: {roll}");
 
         evaluate_layers(&mut state);
-        let power_after = state.objects.get(&creature).unwrap().power;
+        let power_after = state.objects.get(&creature).unwrap().power(Reader::Outside);
         assert_eq!(
             power_after,
             Some(2 + roll),
@@ -4860,7 +6203,7 @@ mod tests {
         // Stability: a later layer recompute must not re-resolve the pump.
         evaluate_layers(&mut state);
         assert_eq!(
-            state.objects.get(&creature).unwrap().power,
+            state.objects.get(&creature).unwrap().power(Reader::Outside),
             Some(2 + roll),
             "snapshotted pump must stay stable across layer recomputes",
         );
@@ -4871,7 +6214,7 @@ mod tests {
         state.last_effect_amount = Some(99);
         evaluate_layers(&mut state);
         assert_eq!(
-            state.objects.get(&creature).unwrap().power,
+            state.objects.get(&creature).unwrap().power(Reader::Outside),
             Some(2 + roll),
             "a later effect's amount must not bleed into the snapshotted pump",
         );

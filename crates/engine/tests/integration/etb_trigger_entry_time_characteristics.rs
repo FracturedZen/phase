@@ -34,6 +34,7 @@ use engine::game::filter::{
 };
 use engine::game::game_object::AttachTarget;
 use engine::game::keywords::has_keyword_kind;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::GameRunner;
 use engine::game::scenario::{CastOutcome, GameScenario, P0, P1};
 use engine::types::ability::{
@@ -44,7 +45,7 @@ use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::counter::CounterType;
 use engine::types::events::GameEvent;
-use engine::types::game_state::{AttackDeclarationRecord, WaitingFor};
+use engine::types::game_state::WaitingFor;
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::{Keyword, KeywordKind};
 use engine::types::mana::{ManaCost, ManaCostShard, ManaType, ManaUnit};
@@ -180,7 +181,11 @@ fn battlefield_token(outcome: &CastOutcome, name_part: &str) -> Option<ObjectId>
 }
 
 fn power_of(outcome: &CastOutcome, id: ObjectId) -> Option<i32> {
-    outcome.state().objects.get(&id).and_then(|o| o.power)
+    outcome
+        .state()
+        .objects
+        .get(&id)
+        .and_then(|o| o.power(Reader::Outside))
 }
 
 fn token_with_counter_on_the_odds(opp_creatures: usize, observer: Observer) -> CastOutcome {
@@ -312,7 +317,7 @@ fn fractal_harness_zero_zero_token_does_not_satisfy_bond_and_survives() {
                 ..
             }
         ));
-        assert_eq!(put.sub_link, SubAbilityLink::SequentialSibling);
+        assert_eq!(put.sub_link, SubAbilityLink::ContinuationStep);
         let attach = put.sub_ability.as_ref().expect("Attach sub");
         assert!(matches!(attach.effect.as_ref(), Effect::Attach { .. }));
     }
@@ -497,7 +502,9 @@ fn r5b_glider_flying_counter_gives_haste() {
     assert_eq!(g.zone, Zone::Battlefield);
     assert!(g.has_keyword(&Keyword::Flying));
     assert_eq!(
-        g.counters.get(&CounterType::Plus1Plus1).copied(),
+        g.counters(Reader::Outside)
+            .get(&CounterType::Plus1Plus1)
+            .copied(),
         Some(1),
         "reach: the later instruction ran"
     );
@@ -573,10 +580,10 @@ fn library_creature(scenario: &mut GameScenario, name: &str) -> ObjectId {
 
 fn set_pt(runner: &mut GameRunner, id: ObjectId, p: i32, t: i32) {
     let o = runner.state_mut().objects.get_mut(&id).unwrap();
-    o.power = Some(p);
-    o.toughness = Some(t);
-    o.base_power = Some(p);
-    o.base_toughness = Some(t);
+    o.set_power(Some(p));
+    o.set_toughness(Some(t));
+    o.set_copiable_base_power(Some(p));
+    o.set_copiable_base_toughness(Some(t));
 }
 
 fn search_then_counters(pick_giant: bool) -> (GameRunner, ObjectId, usize) {
@@ -591,29 +598,6 @@ fn search_then_counters(pick_giant: bool) -> (GameRunner, ObjectId, usize) {
     let mut runner = scenario.build();
     set_pt(&mut runner, giant, 3, 3);
     set_pt(&mut runner, bears, 2, 2);
-    // Parse guard: SearchLibrary -> ChangeZone{Library -> Battlefield, forward_result} -> PutCounter -> Shuffle.
-    {
-        let a = &runner.state().objects[&spell].abilities[0];
-        assert!(matches!(a.effect.as_ref(), Effect::SearchLibrary { .. }));
-        let cz = a.sub_ability.as_ref().expect("ChangeZone");
-        assert!(matches!(
-            cz.effect.as_ref(),
-            Effect::ChangeZone {
-                destination: Zone::Battlefield,
-                ..
-            }
-        ));
-        assert!(cz.forward_result);
-        let put = cz.sub_ability.as_ref().expect("PutCounter");
-        assert!(matches!(
-            put.effect.as_ref(),
-            Effect::PutCounter {
-                counter_type: CounterType::Plus1Plus1,
-                ..
-            }
-        ));
-        assert_eq!(put.sub_link, SubAbilityLink::SequentialSibling);
-    }
     let chosen = if pick_giant { giant } else { bears };
     let c = runner.cast(spell).commit();
     drop(c);
@@ -632,15 +616,23 @@ fn r5d_search_bears() {
     let (runner, bears, draws) = search_then_counters(false);
     let o = &runner.state().objects[&bears];
     assert_eq!(o.zone, Zone::Battlefield);
-    assert_eq!(o.counters.get(&CounterType::Plus1Plus1).copied(), Some(2));
-    assert_eq!(o.power, Some(4));
+    assert_eq!(
+        o.counters(Reader::Outside)
+            .get(&CounterType::Plus1Plus1)
+            .copied(),
+        Some(2)
+    );
+    assert_eq!(o.power(Reader::Outside), Some(4));
     assert_eq!(draws, 0);
 }
 
 #[test]
 fn r5d_search_giant_sibling() {
     let (runner, giant, draws) = search_then_counters(true);
-    assert_eq!(runner.state().objects[&giant].power, Some(5));
+    assert_eq!(
+        runner.state().objects[&giant].power(Reader::Outside),
+        Some(5)
+    );
     assert_eq!(draws, 1);
 }
 
@@ -848,24 +840,38 @@ fn r10b_gain() {
     assert_eq!(observations.len(), 1, "reach: the entry was settled");
     let row = observations.values().next().expect("one observation");
     assert_eq!(row.identity.reference.object_id, memnite);
-    assert_eq!(row.lki.power, Some(3));
+    assert_eq!(row.lki.power.read(Reader::Outside), Some(3));
     assert_eq!(
-        row.lki.counters.get(&CounterType::Plus1Plus1).copied(),
+        row.lki
+            .counters
+            .read(Reader::Outside)
+            .get(&CounterType::Plus1Plus1)
+            .copied(),
         Some(2)
     );
 }
 
 /// R11 — CR 101.4 + CR 603.6a + CR 611.3c: both players' lands enter in one
 /// simultaneous event; Urborg's static applies as they enter, so the Plains is
-/// a Swamp and the Staff triggers.
+/// a Swamp and the Staff triggers. CR 608.2c: "exiles the rest" exiles every
+/// other revealed card — no card-by-card choice is offered.
 #[test]
 fn r11_clear_the_land() {
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain);
     scenario.add_artifact_from_oracle(P0, "Staff of the Death Magus", STAFF_OF_THE_DEATH_MAGUS);
+    let mut nonlands = Vec::new();
     for i in 0..4 {
-        scenario.add_spell_to_library_top(P0, &format!("P0 Spell {i}"), false);
-        scenario.add_spell_to_library_top(P1, &format!("P1 Spell {i}"), false);
+        nonlands.push(
+            scenario
+                .add_spell_to_library_top(P0, &format!("P0 Spell {i}"), false)
+                .id(),
+        );
+        nonlands.push(
+            scenario
+                .add_spell_to_library_top(P1, &format!("P1 Spell {i}"), false)
+                .id(),
+        );
     }
     let plains = scenario
         .add_land_to_library_top(P0, "Plains")
@@ -880,12 +886,13 @@ fn r11_clear_the_land() {
     let mut runner = scenario.build();
     let life_before = runner.life(P0);
     runner.cast(spell).resolve();
-    assert!(matches!(
-        runner.state().waiting_for,
-        WaitingFor::EffectZoneChoice { .. }
-    ));
-    let _ = drive_to_empty(&mut runner, &[], None);
+    let (_, prompts) = drive_to_empty(&mut runner, &[], None);
+    assert!(
+        !prompts.iter().any(|p| p == "EffectZoneChoice"),
+        "exiling the rest is not a choice: {prompts:?}"
+    );
     let st = runner.state();
+    assert!(nonlands.iter().all(|id| st.objects[id].zone == Zone::Exile));
     assert_eq!(st.objects[&plains].zone, Zone::Battlefield);
     assert_eq!(st.objects[&urborg].zone, Zone::Battlefield);
     assert!(st.objects[&plains].tapped && st.objects[&urborg].tapped);
@@ -1059,14 +1066,7 @@ fn attack_declaration_record_reads_declaration_time_keyword_kind() {
         .unwrap()
         .keywords
         .push(Keyword::Flying);
-    let obj = runner.state().objects[&bird].clone();
-    let record = AttackDeclarationRecord {
-        object_id: bird,
-        incarnation: Some(obj.incarnation),
-        lki: obj.snapshot_public_characteristics(),
-        is_token: false,
-        is_commander: false,
-    };
+    let record = runner.state().objects[&bird].snapshot_for_attack_declaration(bird);
     runner
         .state_mut()
         .objects

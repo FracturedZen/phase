@@ -1,32 +1,54 @@
 //! CR 608.2c + CR 405.5: which objects and players each node of a pending stack
 //! entry will act on when that entry resolves.
 
+use crate::game::object_reads::Reader;
 use std::borrow::Cow;
 
 use crate::game::ability_utils::{
     apply_instead_swap, flatten_specified_targets_in_chain, validate_targets_in_chain,
 };
-use crate::game::functioning_abilities::active_replacements;
-use crate::game::replacement::{find_applicable_replacements, replacement_registry};
+use crate::game::functioning_abilities::{active_replacements, replacement_functions_in_zone};
+use crate::game::replacement::{
+    find_applicable_replacements, live_floating_replacements, replacement_registry,
+};
 use crate::game::{stack, targeting};
 use crate::types::ability::{
-    AbilityCondition, Effect, EffectOutcomeSignal, EffectScope, ObjectScope, ResolvedAbility,
-    TapStateChange, TargetFilter, TargetRef,
+    AbilityCondition, AbilityTag, DamageContextSnapshot, Effect, EffectOutcomeSignal, EffectScope,
+    FilterProp, ObjectScope, ReplacementDefinition, ResolvedAbility, TapStateChange, TargetFilter,
+    TargetRef, TypedFilter,
 };
+use crate::types::counter::CounterType;
 use crate::types::game_state::{GameState, StackEntry, StackEntryKind};
 use crate::types::identifiers::ObjectId;
-use crate::types::proposed_event::{CounterPlacement, ProposedEvent};
+use crate::types::player::PlayerId;
+use crate::types::proposed_event::{CounterCause, CounterPlacement, ProposedEvent};
 use crate::types::replacements::ReplacementEvent;
 use crate::types::zones::Zone;
 
 /// One node of a stack entry's chain and the objects and players its resolver
 /// acts on.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NodeReach<'a> {
     /// The node as it sits on the stack.
     pub node: &'a ResolvedAbility,
     /// What the node's resolver acts on (see [`stack_entry_node_reach`]).
     pub acted_on: Vec<TargetRef>,
+    /// CR 608.2h: the bound dealer’s live or last-known characteristics.
+    pub damage_source: Option<DamageContextSnapshot>,
+    /// Amounts bound by the performed damage instruction.
+    pub damage_shares: Vec<(TargetRef, u32)>,
+}
+
+impl NodeReach<'_> {
+    /// CR 601.2d: known damage before replacement and prevention, if any.
+    pub fn damage_to(&self, target: &TargetRef) -> Option<u32> {
+        if !self.acted_on.contains(target) {
+            return None;
+        }
+        self.damage_shares
+            .iter()
+            .find_map(|(recipient, amount)| (recipient == target).then_some(*amount))
+    }
 }
 
 /// CR 608.2c: each node of `entry`'s chain (the node, then its `sub_ability`
@@ -52,22 +74,82 @@ pub struct NodeReach<'a> {
 /// `pub` so `phase-ai`'s stack readers ask the engine which objects a pending
 /// node acts on instead of re-deriving the resolvers' binding.
 pub fn stack_entry_node_reach<'a>(state: &GameState, entry: &'a StackEntry) -> Vec<NodeReach<'a>> {
+    stack_entry_node_reach_gated(state, entry, ReplacementGate::Applies)
+}
+
+/// Whether a replacement effect that may apply to a node's proposed event makes it answer
+/// nothing (CR 614.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplacementGate {
+    /// A node a replacement may apply to answers nothing.
+    Applies,
+    /// A node answers what its resolver acts on whatever replacement may apply.
+    ReadThrough,
+}
+
+/// [`stack_entry_node_reach`] with the replacement gate `gate`.
+pub(crate) fn stack_entry_node_reach_gated<'a>(
+    state: &GameState,
+    entry: &'a StackEntry,
+    gate: ReplacementGate,
+) -> Vec<NodeReach<'a>> {
+    entry_reach(state, entry, gate, None)
+}
+
+impl super::deal_damage::CombatDamageForecast<'_> {
+    /// The entry binds its own resolution context, but no instruction has
+    /// changed the functioning objects when the replacement gate runs.
+    pub fn stack_reach<'a>(&mut self, entry: &'a StackEntry) -> Vec<NodeReach<'a>> {
+        entry_reach(
+            self.original(),
+            entry,
+            ReplacementGate::Applies,
+            Some(self.prepare()),
+        )
+    }
+}
+
+fn entry_reach<'a, 'board>(
+    state: &'board GameState,
+    entry: &'a StackEntry,
+    gate: ReplacementGate,
+    replacements: Option<&crate::game::replacement::PreparedDamageReplacements<'board>>,
+) -> Vec<NodeReach<'a>> {
     let Some(root) = entry.ability() else {
         return Vec::new();
     };
+    #[cfg(feature = "test-support")]
+    crate::game::perf_counters::record_stack_entry_reach();
     let resolves_first: Vec<ObjectId> = state
         .stack
         .iter()
         .position(|e| e.id == entry.id)
         .map(|index| state.stack.iter().skip(index + 1).map(|e| e.id).collect())
         .unwrap_or_default();
-    let (board, prepared) = match resolution_board(state, entry, root) {
+    let (mut board, prepared) = match resolution_board(state, entry, root) {
         Some((board, prepared)) => (Some(board), Cow::Owned(prepared)),
         None => (None, Cow::Borrowed(root)),
     };
+    // An independent entry shares lazy static discovery across all its damage
+    // events. Only a caller with a prepared board can also seed the index.
+    let local;
+    let replacements = match replacements {
+        Some(shared) => {
+            if let Some(board) = &mut board {
+                shared.seed_index(board);
+            }
+            shared
+        }
+        None => {
+            local = crate::game::replacement::PreparedDamageReplacements::new(state);
+            &local
+        }
+    };
     let walk = Walk {
+        replacements,
         root: &prepared,
         resolves_first: &resolves_first,
+        gate,
     };
     let mut reaches = Vec::new();
     walk.push_node(
@@ -95,7 +177,7 @@ pub fn stack_entry_node_reach<'a>(state: &GameState, entry: &'a StackEntry) -> V
 /// controller), a required target that has not been chosen
 /// (`stack::has_missing_required_stack_targets`), or a CR 608.2b declared
 /// target that is no longer legal.
-fn resolution_board(
+pub(crate) fn resolution_board(
     state: &GameState,
     entry: &StackEntry,
     root: &ResolvedAbility,
@@ -173,11 +255,13 @@ impl Written {
     }
 }
 
-struct Walk<'w> {
+struct Walk<'w, 'board> {
+    replacements: &'w crate::game::replacement::PreparedDamageReplacements<'board>,
     /// The root as `resolution_board` rewrote it. The chain resolver copies its
     /// `context` to every later instruction (`apply_parent_chain_context`).
     root: &'w ResolvedAbility,
     resolves_first: &'w [ObjectId],
+    gate: ReplacementGate,
 }
 
 /// Whether a node's own instruction runs.
@@ -189,7 +273,7 @@ enum Runs {
     No,
 }
 
-impl Walk<'_> {
+impl Walk<'_, '_> {
     /// `prepared` is `node` as `resolution_board` rewrote it, and `bound` is
     /// `prepared` holding the targets it resolves with: its own, or the ones its
     /// parent hands it.
@@ -209,7 +293,7 @@ impl Walk<'_> {
             .sub_ability
             .as_deref()
             .zip(prepared.sub_ability.as_deref())
-            .filter(|(_, sub)| is_instead_override(sub));
+            .filter(|(_, sub)| super::is_instead_override(sub));
         let swap = match (board, instead) {
             (Some(board), Some((_, sub))) => self.instead_swap(board, &bound, sub, before),
             _ => Some(false),
@@ -237,6 +321,9 @@ impl Walk<'_> {
             }
             _ => Vec::new(),
         };
+        let damage_source = board
+            .filter(|_| !acted_on.is_empty())
+            .and_then(|board| super::deal_damage::bound_stack_damage_source(board, &performed));
         let written = board.and_then(|board| {
             instruction_writes(board, &performed, &acted_on, &before.written)
                 .map(|own| before.written.clone().and(own))
@@ -249,44 +336,52 @@ impl Walk<'_> {
         };
         reaches.push(NodeReach {
             node,
+            damage_source: if swapped { None } else { damage_source },
+            damage_shares: super::deal_damage::pending_damage_shares(&performed, &own),
             acted_on: own,
         });
-        let children = [
-            (node.sub_ability.as_deref(), prepared.sub_ability.as_deref()),
-            (
-                node.else_ability.as_deref(),
-                prepared.else_ability.as_deref(),
-            ),
-        ];
-        for (index, (child, prepared_child)) in children.into_iter().enumerate() {
-            debug_assert_eq!(
-                child.is_some(),
+        for (edge, child) in node.child_links() {
+            let prepared_child = prepared
+                .child_links()
+                .find_map(|(prepared_edge, child)| (prepared_edge == edge).then_some(child));
+            debug_assert!(
                 prepared_child.is_some(),
-                "the resolution rewrites keep the chain's shape"
+                "resolution rewrites keep the chain's shape"
             );
-            let (Some(child), Some(prepared_child)) = (child, prepared_child) else {
+            let Some(prepared_child) = prepared_child else {
                 continue;
             };
-            if index == 0 && instead.is_some() {
+            let sequential = match edge {
+                crate::types::game_state::ChainStep::SubAbility => true,
+                crate::types::game_state::ChainStep::ElseAbility
+                | crate::types::game_state::ChainStep::CoinFlipBranch { .. } => false,
+            };
+            if sequential && instead.is_some() {
                 // What runs in this node's place when the swap happened. The
                 // nodes below it are not answered.
                 reaches.push(NodeReach {
                     node: child,
+                    damage_shares: super::deal_damage::pending_damage_shares(
+                        &performed,
+                        &instead_answer,
+                    ),
                     acted_on: instead_answer.clone(),
+                    damage_source,
                 });
                 push_unanswered_below(child, reaches);
                 continue;
             }
-            // An `else_ability` runs when this node's condition is false or its
-            // "you may" is declined, and neither is answered.
+            // Neither an ordinary else nor an unselected coin outcome is answered.
             let handed = board
-                .filter(|_| index == 0)
+                .filter(|_| sequential)
                 .zip(written.clone())
                 .zip(handed_child(&performed, prepared_child));
             let Some(((child_board, written), child_bound)) = handed else {
                 reaches.push(NodeReach {
                     node: child,
                     acted_on: Vec::new(),
+                    damage_source: None,
+                    damage_shares: Vec::new(),
                 });
                 push_unanswered_below(child, reaches);
                 continue;
@@ -386,22 +481,25 @@ impl Walk<'_> {
                 !matches!(target, TargetRef::Object(id) if self.resolves_first.contains(id))
             })
             .collect();
-        if replacement_may_apply(board, bound, &acted_on) {
-            return Vec::new();
+        match self.gate {
+            ReplacementGate::Applies
+                if replacement_may_apply(board, bound, &acted_on, self.replacements) =>
+            {
+                Vec::new()
+            }
+            ReplacementGate::Applies | ReplacementGate::ReadThrough => acted_on,
         }
-        acted_on
     }
 }
 
 /// `node`'s subtree below it, every node answering nothing.
 fn push_unanswered_below<'a>(node: &'a ResolvedAbility, reaches: &mut Vec<NodeReach<'a>>) {
-    for child in [node.sub_ability.as_deref(), node.else_ability.as_deref()]
-        .into_iter()
-        .flatten()
-    {
+    for (_, child) in node.child_links() {
         reaches.push(NodeReach {
             node: child,
             acted_on: Vec::new(),
+            damage_source: None,
+            damage_shares: Vec::new(),
         });
         push_unanswered_below(child, reaches);
     }
@@ -419,14 +517,6 @@ fn resolves_once_as_bound(bound: &ResolvedAbility) -> bool {
     bound.player_scope.is_none()
         && !super::resolves_for_each_target_player(bound)
         && bound.repeat_for.is_none()
-}
-
-/// CR 608.2c: a node that replaces its parent's effect when its condition
-/// holds.
-fn is_instead_override(node: &ResolvedAbility) -> bool {
-    node.condition
-        .as_ref()
-        .is_some_and(AbilityCondition::is_instead_override)
 }
 
 /// A condition that reads only what the entry's context recorded when it was
@@ -492,28 +582,19 @@ fn instruction_writes(
         }),
         // CR 701.25a: surveil moves cards from its player's library to their
         // graveyard, where no replacement effect may apply to that move.
+        // CR 400.2 + CR 401.2: which cards those are is hidden, so the move is
+        // judged on public facts alone.
         Effect::Surveil { target, .. } => {
             // CR 608.2b: a declared player whose target was illegal is not affected.
             let Some(player) = super::resolve_player_for_context_ref(board, ability, target) else {
                 return Some(Written::default());
             };
-            let moves: Vec<ProposedEvent> = board
-                .players
-                .iter()
-                .filter(|candidate| candidate.id == player)
-                .flat_map(|candidate| board.library_of(candidate.id).iter())
-                .map(|id| {
-                    ProposedEvent::zone_change(
-                        *id,
-                        Zone::Library,
-                        Zone::Graveyard,
-                        Some(ability.source_id),
-                    )
-                })
+            let moves: Vec<ProposedEvent> = (!board.library_of(player).is_empty())
+                .then(|| hidden_library_move(Zone::Graveyard))
+                .into_iter()
                 .collect();
-            let replaced = moves.iter().any(|event| {
-                !find_applicable_replacements(board, event, replacement_registry()).is_empty()
-            }) || replacement_may_come_to_apply(board, &moves, before);
+            let replaced = hidden_library_move_may_be_replaced(board, player, Zone::Graveyard)
+                || replacement_may_come_to_apply(board, &moves, before);
             (!replaced).then(|| Written {
                 moved_from: vec![Zone::Library],
                 ..Written::changed()
@@ -583,10 +664,35 @@ fn replacement_may_come_to_apply(
         return false;
     }
     let registry = replacement_registry();
-    let replaces = |kind: &ReplacementEvent, host: ObjectId, event: &ProposedEvent| {
+    let replaces_kind = |kind: &ReplacementEvent, host: ObjectId, event: &ProposedEvent| {
         registry
             .get(kind)
             .is_some_and(|handler| (handler.matcher)(event, host, board))
+    };
+    let replaces = |definition: &ReplacementDefinition, host: ObjectId, event: &ProposedEvent| {
+        if !replaces_kind(&definition.event, host, event) {
+            return false;
+        }
+        // Destination zone gate (CR 614.6)
+        if let (Some(dest), ProposedEvent::ZoneChange { to, .. }) =
+            (definition.destination_zone, event)
+        {
+            if *to != dest {
+                return false;
+            }
+        }
+        // Ownership gate on known objects (CR 108.3: card ownership is immutable)
+        if let Some(object_id) = event.affected_object_id() {
+            if let Some(object) = board.objects.get(&object_id) {
+                if let Some(valid_card) = &definition.valid_card {
+                    if !evaluate_ownership_filter(valid_card, host, object.owner, board, definition)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     };
     events.iter().any(|event| {
         // `instruction_writes` records only regeneration shields, each of
@@ -594,12 +700,11 @@ fn replacement_may_come_to_apply(
         written.replacements.iter().any(|kind| {
             event
                 .affected_object_id()
-                .is_some_and(|host| replaces(kind, host, event))
+                .is_some_and(|host| replaces_kind(kind, host, event))
         }) || active_replacements(board)
-            .any(|(_, object, definition)| replaces(&definition.event, object.id, event))
-            || board.pending_damage_replacements.iter().any(|definition| {
-                !definition.is_consumed && replaces(&definition.event, ObjectId(0), event)
-            })
+            .any(|(_, object, definition)| replaces(definition, object.id, event))
+            || live_floating_replacements(board)
+                .any(|(host, definition)| replaces(definition, host, event))
     })
 }
 
@@ -671,7 +776,7 @@ fn names_resolution_product(effect: &Effect) -> bool {
             super::filter_references_tracked_set(filter)
                 || crate::game::filter::filter_contains_last_created(filter)
                 || crate::game::filter::filter_contains_last_zone_changed(filter)
-                || crate::game::filter::filter_contains(filter, &|inner| {
+                || crate::types::ability::filter_contains(filter, &|inner| {
                     matches!(inner, TargetFilter::LastRevealed)
                 })
         })
@@ -685,10 +790,183 @@ fn replacement_may_apply(
     board: &GameState,
     bound: &ResolvedAbility,
     acted_on: &[TargetRef],
+    replacements: &crate::game::replacement::PreparedDamageReplacements<'_>,
 ) -> bool {
-    proposed_events(board, bound, acted_on)
-        .iter()
-        .any(|event| !find_applicable_replacements(board, event, replacement_registry()).is_empty())
+    let hidden_move_replaced =
+        non_mill_library_edge_destination(&bound.effect).is_some_and(|destination| {
+            acted_on.iter().any(|target| {
+                matches!(target, TargetRef::Player(player)
+                    if hidden_library_move_may_be_replaced(board, *player, destination))
+            })
+        });
+    hidden_move_replaced
+        || proposed_events(board, bound, acted_on).iter().any(|event| {
+            if matches!(event, ProposedEvent::Damage { .. }) {
+                replacements.resolution_has_replacement(board, event)
+            } else {
+                !find_applicable_replacements(board, event, replacement_registry()).is_empty()
+            }
+        })
+}
+
+/// CR 701.17a: where a `Mill` node moves cards off its player's library edge
+/// without milling them (a bottom-edge move, Cellar Door; Grenzo, Dungeon
+/// Warden; or a top-edge move to a zone other than the graveyard), the zone
+/// they go to.
+fn non_mill_library_edge_destination(effect: &Effect) -> Option<Zone> {
+    match effect {
+        Effect::Mill {
+            destination,
+            position,
+            ..
+        } if !super::mill::is_mill_move(*destination, position) => Some(*destination),
+        _ => None,
+    }
+}
+
+/// A move of an unnamed card from a library to `destination`. `ObjectId(0)`
+/// names no object: it stands for a card in a hidden zone, which no answer may
+/// tell apart (see `hidden_library_move_may_be_replaced`).
+fn hidden_library_move(destination: Zone) -> ProposedEvent {
+    ProposedEvent::zone_change(ObjectId(0), Zone::Library, destination, None)
+}
+
+/// CR 400.2 + CR 401.2 + CR 614.1: whether a replacement effect may apply to
+/// moving a card from `player`'s library to `destination`, where the library
+/// is a face-down pile in a hidden zone and so which card moves is not public.
+/// The answer reads only public facts (the library's size, the game's format,
+/// and the replacement effects of objects in public zones), so neither the
+/// order nor the membership of the pile can change it.
+///
+/// The moved card's characteristics are unknown, so any replacement that could
+/// apply to some card may apply. A definition is set aside only on facts that
+/// need no knowledge of that card: its event kind, its destination zone, and
+/// a `valid_card` that names its own host, which sits in a public zone and so
+/// is not the hidden card. The definitions read are those the live candidate
+/// scan reads: those of objects in public zones, and the floating ones a
+/// resolved spell or ability left standing (CR 611.2a; Magus of the Will's "If
+/// a card would be put into your graveyard from anywhere this turn, exile that
+/// card instead"). The replacements of objects in hidden zones are not
+/// public. The resolver currently does not admit the hidden card's own
+/// from-anywhere redirect when it declares no active zones. It does admit
+/// the card's own entry replacement (CR 614.12), so a move onto the
+/// battlefield is always answered as possibly replaced.
+fn hidden_library_move_may_be_replaced(
+    board: &GameState,
+    player: PlayerId,
+    destination: Zone,
+) -> bool {
+    if board.library_of(player).is_empty() {
+        return false;
+    }
+    match destination {
+        // CR 614.12: the moved card's own entry replacements apply as it
+        // enters, and those are hidden.
+        Zone::Battlefield => return true,
+        // CR 903.9b: a commander put into a hand or library may be put into
+        // the command zone instead; whether one is in the pile is not read.
+        Zone::Hand | Zone::Library if board.format_config.command_zone => return true,
+        _ => {}
+    }
+    let event = hidden_library_move(destination);
+    let registry = replacement_registry();
+    let may_apply = |host: ObjectId, definition: &ReplacementDefinition| {
+        definition
+            .destination_zone
+            .is_none_or(|zone| zone == destination)
+            && !matches!(definition.valid_card, Some(TargetFilter::SelfRef))
+            && registry
+                .get(&definition.event)
+                .is_some_and(|handler| (handler.matcher)(&event, host, board))
+            && replacement_valid_card_admits_library_owner(definition, host, player, board)
+    };
+    active_replacements(board).any(|(_, host, definition)| {
+        host.zone.is_public()
+            && replacement_functions_in_zone(host, definition)
+            && may_apply(host.id, definition)
+    }) || live_floating_replacements(board).any(|(host, definition)| may_apply(host, definition))
+}
+
+/// Evaluates the ownership component of a replacement's `valid_card` filter
+/// against the known owner of a hidden library card (the library's owner).
+/// Evaluates the ownership component of a replacement's `valid_card` filter
+/// against the known owner of a hidden library card (the library's owner).
+/// CR 400.3 + CR 109.5: cards go to their owner's graveyard, so a replacement
+/// for "your graveyard" (Owned { You }) only applies to cards owned by the
+/// replacement's controller.
+fn replacement_valid_card_admits_library_owner(
+    definition: &ReplacementDefinition,
+    host: ObjectId,
+    library_owner: PlayerId,
+    board: &GameState,
+) -> bool {
+    let Some(valid_card) = &definition.valid_card else {
+        return true; // No filter = admits all
+    };
+
+    // Extract ownership filter from valid_card and evaluate it
+    evaluate_ownership_filter(valid_card, host, library_owner, board, definition)
+}
+
+fn evaluate_ownership_filter(
+    filter: &TargetFilter,
+    host: ObjectId,
+    card_owner: PlayerId,
+    board: &GameState,
+    definition: &ReplacementDefinition,
+) -> bool {
+    let source_controller = board
+        .objects
+        .get(&host)
+        .map(|obj| obj.controller)
+        .or(definition.source_controller);
+    let source_ctx = crate::game::filter::SourceContext::for_controller(host, source_controller);
+    evaluate_ownership_filter_inner(filter, &source_ctx, card_owner, board)
+}
+
+fn evaluate_ownership_filter_inner(
+    filter: &TargetFilter,
+    source_ctx: &crate::game::filter::SourceContext<'_>,
+    card_owner: PlayerId,
+    board: &GameState,
+) -> bool {
+    match filter {
+        TargetFilter::Typed(TypedFilter { properties, .. }) => {
+            // Check if any Owned property admits the card owner.
+            // If there are no Owned properties, there is no ownership constraint.
+            let mut has_owned = false;
+            for prop in properties {
+                if let FilterProp::Owned { controller } = prop {
+                    has_owned = true;
+                    if crate::game::filter::owned_axis_admits(
+                        board, source_ctx, controller, card_owner,
+                    ) {
+                        return true;
+                    }
+                }
+                // Non-ownership properties don't constrain ownership
+            }
+            // If no Owned properties, no ownership constraint = admits all
+            !has_owned
+        }
+        TargetFilter::And { filters } => {
+            // All sub-filters must admit
+            filters
+                .iter()
+                .all(|f| evaluate_ownership_filter_inner(f, source_ctx, card_owner, board))
+        }
+        TargetFilter::Or { filters } => {
+            // At least one sub-filter must admit
+            filters
+                .iter()
+                .any(|f| evaluate_ownership_filter_inner(f, source_ctx, card_owner, board))
+        }
+        TargetFilter::Not { filter } => {
+            !evaluate_ownership_filter_inner(filter, source_ctx, card_owner, board)
+        }
+        TargetFilter::SelfRef => false, // Already excluded by caller
+        _ => true, // Other filters don't constrain ownership for hidden library cards
+    }
 }
 
 /// The events `bound`'s resolver proposes to the replacement pipeline for what
@@ -716,7 +994,28 @@ fn proposed_events(
         target,
         amount: 1,
         is_combat: false,
+        source_name: None,
+        source_incarnation: None,
         applied: Default::default(),
+    };
+    let add_counters = |counter_type: &CounterType, ability_tag: Option<AbilityTag>| {
+        objects
+            .iter()
+            .map(|id| ProposedEvent::AddCounter {
+                placement: CounterPlacement::Object {
+                    actor: bound.controller,
+                    object_id: *id,
+                    counter_type: counter_type.clone(),
+                    // CR 614.16: `PutCounter` / `MultiplyCounter` are
+                    // resolving-effect instructions (`Other` would
+                    // misclassify this reach candidate as cost/TBA).
+                    cause: CounterCause::ResolvingEffect,
+                    ability_tag,
+                },
+                count: 1,
+                applied: Default::default(),
+            })
+            .collect::<Vec<_>>()
     };
     let moves = |destinations: &[Zone]| -> Vec<ProposedEvent> {
         objects
@@ -773,7 +1072,13 @@ fn proposed_events(
             })
             .chain(moves(&[Zone::Graveyard]))
             .collect(),
-        Effect::ChangeZone { destination, .. } => moves(&[*destination]),
+        // CR 608.2c: a scalar move and the selected-object library move are
+        // classified by the one authority the AI's removal readers share.
+        Effect::ChangeZone { .. } | Effect::ChangeZoneAll { .. } => {
+            super::bound_object_move_destination(&bound.effect)
+                .map(|destination| moves(&[destination]))
+                .unwrap_or_default()
+        }
         Effect::Bounce { destination, .. } => moves(&[destination.unwrap_or(Zone::Hand)]),
         Effect::Counter { .. } => moves(&[Zone::Graveyard, Zone::Exile, Zone::Hand, Zone::Library]),
         Effect::DiscardCard { .. } => objects
@@ -783,6 +1088,7 @@ fn proposed_events(
                 player_id: object.owner,
                 object_id: object.id,
                 source_id: source,
+                source_controller: None,
                 caused_by_effect: true,
                 discard_frame: None,
                 applied: Default::default(),
@@ -794,9 +1100,43 @@ fn proposed_events(
                 player_id,
                 amount: 1,
                 applied: Default::default(),
+                damage_source: Default::default(),
             })
             .collect(),
-        Effect::Mill { destination, .. } => players
+        // CR 614.1a: "instead" effects may replace the gain (Boon Reflection,
+        // Tainted Remedy).
+        Effect::GainLife { .. } => players
+            .map(|player_id| ProposedEvent::LifeGain {
+                player_id,
+                amount: 1,
+                applied: Default::default(),
+                damage_source: Default::default(),
+            })
+            .collect(),
+        // CR 614.1a: the energy placement `energy::add_energy_core` proposes,
+        // which counter "instead" effects may replace (Lae'zel, Vlaakith's
+        // Champion; Vorinclex, Monstrous Raider).
+        Effect::GainEnergy { .. } => players
+            .map(|player_id| ProposedEvent::AddCounter {
+                placement: CounterPlacement::Energy {
+                    actor: bound.controller,
+                    player_id,
+                    cause: CounterCause::ResolvingEffect,
+                },
+                count: 1,
+                applied: Default::default(),
+            })
+            .collect(),
+        // CR 701.17a: only a top-edge move into a graveyard is a mill, so only it
+        // proposes `Mill`. Any other edge (Cellar Door; Grenzo, Dungeon Warden)
+        // is an ordinary library→zone move of a hidden card, which
+        // `replacement_may_apply` judges through
+        // `hidden_library_move_may_be_replaced` rather than by naming a card.
+        Effect::Mill {
+            destination,
+            position,
+            ..
+        } if super::mill::is_mill_move(*destination, position) => players
             .map(|player_id| ProposedEvent::Mill {
                 player_id,
                 count: 1,
@@ -804,27 +1144,19 @@ fn proposed_events(
                 applied: Default::default(),
             })
             .collect(),
-        Effect::PutCounter { counter_type, .. } | Effect::MultiplyCounter { counter_type, .. } => {
-            objects
-                .iter()
-                .map(|id| ProposedEvent::AddCounter {
-                    placement: CounterPlacement::Object {
-                        actor: bound.controller,
-                        object_id: *id,
-                        counter_type: counter_type.clone(),
-                    },
-                    count: 1,
-                    applied: Default::default(),
-                })
-                .collect()
+        // CR 702.43a: mirror the PutCounter resolver's origin stamp (counters.rs::resolved_counter_additions) so an origin-gated replacement (Zabaz) is seen as possibly applying.
+        Effect::PutCounter { counter_type, .. } => {
+            add_counters(counter_type, bound.context.ability_tag)
         }
+        // its resolver is not the PutCounter producer; no origin.
+        Effect::MultiplyCounter { counter_type, .. } => add_counters(counter_type, None),
         Effect::RemoveCounter { counter_type, .. } => objects
             .iter()
             .filter_map(|id| board.objects.get(id))
             .flat_map(|object| {
                 let kinds: Vec<_> = match counter_type {
                     Some(kind) => vec![kind.clone()],
-                    None => object.counters.keys().cloned().collect(),
+                    None => object.counters(Reader::Ability).keys().cloned().collect(),
                 };
                 kinds
                     .into_iter()
@@ -832,6 +1164,7 @@ fn proposed_events(
                         object_id: object.id,
                         counter_type,
                         count: 1,
+                        loyalty_cost_root: None,
                         applied: Default::default(),
                     })
             })
@@ -922,8 +1255,18 @@ fn node_acted_on(
             let filter = targeting::resolve_tracked_set_sentinel(state, target.clone());
             let ids = super::resolved_effect_object_ids(state, bound, &filter);
             objects(crate::game::merge::expand_returned_merge_components(
-                state, ids, &filter,
+                state, bound, ids, &filter,
             ))
+        }
+        // CR 608.2b + CR 608.2c: "the owner of target permanent shuffles it into
+        // their library" (Chaos Warp) moves the declared selection its resolver
+        // binds; an illegal or stale target is not part of it.
+        Effect::ChangeZoneAll { .. } => {
+            super::change_zone::selected_owner_move_objects(state, bound)
+                .ok()
+                .flatten()
+                .map(objects)
+                .unwrap_or_default()
         }
         Effect::SetTapState {
             scope: EffectScope::Single,
@@ -955,6 +1298,16 @@ fn node_acted_on(
                 .map(TargetRef::Player)
                 .collect()
         }
+        // CR 119.3: the player whose life total the gain adjusts.
+        Effect::GainLife { player, .. } => {
+            super::life::resolve_life_loss_target(state, bound, Some(player))
+                .into_iter()
+                .map(TargetRef::Player)
+                .collect()
+        }
+        // CR 107.14 + CR 122.1: `energy::resolve_gain` puts the energy counters
+        // on the controller.
+        Effect::GainEnergy { .. } => vec![TargetRef::Player(bound.controller)],
         Effect::Mill { target, .. } => super::resolve_player_for_context_ref(state, bound, target)
             .into_iter()
             .map(TargetRef::Player)

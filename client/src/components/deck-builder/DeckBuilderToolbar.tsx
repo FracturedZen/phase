@@ -44,7 +44,7 @@ export function DeckBuilderToolbar({
   format,
   onFormatChange,
 }: DeckBuilderToolbarProps) {
-  const { t } = useTranslation("deck-builder");
+  const { t } = useTranslation(["deck-builder", "common"]);
   const formatLabel =
     DECK_CONSTRUCTION_FORMATS.find((entry) => entry.format === format)?.label ?? format;
   const formatMenuItems = DECK_CONSTRUCTION_FORMATS.map(({ format: value, label }) => ({
@@ -127,7 +127,7 @@ export function DeckBuilderToolbar({
         </div>
       </div>
 
-      <div className="flex w-full flex-wrap items-center gap-2 max-lg:[&>*:last-child]:basis-full lg:w-auto lg:flex-nowrap">
+      <div className="flex w-full flex-wrap items-center gap-2 max-lg:order-2 max-lg:[&>*:last-child]:basis-full lg:w-auto lg:flex-nowrap">
         <button
           type="button"
           onClick={onSave}

@@ -7,6 +7,7 @@ import {
   type MutableRefObject,
   type SetStateAction,
 } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { useLocation, useNavigate } from "react-router";
 
@@ -30,16 +31,16 @@ import { MyDecks } from "../components/menu/MyDecks";
 import {
   ACTIVE_DECK_KEY,
   loadActiveDeck,
-  loadActiveDeckBracket,
-  loadSavedDeck,
   touchDeckPlayed,
 } from "../constants/storage";
-import { formatSuppliesDeck } from "../data/formatRegistry";
+import { formatSuppliesDeck, isPlanechaseFamilyFormat } from "../data/formatRegistry";
 import { DEFAULT_PILE_SOURCE, pileSeatDeck, pileSourceParam } from "../services/pileSource";
 import { withSavedDeckLibraryOrSkip } from "../services/savedDeckTransaction";
 import { parseRoomCode, stripPeerIdPrefix } from "../network/connection";
 import { evaluateDeckCompatibility } from "../services/deckCompatibility";
-import { expandParsedDeck, type ParsedDeck } from "../services/deckParser";
+import type { ParsedDeck } from "../services/deckParser";
+import { captureLaunchDeck, submitParsedDeck, type LaunchDeckSnapshot } from "../services/deckSubmission";
+import { launchAiGame } from "../services/aiGameLaunch";
 import { bracketToEngineTier } from "../types/bracketEstimate";
 import type { ActionableBotLink, BotLink, HostSeed, LiveCheck, MultiplayerView } from "./multiplayerPageState";
 import {
@@ -62,19 +63,25 @@ import { clearWsSession } from "../services/multiplayerSession";
 import { installServerMetricsLifecycle } from "../services/serverMetrics";
 import {
   adHocLobbySource,
+  dedicatedHostServer,
   findLobbyGameByCode,
   hostingLobbySource,
+  isServerCompatible,
+  lobbySources,
   useMultiplayerStore,
   type ConnectionMode,
   type LobbySource,
 } from "../stores/multiplayerStore";
+import { refreshServerDirectory } from "../services/serverDirectory";
 import { DEFAULT_MULTIPLAYER_SERVER_URL, OFFICIAL_MULTIPLAYER_SERVER_URL } from "../config/multiplayerServer";
 import {
+  bindJoinedDraftPodVisit,
   DRAFT_OFFLINE_ERROR,
   isMultiplayerDraftPodLive,
   useMultiplayerDraftStore,
   type DraftSessionOpenOutcome,
 } from "../stores/multiplayerDraftStore";
+import { storedDraftErrorMessage, useDraftPodStore } from "../stores/draftPodStore";
 import { assertNever } from "../utils/assertNever";
 import { useGameStore, saveActiveGame } from "../stores/gameStore";
 import { useCardDataStore } from "../stores/cardDataStore";
@@ -95,9 +102,46 @@ function isSuppliedFormat(format: GameFormat | undefined): boolean {
   return format !== undefined && formatSuppliesDeck(format);
 }
 
+/**
+ * What a failed server-hosted join shows: the lobby's own readings first (a
+ * compatibility refusal in the player's language; an address the native route
+ * cannot name, or an offline refusal, as a failed join), then the one mapping
+ * of stored error keys, which shows an adapter's or a server's text as written.
+ */
+function nativeDraftJoinRefusal(
+  outcome: Extract<DraftSessionOpenOutcome, { status: "failed" }>,
+  t: TFunction<"multiplayer">,
+  draftT: TFunction<"draft">,
+): string {
+  if (outcome.code !== undefined) return draftT("podError.incompatible");
+  if (outcome.error === null || outcome.error === DRAFT_OFFLINE_ERROR) return t("page.failedToJoinDraft");
+  return storedDraftErrorMessage(draftT, outcome.error);
+}
+
 function parseViewParam(value: string | null): MultiplayerView {
   if (value === "host-setup" || value === "deck-select") return value;
   return "lobby";
+}
+
+function bindHostSleeve(settings: HostSettings, selection: LaunchDeckSnapshot): HostSettings {
+  return selection.localSleeve
+    ? { ...settings, localSleeves: { ...settings.localSleeves, 0: selection.localSleeve } }
+    : settings;
+}
+
+async function prepareHostDeck(settings: HostSettings, selection: LaunchDeckSnapshot) {
+  const format = settings.formatConfig.format;
+  const { parsedDeck, presentation, bracket, combo } = selection;
+  if (formatSuppliesDeck(format)) {
+    const deck = await pileSeatDeck(format, settings.pile ?? DEFAULT_PILE_SOURCE, undefined, parsedDeck);
+    return deck ? { ...deck, ...presentation } : null;
+  }
+  if (!parsedDeck) return null;
+  return {
+    ...await submitParsedDeck(parsedDeck, undefined, presentation),
+    bracket_tier: bracketToEngineTier(bracket),
+    combo_declaration: combo,
+  };
 }
 
 type PendingAction =
@@ -182,7 +226,11 @@ function MultiplayerPageContent({
   setView: Dispatch<SetStateAction<MultiplayerView>>;
   pendingLobbyJoins: MutableRefObject<Set<AbortController>>;
 }) {
+  // Only the current page attempt may hand prepared decks to a transport.
+  const preparationAttempt = useRef(0);
+  useEffect(() => () => { preparationAttempt.current += 1; }, []);
   const { t } = useTranslation("multiplayer");
+  const { t: draftT } = useTranslation("draft");
   useAudioContext("lobby");
   const navigate = useNavigate();
   const location = useLocation();
@@ -223,7 +271,7 @@ function MultiplayerPageContent({
   // Capture the attempted endpoint so an unavailable broker is never reported
   // as the dedicated server the player also happens to be connected to.
   const [brokerOfflinePrompt, setBrokerOfflinePrompt] = useState<
-    { action: PendingAction; serverAddress: string | null } | null
+    { settings: HostSettings; selection: LaunchDeckSnapshot; serverAddress: string | null } | null
   >(null);
   // Fatal guest-side errors (build mismatch especially) need more weight
   // than a transient toast — the user may need to act (refresh the page
@@ -393,6 +441,7 @@ function MultiplayerPageContent({
   // the choice, then either execute the pending host/join action or return
   // to wherever the user triggered the "Change" affordance from.
   const handleSelectDeck = (name: string) => {
+    preparationAttempt.current += 1;
     setActiveDeckName(name);
     localStorage.setItem(ACTIVE_DECK_KEY, name);
 
@@ -403,8 +452,10 @@ function MultiplayerPageContent({
 
     if (pendingAction) {
       const action = pendingAction;
-      void executeAction(action).then((ok) => {
-        if (ok) setPendingAction(null);
+      const pending = executeAction(action, name);
+      const attempt = preparationAttempt.current;
+      void pending.then((ok) => {
+        if (ok && attempt === preparationAttempt.current) setPendingAction(null);
       });
       return;
     }
@@ -412,6 +463,8 @@ function MultiplayerPageContent({
   };
 
   const handleEditDeck = useCallback((name: string) => {
+    preparationAttempt.current += 1;
+    setBrokerOfflinePrompt(null);
     // A Discord host flow must come back through the bot-link arrival: `view`
     // and `hostSeed` are component state, and the deck-builder route unmounts
     // this page.
@@ -453,23 +506,6 @@ function MultiplayerPageContent({
     storeFormatConfig,
     view,
   ]);
-
-  const expandDeck = useCallback(() => {
-    const deck = loadActiveDeck();
-    if (!deck) return null;
-    return { ...expandParsedDeck(deck), bracket_tier: bracketToEngineTier(loadActiveDeckBracket()) };
-  }, []);
-
-  // A supplied-deck format never reads the active deck: the host submits the pile seat's deck.
-  const hostDeck = useCallback(
-    (settings: HostSettings) => {
-      const format = settings.formatConfig.format;
-      return formatSuppliesDeck(format)
-        ? pileSeatDeck(format, settings.pile ?? DEFAULT_PILE_SOURCE)
-        : Promise.resolve(expandDeck());
-    },
-    [expandDeck],
-  );
 
   const resolveGuestFromStore = useMultiplayerStore((s) => s.resolveGuest);
   const lookupJoinTargetFromStore = useMultiplayerStore((s) => s.lookupJoinTarget);
@@ -555,11 +591,11 @@ function MultiplayerPageContent({
   );
 
   const navigateDirectP2PJoin = useCallback(
-    (roomCode: string, format?: GameFormat) => {
+    (roomCode: string, format?: GameFormat, launchDeck = captureLaunchDeck(null)) => {
       const gameId = crypto.randomUUID();
       useGameStore.setState({ gameId });
       const formatParam = format ? `&format=${encodeURIComponent(format)}` : "";
-      navigate(`/game/${gameId}?mode=p2p-join&code=${roomCode}${formatParam}`);
+      navigate(`/game/${gameId}?mode=p2p-join&code=${roomCode}${formatParam}`, { state: { launchDeck } });
     },
     [navigate],
   );
@@ -570,12 +606,14 @@ function MultiplayerPageContent({
     async (
       code: string,
       origin: LobbySource,
-      initialPassword?: string,
-      format?: GameFormat,
+      initialPassword: string | undefined,
+      format: GameFormat | undefined,
+      launchDeck: LaunchDeckSnapshot,
+      current: () => boolean,
     ): Promise<boolean> => {
       const roomCode = await resolveP2PDialTarget(code, origin, initialPassword);
-      if (roomCode === null) return false;
-      navigateDirectP2PJoin(roomCode, format);
+      if (roomCode === null || !current()) return false;
+      navigateDirectP2PJoin(roomCode, format, launchDeck);
       return true;
     },
     [navigateDirectP2PJoin, resolveP2PDialTarget],
@@ -590,12 +628,20 @@ function MultiplayerPageContent({
   // compatible deck — rather than letting them host/join and fail server-
   // side after the room is already open.
   const executeAction = useCallback(
-    async (action: PendingAction): Promise<boolean> => {
+    async (action: PendingAction, selectedName: string | null = null): Promise<boolean> => {
+      const attempt = ++preparationAttempt.current;
+      const current = () => attempt === preparationAttempt.current;
       const validationFormat: GameFormat | undefined =
         action.type === "host"
           ? action.settings.formatConfig.format
           : action.format;
       const supplied = isSuppliedFormat(validationFormat);
+      const pileSource = action.type === "host" ? action.settings.pile : undefined;
+      const launchDeck = captureLaunchDeck(
+        supplied ? (pileSource?.type === "SavedDeck" ? pileSource.name : null) : selectedName,
+        supplied ? null : selectedName,
+      );
+      const { name: deckName, parsedDeck } = launchDeck;
       const checkDeck = async (deck: ParsedDeck, format: GameFormat): Promise<string | null | false> => {
         try {
           const compat = await evaluateDeckCompatibility(deck, {
@@ -606,6 +652,7 @@ function MultiplayerPageContent({
             ? (compat.selected_format_reasons[0] ?? t("page.deckNotLegal", { format }))
             : null;
         } catch (err) {
+          if (!current()) return false;
           showToast(
             err instanceof Error
               ? t("page.deckCheckFailed", { error: err.message })
@@ -616,13 +663,11 @@ function MultiplayerPageContent({
       };
 
       if (!supplied) {
-        const deckName = localStorage.getItem(ACTIVE_DECK_KEY);
         if (!deckName) {
           showToast(t("page.selectDeckFirst"));
           return false;
         }
 
-        const parsedDeck = loadActiveDeck();
         if (!parsedDeck) {
           showToast(t("page.couldNotLoadDeck"));
           return false;
@@ -630,6 +675,7 @@ function MultiplayerPageContent({
 
         if (validationFormat) {
           const refusal = await checkDeck(parsedDeck, validationFormat);
+          if (!current()) return false;
           if (refusal === false) return false;
           if (refusal !== null) {
             showToast(refusal);
@@ -641,10 +687,10 @@ function MultiplayerPageContent({
 
         void withSavedDeckLibraryOrSkip((txn) => touchDeckPlayed(txn, deckName), "run-unguarded");
       } else if (action.type === "host" && action.settings.pile?.type === "SavedDeck") {
-        // An unreadable pile is not checked here; the host-deck read below reports it.
-        const pile = loadSavedDeck(action.settings.pile.name);
-        if (pile) {
-          const refusal = await checkDeck(pile, action.settings.formatConfig.format);
+        // An unreadable pile is not checked here; the server/P2P host-deck read below, or the local AI start for an all-AI table, reports it.
+        if (parsedDeck) {
+          const refusal = await checkDeck(parsedDeck, action.settings.formatConfig.format);
+          if (!current()) return false;
           if (refusal === false) return false;
           if (refusal !== null) {
             showToast(refusal);
@@ -654,17 +700,11 @@ function MultiplayerPageContent({
       }
 
       if (action.type === "host") {
-        const deck = await hostDeck(action.settings);
-        if (!deck) {
-          showToast(t("page.couldNotLoadDeck"));
-          return false;
-        }
-
         const opponentCount = Math.max(0, action.settings.formatConfig.max_players - 1);
         const aiSeatIndexes = new Set(action.settings.aiSeats.map((seat) => seat.seatIndex));
         const allOpponentsAreAi =
           opponentCount > 0
-          && action.settings.formatConfig.format !== "Planechase"
+          && !isPlanechaseFamilyFormat(action.settings.formatConfig.format)
           && Array.from({ length: opponentCount }, (_, i) => i + 1)
             .every((seatIndex) => aiSeatIndexes.has(seatIndex));
         if (allOpponentsAreAi) {
@@ -680,22 +720,22 @@ function MultiplayerPageContent({
             deckName: seat.deckName,
           }));
           const headDifficulty = aiSeats[0]?.difficulty ?? "Medium";
-          const gameId = crypto.randomUUID();
           clearWsSession();
-          saveActiveGame({
-            id: gameId,
-            mode: "ai",
-            difficulty: headDifficulty,
-            aiSeats,
-            formatConfig: action.settings.formatConfig,
-          });
-          useGameStore.setState({ gameId });
           const pileName = action.settings.pile ? pileSourceParam(action.settings.pile) : null;
           const pileParam = pileName ? `&pile=${encodeURIComponent(pileName)}` : "";
-          navigate(
-            `/game/${gameId}?mode=ai&difficulty=${headDifficulty}&format=${action.settings.formatConfig.format}&players=${action.settings.formatConfig.max_players}&match=${action.settings.matchType.toLowerCase()}&source=multiplayer${pileParam}`,
-          );
+          launchAiGame(navigate, {
+            formatConfig: action.settings.formatConfig,
+            resume: { difficulty: headDifficulty, aiSeats, pile: pileName ?? undefined },
+            query: `difficulty=${headDifficulty}&format=${action.settings.formatConfig.format}&players=${action.settings.formatConfig.max_players}&match=${action.settings.matchType.toLowerCase()}&source=multiplayer${pileParam}`,
+            launchDeck,
+          });
           return true;
+        }
+        const deck = await prepareHostDeck(action.settings, launchDeck);
+        if (!current()) return false;
+        if (!deck) {
+          showToast(t("page.couldNotLoadDeck"));
+          return false;
         }
 
         const store = useMultiplayerStore.getState();
@@ -713,6 +753,7 @@ function MultiplayerPageContent({
               url: action.serverUrl,
               socket: action.serverUrl === null ? null : await store.ensureSubscriptionSocket(action.serverUrl),
             };
+        if (!current()) return false;
         const target = resolved.url;
         const socket = resolved.socket;
 
@@ -724,14 +765,14 @@ function MultiplayerPageContent({
               showToast(t("page.botLinkBrokerUnreachable"));
               return false;
             }
-            setBrokerOfflinePrompt({ action, serverAddress: target });
+            setBrokerOfflinePrompt({ settings: action.settings, selection: launchDeck, serverAddress: target });
             return false;
           }
-          const ok = await startP2PHostingSession(action.settings, deck, {
+          const ok = await startP2PHostingSession(bindHostSleeve(action.settings, launchDeck), deck, {
             brokerUrl: target,
             roomName: action.settings.roomName,
           });
-          if (!ok) {
+          if (!current() || !ok) {
             return false;
           }
           navigate("/");
@@ -741,7 +782,7 @@ function MultiplayerPageContent({
             showToast(t("serverOfflineDialog.couldNotConnect"));
             return false;
           }
-          startHosting(action.settings, deck, target);
+          startHosting(bindHostSleeve(action.settings, launchDeck), deck, target);
           navigate("/");
         }
       } else {
@@ -750,12 +791,12 @@ function MultiplayerPageContent({
         const joinFormat = supplied ? action.format : undefined;
 
         if (origin !== null && (context?.is_p2p === true || action.isP2P === true)) {
-          return joinP2PRoom(code, origin, password, joinFormat);
+          return joinP2PRoom(code, origin, password, joinFormat, launchDeck, current);
         }
 
         const p2pCode = parseRoomCode(code);
         if (p2pCode && code.trim().length === 5) {
-          navigateDirectP2PJoin(p2pCode, joinFormat);
+          navigateDirectP2PJoin(p2pCode, joinFormat, launchDeck);
           return true;
         }
 
@@ -782,23 +823,24 @@ function MultiplayerPageContent({
         if (joinFormat) {
           params.set("format", joinFormat);
         }
-        navigate(`/game/${gameId}?${params.toString()}`);
+        navigate(`/game/${gameId}?${params.toString()}`, { state: { launchDeck } });
       }
 
       return true;
     },
-    [hostDeck, startHosting, startP2PHostingSession, navigate, navigateDirectP2PJoin, showToast, joinP2PRoom, t],
+    [startHosting, startP2PHostingSession, navigate, navigateDirectP2PJoin, showToast, joinP2PRoom, t],
   );
 
   // Host setup complete → execute immediately if a deck exists or the format supplies it, otherwise prompt
   const handleHostSetupComplete = useCallback(
     async (settings: HostSettings, serverUrl: string | null): Promise<boolean> => {
+      preparationAttempt.current += 1;
       const action: PendingAction = {
         type: "host", settings, serverUrl,
         connectionMode: serverUrl === null ? "p2p" : "server",
       };
       if (activeDeckName || isSuppliedFormat(settings.formatConfig.format)) {
-        return executeAction(action);
+        return executeAction(action, activeDeckName);
       }
       setPendingAction(action);
       setView("deck-select");
@@ -807,15 +849,63 @@ function MultiplayerPageContent({
     [activeDeckName, executeAction],
   );
 
-  // Navigate to draft setup page. The multiplayer draft page handles its
-  // own set selection and pod configuration — we just route the user there.
-  const handleHostDraft = useCallback(() => {
-    navigate("/draft?mode=multiplayer");
-  }, [navigate]);
+  // Host Draft follows the player's transport choice, as Host Game does. A
+  // player-hosted or unmade choice opens the multiplayer draft setup page. A
+  // dedicated choice opens the server-hosted setup route on the server Host
+  // Game would place a game on, and never silently falls back to a
+  // player-hosted pod: with no server able to host, the lobby says so.
+  const handleHostDraft = useCallback(async () => {
+    const attempt = ++preparationAttempt.current;
+    const current = () => attempt === preparationAttempt.current;
+    const store = useMultiplayerStore.getState();
+    if (store.connectionMode !== "server") {
+      navigate("/draft?mode=multiplayer");
+      return;
+    }
+    // Host Game awaits its chosen server's socket, and its default choice is
+    // the anchor whenever the anchor can host. So the anchor's socket is
+    // awaited first, and a ready anchor is taken at once, waiting on no other
+    // server. The directory refresh starts beside it and never throws.
+    const anchor = store.hostingServer;
+    const directory = refreshServerDirectory();
+    if (anchor !== null) await store.ensureSubscriptionSocket(anchor);
+    if (!current()) return;
+    let serverUrl = dedicatedHostServer(useMultiplayerStore.getState());
+    if (anchor === null || serverUrl !== anchor) {
+      // The anchor cannot host here. Settle what Host Game's form shows before
+      // choosing: the directory, then every other source's socket. The anchor
+      // is not dialed again; its own wait has just settled.
+      await directory;
+      const settled = useMultiplayerStore.getState();
+      await Promise.all(
+        lobbySources(settled)
+          .filter((source) => source.url !== anchor)
+          .map((source) => settled.ensureSubscriptionSocket(source.url)),
+      );
+      if (!current()) return;
+      serverUrl = dedicatedHostServer(useMultiplayerStore.getState());
+    }
+    if (serverUrl === null) {
+      showToast(t("page.serverDraftHostUnavailable"));
+      return;
+    }
+    const admission = useDraftPodStore.getState().admitNativeDraftSetup(serverUrl);
+    switch (admission.type) {
+      case "admitted":
+        navigate(admission.to, { state: admission.state });
+        return;
+      case "refused":
+        showToast(t("page.serverDraftHostUnavailable"));
+        return;
+      default:
+        assertNever(admission);
+    }
+  }, [navigate, showToast, t]);
 
-  // Join a P2P draft pod from the lobby. A row's `game_code` names the
-  // broker listing, not the host's PeerJS room — the room to dial is the
-  // host peer the broker returns from `resolveP2PDialTarget`.
+  // Join a draft pod from the lobby. A server-hosted row joins on the server
+  // that lists it. A P2P row's `game_code` names the broker listing, not the
+  // host's PeerJS room — the room to dial is the host peer the broker returns
+  // from `resolveP2PDialTarget`.
   const handleJoinDraftFromLobby = useCallback(
     async (
       code: string,
@@ -823,10 +913,6 @@ function MultiplayerPageContent({
       password: string | undefined,
       target: Pick<LobbyGame, "is_p2p">,
     ) => {
-      if (target.is_p2p !== true) {
-        showToast(t("page.serverDraftJoinUnsupported"));
-        return;
-      }
       if (isMultiplayerDraftPodLive(useMultiplayerDraftStore.getState())) {
         showToast(t("page.alreadyInDraftPod"));
         return;
@@ -834,6 +920,51 @@ function MultiplayerPageContent({
       if (origin === null) {
         showToast(t("page.joinNeedsServer"));
         return;
+      }
+      // Rows from servers that predate `is_p2p` are server-run, as the lobby
+      // reads them.
+      if (target.is_p2p !== true) {
+        // The row arrived over this origin's lobby socket, so its handshake is
+        // in the store: a server this client cannot play on is refused here,
+        // in the player's language, before any socket.
+        const serverInfo = useMultiplayerStore.getState().sourceStatus.get(origin.url)?.serverInfo ?? null;
+        if (serverInfo !== null && !isServerCompatible(serverInfo)) {
+          showToast(draftT("podError.incompatible"));
+          return;
+        }
+        const nativeJoin = new AbortController();
+        pendingLobbyJoins.current.add(nativeJoin);
+        let nativeOutcome: DraftSessionOpenOutcome;
+        try {
+          nativeOutcome = await useMultiplayerDraftStore.getState().joinNativeDraft({
+            endpoint: origin.url,
+            draftCode: code,
+            // The server refuses a blank name.
+            displayName: useMultiplayerStore.getState().displayName.trim() || "Player",
+            password,
+            signal: nativeJoin.signal,
+          });
+        } catch {
+          showToast(t("page.failedToJoinDraft"));
+          return;
+        } finally {
+          // As for the P2P join below: the unmount abort may end this attempt
+          // before its install, never the session it opened.
+          pendingLobbyJoins.current.delete(nativeJoin);
+        }
+        switch (nativeOutcome.status) {
+          case "opened":
+            // The route's seat recovery finds this live seat and keeps it.
+            navigate("/draft-pod?entry=native");
+            return;
+          case "superseded":
+            return;
+          case "failed":
+            showToast(nativeDraftJoinRefusal(nativeOutcome, t, draftT));
+            return;
+          default:
+            assertNever(nativeOutcome);
+        }
       }
       const join = new AbortController();
       pendingLobbyJoins.current.add(join);
@@ -865,26 +996,33 @@ function MultiplayerPageContent({
         case "opened":
           // `entry=guest`: a reload of `/draft-pod` then recovers this guest
           // seat, never a saved hosted pod.
-          navigate("/draft-pod?entry=guest");
+          navigate("/draft-pod?entry=guest", {
+            state: { joinedDraftPodVisit: bindJoinedDraftPodVisit(join.signal) },
+          });
           return;
         case "superseded":
           return;
         case "failed":
+          // A guest's compatibility refusal carries its code and shows the
+          // translated message; its English stays in the outcome's error.
           showToast(
-            outcome.error !== null && outcome.error !== DRAFT_OFFLINE_ERROR
-              ? outcome.error
-              : t("page.failedToJoinDraft"),
+            outcome.code !== undefined
+              ? t("podError.incompatible", { ns: "draft" })
+              : outcome.error !== null && outcome.error !== DRAFT_OFFLINE_ERROR
+                ? outcome.error
+                : t("page.failedToJoinDraft"),
           );
           return;
         default:
           assertNever(outcome);
       }
     },
-    [joinDraft, navigate, resolveP2PDialTarget, showToast, t],
+    [draftT, joinDraft, navigate, resolveP2PDialTarget, showToast, t],
   );
 
   const handleSpectate = useCallback(
     async (code: string, origin: LobbySource | null, context?: LobbyGame) => {
+      preparationAttempt.current += 1;
       // Boundary guard: spectating needs an authority to watch through, so a
       // null origin here is nothing this page can open a socket on.
       if (origin === null) {
@@ -945,6 +1083,7 @@ function MultiplayerPageContent({
       context?: LobbyGame,
       onNotFound?: () => void,
     ) => {
+      preparationAttempt.current += 1;
       const trimmedCode = code.trim();
 
       // Draft entries bypass the normal join-with-deck flow entirely — draft
@@ -1102,6 +1241,7 @@ function MultiplayerPageContent({
   // Same-version gate: players on different builds cannot share a game, so a
   // stale tab first tries to reload onto the deployed build.
   const gateBotLink = async (link: ActionableBotLink) => {
+    preparationAttempt.current += 1;
     const arrival = ++latestArrival.current;
     const superseded = () => arrival !== latestArrival.current;
     const build = await checkDeployedBuild();
@@ -1147,6 +1287,7 @@ function MultiplayerPageContent({
     const stashed = readStashedBotLinkOnce();
     const fromUrl = parseBotLink(location.search);
     if (fromUrl !== null) {
+      preparationAttempt.current += 1;
       // Stash before strip: an autoUpdate reload after the strip must still
       // find the link.
       if (fromUrl.kind !== "invalid") stashBotLink(location.search);
@@ -1166,6 +1307,8 @@ function MultiplayerPageContent({
   }, [location.key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleBack = () => {
+    preparationAttempt.current += 1;
+    setBrokerOfflinePrompt(null);
     if (view === "deck-select") {
       // With a pending action the user clearly came from a host/join
       // attempt; without one they came from the "Change Deck" affordance,
@@ -1268,6 +1411,8 @@ function MultiplayerPageContent({
               </button>
               <button
                 onClick={() => {
+                  preparationAttempt.current += 1;
+                  setBrokerOfflinePrompt(null);
                   setDeckSelectReturn(view as MultiplayerView);
                   setPendingAction(null);
                   setView("deck-select");
@@ -1292,6 +1437,9 @@ function MultiplayerPageContent({
             </span>
             <button
               onClick={() => {
+                preparationAttempt.current += 1;
+                setBrokerOfflinePrompt(null);
+                setPendingAction(null);
                 setDeckSelectReturn(view as MultiplayerView);
                 setView("deck-select");
               }}
@@ -1314,6 +1462,7 @@ function MultiplayerPageContent({
             // Host Game itself, so arriving there keeps whatever the player
             // last chose rather than silently overriding it.
             onHostGame={() => {
+              preparationAttempt.current += 1;
               // The lobby's own Host Game never inherits a Discord seed.
               setHostSeed(null);
               setView("host-setup");
@@ -1331,10 +1480,22 @@ function MultiplayerPageContent({
             // mounted, so the seed is applied once, at mount.
             key={hostSeed?.code ?? "manual"}
             seed={hostSeed ?? undefined}
+            preparationEpoch={{
+              get current() { return preparationAttempt.current; },
+              invalidate: () => {
+                preparationAttempt.current += 1;
+                setPendingAction(null);
+                setBrokerOfflinePrompt(null);
+              },
+            }}
             onHost={handleHostSetupComplete}
-            onBack={() => setView("lobby")}
+            onBack={handleBack}
             connectionMode={connectionMode}
-            onConnectionModeChange={setConnectionMode}
+            onConnectionModeChange={(mode) => {
+              // HostSetup may already have delegated its human-deck preparation.
+              preparationAttempt.current += 1;
+              setConnectionMode(mode);
+            }}
             hostDisabled={liveCheck.status === "illegal" || liveCheck.status === "checking"}
             hostDisabledReason={
               liveCheck.status === "illegal"
@@ -1407,23 +1568,26 @@ function MultiplayerPageContent({
       {brokerOfflinePrompt && (
         <BrokerOfflinePrompt
           serverAddress={brokerOfflinePrompt.serverAddress ?? undefined}
-          onCancel={() => setBrokerOfflinePrompt(null)}
-          onContinueWithoutLobby={() => {
-            const { action } = brokerOfflinePrompt;
+          onCancel={() => {
+            preparationAttempt.current += 1;
             setBrokerOfflinePrompt(null);
-            if (action.type === "host") {
-              void (async () => {
-                const deck = await hostDeck(action.settings);
-                if (!deck) {
-                  showToast(t("page.couldNotLoadDeck"));
-                  return;
-                }
-                if (await startP2PHostingSession(action.settings, deck, {
-                  brokerUrl: null,
-                  roomName: action.settings.roomName,
-                })) navigate("/");
-              })();
-            }
+          }}
+          onContinueWithoutLobby={() => {
+            const attempt = ++preparationAttempt.current;
+            const { settings, selection } = brokerOfflinePrompt;
+            setBrokerOfflinePrompt(null);
+            void (async () => {
+              const deck = await prepareHostDeck(settings, selection);
+              if (attempt !== preparationAttempt.current) return;
+              if (!deck) {
+                showToast(t("page.couldNotLoadDeck"));
+                return;
+              }
+              if (await startP2PHostingSession(bindHostSleeve(settings, selection), deck, {
+                brokerUrl: null,
+                roomName: settings.roomName,
+              }) && attempt === preparationAttempt.current) navigate("/");
+            })();
           }}
         />
       )}

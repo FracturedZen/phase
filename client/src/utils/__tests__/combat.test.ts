@@ -88,7 +88,7 @@ describe("groupAttackers", () => {
       makeObject({ id: 102 }),
     ]);
 
-    const stacks = groupAttackers([200, 103, 101, 102], state);
+    const stacks = groupAttackers([200, 103, 101, 102], state, false);
 
     expect(stacks).toHaveLength(2);
     // Stacks are sorted by their lowest member id.
@@ -104,7 +104,7 @@ describe("groupAttackers", () => {
       makeObject({ id: 1 }),
       makeObject({ id: 9 }),
     ]);
-    const [stack] = groupAttackers([9, 1, 5], state);
+    const [stack] = groupAttackers([9, 1, 5], state, false);
     expect(stack.ids).toEqual([1, 5, 9]);
   });
 
@@ -114,7 +114,7 @@ describe("groupAttackers", () => {
       { "0": 102 },
     );
 
-    const stacks = groupAttackers([101, 102, 103], state);
+    const stacks = groupAttackers([101, 102, 103], state, false);
 
     expect(stacks).toHaveLength(2);
     expect(stacks[0]).toMatchObject({ count: 2, ids: [101, 103] });
@@ -122,7 +122,7 @@ describe("groupAttackers", () => {
   });
 
   it("falls back to singleton stacks (sorted) when state is missing", () => {
-    const stacks = groupAttackers([3, 1, 2], null);
+    const stacks = groupAttackers([3, 1, 2], null, false);
     expect(stacks.map((s) => s.ids)).toEqual([[1], [2], [3]]);
     expect(stacks.every((s) => s.count === 1 && s.representative === null)).toBe(true);
     // The ∞-pile flag defaults false when there is no state to consult.
@@ -147,7 +147,7 @@ describe("groupAttackers", () => {
       [101, 102],
     );
 
-    const stacks = groupAttackers([200, 101, 102], state);
+    const stacks = groupAttackers([200, 101, 102], state, false);
     const goblins = stacks.find((s) => s.name === "Goblin");
     const elf = stacks.find((s) => s.name === "Elf");
 
@@ -165,11 +165,29 @@ describe("groupAttackers", () => {
     const targetsFor = (id: ObjectId): AttackTarget[] =>
       id === 103 ? [P1] : [P1, P2];
 
-    const stacks = groupAttackers([101, 102, 103], state, targetsFor);
+    const stacks = groupAttackers([101, 102, 103], state, false, targetsFor);
 
     expect(stacks).toHaveLength(2);
     expect(stacks[0]).toMatchObject({ name: "Goblin", ids: [101, 102], targets: [P1, P2] });
     expect(stacks[1]).toMatchObject({ name: "Goblin", ids: [103], targets: [P1] });
+  });
+
+  it.each([false, true])("partitions printing before target sets and retains exact member identity (%s)", (enabled) => {
+    const state = makeState([101, 102, 103, 104].map((id) => makeObject({
+      id, printing: { set_code: "own", collector_number: id === 103 ? "2" : "1" },
+      printed_ref: { oracle_id: "goblin-oracle", face_name: "Goblin" },
+    })));
+    const targetsFor = (id: ObjectId): AttackTarget[] => id === 104 ? [P2] : [P1, P2];
+    expect(groupAttackers([104, 103, 102, 101], state, enabled, targetsFor)
+      .map((stack) => [stack.ids, stack.targets])).toEqual(enabled
+      ? [[[101, 102], [P1, P2]], [[103], [P1, P2]], [[104], [P2]]]
+      : [[[101, 102, 103], [P1, P2]], [[104], [P2]]]);
+    for (const object of Object.values(state.objects)) object.printed_ref = null;
+    expect(groupAttackers([104, 103, 102, 101], state, enabled, targetsFor)
+      .map((stack) => [stack.ids, stack.targets]))
+      .toEqual([[[101, 102, 103], [P1, P2]], [[104], [P2]]]);
+    expect(groupAttackers([], state, enabled, targetsFor)).toEqual([]);
+    expect(groupAttackers([103, 101], null, enabled, targetsFor).map((stack) => stack.ids)).toEqual([[101], [103]]);
   });
 });
 
@@ -243,7 +261,7 @@ describe("partitionBlockTargets", () => {
       blockRequirements: undefined,
       blockerConstraints: undefined,
       mustBeBlockedTargets: undefined,
-      blockCapacities: undefined,
+      blockRooms: undefined,
     });
 
     expect(stacks).toHaveLength(2);
@@ -262,7 +280,7 @@ describe("partitionBlockTargets", () => {
       blockRequirements: undefined,
       blockerConstraints: undefined,
       mustBeBlockedTargets: undefined,
-      blockCapacities: undefined,
+      blockRooms: undefined,
     });
 
     expect(stacks).toHaveLength(2);
@@ -277,7 +295,7 @@ describe("partitionBlockTargets", () => {
       blockRequirements: { 12: { count: 2 } },
       blockerConstraints: undefined,
       mustBeBlockedTargets: undefined,
-      blockCapacities: undefined,
+      blockRooms: undefined,
     });
 
     expect(stacks).toHaveLength(2);
@@ -293,7 +311,7 @@ describe("partitionBlockTargets", () => {
       blockRequirements: undefined,
       blockerConstraints,
       mustBeBlockedTargets: undefined,
-      blockCapacities: undefined,
+      blockRooms: undefined,
     });
 
     expect(stacks).toHaveLength(2);
@@ -309,7 +327,7 @@ describe("partitionBlockTargets", () => {
       blockRequirements: undefined,
       blockerConstraints,
       mustBeBlockedTargets: undefined,
-      blockCapacities: undefined,
+      blockRooms: undefined,
     });
 
     expect(stacks).toHaveLength(1);
@@ -324,7 +342,7 @@ describe("partitionBlockTargets", () => {
       blockRequirements: undefined,
       blockerConstraints: undefined,
       mustBeBlockedTargets,
-      blockCapacities: undefined,
+      blockRooms: undefined,
     });
     expect(forPending).toHaveLength(2);
     expect(forPending.find((s) => s.ids.includes(11))).toMatchObject({ mustBeBlocked: false });
@@ -336,7 +354,7 @@ describe("partitionBlockTargets", () => {
       blockRequirements: undefined,
       blockerConstraints: undefined,
       mustBeBlockedTargets,
-      blockCapacities: undefined,
+      blockRooms: undefined,
     });
     expect(forOtherBlocker).toHaveLength(1);
     expect(forOtherBlocker[0]).toMatchObject({ ids: [11, 12], mustBeBlocked: false });
@@ -354,7 +372,7 @@ describe("partitionBlockTargets", () => {
       blockRequirements: undefined,
       blockerConstraints: undefined,
       mustBeBlockedTargets: undefined,
-      blockCapacities: undefined,
+      blockRooms: undefined,
     });
 
     expect(stacks).toHaveLength(3);
@@ -371,7 +389,7 @@ describe("partitionBlockTargets", () => {
       blockRequirements: undefined,
       blockerConstraints: undefined,
       mustBeBlockedTargets: undefined,
-      blockCapacities: undefined,
+      blockRooms: undefined,
     });
 
     expect(stacks).toHaveLength(1);
@@ -385,7 +403,7 @@ describe("partitionBlockTargets", () => {
       blockRequirements: undefined,
       blockerConstraints: undefined,
       mustBeBlockedTargets: undefined,
-      blockCapacities: undefined,
+      blockRooms: undefined,
     });
 
     expect(stacks).toHaveLength(1);
@@ -399,7 +417,7 @@ describe("partitionBlockTargets", () => {
       blockRequirements: undefined,
       blockerConstraints: undefined,
       mustBeBlockedTargets: undefined,
-      blockCapacities: undefined,
+      blockRooms: undefined,
     });
 
     expect(stacks).toHaveLength(1);
@@ -414,7 +432,7 @@ describe("partitionBlockTargets", () => {
       blockRequirements: undefined,
       blockerConstraints: undefined,
       mustBeBlockedTargets: undefined,
-      blockCapacities: undefined,
+      blockRooms: undefined,
     });
 
     expect(stacks).toHaveLength(2);
@@ -439,7 +457,7 @@ describe("partitionBlockTargets", () => {
       blockRequirements: undefined,
       blockerConstraints: undefined,
       mustBeBlockedTargets: undefined,
-      blockCapacities: undefined,
+      blockRooms: undefined,
     });
 
     expect(stacks).toHaveLength(2);
@@ -456,7 +474,8 @@ describe("partitionBlockTargets", () => {
       blockerConstraints: undefined,
       mustBeBlockedTargets: undefined,
     };
-    const capped = partitionBlockTargets([15, 16], 100, { ...board, blockCapacities: { 100: 1 } });
+    // Offered 14, 15, 16 with a published capacity of 1: the engine's one room.
+    const capped = partitionBlockTargets([15, 16], 100, { ...board, blockRooms: { 100: [1] } });
     expect(capped).toHaveLength(1);
     expect(capped[0]).toMatchObject({
       ids: [15, 16],
@@ -466,7 +485,8 @@ describe("partitionBlockTargets", () => {
       maxAssignable: 0,
     });
 
-    const unlimited = partitionBlockTargets([15, 16], 100, { ...board, blockCapacities: { 100: null } });
+    // The same three offered under an unlimited grant: rooms 3, 2, 1.
+    const unlimited = partitionBlockTargets([15, 16], 100, { ...board, blockRooms: { 100: [3, 2, 1] } });
     expect(unlimited[0]).toMatchObject({
       maxAssignable: 2,
     });
@@ -480,7 +500,7 @@ describe("partitionBlockTargets", () => {
       blockRequirements: undefined,
       blockerConstraints: undefined,
       mustBeBlockedTargets: undefined,
-      blockCapacities: { 100: null },
+      blockRooms: { 100: [3, 2, 1] },
     });
 
     expect(stacks).toHaveLength(1);
@@ -498,7 +518,7 @@ describe("partitionBlockTargets", () => {
       blockRequirements: undefined,
       blockerConstraints: undefined,
       mustBeBlockedTargets: { 100: [14, 15, 16] },
-      blockCapacities: { 100: 2 },
+      blockRooms: { 100: [2, 1] },
     };
 
     const none = partitionBlockTargets([14, 15, 16], 100, {
@@ -533,7 +553,7 @@ describe("partitionBlockTargets", () => {
         blockRequirements: undefined,
         blockerConstraints: undefined,
         mustBeBlockedTargets: undefined,
-        blockCapacities: { 100: 1 },
+        blockRooms: { 100: [1] },
       });
       expect(stack).toMatchObject({ maxAssignable: 1 });
     });
@@ -546,7 +566,7 @@ describe("partitionBlockTargets", () => {
         blockRequirements: undefined,
         blockerConstraints: undefined,
         mustBeBlockedTargets: undefined,
-        blockCapacities: { 100: 2 },
+        blockRooms: { 100: [2, 1] },
       });
       expect(stack).toMatchObject({ maxAssignable: 1 });
     });
@@ -559,19 +579,19 @@ describe("partitionBlockTargets", () => {
         blockRequirements: undefined,
         blockerConstraints: undefined,
         mustBeBlockedTargets: undefined,
-        blockCapacities: { 100: 2 },
+        blockRooms: { 100: [2, 1] },
       });
       expect(stack).toMatchObject({ maxAssignable: 2 });
     });
 
-    it("imposes no ceiling for a null capacity or an absent capacities map", () => {
+    it("takes the engine's rooms for an unlimited grant, and grants no room without a row", () => {
       const forNull = partitionBlockTargets([11, 12, 13, 14], 100, {
         attackers: [attacker(11, P1), attacker(12, P1), attacker(13, P1), attacker(14, P1)],
         blockerAssignments: noAssignments,
         blockRequirements: undefined,
         blockerConstraints: undefined,
         mustBeBlockedTargets: undefined,
-        blockCapacities: { 100: null },
+        blockRooms: { 100: [4, 3, 2, 1] },
       });
       expect(forNull[0]).toMatchObject({ maxAssignable: 4 });
 
@@ -581,19 +601,19 @@ describe("partitionBlockTargets", () => {
         blockRequirements: undefined,
         blockerConstraints: undefined,
         mustBeBlockedTargets: undefined,
-        blockCapacities: undefined,
+        blockRooms: {},
       });
-      expect(forUndefined[0]).toMatchObject({ maxAssignable: 4 });
+      expect(forUndefined[0]).toMatchObject({ maxAssignable: 0 });
     });
 
-    it("sizes a banded stack's ceiling by stack size alone under an unlimited capacity — no band-specific cap", () => {
+    it("sizes a banded stack's ceiling by the engine's rooms alone — no band-specific cap", () => {
       const [stack] = partitionBlockTargets([14, 15, 16], 100, {
         attackers: [attacker(14, P1, 5), attacker(15, P1, 5), attacker(16, P1, 5)],
         blockerAssignments: noAssignments,
         blockRequirements: undefined,
         blockerConstraints: undefined,
         mustBeBlockedTargets: undefined,
-        blockCapacities: { 100: null },
+        blockRooms: { 100: [3, 2, 1] },
       });
       expect(stack).toMatchObject({ maxAssignable: 3 });
     });
@@ -606,7 +626,7 @@ describe("partitionBlockTargets", () => {
         blockRequirements: undefined,
         blockerConstraints: undefined,
         mustBeBlockedTargets: undefined,
-        blockCapacities: { 100: 1 },
+        blockRooms: { 100: [1] },
       });
       expect(stack).toMatchObject({ maxAssignable: 1, assignedIds: [11, 12] });
     });

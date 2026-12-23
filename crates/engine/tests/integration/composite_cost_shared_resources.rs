@@ -13,6 +13,7 @@
 //! one sacrifice leg.
 
 use engine::game::casting::can_activate_ability_now;
+use engine::game::cost_payability::AbilityCostPayability;
 use engine::game::game_object::AttachTarget;
 use engine::game::quantity::resolve_quantity;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
@@ -693,10 +694,11 @@ impl DiscardProbeCost {
         AbilityCost::Composite { costs }
     }
 
-    /// Subtypes of the hand cards.
+    /// Subtypes of the hand cards. The disjoint control holds a second Island so
+    /// its Island leg is a real choice (CR 701.9b) and still prompts.
     fn hand(self) -> &'static [&'static str] {
         match self {
-            Self::DisjointForestsThenIsland => &["Forest", "Forest", "Island"],
+            Self::DisjointForestsThenIsland => &["Forest", "Forest", "Island", "Island"],
             Self::DynamicAnyThenIsland
             | Self::FixedTwoAnyThenIsland
             | Self::NestedIsland

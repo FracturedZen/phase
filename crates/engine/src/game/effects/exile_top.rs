@@ -31,7 +31,7 @@ pub fn resolve(
             player.clone(),
             position,
             *face_down,
-            *actor,
+            actor.clone(),
         ),
         _ => return Err(EffectError::MissingParam("ExileTop count".to_string())),
     };
@@ -57,6 +57,18 @@ pub fn resolve(
             ability.original_controller.unwrap_or(ability.controller)
         }
         LibraryInstructionActor::LibraryPlayer => target_player,
+        // CR 608.2c + CR 115.1: a named subject other than the library's owner
+        // ("Target opponent looks at the top card of your library, then exiles
+        // it face down") performs the exile. A subject that no longer names a
+        // player (an illegal target) exiles nothing (CR 608.2b).
+        LibraryInstructionActor::Player { player } => {
+            let Some(subject) = super::resolve_player_for_context_ref(state, ability, &player)
+            else {
+                state.last_parent_target_missing_reason = Some(ParentTargetMissingReason::ExileTop);
+                return Ok(());
+            };
+            subject
+        }
     };
 
     // CR 701.17b: A player can't mill/exile more cards than are in their library;
@@ -115,31 +127,26 @@ pub fn resolve(
         // surface an ordering choice mid-loop; park the prompt (mirrors
         // `exile_from_top_until`'s NeedsChoice arm) and return rather than
         // continuing to mutate/classify the remaining cards past a parked prompt.
-        let mut request =
-            ZoneMoveRequest::effect(object_id, Zone::Exile, ability.source_id).performed_by(actor);
+        let mut request = ZoneMoveRequest::effect(object_id, Zone::Exile, ability.source_id)
+            .actors(crate::game::zone_pipeline::MoveActors::performer_and_owner(
+                actor,
+            ));
         if track_exiled_by_source {
             request = request.track_exiled_by_source();
         }
+        // CR 406.3: Carry face-down exile concealment through the zone-move
+        // request so delivery atomically marks both the exiled object and its
+        // zone-change record face down (surviving replacement pauses and
+        // avoiding a false mark if a replacement redirects out of Exile).
+        if face_down {
+            request = request.face_down_in_exile();
+        }
         let result = zone_pipeline::move_object(state, request, events);
         if let zone_pipeline::ZoneMoveResult::NeedsChoice(player) = result {
-            state.waiting_for =
-                crate::game::replacement::replacement_choice_waiting_for(player, state);
+            state.set_waiting_for(crate::game::replacement::replacement_choice_waiting_for(
+                player, state,
+            ));
             return Ok(());
-        }
-        // CR 406.3: The face-down mark stays in this caller's per-card epilogue —
-        // there is no pipeline knob for it (CR 708 face-down profiles are
-        // battlefield-only), so it is set directly after the move below.
-        //
-        // CR 406.3: A card exiled face down can't be examined by any player
-        // except when instructions allow it. Set the moved object's
-        // face-down state immediately after the zone change (mirrors the
-        // foretell pattern in `casting.rs`) so `visibility.rs`'s
-        // per-viewer redaction hides the card unless a separate effect grants
-        // look permission (Necropotence / Bomat Courier / Asmodeus class).
-        if face_down {
-            if let Some(obj) = state.objects.get_mut(&object_id) {
-                obj.face_down = true;
-            }
         }
     }
 
@@ -702,6 +709,8 @@ mod tests {
         let recall_inner = crate::types::ability::AbilityDefinition::new(
             AbilityKind::Spell,
             Effect::ChangeZone {
+                actor: crate::types::ability::LibraryInstructionActor::Controller,
+                library_shuffle: Default::default(),
                 origin: Some(Zone::Exile),
                 destination: Zone::Hand,
                 target: TargetFilter::TrackedSet {
@@ -853,6 +862,7 @@ mod tests {
                             crate::types::ability::CardTypeSetSource::TrackedSet {
                                 set: crate::types::ability::TrackedAnaphorSource::ChainSet,
                                 caused_by: None,
+                                filter: None,
                             },
                         )
                         .expect("statically valid property aggregate"),

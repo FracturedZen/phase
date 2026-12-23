@@ -2,54 +2,110 @@
 
 Consolidated from 50 per-batch clustering passes over the whole card database. Synonymous per-batch clusters were merged into canonical root causes, their card lists unioned and deduped, and ranked by total card appearances (largest first).
 
-- **Canonical root causes:** 29
-- **Distinct cards implicated:** 4537
-- **Total card appearances across root causes:** 4570 (a card may appear under more than one root cause when it exhibits multiple distinct misparses)
+- **Canonical root causes:** 29 (numbered 1–31; 22 and 29 have no entries)
+- **Distinct cards implicated:** 4305
+- **Total card appearances across root causes:** 4336 (a card may appear under more than one root cause when it exhibits multiple distinct misparses)
+
+> **Staleness warning.** This list is pruned one card at a time and has not been
+> regenerated from current parser state. A measurement at `bd1f78ed0` (#8907)
+> found only 103 of 4627 listed entries (2.2%) carried a live `cargo semantic-audit`
+> finding. Root causes 15, 16, 20, 24, 26, 27, 28, 30 and 31 had zero. That is
+> either a stale entry or a misparse the audit's five finding types cannot see
+> (the backlog uses a different 29-category taxonomy). Use the lists as a
+> **clustering aid**, and pick targets from live `cargo semantic-audit data/`
+> output. Last editorial cleanup: 15 non-card entries removed (#8907).
 
 > Counting method: both figures count the per-root-cause card bullets only — the
 > three metadata bullets above are excluded — and are the source of truth.
 
 This is the prioritized "fix N root causes → unlock M cards" backlog: the top handful of root causes account for the majority of broken cards.
 
+Cards listed in `crates/phase-ast/data/confirmed-misparses.toml` are held unsupported in coverage until their fix lands; fixing one means deleting its row there and regenerating card data (and the committed test fixture only when its copy of that face carries the `confirmed_misparse` marker).
+
+## Regression coverage boundaries
+
+The owner/phasing repairs in PR #10635 retain distinct binding authorities:
+
+- A source-owner shuffle retains the source binding and its owner's shuffle obligation without announcing a target. Alabaster Dragon's death trigger follows its recorded graveyard successor; a stolen token copy still shuffles its owner's library after it ceases to exist. Etrata's source shuffle remains independent of its earlier exile target.
+- A forwarded result never replaces a primary source reference. After Beacon of Unrest pays for Mox Diamond's real entry-cost discard, the Artifact-only Mox stays on the battlefield while Beacon alone enters its owner's shuffled library. Returned-object anaphora use their separate context; a primary `SelfRef` retains the creating source and does not enable result forwarding by itself.
+- A library search publishes its chosen card as a later bare-object anaphor's referent. The composed search-then-counter controls put counters on the found creature after entry, so Elemental Bond still reads its entry-time power; printed Green Sun's Zenith controls keep the spell's own shuffle separate from the creature it found.
+- Coordinated owner instructions defer source placement to one terminal owner shuffle, then draw for that owner. Gandalf, Wandering Wizard shuffles once and draws three under own or stolen control; an opposing Cosi's Trickster receives one counter. If Gandalf is returned to hand in response, the source stays there while the owner still shuffles once and draws three. Oblation draws two for the selected permanent's owner.
+- A merged source carries that same library-placement authority into each physical component's replacement-aware batch request. Gemrazer cast underneath Gandalf enters the owner's library with Gandalf before the one shuffle and three draws; component delivery does not add its own shuffles.
+- An owner-population shuffle uses the selected objects' owners, but does not rewrite an explicit origin possessor. A stolen Elixir of Immortality still moves its activator's graveyard.
+- Compound phasing distinguishes an announced optional target from an untargeted combat partner. Dream Fighter captures the partner's incarnation when the trigger binds: blinking that partner does not phase out the returned object, including after save/restore. Ordinary mixed source/creature filters still phase out only their announced target.
+- Entering-blocker effects publish attacker-side combat events without pretending the new creature declared a block. Mirror Match triggers the original attacking Dream Fighter once per entering copy, never the copy's own blocks ability; a bare becomes-blocked trigger such as Drelnoch fires only on the first blocked transition.
+- The shared attacker-blocked family and Ring emblem consume those same occurrences. Afflict loses life only on the first blocked transition; Ring level three schedules the entering creature's sacrifice at end of combat. The public Ring control counters Mirror Match's separate expiry with Stifle, distinguishing the exact sacrifice from the spell's ordinary exile.
+- Entering-blocker admission reads the entrant's effective type after layers settle. A Mirror Match copy of a crewed Smuggler's Copter is an uncrewed noncreature Vehicle: it establishes no block or Cunning Evasion trigger, the original deals its combat damage, and the token still expires at end of combat.
+- Supported compound phasing references use their own binding authority. An indexed parent slot is selected before incarnation checks, so a stale earlier slot cannot renumber a later one; a missing or stale selected slot cannot revive another inherited object. Unsupported context unions retain ordinary announced-target behavior.
+- Authoritative raw and trusted restores reject a constructed combat-phase instruction whose live battlefield partner lacks a captured incarnation. Exact stale pins and already-departed partners remain admissible; unplaced trigger blueprints are not mistaken for constructed stack abilities.
+- A target filter containing only properties is still constrained. Forge of Heroes retains both commander designation and entry-this-turn restrictions.
+- An untargeted Aura-host instruction remains a resolution-time attachment operand. Watery Grasp can shuffle its enchanted creature into that creature's owner's library after the host gains shroud; the activation does not announce the host as a target.
+
+The full-Oracle controls establish these clauses, not complete support for every ability on those cards. Etrata's conditional game-loss clause remains a separate parser gap under [#10728](https://github.com/phase-rs/phase/issues/10728); Forge of Heroes' conditional dual-counter tail remains unsupported under [#8112](https://github.com/phase-rs/phase/issues/8112). Fblthp, Impossibly Lost is a gendered source-reference parsing control, not a claim that its trigger condition is supported.
+
+Mistcaller/Hallowed Moonlight entry-copy regressions additionally pin the selected copy across
+replacement-ordering pauses: Superior Spider-Man retains its selected graveyard card for the
+exile rider, and a Sculpting Steel token retains its chosen Triskelion values when the model's
+owner concedes. Redirected Saw in Half copies retain their halved power/toughness in both the
+creation snapshot and replay, without battlefield-entry counters (CR 608.2c, CR 707.9b, CR 614.6).
+Saw in Half's Metamorph copies each offer their own copy choice before Moonlight.
+Mycoloth copies can resolve Devour before redirection; Moonlight-first skips Devour.
+Devour counters belong only to that entrant's event, never the next copy's batch seed.
+
+The per-player target announcement covers the initial instruction of Demonic Junker,
+The Curse of Fenric chapter I, Unexplained Absence, and Vault 13 chapter I.
+Their other instructions still have separate gaps:
+
+- Demonic Junker’s condition needs to identify a creature the triggered ability's controller controlled when this instruction destroyed it.
+- The Curse of Fenric must create each Mutant token for the former controller of the corresponding destroyed creature.
+- Unexplained Absence’s per-permanent cloak clause remains unrecognized.
+- Vault 13: Dweller’s Journey chapter III needs to return exactly two cards exiled with the Saga
+  and put the remaining exiled cards on the bottom of their owners’ libraries. The current parse
+  loses the count and bottom placement and reads the wrong tracked set for the remainder.
+
+The Gaming Explainer’s −3 remains unsupported. Its legacy parse drops the
+“without reminder text” target restriction, so the clause is excluded from
+per-player target announcement.
+
 ## Ranked root causes
 
 | # | Root cause | # cards | Fix hint (where it likely lives) |
 |---|------------|--------:|----------------------------------|
-| 1 | Relative-clause / filter restriction on target dropped | 728 | oracle_target.rs / game/filter.rs — extend TargetFilter property extraction for trailing relative clauses |
-| 2 | Dropped intervening-if / gating condition (condition: null) | 573 | oracle_nom/condition.rs parse_inner_condition — trigger/static parsers must delegate condition extraction here |
-| 3 | Anaphor bound to wrong referent | 402 | oracle_quantity.rs context-ref resolution + game/ability_utils.rs forward_result wiring |
-| 4 | Conjoined / chained second effect clause dropped | 382 | oracle.rs effect-chain composition — split on 'and'/'then'/sentence boundaries and build sub_ability chain |
-| 5 | Dropped 'for each' / dynamic count collapsed to Fixed | 331 | oracle_quantity.rs parse_for_each_clause / parse_quantity_ref — thread ForEach/ObjectCount into the effect count field |
-| 6 | Disjunctive (or-list) collapsed to first branch | 226 | oracle_nom/filter.rs + oracle_target.rs — build TargetFilter::Or across all alt() branches |
-| 7 | Wrong / dropped zone parameters on zone-change effect | 209 | game/zones.rs + oracle parser zone routing — derive correct origin/destination/owner from Oracle |
-| 8 | Additional / alternative casting cost dropped | 208 | oracle_cost.rs — parse additional/alternative cost clauses into Spell.cost / AdditionalCost |
-| 9 | Wrong player/controller scope (You where Opponent/Scoped/Target/Defending needed) | 182 | oracle parser ControllerRef binding — resolve scoped/defending/iterated player refs instead of defaulting to You |
-| 10 | Trigger event/mode unrecognized → Unknown | 165 | oracle_trigger.rs — add typed TriggerMode variants for the unrecognized event classes |
-| 11 | Replacement / prevention / 'instead' effect mis-modeled | 151 | add-replacement-effect: route 'would … instead' into replacements[]; preserve damage_source/target filters |
-| 12 | Modal 'choose one/N' parsed as independent abilities | 132 | oracle.rs modal dispatch — detect 'Choose one —' header, wrap modes in Effect::ChooseOneOf |
-| 13 | State/game-state condition → StaticCondition::Unrecognized | 128 | oracle_nom/condition.rs parse_inner_condition — add typed variant for the predicate class |
-| 14 | Granted/quoted ability or continuous modification dropped | 94 | oracle_static.rs continuous-modification extraction — emit all conjuncts incl. GrantAbility/GrantKeyword |
-| 15 | Multi-target / 'up to N' optionality or count dropped | 80 | parser/oracle_effect/lower.rs `apply_optional_target_fixup` + `imperative.rs` Attach host capture — preserve MultiTargetSpec / optional_targeting; lift the detector exclusions (DealDamage, Transform, Any-target, Token, Counter, MoveCounters, BecomeCopy, CopySpell) as each resolver grows a declined-target no-op |
-| 16 | Keyword payload / multiplicity / mis-tokenization | 82 | game/keywords.rs + oracle keyword parsing — use typed discriminants and guard ability-word labels |
-| 17 | Copy 'except' / additional-modification clause dropped | 81 | oracle parser copy handling — populate BecomeCopy/CopyTokenOf additional_modifications from the except-list (CR 707.2) |
-| 18 | Subtype / type-change modification malformed or dropped | 78 | oracle_util.rs SUBTYPES + parse_enchanted_is_type — register subtypes and emit full type-change set |
-| 20 | Damage subject/recipient set incomplete | 70 | Effect::DealDamage handling — capture all damage subjects/recipients per CR 120 |
+| 1 | Relative-clause / filter restriction on target dropped | 685 | oracle_target.rs / game/filter.rs — extend TargetFilter property extraction for trailing relative clauses |
+| 2 | Dropped intervening-if / gating condition (condition: null) | 553 | oracle_nom/condition.rs parse_inner_condition — trigger/static parsers must delegate condition extraction here |
+| 3 | Anaphor bound to wrong referent | 381 | oracle_quantity.rs context-ref resolution + game/ability_utils.rs forward_result wiring |
+| 4 | Conjoined / chained second effect clause dropped | 361 | oracle.rs effect-chain composition — split on 'and'/'then'/sentence boundaries and build sub_ability chain |
+| 5 | Dropped 'for each' / dynamic count collapsed to Fixed | 309 | oracle_quantity.rs parse_for_each_clause / parse_quantity_ref — thread ForEach/ObjectCount into the effect count field |
+| 6 | Disjunctive (or-list) collapsed to first branch | 219 | oracle_nom/filter.rs + oracle_target.rs — build TargetFilter::Or across all alt() branches |
+| 7 | Wrong / dropped zone parameters on zone-change effect | 196 | game/zones.rs + oracle parser zone routing — derive correct origin/destination/owner from Oracle |
+| 8 | Additional / alternative casting cost dropped | 204 | oracle_cost.rs — parse additional/alternative cost clauses into Spell.cost / AdditionalCost |
+| 9 | Wrong player/controller scope (You where Opponent/Scoped/Target/Defending needed) | 170 | oracle parser ControllerRef binding — resolve scoped/defending/iterated player refs instead of defaulting to You |
+| 10 | Trigger event/mode unrecognized → Unknown | 159 | oracle_trigger.rs — add typed TriggerMode variants for the unrecognized event classes |
+| 11 | Replacement / prevention / 'instead' effect mis-modeled | 146 | add-replacement-effect: route 'would … instead' into replacements[]; preserve damage_source/target filters |
+| 12 | Modal 'choose one/N' parsed as independent abilities | 128 | oracle.rs modal dispatch — detect 'Choose one —' header, wrap modes in Effect::ChooseOneOf |
+| 13 | State/game-state condition → StaticCondition::Unrecognized | 123 | oracle_nom/condition.rs parse_inner_condition — add typed variant for the predicate class |
+| 14 | Granted/quoted ability or continuous modification dropped | 88 | oracle_static.rs continuous-modification extraction — emit all conjuncts incl. GrantAbility/GrantKeyword |
+| 15 | Multi-target / 'up to N' optionality or count dropped | 74 | parser/oracle_effect/lower.rs `apply_optional_target_fixup` + `imperative.rs` Attach host capture — preserve MultiTargetSpec / optional_targeting; lift the detector exclusions (Transform, Any-target, Token, Counter, MoveCounters, BecomeCopy, CopySpell) as each resolver grows a declined-target no-op |
+| 16 | Keyword payload / multiplicity / mis-tokenization | 77 | game/keywords.rs + oracle keyword parsing — use typed discriminants and guard ability-word labels |
+| 17 | Copy 'except' / additional-modification clause dropped | 77 | oracle parser copy handling — populate BecomeCopy/CopyTokenOf additional_modifications from the except-list (CR 707.2) |
+| 18 | Subtype / type-change modification malformed or dropped | 74 | oracle_util.rs SUBTYPES + parse_enchanted_is_type — register subtypes and emit full type-change set |
+| 20 | Damage subject/recipient set incomplete | 66 | Effect::DealDamage handling — capture all damage subjects/recipients per CR 120 |
 | 19 | Perpetual (Alchemy) duration mis-mapped to UntilEndOfTurn | 55 | oracle_nom/duration.rs — add Perpetual duration combinator branch |
-| 21 | Token entry flags / keyword / attachment clause dropped | 52 | oracle parser token-description handling — preserve attacking/tapped flags, keyword grants, attach target |
-| 23 | Effect modeled with structurally wrong variant / ability class | 50 | add-engine-effect: select the correct Effect/ability variant for the clause class |
-| 24 | Variable X / where-X count unbound (sentinel or unresolved Variable) | 37 | oracle_cost.rs / oracle_quantity.rs — allow QuantityExpr in count fields and bind trailing 'where X is' clauses |
-| 25 | Wrong / dropped effect duration | 19 | oracle_nom/duration.rs — add until-event / two-turn / permanent duration variants |
-| 26 | Delayed / future-phase trigger flattened to immediate effect | 20 | add-trigger: wrap future-phase effects in CreateDelayedTrigger |
-| 27 | Cross-target group / shared-quality constraint dropped | 12 | oracle_target.rs multi_target — add SameController/SameZone/DistinctNames/Parity constraints |
-| 28 | Trigger/activation timing or ordinal restriction dropped | 12 | oracle_casting.rs scan_timing_restrictions + trigger constraint parsing |
-| 30 | Token/named-card name corrupted by normalization or overrun | 7 | oracle_util.rs SELF_REF normalization + Named-filter parsing — guard literal 'named X' spans |
+| 21 | Token entry flags / keyword / attachment clause dropped | 50 | oracle parser token-description handling — preserve attacking/tapped flags, keyword grants, attach target |
+| 23 | Effect modeled with structurally wrong variant / ability class | 46 | add-engine-effect: select the correct Effect/ability variant for the clause class |
+| 24 | Variable X / where-X count unbound (sentinel or unresolved Variable) | 30 | oracle_cost.rs / oracle_quantity.rs — allow QuantityExpr in count fields and bind trailing 'where X is' clauses |
+| 25 | Wrong / dropped effect duration | 16 | oracle_nom/duration.rs — add until-event / two-turn / permanent duration variants |
+| 26 | Delayed / future-phase trigger flattened to immediate effect | 19 | add-trigger: wrap future-phase effects in CreateDelayedTrigger |
+| 27 | Cross-target group / shared-quality constraint dropped | 11 | oracle_target.rs multi_target — add SameController/SameZone/DistinctNames/Parity constraints |
+| 28 | Trigger/activation timing or ordinal restriction dropped | 10 | oracle_casting.rs scan_timing_restrictions + trigger constraint parsing |
+| 30 | Token/named-card name corrupted by normalization or overrun | 5 | oracle_util.rs SELF_REF normalization + Named-filter parsing — guard literal 'named X' spans |
 | 31 | Other / uncategorized misparse | 4 | manual triage |
 
-> The top **5** root causes cover 2416/4570 ≈ 53% of all misparse appearances; the top 10 cover 3406/4570 ≈ 74.5%. Fix these first.
+> The top **5** root causes cover 2289/4336 ≈ 52.8% of all misparse appearances; the top 10 cover 3237/4336 ≈ 74.7%. Fix these first. Row order is the original ranking; counts have since shifted as cards were fixed.
 
 ## Full card lists per root cause
 
-### 1. Relative-clause / filter restriction on target dropped  (728 cards)
+### 1. Relative-clause / filter restriction on target dropped  (685 cards)
 
 **Signature.** TargetFilter/affected emitted with empty or missing properties; a trailing restrictive clause (type, subtype, color, mana value, zone, combat/temporal/control predicate, exclusion) is silently dropped, over-broadening the filter.
 
@@ -74,7 +130,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Addle
 - Admiral Beckett Brass
 - Aetherplasm
-- Agadeem's Awakening
 - Agent Phil Coulson
 - Airlift Chaplain
 - Akoum
@@ -89,9 +144,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Arashin Sunshield
 - Arc Spitter
 - Arcade Gannon
-- Archon of the Wild Rose
 - Argivian Blacksmith
-- Armored Transport
 - Arrogant Bloodlord
 - Ashiok's Erasure
 - Ashiok, Nightmare Weaver
@@ -117,7 +170,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Begin Anew
 - Behold the Sinister Six!
 - Benalish Missionary
-- Bitter Work duplicate?
 - Blade of the Swarm
 - Bladegriff Prototype
 - Bladehold War-Whip
@@ -146,10 +198,8 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Caesar, Legion's Emperor
 - Calix, Destiny's Hand
 - Callous Giant
-- Campfire
 - Cantor of the Refrain
 - Captain America's Shield
-- Captain N'ghathrod
 - Cathedral Membrane
 - Cephalid Shrine
 - Challenger Troll
@@ -174,7 +224,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Cloudstone Curio
 - Coiling Stalker
 - Coils of the Medusa
-- Colfenor, the Last Yew
 - Commencement of Festivities
 - Compound Fracture
 - Consulate Surveillance
@@ -188,7 +237,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Crown of the Ages
 - Cryptic Gateway
 - Culling Scales
-- Curious Herd
 - Cycle of Life
 - Cyclone Summoner
 - Dance of the Manse
@@ -224,7 +272,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Dread Fugue
 - Dread Wight
 - Dromar, the Banisher
-- Drown in the Loch
 - Duelist's Flame
 - Duh
 - Dutiful Replicator
@@ -246,8 +293,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Emrakul's Evangel
 - Enchantment Alteration
 - End Hostilities
-- Enduring Friendship
-- Engineered Plague
 - Enigma Sphinx Avatar
 - Enigmatic Incarnation
 - Epic Experiment
@@ -257,7 +302,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Ethereal Forager
 - Ethersworn Shieldmage
 - Euroakus
-- Evendo, Waking Haven
 - Everett K. Ross, Hapless Attaché
 - Executioner's Swing
 - Expel the Interlopers
@@ -279,7 +323,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Flame Channeler
 - Flamerush Rider
 - Flamewar, Brash Veteran
-- Flash Foliage
 - Flensing Raptor
 - Flower
 - Flowstone Flood
@@ -315,7 +358,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Golden Argosy
 - Golden Demise
 - Golden Sidekick
-- Gollum, Obsessed Stalker
 - Gonti, Canny Acquisitor
 - Goreclaw, Terror of Qal Sisma
 - Gorgon Recluse
@@ -336,7 +378,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Gyrus, Waker of Corpses
 - Hammerfest Boomtacular
 - Harness the Storm
-- Harsh Mercy
 - Harvester Druid
 - Haunting Echoes
 - Haunting Voyage
@@ -351,7 +392,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Hidetsugu's Poison Rite
 - Hinterland Drake
 - Hipparion
-- Homing Lightning
 - Hour of Devastation
 - Hubris
 - Icatian Skirmishers
@@ -387,9 +427,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Joven's Ferrets
 - Jungle Creeper
 - Junkyard Scrapper
-- Kaima, the Fractured Calm
 - Kamachal, Ship's Mascot
-- Kamahl's Summons
 - Karona, False God Avatar
 - Karplusan Strider
 - Kathril, Aspect Warper
@@ -425,7 +463,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Ladies' Knight
 - Lae'zel, Primal Warrior
 - Lae'zel, Vlaakith's Champion
-- Laquatus's Disdain
 - Lara Croft, Tomb Raider
 - Lazav, Wearer of Faces
 - Legion of Clay
@@ -434,18 +471,14 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Lesser Werewolf
 - Lethal Scheme
 - Liara of the Flaming Fist
-- Light of Sanction
-- Likeness Looter
 - Lila, Hospitality Hostess
 - Lithomancer's Focus
 - Localized Destruction
-- Locket of Yesterdays
 - Long Rest
 - Lost in the Maze
 - Loyal Unicorn
 - Lumbering Lightshield
 - Luminesce
-- Lure
 - Magewright's Stone
 - Magic Designer
 - Main Event Horizon
@@ -459,8 +492,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Memory Theft
 - Memory Vampire
 - Mesmeric Fiend
-- Metalworker
-- Michelangelo's Technique
 - Midnight Arsonist
 - Mimeoplasm, Revered One
 - Mindlink Mech
@@ -472,12 +503,10 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Mistform Mutant
 - Mistmoon Griffin
 - Mizzium Mortars
-- Mizzix's Mastery
 - Monastery Siege
 - Mongrel Pack
 - Murasa Sproutling
 - Murkfiend Liege
-- Naban, Dean of Iteration
 - Narset, Enlightened Master
 - Necromantic Selection
 - Necrotic Plague
@@ -486,7 +515,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Neural Network
 - Niambi, Esteemed Speaker
 - Nick Fury, Agent of S.H.I.E.L.D.
-- Night Nurse, Healer of Heroes
 - Nightshade Seer
 - Nimble Obstructionist
 - Noctis, Heir Apparent
@@ -524,9 +552,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Penumbra Umbra
 - Pestilent Cauldron
 - Phyrexian Furnace
-- Phyrexian Furnace-DUP
 - Piety Charm
-- Pin Trading-DUP
 - Plague Nurse
 - Plague Wight
 - Planar Engineering
@@ -547,14 +573,12 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Prophecy
 - Providence of Night
 - Psychomancer
-- Puca's Covenant
 - Pull from Eternity
 - Puresteel Angel
 - Pyromancer's Gauntlet
 - Quandrix Cultivator
 - Qutrub Forayer
 - Radiant Kavu
-- Radiant Strike
 - Ragefire Hellkite
 - Rakdos Augermage
 - Rally the Troops
@@ -576,7 +600,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Restrain
 - Retaliate
 - Retraced Image
-- Reunion of the House
 - Revered Elder
 - Riddle of Lightning
 - Riffsweeper-Riftsweeper
@@ -597,7 +620,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Rust
 - Sacellum Godspeaker
 - Sacred Guide
-- Sailors' Bane
 - Sanctum Spirit
 - Sandsower
 - Savaen Elves
@@ -610,13 +632,11 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Scent of Jasmine
 - Scent of Nightshade
 - Scientist Supreme of A.I.M.
-- Scrap Trawler
 - Scrap Welder
 - Seal of the Guildpact
 - Seasinger
 - Second Guess
 - Seedling Charm
-- Selective Obliteration
 - Selective Snare
 - Sentinel of Lost Lore
 - Serene Remembrance
@@ -625,7 +645,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Shadowfax, Lord of Horses
 - Shaile, Dean of Radiance
 - Shaun, Father of Synths
-- Shelldock Isle
 - Sheoldred's Terror
 - Shorecrasher Mimic
 - Silverquill Silencer
@@ -672,7 +691,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Stroke of Luck
 - Strong Back
 - Strongarm Tactics
-- Surgical Extraction
 - Sweet-Gum Recluse
 - Tariel, Reckoner of Souls
 - Tato Farmer
@@ -705,7 +723,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Turn to Slag
 - Twisted Riddlekeeper
 - Tzaangor Shaman
-- Ulalek, Fused Atrocity
 - Ultimecia, Time Sorceress
 - Uncage the Menagerie
 - Uncle Istvan
@@ -736,15 +753,12 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Volrath's Laboratory
 - Vrestin, Menoptra Leader
 - Wall of Corpses
-- Wall of Fire (n/a)
 - Wall of Mulch
 - Wall of Nets
 - Wall of Putrid Flesh
-- Wall of Vapor
 - Wallop
 - Wandermare
 - Warpath
-- Wash Away
 - Waste Not
 - Weathered Runestone
 - Weaver of Harmony
@@ -771,7 +785,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Yawning Fissure
 - Yenna, Redtooth Regent
 - You Cannot Pass!
-- You Find Some Prisoners
 - You Find a Cursed Idol
 - Your Mistake Is My Triumph
 - Zara, Renegade Recruiter
@@ -788,7 +801,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 
 </details>
 
-### 2. Dropped intervening-if / gating condition (condition: null)  (573 cards)
+### 2. Dropped intervening-if / gating condition (condition: null)  (553 cards)
 
 **Signature.** Trigger/static/replacement/spell condition left null though Oracle has an 'if/while/as long as/unless' game-state gate; the effect resolves unconditionally (CR 603.4 / 608.2c).
 
@@ -813,7 +826,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Anoint with Affliction
 - Anti-Venom, Horrifying Healer
 - Antiquities on the Loose
-- Arcbound Tracker
 - Arcum's Sleigh
 - Ardenvale Paladin
 - Arid Archway
@@ -860,7 +872,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Brain Pry
 - Breath of the Sleepless
 - Brimstone Vandal
-- Bronze Horse
 - Bull-Rush Bruiser
 - Bulwark Ox
 - Cache Grab
@@ -879,9 +890,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Clockwork Servant
 - Clowning Around
 - Codespell Cleric
-- Colfenor's Urn
 - Collectigull
-- Combat Celebrant
 - Command Mine
 - Command Power Plant
 - Concord with the Kami
@@ -956,7 +965,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Fated Clash
 - Fear of Immobility
 - Feast of Blood
-- Feast of Worms
 - Feast on the Fallen
 - Feed the Infection
 - Festival
@@ -976,14 +984,12 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Fractal Tender
 - Free-Range Chicken
 - Freestrider Commando
-- Frodo, Adventurous Hobbit
 - Frontier Mastodon
 - Full Bore
 - Furnace Oriflamme
 - Fyndhorn Druid
 - Galadriel of Lothlórien
 - Galvanoth
-- Game Preserve
 - Gandalf, Friend of the Shire
 - Gargantuan Gorilla
 - Garruk's Warsteed
@@ -1008,7 +1014,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Grizzled Angler
 - Growing Detective
 - Grunn, the Lonely King
-- Gríma Wormtongue
 - Guardian Naga
 - Guardian Project
 - Guardian Sunmare
@@ -1017,6 +1022,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Hall of the Bandit Lord
 - Hawkeye, Avenging Archer
 - Head to Head
+- Hedron Alignment
 - Hedron-Field Purists
 - Heir of the Ancient Fang
 - Helicarrier Strike
@@ -1035,10 +1041,8 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Hobgoblin Captain
 - Holistic Wisdom
 - Hotheaded Giant
-- Hour of Glory
 - Hour of Revelation
 - Howlpack Piper
-- Howltooth Hollow
 - Hulkling, Burgeoning Bruiser
 - Human Torch, Johnny Storm
 - Hurkyl's Final Meditation
@@ -1158,19 +1162,16 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Overpowering Attack
 - Paladin of Atonement
 - Paliano Vanguard
-- Paragon of Modernity
 - Park Heights Pegasus
 - Pathway Arrows
 - Patient Turtle
 - Peer Pressure
 - Pentarch Paladin
 - Perennial Gravewarden
-- Phelia, Exuberant Shepherd
 - Phyrexian Atlas
 - Pick Up the Pace
 - Pious Kitsune
 - Planar Collapse
-- Platinum Angel Avatar
 - Play with Fire
 - Polis Crusher
 - Portcullis
@@ -1240,7 +1241,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Sigil Captain
 - Silhouette
 - Silver Bolt
-- Skulking Killer
 - Slingbow Trap
 - Smart Ass
 - Smuggler's Share
@@ -1261,9 +1261,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Spirit Mirror
 - Spirit of Resistance
 - Spiritual Sanctuary
-- Splitting the Powerstone
-- Sprout watch Dryad
-- Sproutwatch Dryad
 - Stalwart Successor
 - Steel Exemplar
 - Stomping Slabs
@@ -1306,7 +1303,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Tsabo's Assassin
 - Tunnel Ignus
 - Twinning Glass
-- Typhoid Mary, Fractured
 - Ulamog's Despoiler
 - Ultra Magnus, Armored Carrier
 - Ultros, Obnoxious Octopus
@@ -1314,7 +1310,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Underdog Racer
 - Undersimplify
 - Unified Strike
-- Unified Will
 - Unnatural Summons
 - Unswerving Sloth
 - Unyaro
@@ -1329,7 +1324,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Venom, Eddie Brock
 - Verity Circle
 - Vessel of the All-Consuming
-- Vesuvan Drifter
 - Visage of Bolas
 - Vision, Synthezoid Avenger
 - Visions of Beyond
@@ -1344,7 +1338,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Vulpine Harvester
 - Wakka, Devoted Guardian
 - Wall of Caltrops
-- Wall of Reverence
 - Wall of Shadows
 - Warchanter Skald
 - Wardens of the Cycle
@@ -1372,7 +1365,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 
 </details>
 
-### 3. Anaphor bound to wrong referent  (402 cards)
+### 3. Anaphor bound to wrong referent  (381 cards)
 
 **Signature.** A pronoun/demonstrative ('it', 'that creature/player', 'them', 'they') resolves to the wrong slot (Self/Source/Controller/Any/ParentTarget) instead of the bound parent target, forwarded result, or triggering player (CR 608.2k). Includes the runtime half of the same defect class, where the referent slot is bound correctly but resolves to a STALE prior answer.
 
@@ -1383,7 +1376,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - A-Kargan Intimidator
 - A-Minsc & Boo, Timeless Heroes
 - A-Precipitous Drop
-- Accursed Witch
 - Acererak the Archlich
 - Acidic Dagger
 - Adarkar Valkyrie
@@ -1424,14 +1416,12 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Braids's Frightful Return
 - Braids, Arisen Nightmare
 - Brain Maggot
-- Brainstealer Dragon
 - Breaking of the Fellowship
 - Bring the Ending
 - Bronze Bombshell
 - Brudiclad, Telchor Engineer
 - Burn Away
 - Call of the Death-Dweller
-- Captain Ripley Vance
 - Celeborn the Wise
 - Cemetery Gatekeeper
 - Cemetery Protector
@@ -1534,7 +1524,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Guardian Beast
 - Haakon, Stromgald Scourge Avatar
 - Hall of Mirrors
-- Hallowed Moonlight
 - Harnessed Lightning
 - Heartless Hidetsugu
 - Heat Wave
@@ -1571,7 +1560,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Knight of Grace
 - Know Naught but Fire
 - Kor Scythemaster
-- Kresh the Bloodbraided
 - Krovikan Plague
 - Kroxa, Titan of Death's Hunger
 - Kusari-Gama
@@ -1582,7 +1570,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Lich-Knights' Conquest
 - Lie in Wait
 - Light of Judgment
-- Light-Paws, Emperor's Voice
 - Lightning Surge
 - Littjara
 - Loafing Giant
@@ -1593,7 +1580,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Magnanimous Magistrate
 - Mana Breach
 - Mana Web
-- Mark for Death
 - Maze of Ith
 - Maze of Shadows
 - Memory Worm
@@ -1602,7 +1588,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Mind Spiral
 - Mindshrieker
 - Minn, Wily Illusionist
-- Mogg Bombers
 - Mogis, God of Slaughter
 - Moku, Meandering Drummer
 - Monkey Cage
@@ -1619,7 +1604,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Nissa's Judgment
 - Niv-Mizzet, Supreme
 - No One Will Hear Your Cries
-- Norin the Wary
 - Numbing Dose
 - Ob Nixilis, Unshackled
 - Oblation
@@ -1631,20 +1615,16 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Ordruun Commando
 - Origin of Black Widow
 - Origin of Thor
-- Orthion, Hero of Lavabrink
 - Othelm, Sigardian Outcast
 - Overburden
 - Ovika, Enigma Goliath
 - Owlbear Cub
 - Pact Weapon
-- Pact of the Serpent
 - Panther Habit
-- Parapet Thrasher
 - Pay Tribute to Me
 - Petra Sphinx
 - Petty Larceny
 - Phila, Unsealed
-- Phyrexian Chimney Imp-DUP
 - Pinchy McStingbutt
 - Pollen Lullaby
 - Precipitous Drop
@@ -1667,7 +1647,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Retromancer
 - Rhystic Shield
 - Rime Chill
-- Ripples of Potential
 - Rotating Fireplace
 - Rush the Room
 - Samite Censer-Bearer
@@ -1702,12 +1681,10 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Slimy Aquarium
 - Snaremaster Sprite
 - So Tiny
-- Solar Blaze
 - Soul Scourge
 - Soul Seizer
 - Spark of Creativity
 - Spectacular Showdown
-- Spectral Grasp
 - Spellbane Centaur
 - Spellbound Dragon
 - Spellshift
@@ -1728,7 +1705,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Strixhaven Stadium
 - Stump Stomp
 - Stumpsquall Hydra
-- Sunspine Lynx
 - Super Intelligence
 - Teferi's Protection
 - Teleportal
@@ -1739,13 +1715,11 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - The Dogronmaster
 - The Hive
 - Thelonite Druid
-- Thorin, Mountain-king
 - Thryx, the Sudden Storm
 - Toluz, Clever Conductor
 - Tomik, Wielder of Law
 - Tourach's Canticle
 - Tranquil Frillback
-- Treasure Map
 - Trial of Agony
 - Tribal Forcemage
 - Tribal Unity
@@ -1780,12 +1754,10 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Winged Temple of Orazca
 - Wolf's Quarry
 - Zurgo Bellstriker
-- Zurgo, Thunder's Decree
-- Éowyn, Fearless Knight
 
 </details>
 
-### 4. Conjoined / chained second effect clause dropped  (382 cards)
+### 4. Conjoined / chained second effect clause dropped  (361 cards)
 
 **Signature.** A multi-clause effect ('X and Y' / 'then Z') emits only the first conjunct; sub_ability is null and the trailing imperative/effect chain is omitted.
 
@@ -1813,7 +1785,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Barreling Attack
 - Become the Pilot
 - Benalish Partisan
-- Bestial Menace
 - Bile Blight
 - Blood Sun
 - Brass Herald
@@ -1825,7 +1796,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Chance for Glory
 - Chaos Mutation
 - Choco, Seeker of Paradise
-- Choose Your Demise
 - Circle of Power
 - Clandestine Meddler
 - Clockwork Fox
@@ -1835,7 +1805,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Conductive Current
 - Conundrum Sphinx
 - Convenient Target
-- Corpse Appraiser
 - Corruption of Towashi
 - Cosmic Horror
 - Covenant of Minds
@@ -1846,13 +1815,11 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Dakkon Blackblade Avatar
 - Dark Salvation
 - Dawnglow Infusion
-- Dazzling Sphinx
 - Deal Broker
 - Death to Our Enemies
 - Death-Mask Duplicant
 - Deathrender
 - Decimator Beetle
-- Dimir Keyrune
 - Disorder
 - Divine Purge
 - Dominating Licid
@@ -1886,11 +1853,9 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Explosion of Riches
 - Fae Offering
 - Faerie Squadron
-- Fear, Fire, Foes!
 - Fearless Swashbuckler
 - Feast of Dreams
 - Feast of the Victorious Dead
-- Field-Tested Frying Pan
 - Filigree Vector
 - Firemind's Foresight
 - First Family
@@ -1908,7 +1873,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Goblin Ringleader
 - Goblin Swine-Rider
 - Goldmane Griffin
-- Grand Abolisher
 - Grave Defiler
 - Great Fang Chroniclers
 - Grim Captain's Call
@@ -1919,7 +1883,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Guildpact Greenwalker
 - Hail Storm
 - Haldir, Lórien Lieutenant
-- Hand to Hand
 - Harmonious Emergence
 - Heart of Bogardan
 - Heart-Shaped Herb
@@ -1931,7 +1894,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Ignition Team
 - Ignorant Bliss
 - Illusionist's Gambit
-- Immard, the Stormcleaver
 - Immovable Rod
 - Impulsivity
 - Incriminating Impetus
@@ -1940,10 +1902,8 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Invasive Maneuvers
 - Invoke Despair
 - Invoke Justice
-- Izzet Staticaster
 - Jet's Brainwashing
 - Jetfire, Air Guardian
-- Jetmir's Fixer
 - Judgment Bolt
 - Kaervek's Hex
 - Katabatic Winds
@@ -1951,7 +1911,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Kavu Titan
 - Keeper of Tresserhorn
 - Kheru Spellsnatcher
-- Killer
 - Kor Blademaster
 - Kor Castigator
 - Krovikan Vampire
@@ -1971,7 +1930,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Magus of the Jar
 - March from Velis Vel
 - Marcus, Mutant Mayor
-- Mardu Siegebreaker
 - Margle, Cousin of Yargle
 - Mascot Exhibition
 - Memory Jar
@@ -1989,7 +1947,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - My Followers Ascend
 - My Tendrils Run Deep
 - My Wealth Will Bury You
-- Myrel, Shield of Argive
 - Need for Speed (Not the Odyssey One)
 - Neurok Transmuter
 - Next of Kin
@@ -2024,7 +1981,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Predators' Hour
 - Quest Compleated Beast
 - Questing Cosplayer
-- Rag Man
 - Rakdos, Lord of Riots
 - Rampaging Geoderm
 - Rankle, Pitiless Trickster
@@ -2055,7 +2011,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Rothga, Bonded Engulfer
 - Rout
 - Rune-Brand Juggler
-- Ryan Sinclair
 - Rysorian Badger
 - Safana, Calimport Cutthroat
 - Saheeli, Sublime Artificer
@@ -2065,7 +2020,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Scourglass
 - Scriv, the Obligator
 - Seismic Wave
-- Sensational Spider-Man
 - Serendib Djinn
 - Serpent of the Pass
 - Serra Bestiary
@@ -2082,7 +2036,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Signaling Roar
 - Silver-Inlaid Dagger
 - Singularity Rupture
-- Sinister Strength
 - Skeletal Swarming
 - Slash the Ranks
 - Slinn Voda, the Rising Deep
@@ -2097,7 +2050,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Sparksmith
 - Spell Suck
 - Spelunking
-- Sphinx of Foresight
 - Spirit Water Revival
 - Splinter, Aging Champion
 - Spry and Mighty
@@ -2167,7 +2119,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Wrath of Oko
 - Xantcha, Sleeper Agent
 - Xathrid Gorgon
-- Xu-Ifit, Osteoharmonist
 - Yarus, Roar of the Old Gods
 - Yasova Dragonclaw
 - Zariel, Archduke of Avernus
@@ -2178,7 +2129,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 
 </details>
 
-### 5. Dropped 'for each' / dynamic count collapsed to Fixed  (331 cards)
+### 5. Dropped 'for each' / dynamic count collapsed to Fixed  (309 cards)
 
 **Signature.** Effect quantity (count/amount/P-T) parses as Fixed(1)/constant instead of a dynamic QuantityExpr::Ref over a 'for each X' / 'that many' / 'equal to' clause; the multiplier is dropped.
 
@@ -2195,8 +2146,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Agrus Kos, Eternal Soldier
 - Aim for the Head
 - Ajani's Presence
-- Alabaster Potion
-- Algorithmic Ferocity
 - Alien Invasion
 - Alisaie Leveilleur
 - Altered Ego
@@ -2218,7 +2167,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - B-I-N-G-O
 - Behemoth of Vault 0
 - Biomantic Mastery
-- Birth of the Imperium
 - Black Hole
 - Blackmail
 - Blademane Baku
@@ -2252,7 +2200,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Commander's Insight
 - Concert Kaboomist
 - Conflagrate
-- Consuming Tide
 - Contagion Dispenser
 - Covetous Elegy
 - Dead Man's Chest
@@ -2269,7 +2216,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Drafna's Restoration
 - Dragonhawk, Fate's Tempest
 - Dragonscale General
-- Drakuseth, Maw of Flames
 - Dramatist's Puppet
 - Dust Elemental
 - Ellywick Tumblestrum
@@ -2283,7 +2229,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Extract Power
 - Fanatic of Rhonas (multiplier)
 - Fated Firepower
-- Festival of the Guildpact
 - Fireball
 - Fists of Flame
 - Flamewar, Streetwise Operative
@@ -2321,7 +2266,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Hex Parasite
 - Hinata, Dawn-Crowned
 - Hurkyl, Master Wizard
-- Huskburster Swarm
 - Hydradoodle
 - Ill-Gotten Gains
 - Illuminated Folio
@@ -2338,7 +2282,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Killing Wave
 - Killmonger, Ruthless Usurper
 - Klaw, Sonic Subjugator
-- Knickknack Ouphe
 - Kodama of the Center Tree
 - Krav, the Unredeemed
 - Krumar Initiate
@@ -2349,14 +2292,12 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Loamcrafter Faun
 - Lodestone Bauble
 - Lonis, Cryptozoologist
-- Lonis, Genetics Expert
 - Lumbering Megasloth
 - Lunar Insight
 - Lupine Harbingers
 - Luxurious Locomotive
 - Lydia Frye
 - Machinist's Arsenal
-- Machinist's Dismissal
 - Maga, Traitor to Mortals
 - Managorger Phoenix
 - Marrow Chomper
@@ -2402,7 +2343,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Phyrexian Harvester
 - Phyrexian Incubator
 - Pin Trading
-- Piper Wright, Publick Reporter
 - Planetary Annihilation
 - Polluted Cistern
 - Possibility Storm
@@ -2434,10 +2374,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - River Heralds' Boon
 - Rowan's Grim Search
 - Rushed Rebirth
-- Ryan Sinclair
 - Sage of Hours
-- Sage's Reverie
-- Sarevok's Tome
 - Sasaya's Essence
 - Say Its Name
 - Search for Glory
@@ -2448,7 +2385,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Sidisi, Regent of the Mire
 - Skanos Dragonheart
 - Skullmulcher
-- Sophina, Spearsage Deserter
 - Spectral Deluge
 - Spell Contortion
 - Spoils of the Vault
@@ -2464,7 +2400,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Takeno, Samurai General
 - Taster of Wares
 - Teferi's Puzzle Box
-- Temper
 - Teysa, Opulent Oligarch
 - The Bear Force Pilot
 - The Crowd Goes Wild
@@ -2482,17 +2417,12 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Tormented Thoughts
 - Treva, the Renewer
 - Ulasht, the Hate Seed
-- Umbris, Fear Manifest
 - Undead Sprinter
 - Unlucky Cabbage Merchant
 - Ursine Monstrosity
-- Urza's Mine
-- Urza's Power Plant
-- Urza's Tower
 - Uyo, Silent Prophet
 - Valakut Awakening
 - Valiant Changeling
-- Vengeful Archon
 - Vengeful Dreams
 - Vile Redeemer
 - Villainous Wealth
@@ -2500,7 +2430,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Vitalizing Cascade
 - Vivien's Stampede
 - Voda Sea Scavenger
-- Voice of Many
 - Waking the Trolls
 - Warden of the Grove
 - Wasp, Shrinking Savior
@@ -2520,7 +2449,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 
 </details>
 
-### 6. Disjunctive (or-list) collapsed to first branch  (226 cards)
+### 6. Disjunctive (or-list) collapsed to first branch  (219 cards)
 
 **Signature.** An 'A or B (or C)' enumeration in a target/filter/cost/trigger/effect collapses to the first branch (or splits into a dangling Unknown); the OR/AnyOf union is never built.
 
@@ -2587,7 +2516,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Donna Noble
 - Doom Reigns Supreme
 - Doomsday Excruciator
-- Doorman
 - Double Negative
 - Dragon-Kami's Egg
 - Dream Cache
@@ -2622,7 +2550,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Glittering Massif
 - Godhunter Octopus
 - Golem Artisan
-- Greater Gargadon
 - Guru Pathik
 - HYDRA Assault Robot
 - Hand of Vecna
@@ -2677,10 +2604,8 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Ornery Goblin
 - Overgrown Pest
 - Overlord of the Balemurk
-- Paladin Danse, Steel Maverick
 - Palazzo Archers
 - Parnesse, the Subtle Brush
-- Pestilent Spirit
 - Planeswalker's Mischief
 - Price of Betrayal
 - Purphoros, Bronze-Blooded
@@ -2688,7 +2613,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Regent's Authority
 - Reign of Terror
 - Relic Amulet
-- Reptilian-...placeholder
 - Resilient Wanderer
 - Return the Favor
 - Rick Jones, Destined Sidekick
@@ -2698,7 +2622,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Sarah's Wings
 - Sarkhan the Masterless
 - Savai Triome
-- Sawback Manticore
 - Scarred Puma
 - Sea Troll
 - Search the Premises
@@ -2734,7 +2657,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Tinfoil Helm
 - Track Down
 - Training Compound
-- Traveling Chocobo
 - Umara Mystic
 - Umara Wizard
 - Underground Sea
@@ -2759,7 +2681,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 
 </details>
 
-### 7. Wrong / dropped zone parameters on zone-change effect  (209 cards)
+### 7. Wrong / dropped zone parameters on zone-change effect  (196 cards)
 
 **Signature.** ChangeZone/ChangeZoneAll/Dig uses the wrong origin/destination zone, drops a count, inverts hand↔library, defaults origin to Exile, or omits a graveyard/owner-library routing.
 
@@ -2787,6 +2709,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Bringer of the Black Dawn
 - Burning-Rune Demon
 - Calibrated Blast
+- Campfire
 - Canyon Drake
 - Captain Kirk, Boldly Going
 - Cathartic Operation
@@ -2811,7 +2734,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Dwarven Armory
 - Dwarven Strike Force
 - Echo of Eons
-- Elemental Teachings
 - Encroaching Mycosynth
 - Endless Detour
 - Enlistment Officer
@@ -2828,14 +2750,10 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Fool's Demise
 - Foresight
 - Fortune Teller's Talent
-- Fortune's Favor
-- Frenetic Sliver
-- From Father to Son
 - Frontier Explorer
 - Gadget Technician
 - Gale, Waterdeep Prodigy
 - Galvanic Blast
-- Garna, the Bloodflame
 - Geist of Regret
 - Glimmer Seeker
 - Glimpse the Impossible
@@ -2846,9 +2764,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Harper Recruiter
 - Haunted Angel
 - Hazardroot Herbalist
-- Hedron Alignment
 - Hellkite Courser
-- Hildibrand Manderville
 - Hinder
 - Holy Avenger
 - Hurkyl's Recall
@@ -2857,7 +2773,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Ink-Eyes, Servant of Oni
 - Invasion of Alara
 - Izzet Chemister
-- Jace's Mindseeker
 - Jace's Ruse
 - Jester's Cap
 - Jester's Mask
@@ -2877,11 +2792,9 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Merchant of Many Hats
 - Merfolk Wayfinder
 - Mikey & Don, Party Planners
-- Mission Briefing
 - Moment of Truth
 - Moonlight Bargain
 - Moonring Mirror
-- Mosswood Dreadknight
 - Munda, Ambush Leader
 - Muse Vortex
 - Nael, Avizoa Aeronaut
@@ -2900,15 +2813,12 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Perish the Thought
 - Plague Rats
 - Planar Genesis
-- Plow Under
 - Praetorhoof Behemoth
 - Preferred Selection
 - Prismatic Undercurrents
 - Purging Scythe
 - Radagast the Brown
-- Ransack
 - Realms Uncharted
-- Rebuking Ceremony
 - Reins of the Vinesteed
 - Reset
 - Resurgence
@@ -2916,7 +2826,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - River Song's Diary
 - Rohirrim Chargers
 - Rory Williams
-- Saheeli's Directive
 - Scaled Destruction
 - Scholar of New Horizons
 - Season of the Witch
@@ -2945,6 +2854,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - The Five Doctors
 - The Moonbase
 - The Spot, Living Portal
+- The War in Heaven — Chapter III drops the requirement that targets be creature cards in your graveyard. The return instruction defaults to a battlefield origin.
 - Thought Dissector
 - Threats Undetected
 - Tidal Courier
@@ -2960,7 +2870,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Vampire Charmseeker
 - Vault 101: Birthday Party
 - Vaultborn Tyrant
-- Verdant Crescendo
 - Verdant Mastery
 - Verdant Rejuvenation
 - Viewpoint Synchronization
@@ -2979,7 +2888,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 
 </details>
 
-### 8. Additional / alternative casting cost dropped  (208 cards)
+### 8. Additional / alternative casting cost dropped  (204 cards)
 
 **Signature.** Spell ability cost is null; an 'As an additional cost' / 'rather than pay its mana cost' / pitch / disjunctive cost clause is not parsed onto the ability.
 
@@ -2999,7 +2908,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Archive Trap
 - Arctic Merfolk
 - Artillerize
-- Auntie Ool, Cursewretch
 - Balduvian Horde
 - Baleful Mastery
 - Bankrupt in Blood
@@ -3122,7 +3030,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Outbreak
 - Patrician's Scorn
 - Phyrexian Purge
-- Plumb the Forbidden
 - Plunderer's Prize
 - Powerstone Fracture
 - Processor Assault
@@ -3132,7 +3039,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Ramosian Rally
 - Ravenous Trap
 - Raze
-- Reiterating Bolt
 - Relentless Skaabs
 - Renewal
 - Reshape
@@ -3152,7 +3058,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Seize the Spoils
 - Sephara, Sky's Blade
 - Shared Discovery
-- Shining Shoal placeholder
 - Sivvi's Valor
 - Skaab Ruinator
 - Skeletal Scrying
@@ -3198,7 +3103,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 
 </details>
 
-### 9. Wrong player/controller scope (You where Opponent/Scoped/Target/Defending needed)  (182 cards)
+### 9. Wrong player/controller scope (You where Opponent/Scoped/Target/Defending needed)  (170 cards)
 
 **Signature.** Effect recipient / filter controller / chooser uses You/Controller where Opponent/TargetPlayer/ScopedPlayer/DefendingPlayer is required, or per-player fan-out is dropped.
 
@@ -3215,7 +3120,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Acorn Catapult
 - Aether Syphon
 - Aggravate
-- Aku Djinn
 - Alora, Cheerful Thief
 - Alpha Brawl
 - Ashiok, Sculptor of Fears
@@ -3224,7 +3128,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Barrensteppe Siege
 - Barroom Brawl
 - Behold the Power of Destruction
-- Black Cat, Cunning Thief
 - Brigid's Command
 - Butcher of Malakir
 - Cait, Cage Brawler
@@ -3235,11 +3138,9 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Consumed by Greed
 - Corrosion
 - Crashing Boars
-- Craterous Stomp
 - Creeping Dread
 - Crow Scarer
 - Cruel Fate
-- Curator of Destinies
 - Dark Intimations
 - Deluxe Dragster
 - Demolition Field
@@ -3250,7 +3151,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Diaochan, Artful Beauty
 - Dictate of Erebos
 - Din of the Fireherd
-- Domestication
 - Dong Zhou, the Tyrant
 - Drach'Nyen
 - Dragon's Eye Savants
@@ -3277,8 +3177,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Feed the Machine
 - Flames of the Raze-Boar
 - Flare of Malice
-- Gonti, Lord of Luxury
-- Happy Hogan, Bodyguard
 - Heartwood Storyteller
 - High Ground
 - Hired Giant
@@ -3295,17 +3193,13 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Infernal Offering
 - Inferno of the Star Mounts
 - Intrude on the Mind
-- Inzerva, Master of Insights
 - Kitt Kanto, Mayhem Diva
 - Kogla, the Titan Ape
 - Kraven the Hunter
 - Leadership Vacuum
-- Legion's End
 - Lembas
 - Liliana's Indignation
 - Liliana's Triumph
-- Loaming Shaman
-- Lobelia, Defender of Bag End
 - Lord of Tresserhorn
 - Lozhan, Dragons' Legacy
 - Lyla, Holographic Assistant
@@ -3385,13 +3279,12 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Visions of Dread
 - Vohar, Vodalian Desecrator
 - Voracious Fell Beast
-- Walking Sponge
 - Wrong Turn
 - Yosei, the Morning Star
 
 </details>
 
-### 10. Trigger event/mode unrecognized → Unknown  (165 cards)
+### 10. Trigger event/mode unrecognized → Unknown  (159 cards)
 
 **Signature.** TriggerMode parses as Unknown(text); the event/subject combinator (state-trigger, taps-for-mana, becomes-blocked, keyword-action, loyalty-activated, die-roll) doesn't recognize the phrasing so the trigger never fires.
 
@@ -3413,13 +3306,11 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Baneclaw Marauder
 - Black Panther, Vanguard
 - Bomb Squad
-- Bronze Horse (n/a)
 - C.A.M.P.
 - Cadric, Soul Kindler
 - Caged Sun
 - Captain America, Living Legend
 - Chandra's Regulator
-- Chatzuk, Mighty Guitarist (dup)
 - Chicken à la King
 - Circle of Affliction
 - Criminal Enterprise
@@ -3465,7 +3356,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Ineffable Blessing
 - Inniaz, the Gale Force
 - Iron Monger, Sadistic Tycoon
-- Isleback Spawn
 - Kalamax, the Stormsire
 - Karmic Justice
 - Kassandra, Eagle Bearer
@@ -3485,7 +3375,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Marvel Boy, Noh-Varr
 - Mistmoon Griffin
 - Mob Mentality
-- Molten Lavamancer
 - Monoxa, Midway Manager
 - Ms. Marvel, Elastic Ally
 - Mul Daya Channelers
@@ -3511,7 +3400,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Righteous Indignation
 - Roots of Life
 - Rowan's Talent
-- Runescale Stormbrood
 - Samite Ministration
 - Scythe of the Wretched
 - Selfless Squire
@@ -3555,7 +3443,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Virtual Assistant
 - Vizier of the Anointed
 - Volo, Guide to Monsters
-- Voltaic Visionary
 - War Historian
 - Warden of the Beyond
 - White Scarab
@@ -3567,7 +3454,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 
 </details>
 
-### 11. Replacement / prevention / 'instead' effect mis-modeled  (151 cards)
+### 11. Replacement / prevention / 'instead' effect mis-modeled  (146 cards)
 
 **Signature.** A continuous replacement / damage-prevention / redirection clause (CR 614/615) is emitted as a one-shot Spell or unconditional sequential sibling, dropping the 'instead'/replacement semantics or the source/recipient filter.
 
@@ -3596,7 +3483,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Betrayal at the Vault
 - Bloatfly Swarm
 - Chains of Mephistopheles
-- Chameleon Blur
 - Channel Harm
 - Charm Peddler
 - Circle of Protection: Art
@@ -3616,10 +3502,8 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Forethought Amulet
 - Forfend
 - Forgotten Cellar
-- Frenzied Baloth
 - Frontline Strategist
 - Fylgja
-- Genesis Wave
 - Ghosts of the Innocent
 - Gift of Growth
 - Gleemax
@@ -3640,7 +3524,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Leeching Licid
 - Lidless Gaze
 - Liesa, Forgotten Archangel
-- Lightning, Army of One
 - Liliana's Other Contract
 - Lyzolda, the Blood Witch Avatar
 - Magma Pummeler
@@ -3657,7 +3540,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Mirri
 - Mirror Strike
 - Mirrormind Crown
-- Mistcaller
 - Moonmist
 - Mount Keralia
 - Mourner's Shield
@@ -3729,7 +3611,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 
 </details>
 
-### 12. Modal 'choose one/N' parsed as independent abilities  (132 cards)
+### 12. Modal 'choose one/N' parsed as independent abilities  (128 cards)
 
 **Signature.** Modal header (Choose one/two/one-or-both) not detected; bullet modes emitted as flat independent Spell abilities with no ChooseOneOf/Modal wrapper, so all modes resolve.
 
@@ -3834,7 +3716,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Lunar Avenger
 - Mercurial Transformation
 - Molten Collapse
-- Nasty End
 - Nature's Blessing
 - Ojutai's Command
 - Ooze Flux
@@ -3858,7 +3739,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Saheeli's Artistry
 - Sarkhan, the Dragonspeaker
 - Scour for Scrap
-- Season of Gathering
 - See Double
 - Settle Beyond Reality
 - Shifting Ceratops
@@ -3877,10 +3757,8 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Trial and Error
 - Trystan's Command
 - Tundra Kavu
-- Typhoid Mary, Fractured
 - Umbral Juke
 - Umezawa's Charm
-- Unbury
 - Unite the Coalition
 - Urza's Avenger
 - Urza's Command
@@ -3893,7 +3771,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 
 </details>
 
-### 13. State/game-state condition → StaticCondition::Unrecognized  (128 cards)
+### 13. State/game-state condition → StaticCondition::Unrecognized  (123 cards)
 
 **Signature.** A parseable game-state predicate falls to StaticCondition::Unrecognized (evaluates permissively true) instead of a typed presence/combat/counter/comparison condition.
 
@@ -3927,7 +3805,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Crown-Hunter Hireling
 - Curse of Misfortunes
 - Curse of Silence
-- Curse of the Restless Dead-dup
 - Damping Engine
 - Dangerous
 - Deadhead
@@ -3977,12 +3854,10 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Nature's Chosen
 - Nemesis Phoenix
 - Neriv, Heart of the Storm
-- New Master of Arms
 - Night Revelers
 - Nightsky Mimic
 - Nine-Fingers Keene
 - Nocturno of Myra's Marvels
-- Novice Knight
 - Pillar of War
 - Praetor's Grasp
 - Predator's Gambit
@@ -3991,14 +3866,12 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Prosper, Tome-Bound
 - Psychic Theft
 - Purraj of Urborg
-- Rampaging Cyclops
 - Rassilon, the War President
 - Ratatwotwo
 - Rayami, First of the Fallen
 - Red Scarab
 - Regenerations Restored
 - Rod of Spanking
-- Rushing-Tide Zubera placeholder
 - Sab-Sunen, Luxa Embodied
 - Sanwell, Avenger Ace
 - Secretkeeper
@@ -4032,7 +3905,7 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 
 </details>
 
-### 14. Granted/quoted ability or continuous modification dropped  (94 cards)
+### 14. Granted/quoted ability or continuous modification dropped  (88 cards)
 
 **Signature.** A static-grant modification list omits a granted activated/triggered ability, keyword, color, subtype, or P/T conjunct that the Oracle conjoins ('is a … with "<ability>"', 'and has flying').
 
@@ -4055,7 +3928,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Conspicuous Snoop
 - Dan Lewis
 - Deadeye Navigator
-- Disciple of Kangee
 - Display of Dominance
 - Dog Umbra
 - Dollhouse of Horrors
@@ -4065,13 +3937,11 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Fistful of Force
 - Flare of Fortitude
 - Fog on the Barrow-Downs
-- Frodo, Sauron's Bane
 - Frozen in Ice
 - Galvanic Alchemist
 - Gibbering Hyenas
 - Gift of the Deity
 - Goddric, Cloaked Reveler
-- Grave Servitude
 - Henrika, Infernal Seer
 - Hold for Ransom
 - Hunting Wilds
@@ -4095,7 +3965,6 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - Proven Combatant
 - Rakdos Riteknife
 - Rakish Revelers
-- Repentant-...placeholder
 - Rescue Skiff
 - Retriever Phoenix
 - Return the Past
@@ -4107,14 +3976,12 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 - The Sprinkler of Stardust
 - The Triumph of Anax
 - The Unknown Wizard
-- Thrull Wizard placeholder
 - Thundering Mightmare
 - Torrent of Lava
 - Trazyn the Infinite
 - True-Faith Censer
 - U.S.Agent, John Walker
 - Ultima, Origin of Oblivion
-- Ultimate Spider-Man
 - Unable to Scream
 - Uncontrolled Infestation
 - Unexpected Potential
@@ -4137,11 +4004,11 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 
 </details>
 
-### 15. Multi-target / 'up to N' optionality or count dropped  (80 cards)
+### 15. Multi-target / 'up to N' optionality or count dropped  (74 cards)
 
 **Signature.** MultiTargetSpec / 'up to one/two target' optionality dropped to a mandatory single Typed target (or collapsed into DamageAll), losing the multi_target / up_to slot and per-target distinctness.
 
-**Fix hint.** parser/oracle_effect/lower.rs `apply_optional_target_fixup` + `imperative.rs` Attach host capture — preserve MultiTargetSpec / optional_targeting; lift the detector exclusions (DealDamage, Transform, Any-target, Token, Counter, MoveCounters, BecomeCopy, CopySpell) as each resolver grows a declined-target no-op
+**Fix hint.** parser/oracle_effect/lower.rs `apply_optional_target_fixup` + `imperative.rs` Attach host capture — preserve MultiTargetSpec / optional_targeting; lift the detector exclusions (Transform, Any-target, Token, Counter, MoveCounters, BecomeCopy, CopySpell) as each resolver grows a declined-target no-op
 
 **Status (2026-10-18).** Partially closed by the clause-level optional-count fixup. Residual classes: `Effect::DealDamage`
 (a declined damage continuation inherits the previous segment's player target through `inherited_parent_occurrences`),
@@ -4150,14 +4017,13 @@ This is the prioritized "fix N root causes → unlock M cards" backlog: the top 
 (no count field), `Effect::MoveCounters` (engine arms read only the ability flag), `Effect::BecomeCopy` (empty-source
 `MissingParam`), and `Effect::CopySpell` (zero-target decline copies the top of the stack); attachment-operand
 optionality and the Attach per-operand minimum are separate follow-ups; cards whose clauses remain unsupported stay
-listed; Capricious Efreet (mandatory first target), Time Spiral (no "target"), and Kaya, Ghost Assassin (SelfRef head)
+listed; Capricious Efreet (mandatory first target) and Kaya, Ghost Assassin (SelfRef head)
 are outside the detector's class.
 
 <details><summary>Cards</summary>
 
 - A-Incriminate
 - Blue Dragon
-- Bon... placeholder
 - Bonfire of the Damned
 - Boom Box
 - Boros Battleshaper
@@ -4175,10 +4041,8 @@ are outside the detector's class.
 - Clattering Augur
 - Cleansing Meditation
 - Comet Storm
-- Conduct Electricity
 - Conjurer's Bauble
 - Fire Juggler
-- Flame Sweep
 - Gravegouger
 - Griffnaut Tracker
 - Grime Gorger
@@ -4207,7 +4071,6 @@ are outside the detector's class.
 - Put Away
 - Raff, Weatherlight Stalwart
 - Raiding Party
-- Rakdos Firewheeler
 - Razorgrass Invoker
 - Reconstruct History
 - Redeem
@@ -4223,7 +4086,6 @@ are outside the detector's class.
 - Soul Parry
 - Stream of Consciousness
 - Stunning Shot
-- Teferi, Who Slows the Sunset
 - Temporal Firestorm
 - The Fallen
 - The Great Aerie
@@ -4232,13 +4094,12 @@ are outside the detector's class.
 - The Triumph of Anax
 - Thousand Moons Smithy
 - Tidal Terror
-- Time Spiral
 - Venom Blast
 - Wand of Vertebrae
 
 </details>
 
-### 16. Keyword payload / multiplicity / mis-tokenization  (82 cards)
+### 16. Keyword payload / multiplicity / mis-tokenization  (77 cards)
 
 **Signature.** A keyword cost or discriminant is wrong (ward life cost as {0}, devour type hardcoded, multi-kicker merged, protection color stored on CardType axis), a keyword is deduped, or a flavor ability-word label is read as a keyword.
 
@@ -4265,7 +4126,6 @@ are outside the detector's class.
 - Benevolent Bodyguard
 - Bold Biochemist
 - Brineborn Cutthroat
-- Burden of Proof
 - Cactus Preserve
 - Caprichrome
 - Cartel Aristocrat
@@ -4279,7 +4139,6 @@ are outside the detector's class.
 - Diamond Mare
 - Domineer
 - Earnest Fellowship
-- Empty-Shrine Kannushi
 - Emrakul, the World Anew
 - Encase in Ice
 - Evil's Thrall
@@ -4309,16 +4168,13 @@ are outside the detector's class.
 - Nahiri, Storm of Stone
 - Necravolver
 - Nightscape Battlemage
-- Quilled Greatwurm
 - Rakavolver
 - Really Epic Punch
 - Rebbec, Architect of Ascension
-- Samite Elder
 - Stave Off
 - Stormscape Master
 - Story Circle
 - Tetsuo Umezawa
-- The Aetherspark
 - The Serpent Society
 - Thor Odinson
 - Urborg Scavengers
@@ -4331,7 +4187,7 @@ are outside the detector's class.
 
 </details>
 
-### 17. Copy 'except' / additional-modification clause dropped  (81 cards)
+### 17. Copy 'except' / additional-modification clause dropped  (77 cards)
 
 **Signature.** Copy-spell/animate/token-copy drops the 'except it's X' / 'with <ability>' override (P/T, keyword, type, supertype, non-legendary, retarget) from the copy.
 
@@ -4342,14 +4198,12 @@ are outside the detector's class.
 - Absorbing Man
 - Auton Soldier
 - Brittle Blast
-- Broken Visage
 - Brokers' Safeguard
 - Captain's Maneuver
 - Carom
 - Cephalid Facetaker
 - Donal, Herald of Wings
 - Double Header (copy)
-- Double Major
 - Duplication Device
 - Echoing Equation
 - Electroduplicate
@@ -4366,7 +4220,6 @@ are outside the detector's class.
 - Higher Level Zone Monster
 - Honored Hydra
 - Hulking Metamorph
-- Hulkling, Young Avenger
 - Idol of False Gods
 - Imposter Mech
 - Imprisoned in the Moon
@@ -4391,7 +4244,6 @@ are outside the detector's class.
 - Rebuild the City
 - Saheeli, the Sun's Brilliance
 - Sakashima's Student
-- Sauron's Ransom
 - Scrambleverse
 - Sea Gate Stormcaller
 - Snickering Squirrel
@@ -4423,7 +4275,7 @@ are outside the detector's class.
 
 </details>
 
-### 18. Subtype / type-change modification malformed or dropped  (78 cards)
+### 18. Subtype / type-change modification malformed or dropped  (74 cards)
 
 **Signature.** A subtype is missing from SUBTYPES (silently discarded), singularized wrongly, a state/type word is mis-encoded as a Subtype, or a 'becomes/is a [color][type]' modification drops the color/subtype/P-T piece.
 
@@ -4438,7 +4290,6 @@ are outside the detector's class.
 - Blex, Vexing Pest
 - Brood Birthing
 - Builder's Blessing
-- Cast Through Time
 - Caught in the Crossfire
 - Champion of Wits
 - Citizen V, Helmut Zemo
@@ -4462,7 +4313,6 @@ are outside the detector's class.
 - Halsin, Emerald Archdruid
 - Hazezon Tamar
 - Hazezon, Shaper of Sand
-- Heartflame Duelist
 - Hulk, Strongest There Is
 - Ichthyomorphosis
 - Invisible Woman, Sue Storm
@@ -4472,14 +4322,12 @@ are outside the detector's class.
 - Kaya, Intangible Slayer
 - Lavabrink Venturer
 - Leonardo da Vinci
-- Lord of the Nazgûl
 - Lush Growth
 - Myojin of Roaring Blades
 - Nyx Herald
 - Ooze Spill
 - Origin of the Avengers
 - Paired Tactician
-- Radiant Scrollwielder
 - Sagrada Familiar
 - Sand Scout
 - Sceptre of Eternal Glory
@@ -4578,7 +4426,7 @@ are outside the detector's class.
 
 </details>
 
-### 20. Damage subject/recipient set incomplete  (70 cards)
+### 20. Damage subject/recipient set incomplete  (66 cards)
 
 **Signature.** A DealDamage/DamageDone clause drops a second source/recipient, the 'and each creature/planeswalker they control' sweep, a Battle target, or a 'shares a color' radiance expansion.
 
@@ -4605,7 +4453,6 @@ are outside the detector's class.
 - Cerebral Eruption
 - Chandra Nalaar
 - Chandra's Flame Wave
-- Chandra's Fury
 - Chandra, Bold Pyromancer
 - Chandra, Fire of Kaladesh
 - Chandra, Flame's Fury
@@ -4613,7 +4460,6 @@ are outside the detector's class.
 - Cleansing Beam
 - Collective Voyage
 - Dispense Justice
-- Durkwood Tracker
 - Duty Beyond Death
 - Dwarven Catapult
 - Dwarven Driller
@@ -4624,7 +4470,6 @@ are outside the detector's class.
 - Incite Hysteria
 - Knollspine Dragon
 - Korvold and the Noble Thief
-- Malignus
 - Mana Vapors
 - Martyr's Cause
 - Martyrdom
@@ -4636,7 +4481,6 @@ are outside the detector's class.
 - Safe Passage
 - Scorching Winds
 - Self-Destruct
-- Semester's End
 - Sephiroth, Fabled SOLDIER
 - Serene Sunset
 - Seton's Desire
@@ -4659,7 +4503,7 @@ are outside the detector's class.
 
 </details>
 
-### 21. Token entry flags / keyword / attachment clause dropped  (52 cards)
+### 21. Token entry flags / keyword / attachment clause dropped  (50 cards)
 
 **Signature.** Token creation drops tapped/enters_attacking flags, a 'with <keyword>' grant, color/name, or an attach-to-target clause (terminator misses a trailing relative phrase).
 
@@ -4672,7 +4516,6 @@ are outside the detector's class.
 - A-Winota, Joiner of Forces
 - Aang, Master of Elements
 - Adeline, Resplendent Cathar
-- Brimaz, King of Oreskos
 - Cabaretti Courtyard
 - Cloudform
 - Crow Storm
@@ -4686,7 +4529,6 @@ are outside the detector's class.
 - Godsire
 - Goldmeadow Lookout
 - Ignacio of Myra's Marvels
-- Immortal Obligation
 - Imperious Mindbreaker
 - Impetuous Lootmonger
 - In Too Deep
@@ -4722,7 +4564,7 @@ are outside the detector's class.
 
 </details>
 
-### 23. Effect modeled with structurally wrong variant / ability class  (50 cards)
+### 23. Effect modeled with structurally wrong variant / ability class  (46 cards)
 
 **Signature.** A clause is lowered to the wrong AST shape: continuous static as one-shot Spell, replacement as static, single-target vs PumpAll, RevealHand vs library look, Bounce vs ChangeZone, or other categorical mismatch.
 
@@ -4736,7 +4578,6 @@ are outside the detector's class.
 - Blended Twistling
 - Blinding Flare
 - Chicken Egg
-- Circadian Struggle
 - Commune with Spirits
 - Conflux
 - Coral Helm
@@ -4744,18 +4585,15 @@ are outside the detector's class.
 - Dreamshaper Shaman
 - Geistlight Snare
 - Gifts Ungiven
-- Goblin Archaeologist
 - Into the Fray
 - Jhoira's Familiar
 - Kraken of the Straits
 - Leonardo, Sewer Samurai
-- Leyline of Punishment
 - Mental Modulation
 - Nighthowler
 - Nissa, Who Shakes the World
 - Noble Quarry
 - Ogre Shaman
-- Optimus Prime, Hero
 - Oriss, Samite Guardian
 - Page, Loose Leaf
 - Panoptic Projektor
@@ -4783,7 +4621,7 @@ are outside the detector's class.
 
 </details>
 
-### 24. Variable X / where-X count unbound (sentinel or unresolved Variable)  (37 cards)
+### 24. Variable X / where-X count unbound (sentinel or unresolved Variable)  (30 cards)
 
 **Signature.** X-derived cost/count emitted as a u32::MAX sentinel, Fixed, or raw-string Variable with no 'where X is' binding; the X linkage is severed.
 
@@ -4795,10 +4633,8 @@ are outside the detector's class.
 - Arcbound Javelineer
 - Arcbound Wanderer
 - Baru, Fist of Krosa
-- Belisarius Cawl
 - Brain in a Jar
 - Cabal Shrine
-- Calciform Pools (cost X)
 - Firecat Blitz
 - Flash of Insight
 - Florian, Voldaren Scion
@@ -4808,22 +4644,17 @@ are outside the detector's class.
 - Invade the City
 - Isildur's Fateful Strike
 - Mephit's Enthusiasm
-- Merchant's Dockhand
 - Mind Burst
 - Mind Warp
 - Minthara, Merciless Soul
 - Mutated Cultist
-- Necron Overlord
 - Night Dealings
-- Panacea
-- Pantlaza, Sun-Favored
 - Petalmane Baku
 - Quillmane Baku
 - Saltcrusted Steppe
 - Sand Silos
 - Save Life
 - Scourge of Fleets
-- Secluded Starforge
 - Spontaneous Combustion
 - Springjack Pasture
 - Stormbind
@@ -4831,7 +4662,7 @@ are outside the detector's class.
 
 </details>
 
-### 25. Wrong / dropped effect duration  (19 cards)
+### 25. Wrong / dropped effect duration  (16 cards)
 
 **Signature.** Effect duration is wrong (UntilEndOfTurn where permanent/until-event/two-turn needed, or a spurious expiry added), or a 'until <state change>' delayed-return is dropped.
 
@@ -4842,14 +4673,11 @@ are outside the detector's class.
 - Elvish Bard
 - Enkira, Hostile Scavenger
 - Etched Oracle Avatar
-- Excruciator
 - Faerie Conclave
-- Faith's Reward
 - Ferris Wheel
 - Firja's Retribution
 - Fraying Sanity
 - Glorious End
-- Golden Guardian
 - Monoist Gravliner
 - Mythos of Vadrok
 - Nezumi Ronin
@@ -4861,7 +4689,7 @@ are outside the detector's class.
 
 </details>
 
-### 26. Delayed / future-phase trigger flattened to immediate effect  (20 cards)
+### 26. Delayed / future-phase trigger flattened to immediate effect  (19 cards)
 
 **Signature.** An effect that should be a delayed triggered ability (next combat/end/draw step) is emitted as an immediate effect with no CreateDelayedTrigger wrapper (CR 603.7).
 
@@ -4888,11 +4716,10 @@ are outside the detector's class.
 - Nafs Asp
 - Okoye, Mighty and Adored
 - Perilous Iteration
-- Phytotitan
 
 </details>
 
-### 27. Cross-target group / shared-quality constraint dropped  (12 cards)
+### 27. Cross-target group / shared-quality constraint dropped  (11 cards)
 
 **Signature.** A multi-target group constraint ('from a single graveyard', 'with different names', same controller, parity) is not carried; the FilterProp/SharedQuality linkage is missing.
 
@@ -4903,7 +4730,6 @@ are outside the detector's class.
 - Cannibalize
 - Desecrate Reality
 - Echoing Echo
-- Eerie Ultimatum
 - Rain of Riches
 - Rashmi, Eternities Crafter
 - Soundwave, Superior Captain
@@ -4915,7 +4741,7 @@ are outside the detector's class.
 
 </details>
 
-### 28. Trigger/activation timing or ordinal restriction dropped  (12 cards)
+### 28. Trigger/activation timing or ordinal restriction dropped  (10 cards)
 
 **Signature.** A timing/scope restriction (OnlyDuringYourTurn / OncePerTurn / 'during an opponent's turn' / Nth-spell ordinal / cast-timing) is null; the constraint tail is not parsed.
 
@@ -4926,7 +4752,6 @@ are outside the detector's class.
 - Fixer, Techno Terror
 - Garenbrig Squire
 - Goremand
-- Grizzled Wolverine
 - Hermit of the Natterknolls
 - Hurkyl's Final Meditation
 - Ichneumon Druid
@@ -4934,11 +4759,10 @@ are outside the detector's class.
 - Shadowheart, Sharran Cleric
 - Skarrgan Hellkite
 - Uthros Research Craft
-- Uthros, Titanic Godcore
 
 </details>
 
-### 30. Token/named-card name corrupted by normalization or overrun  (7 cards)
+### 30. Token/named-card name corrupted by normalization or overrun  (5 cards)
 
 **Signature.** A quoted/literal card name is rewritten by '~' self-reference normalization, an 'or'-list of names isn't split, a zone phrase is absorbed into the name, or trailing punctuation is left on a list option.
 
@@ -4949,8 +4773,6 @@ are outside the detector's class.
 - Hecatomb
 - Thran Golem
 - Thrasta, Tempest's Roar
-- Wrathful Raptors
-- Wrathful Red Dragon
 - Zenos yae Galvus
 - capital offense
 

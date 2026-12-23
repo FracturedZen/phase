@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { useRef, useState } from "react";
 
-import type { DraftPlayerView } from "../../../adapter/draft-adapter";
+import type { DraftCardInstance, DraftPlayerView, FifoEffectOptions } from "../../../adapter/draft-adapter";
 import type { PackDisplayController, PackDropSource } from "../PackDisplay";
 import type { DraftDropDispatch, DraftDropRequest, DraftPickInteractionSnapshot, WorkspaceDragSource } from "../workspace/useDraftWorkspaceDrag";
 import { useDraftWorkspaceDrag } from "../workspace/useDraftWorkspaceDrag";
@@ -34,7 +34,8 @@ vi.mock("../../../hooks/useCardImage", () => ({
     isRotated: false,
   }),
 }));
-vi.mock("../../../services/scryfall", () => ({
+vi.mock("../../../services/scryfall", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../../services/scryfall")>(),
   resolveAlternateCardFaceSync: (cardName: string) => (
     Object.prototype.hasOwnProperty.call(alternateFaceState.values, cardName)
       ? alternateFaceState.values[cardName]
@@ -112,7 +113,7 @@ function CommanderPickTwoPack({
   doubleClickPick?: boolean;
   requiredPickCount?: number;
   dragController?: typeof dragController;
-  responsiveLayout?: "desktop" | "phone-portrait" | "tablet-portrait";
+  responsiveLayout?: "desktop" | "phone-portrait" | "phone-landscape" | "tablet-portrait";
 }) {
   const [selectedCard, setSelectedCard] = useState<string | null>(null);
   return (
@@ -134,6 +135,113 @@ function CommanderPickTwoPack({
   );
 }
 
+/**
+ * Cogwork Librarian (CNS #58), whose Oracle text the engine reads as its one
+ * additional-pick draft effect:
+ *   Draft this card face up.
+ *   As you draft a card, you may draft an additional card from that booster
+ *   pack. If you do, put this card into that booster pack.
+ */
+const cogworkLibrarian = {
+  instance_id: "cogwork", name: "Cogwork Librarian", set_code: "CNS", collector_number: "58",
+  rarity: "common", colors: [], cmc: 4, type_line: "Artifact Creature — Construct",
+  draft_effect: "additional_pick",
+} satisfies DraftCardInstance;
+
+function packCard(instanceId: string): DraftCardInstance {
+  return { instance_id: instanceId, name: instanceId, set_code: "TST", collector_number: instanceId, rarity: "common", colors: [], cmc: 1, type_line: "Card" };
+}
+
+/**
+ * Seat 0's view of a local FIFO draft: a literal that passes the client's FIFO
+ * wire check, unless `dropProgress` removes its progress record.
+ */
+function fifoView({
+  currentPack,
+  effects,
+  kind = "Quick",
+  picks = 1,
+  promptGeneration = 3,
+  pickSelectionMode = "Direct",
+  draftEffects = [],
+  roundCompletedSteps = 0,
+  queueCount = 1,
+  currentPackNumber = view.current_pack_number,
+  pickNumber = view.pick_number,
+  dropProgress = false,
+}: {
+  currentPack: DraftCardInstance[];
+  effects: FifoEffectOptions | null;
+  kind?: DraftPlayerView["kind"];
+  picks?: number;
+  promptGeneration?: number;
+  pickSelectionMode?: DraftPlayerView["pick_selection_mode"];
+  draftEffects?: DraftCardInstance[];
+  /** The seat's own completed steps this round. */
+  roundCompletedSteps?: number;
+  /** Packs in the seat's queue, its head among them. */
+  queueCount?: number;
+  currentPackNumber?: number;
+  pickNumber?: number;
+  dropProgress?: boolean;
+}): DraftPlayerView {
+  const sessionId = "local-0123456789abcdef";
+  // The earlier rounds' steps plus this round's: the seat's total.
+  const progress = {
+    completed_steps: currentPackNumber * view.pick_steps_per_pack + roundCompletedSteps,
+    round_completed_steps: roundCompletedSteps,
+  };
+  return {
+    ...view,
+    kind,
+    current_pack_number: currentPackNumber,
+    pick_number: pickNumber,
+    current_pack: currentPack,
+    pool: [cogworkLibrarian],
+    draft_effects: draftEffects,
+    pick_selection_mode: pickSelectionMode,
+    required_pick_count: picks,
+    flow: "FifoAsync",
+    fifo: {
+      state: { session_id: sessionId, revision: promptGeneration, paused: null, review_clock: null },
+      ...(dropProgress ? {} : { progress }),
+      queue_count: queueCount,
+      head: { pack_id: 0, opening_seat: 0, round: currentPackNumber, original_size: 15 },
+      prompt_id: { session_id: sessionId, seat: 0, generation: promptGeneration },
+      requirements: { picks, burns: 0 },
+      effects,
+      clock: null,
+    },
+  } as DraftPlayerView;
+}
+
+/** A pack whose controller keeps the selection the way the stores do. */
+function StatefulFifoPack({
+  view: fifo,
+  pickCardWithDraftEffect,
+  dragController: localDrag = dragController,
+}: {
+  view: DraftPlayerView;
+  pickCardWithDraftEffect: WorkspaceController["pickCardWithDraftEffect"];
+  dragController?: typeof dragController;
+}) {
+  const [selectedCard, setSelectedCard] = useState<string | null>(null);
+  return (
+    <PackDisplay
+      controller={controller({
+        view: fifo,
+        selectedCard,
+        selectCard: setSelectedCard,
+        pickCardWithDraftEffect,
+        dragController: localDrag,
+      })}
+      presentation={{ packScale: 1, setPackScale: vi.fn() }}
+      onCardHover={vi.fn()}
+      enableDraftEffects
+    />
+  );
+}
+
 function WorkspaceDragCommanderPickTwoHarness({
   pickCardStep,
   onCompatibilityDoubleClick = vi.fn(),
@@ -144,8 +252,7 @@ function WorkspaceDragCommanderPickTwoHarness({
   const [selectedCard, setSelectedCard] = useState<string | null>(null);
   const drag = useDraftWorkspaceDrag({
     enabled: true,
-    workspaceProjectionEnabled: true,
-    readPickInteraction: () => ({ interactionGeneration: 4, pickInteractionLocked: false, pendingPickIntent: null }),
+    readPickInteraction: () => ({ interactionGeneration: 4, interactionGenerationCause: "lifecycle", pickInteractionLocked: false, pendingPickIntent: null }),
     subscribePickInteraction: () => () => undefined,
     onDrop: () => { throw new Error("Workspace drags do not dispatch picks."); },
     resolveCollapsedSideboardColumn: () => 0,
@@ -157,7 +264,6 @@ function WorkspaceDragCommanderPickTwoHarness({
     canonicalTarget: { zone: "sideboard", column: 0, row: 0 },
     previewWidth: 146,
     previewHeight: 204,
-    origin: { left: 0, top: 0, width: 146, height: 204 },
     onDrop: () => true,
   };
   return (
@@ -236,6 +342,7 @@ function RealDragPackHarness({
   const [renderedView, setRenderedView] = useState(viewOverride ?? view);
   const [interaction, setInteraction] = useState<DraftPickInteractionSnapshot>({
     interactionGeneration: 4,
+    interactionGenerationCause: "lifecycle",
     pickInteractionLocked: false,
     pendingPickIntent: null,
   });
@@ -248,7 +355,6 @@ function RealDragPackHarness({
   };
   const drag = useDraftWorkspaceDrag({
     enabled: true,
-    workspaceProjectionEnabled: true,
     readPickInteraction: () => interactionRef.current,
     subscribePickInteraction: (listener) => {
       listenersRef.current.add(listener);
@@ -258,6 +364,7 @@ function RealDragPackHarness({
       const dispatch = onDrop(request);
       publish({
         interactionGeneration: 4,
+        interactionGenerationCause: "lifecycle",
         pickInteractionLocked: true,
         pendingPickIntent: { kind: "pick", instanceIds: ["unknown"], destination: request.destination, placementHint: request.placementHint },
       });
@@ -287,7 +394,7 @@ function RealDragPackHarness({
       />
       <div data-testid="real-drag-target" ref={drag.registerCollapsedSideboard} />
       {advancedView !== undefined && <button type="button" onClick={() => setRenderedView(advancedView)}>advance pack</button>}
-      <button type="button" onClick={() => publish({ interactionGeneration: 4, pickInteractionLocked: false, pendingPickIntent: null })}>unlock</button>
+      <button type="button" onClick={() => publish({ interactionGeneration: 4, interactionGenerationCause: "lifecycle", pickInteractionLocked: false, pendingPickIntent: null })}>unlock</button>
     </>
   );
 }
@@ -318,6 +425,7 @@ describe("PackDisplay local workspace controller", () => {
       "min-h-9",
     );
     expect(screen.queryByText(/cards? in pack/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/in your queue/)).not.toBeInTheDocument();
     expect(screen.queryByText("Mythic Rare")).not.toBeInTheDocument();
     const scaleControls = [
       screen.getByRole("button", { name: "Decrease pack scale" }),
@@ -334,7 +442,7 @@ describe("PackDisplay local workspace controller", () => {
     const firstCard = container.querySelector<HTMLElement>('[data-instance-id="unknown"]')!;
     expect(within(firstCard).getByText("Same")).toHaveClass("text-white/50");
     expect(within(firstCard).getByRole("button", { name: "Pick Same to Deck" })).toHaveClass("sr-only");
-    expect(within(firstCard).getByRole("button", { name: "Pick Same to Sideboard" })).toHaveClass("sr-only");
+    expect(within(firstCard).getByRole("button", { name: "Pick Same to Pool" })).toHaveClass("sr-only");
   });
 
   it("publishes_pack_preview_art_immediately_and_invalidates_it_for_errors", () => {
@@ -505,9 +613,47 @@ describe("PackDisplay local workspace controller", () => {
       );
 
       expect(screen.getByRole("button", { name: "Deck" })).toBeDisabled();
-      expect(screen.getByRole("button", { name: "Sideboard" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Pool" })).toBeDisabled();
     },
   );
+
+  describe.each(["phone-portrait", "phone-landscape"] as const)("%s pick dock", (responsiveLayout) => {
+    it.each([
+      ["Deck", "deck", 1],
+      ["Pool", "sideboard", 1],
+      ["Deck", "deck", 2],
+      ["Pool", "sideboard", 2],
+    ] as const)("sends %s to %s with %i selected", (label, destination, count) => {
+      const confirmPick = vi.fn<ConfirmPick>().mockResolvedValue({ status: "ignored", reason: "busy" });
+      const pickCardStep = vi.fn<PickCardStep>().mockResolvedValue({ status: "ignored", reason: "busy" });
+      if (count === 1) {
+        render(<PackDisplay
+          controller={controller({ selectedCard: "unknown", confirmPick, pickCardStep })}
+          presentation={{ packScale: 1, setPackScale: vi.fn() }}
+          onCardHover={vi.fn()}
+          responsiveLayout={responsiveLayout}
+        />);
+      } else {
+        const { container } = render(<CommanderPickTwoPack
+          confirmPick={confirmPick} pickCardStep={pickCardStep} responsiveLayout={responsiveLayout}
+        />);
+        for (const id of ["unknown", "common"]) {
+          const card = container.querySelector<HTMLElement>(`[data-instance-id="${id}"]`)!;
+          fireEvent.click(within(card).getByRole("button", { name: "Same" }));
+        }
+      }
+      const button = screen.getByRole("button", { name: label });
+      expect(button).toBeEnabled();
+      fireEvent.click(button);
+      if (count === 1) {
+        expect(confirmPick).toHaveBeenCalledExactlyOnceWith(destination);
+        expect(pickCardStep).not.toHaveBeenCalled();
+      } else {
+        expect(pickCardStep).toHaveBeenCalledExactlyOnceWith(["unknown", "common"], destination);
+        expect(confirmPick).not.toHaveBeenCalled();
+      }
+    });
+  });
 
   it("forwards_tablet_touch_pack_gestures_to_the_drag_controller", () => {
     const localDrag = {
@@ -549,7 +695,7 @@ describe("PackDisplay local workspace controller", () => {
     expect(within(firstCard).getByRole("img", { name: "Same" })).toHaveAttribute("src", "/card.png");
     expect(firstCard.querySelector(".absolute.bottom-1")).not.toBeInTheDocument();
     expect(within(firstCard).getByRole("button", { name: "Pick Same to Deck" })).toHaveClass("sr-only");
-    expect(within(firstCard).getByRole("button", { name: "Pick Same to Sideboard" })).toHaveClass("sr-only");
+    expect(within(firstCard).getByRole("button", { name: "Pick Same to Pool" })).toHaveClass("sr-only");
   });
 
   it("shows_a_face_toggle_and_swaps_a_pack_card_without_selecting_it", () => {
@@ -681,14 +827,14 @@ describe("PackDisplay local workspace controller", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reset pack scale" }));
     fireEvent.click(screen.getByRole("button", { name: "Increase pack scale" }));
     const firstCard = container.querySelector<HTMLElement>('[data-instance-id="unknown"]')!;
-    fireEvent.click(within(firstCard).getByRole("button", { name: "Pick Same to Sideboard" }));
+    fireEvent.click(within(firstCard).getByRole("button", { name: "Pick Same to Pool" }));
     await user.dblClick(screen.getAllByRole("button", { name: "Same" })[0]);
     expect(setPackScale.mock.calls.map(([value]) => value)).toEqual([0.8, 0.65, 1.65, 0.85]);
     expect(pickCard).toHaveBeenNthCalledWith(1, "unknown", "sideboard");
     expect(pickCard).toHaveBeenCalledTimes(1);
     expect(selectCard).toHaveBeenCalledWith("unknown");
     expect(selectCard.mock.invocationCallOrder[0]).toBeLessThan(confirmPick.mock.invocationCallOrder[0]);
-    expect(confirmPick).toHaveBeenCalledWith("deck");
+    expect(confirmPick).toHaveBeenCalledWith("sideboard");
   });
 
   it("selects_on_desktop_pointer_down_and_keeps_the_matching_click_selected", async () => {
@@ -727,7 +873,7 @@ describe("PackDisplay local workspace controller", () => {
     expect(cardElement).not.toHaveClass("!duration-0");
 
     fireEvent.doubleClick(cardElement);
-    await vi.waitFor(() => expect(confirmPick).toHaveBeenCalledWith("deck"));
+    await vi.waitFor(() => expect(confirmPick).toHaveBeenCalledWith("sideboard"));
   });
 
   it("selects_a_desktop_pack_card_when_pointer_capture_retargets_its_click_to_the_card_shell", async () => {
@@ -757,8 +903,116 @@ describe("PackDisplay local workspace controller", () => {
     expect(cardElement).toHaveClass("ring-arcane", "shadow-[0_0_7px_3px_#38bdf8]");
     expect(screen.getByRole("button", { name: "Confirm Pick" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Confirm Pick" }));
-    await vi.waitFor(() => expect(confirmPick).toHaveBeenCalledWith("deck"));
+    await vi.waitFor(() => expect(confirmPick).toHaveBeenCalledWith("sideboard"));
     expect(onSelectionChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("fades_a_dragged_pack_card_in_its_slot_while_its_lifted_copy_is_held", () => {
+    const rendered = render(<RealDragPackHarness onDrop={vi.fn() as never} />);
+    const cardElement = rendered.container.querySelector<HTMLElement>('[data-instance-id="unknown"]')!;
+    const activation = within(cardElement).getByRole("button", { name: "Same" });
+    cardElement.setPointerCapture = vi.fn();
+    cardElement.releasePointerCapture = vi.fn();
+
+    fireEvent.pointerDown(activation, { button: 0, clientX: 10, clientY: 10, isPrimary: true, pointerId: 98, pointerType: "mouse" });
+    fireEvent.pointerMove(cardElement, { clientX: 13, clientY: 10, pointerId: 98, pointerType: "mouse" });
+    expect(rendered.container.querySelector('[data-instance-id="unknown"]')).not.toHaveClass("opacity-35");
+    fireEvent.pointerMove(cardElement, { clientX: 40, clientY: 30, pointerId: 98, pointerType: "mouse" });
+    expect(rendered.container.querySelector('[data-instance-id="unknown"]')).toHaveClass("opacity-35");
+    expect(rendered.container.querySelector('[data-instance-id="common"]')).not.toHaveClass("opacity-35");
+
+    fireEvent.pointerCancel(cardElement, { pointerId: 98, pointerType: "mouse" });
+    expect(rendered.container.querySelector('[data-instance-id="unknown"]')).not.toHaveClass("opacity-35");
+  });
+
+  it("keeps_a_selected_pack_card_selected_when_its_drag_is_cancelled_with_escape", () => {
+    const onSelectionChange = vi.fn();
+    const rendered = render(<RealDragPackHarness onDrop={vi.fn() as never} onSelectionChange={onSelectionChange} />);
+    const cardElement = () => rendered.container.querySelector<HTMLElement>('[data-instance-id="unknown"]')!;
+    const activation = () => within(cardElement()).getByRole("button", { name: "Same" });
+    cardElement().setPointerCapture = vi.fn();
+    cardElement().releasePointerCapture = vi.fn();
+    fireEvent.pointerDown(activation(), { button: 0, clientX: 10, clientY: 10, isPrimary: true, pointerId: 1, pointerType: "mouse" });
+    fireEvent.pointerUp(cardElement(), { clientX: 10, clientY: 10, pointerId: 1, pointerType: "mouse" });
+    firePointerActivation(activation(), "click", { detail: 1, pointerId: 1, pointerType: "mouse" });
+    expect(cardElement()).toHaveAttribute("data-visual-state", "selected");
+    onSelectionChange.mockClear();
+
+    fireEvent.pointerDown(activation(), { button: 0, clientX: 10, clientY: 10, isPrimary: true, pointerId: 1, pointerType: "mouse" });
+    fireEvent.pointerMove(cardElement(), { clientX: 40, clientY: 30, pointerId: 1, pointerType: "mouse" });
+    expect(cardElement()).toHaveClass("opacity-35");
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.pointerUp(cardElement(), { clientX: 40, clientY: 30, pointerId: 1, pointerType: "mouse" });
+    firePointerActivation(activation(), "click", { detail: 1, pointerId: 1, pointerType: "mouse" });
+
+    expect(onSelectionChange).not.toHaveBeenCalled();
+    expect(cardElement()).toHaveAttribute("data-visual-state", "selected");
+    // Keyboard activation still reaches the card.
+    fireEvent.click(activation(), { detail: 0 });
+    expect(onSelectionChange).toHaveBeenCalledOnce();
+  });
+
+  // Before Safari 18.2 the trailing click is a MouseEvent with no pointer id.
+  it.each(["escaped", "released"] as const)(
+    "keeps_a_selected_pack_card_selected_when_a_legacy_click_follows_its_%s_drag",
+    (ending) => {
+      const onSelectionChange = vi.fn();
+      const rendered = render(<RealDragPackHarness onDrop={vi.fn() as never} onSelectionChange={onSelectionChange} />);
+      const cardElement = () => rendered.container.querySelector<HTMLElement>('[data-instance-id="unknown"]')!;
+      const activation = () => within(cardElement()).getByRole("button", { name: "Same" });
+      cardElement().setPointerCapture = vi.fn();
+      cardElement().releasePointerCapture = vi.fn();
+      fireEvent.pointerDown(activation(), { button: 0, clientX: 10, clientY: 10, isPrimary: true, pointerId: 1, pointerType: "mouse" });
+      fireEvent.pointerUp(cardElement(), { clientX: 10, clientY: 10, pointerId: 1, pointerType: "mouse" });
+      firePointerActivation(activation(), "click", { detail: 1, pointerId: 1, pointerType: "mouse" });
+      expect(cardElement()).toHaveAttribute("data-visual-state", "selected");
+      onSelectionChange.mockClear();
+
+      fireEvent.pointerDown(activation(), { button: 0, clientX: 10, clientY: 10, isPrimary: true, pointerId: 1, pointerType: "mouse" });
+      fireEvent.pointerMove(cardElement(), { clientX: 40, clientY: 30, pointerId: 1, pointerType: "mouse" });
+      expect(cardElement()).toHaveClass("opacity-35");
+      if (ending === "escaped") fireEvent.keyDown(window, { key: "Escape" });
+      fireEvent.pointerUp(cardElement(), { clientX: 40, clientY: 30, pointerId: 1, pointerType: "mouse" });
+      // A plain MouseEvent click: detail 1 and no pointerId at all.
+      const legacyClick = new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 });
+      expect("pointerId" in legacyClick).toBe(false);
+      fireEvent(activation(), legacyClick);
+
+      expect(onSelectionChange).not.toHaveBeenCalled();
+      expect(cardElement()).toHaveAttribute("data-visual-state", "selected");
+      // The fence ends with that click: keyboard activation and a fresh click
+      // on another card reach their handlers.
+      fireEvent.click(activation(), { detail: 0 });
+      expect(onSelectionChange).toHaveBeenCalledOnce();
+      const other = rendered.container.querySelector<HTMLElement>('[data-instance-id="common"]')!;
+      fireEvent(within(other).getAllByRole("button")[0], new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+      expect(onSelectionChange).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("activates_once_from_the_keyboard_between_an_escaped_pack_drag_and_its_release", () => {
+    const onSelectionChange = vi.fn();
+    const rendered = render(<RealDragPackHarness onDrop={vi.fn() as never} onSelectionChange={onSelectionChange} />);
+    const cardElement = () => rendered.container.querySelector<HTMLElement>('[data-instance-id="unknown"]')!;
+    const activation = () => within(cardElement()).getByRole("button", { name: "Same" });
+    cardElement().setPointerCapture = vi.fn();
+    cardElement().releasePointerCapture = vi.fn();
+    fireEvent.pointerDown(activation(), { button: 0, clientX: 10, clientY: 10, isPrimary: true, pointerId: 1, pointerType: "mouse" });
+    fireEvent.pointerUp(cardElement(), { clientX: 10, clientY: 10, pointerId: 1, pointerType: "mouse" });
+    firePointerActivation(activation(), "click", { detail: 1, pointerId: 1, pointerType: "mouse" });
+    expect(cardElement()).toHaveAttribute("data-visual-state", "selected");
+    onSelectionChange.mockClear();
+
+    fireEvent.pointerDown(activation(), { button: 0, clientX: 10, clientY: 10, isPrimary: true, pointerId: 1, pointerType: "mouse" });
+    fireEvent.pointerMove(cardElement(), { clientX: 40, clientY: 30, pointerId: 1, pointerType: "mouse" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    // Space on the focused card while the mouse button is still held.
+    fireEvent.click(activation(), { detail: 0 });
+    expect(onSelectionChange).toHaveBeenCalledOnce();
+    fireEvent.pointerUp(cardElement(), { clientX: 40, clientY: 30, pointerId: 1, pointerType: "mouse" });
+    firePointerActivation(activation(), "click", { detail: 1, pointerId: 1, pointerType: "mouse" });
+
+    expect(onSelectionChange).toHaveBeenCalledOnce();
   });
 
   it("preserves_selected_desktop_card_click_toggling_after_pointer_down_selection", () => {
@@ -905,7 +1159,7 @@ describe("PackDisplay local workspace controller", () => {
     expect(cardElement).toHaveClass("ring-2", "ring-arcane", "shadow-[0_0_7px_3px_#38bdf8]");
 
     fireEvent.click(screen.getByRole("button", { name: "Confirm Pick" }));
-    await vi.waitFor(() => expect(confirmPick).toHaveBeenCalledWith("deck"));
+    await vi.waitFor(() => expect(confirmPick).toHaveBeenCalledWith("sideboard"));
   });
 
   it.each([
@@ -959,7 +1213,7 @@ describe("PackDisplay local workspace controller", () => {
     expect(card("third")).toHaveAttribute("data-visual-state", "selected");
 
     fireEvent.click(screen.getByRole("button", { name: "Confirm Pick" }));
-    expect(pickCardStep).toHaveBeenCalledWith(["common", "third"], "deck");
+    expect(pickCardStep).toHaveBeenCalledWith(["common", "third"], "sideboard");
   });
 
   it("consumes_a_native_workspace_drag_double_click_before_commander_pick_two_pack_selection", () => {
@@ -989,7 +1243,7 @@ describe("PackDisplay local workspace controller", () => {
     expect(card("unknown")).toHaveAttribute("data-visual-state", "selected");
     expect(card("common")).toHaveAttribute("data-visual-state", "selected");
     fireEvent.click(screen.getByRole("button", { name: "Confirm Pick" }));
-    expect(pickCardStep).toHaveBeenCalledWith(["unknown", "common"], "deck");
+    expect(pickCardStep).toHaveBeenCalledWith(["unknown", "common"], "sideboard");
   });
 
   it("replaces_the_oldest_completed_commander_pick_two_selection_on_desktop_and_submits_the_new_pair_manually", () => {
@@ -1009,7 +1263,7 @@ describe("PackDisplay local workspace controller", () => {
     expect(card("third")).toHaveAttribute("data-visual-state", "selected");
 
     fireEvent.click(screen.getByRole("button", { name: "Confirm Pick" }));
-    expect(pickCardStep).toHaveBeenCalledWith(["common", "third"], "deck");
+    expect(pickCardStep).toHaveBeenCalledWith(["common", "third"], "sideboard");
   });
 
   it.each([
@@ -1047,8 +1301,9 @@ describe("PackDisplay local workspace controller", () => {
     expect(card("common")).toHaveAttribute("data-visual-state", "selected");
     expect(card("third")).toHaveAttribute("data-visual-state", "selected");
 
-    fireEvent.click(screen.getByRole("button", { name: responsiveLayout === "phone-portrait" ? "Deck" : "Confirm Pick" }));
-    expect(pickCardStep).toHaveBeenCalledWith(["common", "third"], "deck");
+    const phoneDock = responsiveLayout === "phone-portrait";
+    fireEvent.click(screen.getByRole("button", { name: phoneDock ? "Deck" : "Confirm Pick" }));
+    expect(pickCardStep).toHaveBeenCalledWith(["common", "third"], phoneDock ? "deck" : "sideboard");
   });
 
   it("disables_commander_pick_two_double_click_and_double_tap_confirmation", () => {
@@ -1116,7 +1371,7 @@ describe("PackDisplay local workspace controller", () => {
 
     expect(selectCard).toHaveBeenCalledTimes(1);
     expect(selectCard).toHaveBeenCalledWith("unknown");
-    await vi.waitFor(() => expect(confirmPick).toHaveBeenCalledWith("deck"));
+    await vi.waitFor(() => expect(confirmPick).toHaveBeenCalledWith("sideboard"));
   });
 
   it.each(["expiry", "generation"] as const)(
@@ -1338,7 +1593,7 @@ describe("PackDisplay local workspace controller", () => {
   firePointerActivation(button, "click", { detail: 1, pointerId: 11, pointerType: "mouse" });
     firePointerActivation(button, "dblclick", { detail: 2, pointerId: 11, pointerType: "mouse" });
   expect(selectCard).not.toHaveBeenCalled();
-    await vi.waitFor(() => expect(confirmPick).toHaveBeenCalledWith("deck"));
+    await vi.waitFor(() => expect(confirmPick).toHaveBeenCalledWith("sideboard"));
   });
 
   it("ignores_exact_shell_desktop_clicks_while_locked_before_consuming_compatibility_activation", () => {
@@ -1415,7 +1670,7 @@ describe("PackDisplay local workspace controller", () => {
     expect(confirmButton.parentElement).toHaveAttribute("data-pack-status-controls");
     expect(confirmButton.closest("[data-pack-toolbar]")).toHaveClass("flex-nowrap", "overflow-x-auto", "min-h-9");
     fireEvent.click(confirmButton);
-    expect(confirmPick).toHaveBeenCalledWith("deck");
+    expect(confirmPick).toHaveBeenCalledWith("sideboard");
     expect(within(firstCard).getByRole("button", { name: "Same" })).toHaveTextContent("Same");
   });
 
@@ -1446,7 +1701,7 @@ describe("PackDisplay local workspace controller", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "Effect" }));
     const duplicateCard = duplicate.container.querySelector<HTMLElement>('[data-instance-id="unknown"]')!;
     fireEvent.click(within(duplicateCard).getByRole("button", { name: "Same" }));
-    fireEvent.click(within(duplicateCard).getByRole("button", { name: "Pick Same to Sideboard" }));
+    fireEvent.click(within(duplicateCard).getByRole("button", { name: "Pick Same to Pool" }));
     expect(pickEffect).not.toHaveBeenCalled();
     duplicate.unmount();
 
@@ -1470,12 +1725,12 @@ describe("PackDisplay local workspace controller", () => {
       surface: "pack",
       sourceInstanceId: "common",
     }));
-    fireEvent.click(within(first).getByRole("button", { name: "Pick Same to Sideboard" }));
+    fireEvent.click(within(first).getByRole("button", { name: "Pick Same to Pool" }));
     fireEvent.doubleClick(within(second).getByRole("button", { name: "Same" }));
     fireEvent.pointerDown(first, { button: 0, isPrimary: true, pointerId: 2, pointerType: "mouse" });
     await vi.waitFor(() => expect(pickEffect).toHaveBeenCalledTimes(2));
     expect(pickEffect).toHaveBeenNthCalledWith(1, "effect", ["unknown", "common"], "sideboard");
-    expect(pickEffect).toHaveBeenNthCalledWith(2, "effect", ["unknown", "common"], "deck");
+    expect(pickEffect).toHaveBeenNthCalledWith(2, "effect", ["unknown", "common"], "sideboard");
     expect(localDrag.handlePointerDown).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       kind: "draft-effect",
       authorityId: "effect",
@@ -1910,5 +2165,127 @@ describe("PackDisplay local workspace controller", () => {
     act(() => vi.runOnlyPendingTimers());
     expect(rendered.container.querySelector('[data-visual-state="leaving"]')).not.toBeInTheDocument();
     window.matchMedia = originalMatchMedia;
+  });
+
+  it("clears_the_chosen_effect_card_on_a_new_interaction_generation", () => {
+    const effects = { card_instance_ids: ["cogwork"], requirements: [{ picks: 2, burns: 0 }] };
+    const presentation = { packScale: 1, setPackScale: vi.fn() };
+    const offered = fifoView({ currentPack: [packCard("pk-a"), packCard("pk-b"), packCard("pk-c")], effects });
+    const rendered = render(<PackDisplay controller={controller({ view: offered })} presentation={presentation} onCardHover={vi.fn()} enableDraftEffects />);
+    const librarian = () => screen.getByRole("checkbox", { name: "Cogwork Librarian" });
+
+    fireEvent.click(librarian());
+    expect(librarian()).toBeChecked();
+
+    // The next prompt's head keeps the pack and pick numbers and still offers the card.
+    const next = fifoView({ currentPack: [packCard("pk-d"), packCard("pk-e"), packCard("pk-f")], effects, promptGeneration: 4 });
+    rendered.rerender(<PackDisplay controller={controller({ view: next, interactionGeneration: 5 })} presentation={presentation} onCardHover={vi.fn()} enableDraftEffects />);
+    expect(librarian()).not.toBeChecked();
+  });
+
+  it("offers_a_fifo_effect_card_only_where_the_view_publishes_it", () => {
+    const presentation = { packScale: 1, setPackScale: vi.fn() };
+    // A one-card head cannot supply an additional card, so the engine publishes
+    // no options, though the pool's own effect list names the card.
+    const unoffered = render(<PackDisplay controller={controller({
+      view: fifoView({ currentPack: [packCard("pk-a")], effects: null, draftEffects: [cogworkLibrarian] }),
+    })} presentation={presentation} onCardHover={vi.fn()} enableDraftEffects />);
+    expect(screen.queryByRole("checkbox", { name: "Cogwork Librarian" })).not.toBeInTheDocument();
+    unoffered.unmount();
+
+    const pickEffect = vi.fn().mockResolvedValue({ status: "ignored", reason: "busy" });
+    const offered = render(<PackDisplay controller={controller({
+      view: fifoView({
+        currentPack: [packCard("pk-a"), packCard("pk-b"), packCard("pk-c")],
+        effects: { card_instance_ids: ["cogwork"], requirements: [{ picks: 2, burns: 0 }] },
+        draftEffects: [cogworkLibrarian],
+      }),
+      selectedCard: "pk-a",
+      pickCardWithDraftEffect: pickEffect,
+    })} presentation={presentation} onCardHover={vi.fn()} enableDraftEffects />);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Cogwork Librarian" }));
+    const packCardElement = (instanceId: string) => offered.container.querySelector<HTMLElement>(`[data-instance-id="${instanceId}"]`)!;
+    fireEvent.click(within(packCardElement("pk-b")).getByRole("button", { name: "pk-b" }));
+    fireEvent.click(within(packCardElement("pk-a")).getByRole("button", { name: "Pick pk-a to Deck" }));
+    expect(pickEffect).toHaveBeenCalledExactlyOnceWith("cogwork", ["pk-a", "pk-b"], "deck");
+  });
+
+  it("composes_a_three_card_ordered_effect_selection_from_the_published_count", () => {
+    // CR 903.13b: Commander Draft drafts two cards per pick, so Cogwork
+    // Librarian's additional card makes a three-card selection.
+    const pickEffect = vi.fn().mockResolvedValue({ status: "ignored", reason: "busy" });
+    const localDrag = { ...dragController, handlePointerDown: vi.fn() };
+    const rendered = render(<StatefulFifoPack
+      view={fifoView({
+        kind: "CommanderDraft",
+        picks: 2,
+        pickSelectionMode: "Ordered",
+        currentPack: [packCard("a"), packCard("b"), packCard("c"), packCard("d")],
+        effects: { card_instance_ids: ["cogwork"], requirements: [{ picks: 3, burns: 0 }] },
+      })}
+      pickCardWithDraftEffect={pickEffect}
+      dragController={localDrag}
+    />);
+    const packCardElement = (instanceId: string) => rendered.container.querySelector<HTMLElement>(`[data-instance-id="${instanceId}"]`)!;
+    const activate = (instanceId: string) => fireEvent.click(within(packCardElement(instanceId)).getByRole("button", { name: instanceId }));
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Cogwork Librarian" }));
+    activate("a");
+    activate("b");
+    activate("c");
+    for (const instanceId of ["a", "b", "c"]) {
+      expect(packCardElement(instanceId)).toHaveAttribute("data-visual-state", "selected");
+    }
+
+    fireEvent.pointerDown(packCardElement("a"), { button: 0, isPrimary: true, pointerId: 3, pointerType: "mouse" });
+    expect(localDrag.handlePointerDown).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      kind: "draft-effect",
+      authorityId: "cogwork",
+      instanceIds: ["a", "b", "c"],
+    }));
+
+    fireEvent.click(within(packCardElement("a")).getByRole("button", { name: "Pick a to Deck" }));
+    expect(pickEffect).toHaveBeenCalledExactlyOnceWith("cogwork", ["a", "b", "c"], "deck");
+  });
+
+  it.each([
+    { queueCount: 1, queueText: "1 pack in your queue" },
+    { queueCount: 3, queueText: "3 packs in your queue" },
+  ])("labels_a_fifo_pick_with_the_seats_own_step_and_queue ($queueText)", ({ queueCount, queueText }) => {
+    // CR 905.2a: during a draft there is no active player or system of
+    // priority. On a FIFO draft a seat takes a step whenever it holds a pack,
+    // so the step it is taking follows its own `round_completed_steps`.
+    // `pick_number` stays 0 all round: a label that read it would say
+    // `Pack 2 Pick 1`.
+    render(<PackDisplay controller={controller({
+      view: fifoView({
+        currentPack: [packCard("pk-a"), packCard("pk-b")],
+        effects: null,
+        currentPackNumber: 1,
+        roundCompletedSteps: 4,
+        queueCount,
+      }),
+    })} presentation={{ packScale: 1, setPackScale: vi.fn() }} onCardHover={vi.fn()} />);
+
+    expect(screen.getByText("Pack 2 Pick 5")).toBeInTheDocument();
+    expect(screen.getByText(queueText)).toHaveAttribute("data-pack-queue");
+  });
+
+  it("shows_no_position_for_a_fifo_view_it_cannot_read", () => {
+    // Without its progress record the view fails the client's FIFO wire check.
+    // `pick_number` is 2, so a fallback to the legacy counter would say `Pick 3`.
+    const { container } = render(<PackDisplay controller={controller({
+      view: fifoView({
+        currentPack: [packCard("pk-a"), packCard("pk-b")],
+        effects: null,
+        pickNumber: 2,
+        dropProgress: true,
+      }),
+    })} presentation={{ packScale: 1, setPackScale: vi.fn() }} onCardHover={vi.fn()} />);
+
+    // Reach guard: the view's cards still render.
+    expect([...container.querySelectorAll("[data-instance-id]")].map((node) => node.getAttribute("data-instance-id"))).toEqual(["pk-a", "pk-b"]);
+    expect(screen.queryByText(/^Pack \d+ Pick \d+$/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/in your queue/)).not.toBeInTheDocument();
   });
 });

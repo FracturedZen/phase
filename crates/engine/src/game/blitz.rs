@@ -105,8 +105,8 @@ fn grant_dies_draw_trigger(obj: &mut GameObject) {
         }
         return;
     }
-    std::sync::Arc::make_mut(&mut obj.base_trigger_definitions).push(build_dies_draw_trigger());
-    obj.materialize_base_trigger_definitions();
+    // The grant is not a printed slot of any card, so an explicit origin list gets `None`.
+    obj.push_synthesized_trigger(build_dies_draw_trigger());
 }
 
 /// Exact description of the Blitz-granted dies-draw trigger. Used both as the
@@ -151,7 +151,7 @@ fn build_dies_draw_trigger() -> TriggerDefinition {
 fn sacrifice_self_effect() -> Effect {
     Effect::Sacrifice {
         target: TargetFilter::SelfRef,
-        count: QuantityExpr::Fixed { value: 1 },
+        count: QuantityExpr::Fixed { value: 1 }.into(),
         min_count: 0,
     }
 }

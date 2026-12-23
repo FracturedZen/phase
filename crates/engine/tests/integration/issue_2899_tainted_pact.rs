@@ -19,6 +19,7 @@
 //! Fishing Gear (an `ExileTop` parent) and Jace, the Living Guildpact (a `Dig`
 //! parent) cover the #8798 class outside Tainted Pact.
 
+use engine::game::object_reads::Reader;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -592,7 +593,7 @@ fn tainted_pact_draw_puts_no_trigger_on_the_stack() {
     );
     assert_eq!(
         outcome.state().objects[&haunt]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied(),
         None,
@@ -634,13 +635,38 @@ fn tainted_pact_draw_survives_a_replacement_order_prompt_on_its_graveyard_move()
         "precondition: this regression is about a starved producer"
     );
 
-    let outcome = runner.cast(pact).resolve();
+    let commit = runner.cast(pact).commit();
+    let mut direct = commit.state().clone();
+    engine::game::stack::resolve_top(&mut direct, &mut Vec::new());
+    let reach = "reach guard: resolved without an action boundary, the same state records the \
+                 CR 104.4b draw and then parks a CR 616.1 order choice on Tainted Pact's \
+                 graveyard move";
+    assert_eq!(
+        direct.game_end.as_ref().map(|end| end.winner),
+        Some(None),
+        "{reach}"
+    );
+    assert!(
+        matches!(direct.waiting_for, WaitingFor::ReplacementChoice { .. }),
+        "{reach}, got {:?}",
+        direct.waiting_for
+    );
+    assert!(direct.pending_replacement.is_some(), "{reach}");
+    let outcome = commit.resolve();
 
     assert_exile_top_resolved(outcome.events());
+    assert_eq!(
+        outcome.state().objects[&pact].zone,
+        Zone::Stack,
+        "the action reached the same parked graveyard move"
+    );
     assert!(
-        outcome.state().pending_replacement.is_some(),
-        "reach guard: the two exile-instead redirects must have parked a CR 616.1 \
-         order choice on Tainted Pact's graveyard move"
+        !outcome.state().stack.iter().any(|entry| entry.id == pact),
+        "the action reached the same parked graveyard move"
+    );
+    assert!(
+        outcome.state().pending_replacement.is_none(),
+        "CR 104.1: the finished game retires the order choice"
     );
     assert!(
         matches!(
@@ -993,7 +1019,9 @@ fn until_stop_conditions_with_a_tracked_non_pausing_body_draws_after_progress() 
         ability.sub_ability = Some(Box::new(ResolvedAbility::new(
             Effect::GainLife {
                 amount: QuantityExpr::Ref {
-                    qty: QuantityRef::CardsExiledBySource,
+                    qty: QuantityRef::CardsExiledBySource {
+                        card_types: Vec::new(),
+                    },
                 },
                 player: TargetFilter::Controller,
             },
@@ -1227,6 +1255,8 @@ fn parent_target_move_after_an_empty_exile_top_moves_nothing() {
     );
     ability.sub_ability = Some(Box::new(ResolvedAbility::new(
         Effect::ChangeZone {
+            actor: engine::types::ability::LibraryInstructionActor::Controller,
+            library_shuffle: Default::default(),
             origin: None,
             destination: Zone::Hand,
             target: TargetFilter::ParentTarget,
@@ -1335,9 +1365,16 @@ fn jace_plus_one_on_an_empty_library_moves_nothing() {
         "\"one of them\" must not re-bind to Jace"
     );
     let jace_obj = &outcome.state().objects[&jace];
-    assert_eq!(jace_obj.loyalty, Some(6), "the +1 cost is paid");
     assert_eq!(
-        jace_obj.counters.get(&CounterType::Loyalty).copied(),
+        jace_obj.loyalty(Reader::Outside),
+        Some(6),
+        "the +1 cost is paid"
+    );
+    assert_eq!(
+        jace_obj
+            .counters(Reader::Outside)
+            .get(&CounterType::Loyalty)
+            .copied(),
         Some(6)
     );
     assert!(

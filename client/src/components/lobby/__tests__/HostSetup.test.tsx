@@ -4,6 +4,8 @@ import i18n from "i18next";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
+const testPreparationEpoch = { current: 0, invalidate() { this.current += 1; } };
+
 // A real `localStorage` for the store's `persist` middleware and for the
 // saved-custom-format service, installed before the modules under test are
 // imported. Mirrors the stub `multiplayerStore.test.ts` already uses: on some
@@ -231,7 +233,7 @@ describe("HostSetup", () => {
     const user = userEvent.setup();
     seedCandidates();
 
-    render(<HostSetup onHost={vi.fn()} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
 
     await user.click(screen.getByRole("button", { name: "Host on" }));
     const options = screen.getAllByRole("option");
@@ -257,7 +259,7 @@ describe("HostSetup", () => {
     const onHost = vi.fn().mockResolvedValue(false);
     seedCandidates();
 
-    render(<HostSetup onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
 
     // Half ONE: the default skips both, so the best-scored USABLE server is
     // what an untouched form submits.
@@ -346,7 +348,7 @@ describe("HostSetup", () => {
       ),
     });
 
-    render(<HostSetup onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
 
     await user.click(screen.getByRole("button", { name: "Host on" }));
     // The preset renders as an ordinary unranked candidate — NOT as
@@ -398,7 +400,7 @@ describe("HostSetup", () => {
       }),
     });
 
-    render(<HostSetup onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
 
     expect(screen.getByRole("button", { name: "Dedicated server" })).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "Host P2P Game" }));
@@ -413,7 +415,7 @@ describe("HostSetup", () => {
   it("renders no host-target picker in p2p mode", () => {
     seedCandidates();
 
-    render(<HostSetup onHost={vi.fn()} onBack={vi.fn()} connectionMode="p2p" onConnectionModeChange={vi.fn()} />);
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode="p2p" onConnectionModeChange={vi.fn()} />);
 
     // Reach-guard FIRST: the form really mounted in p2p mode — its own submit
     // label, which server mode never renders — so the absence below is the
@@ -441,7 +443,7 @@ describe("HostSetup", () => {
       disabledDirectorySources: [],
     });
 
-    render(<HostSetup onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
 
     expect(screen.getByRole("button", { name: "Dedicated server" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "You host (P2P)" })).toHaveAttribute("aria-pressed", "true");
@@ -479,7 +481,7 @@ describe("HostSetup", () => {
     const onHost = vi.fn().mockResolvedValue(false);
     seedCandidates();
 
-    render(<HostSetup onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
 
     // Paired half ONE: submitting without touching the picker passes the
     // default, so the assertion below is not passing on a constant.
@@ -511,7 +513,7 @@ describe("HostSetup", () => {
     useMultiplayerStore.setState({ sourceStatus: new Map() });
     function ControlledSetup() {
       const [mode, setMode] = useState<ConnectionMode>("server");
-      return <HostSetup onHost={onHost} onBack={vi.fn()} connectionMode={mode} onConnectionModeChange={setMode} />;
+      return <HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode={mode} onConnectionModeChange={setMode} />;
     }
     render(<ControlledSetup />);
     expect(useMultiplayerStore.getState().ensureSubscriptionSocket).toHaveBeenCalledWith(FAST);
@@ -546,16 +548,37 @@ describe("HostSetup", () => {
     useMultiplayerStore.setState({ sourceStatus: new Map([[DEFAULT_MULTIPLAYER_SERVER_URL, {
       ...status, serverInfo: { ...status.serverInfo!, protocolVersion: PROTOCOL_VERSION + 1 },
     }]]) });
-    render(<HostSetup onHost={vi.fn()} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
     expect(screen.getByRole("button", { name: "Dedicated server" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Host P2P Game" })).toBeEnabled();
+  });
+
+  it("defaults to the anchor over a better-scored server when the anchor runs games", async () => {
+    const user = userEvent.setup();
+    const onHost = vi.fn().mockResolvedValue(false);
+    seedCandidates();
+    const anchor = useMultiplayerStore.getState().hostingServer;
+    useMultiplayerStore.setState({ hostingServer: SLOW });
+    try {
+      render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+      // Reach guard: the better-scored server is selectable too, so the
+      // default is a choice between two hostable servers.
+      await user.click(screen.getByRole("button", { name: "Host on" }));
+      expect(screen.getByRole("option", { name: /fast\.example/ })).toBeEnabled();
+      expect(screen.getByRole("option", { name: /slow\.example/ })).toBeEnabled();
+      await user.keyboard("{Escape}");
+      await user.click(screen.getByRole("button", { name: "Host Game" }));
+      expect(onHost).toHaveBeenCalledWith(expect.objectContaining({}), SLOW);
+    } finally {
+      useMultiplayerStore.setState({ hostingServer: anchor });
+    }
   });
 
   it("uses another connected dedicated server when the selected one drops", async () => {
     const user = userEvent.setup();
     const onHost = vi.fn().mockResolvedValue(false);
     seedCandidates();
-    render(<HostSetup onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
     act(() => useMultiplayerStore.setState({ sourceStatus: new Map([[SLOW, connectedServer()]]) }));
     expect(screen.getByRole("button", { name: "Dedicated server" })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: "Host on" }));
@@ -568,6 +591,7 @@ describe("HostSetup", () => {
   it("uses P2P labeling/theme and still offers the lobby listing in p2p mode", () => {
     render(
       <HostSetup
+        preparationEpoch={testPreparationEpoch}
         onHost={vi.fn()}
         onBack={vi.fn()}
         connectionMode="p2p"
@@ -587,6 +611,7 @@ describe("HostSetup", () => {
   it("keeps server labeling and lobby listing in server mode", () => {
     render(
       <HostSetup
+        preparationEpoch={testPreparationEpoch}
         onHost={vi.fn()}
         onBack={vi.fn()}
         connectionMode="server"
@@ -602,7 +627,7 @@ describe("HostSetup", () => {
 
   describe.each(["server", "p2p"] as const)("accessible hosting options (%s mode)", (connectionMode) => {
     it("names every visible switch and associates only the sandbox help", () => {
-      render(<HostSetup onHost={vi.fn()} onBack={vi.fn()} connectionMode={connectionMode} onConnectionModeChange={vi.fn()} />);
+      render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode={connectionMode} onConnectionModeChange={vi.fn()} />);
 
       // "List in lobby" is present in BOTH modes: a P2P room brokered by a
       // `LobbyOnly` anchor is listed exactly as a server-run game is, so the
@@ -628,7 +653,7 @@ describe("HostSetup", () => {
 
     it("gives the password field an accessible name", async () => {
       const user = userEvent.setup();
-      render(<HostSetup onHost={vi.fn()} onBack={vi.fn()} connectionMode={connectionMode} onConnectionModeChange={vi.fn()} />);
+      render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode={connectionMode} onConnectionModeChange={vi.fn()} />);
 
       await user.click(screen.getByRole("switch", { name: "Set password" }));
 
@@ -639,7 +664,7 @@ describe("HostSetup", () => {
     it("keeps the compact track inside a non-shrinking touch target", async () => {
       const user = userEvent.setup();
       const onHost = vi.fn();
-      render(<HostSetup onHost={onHost} onBack={vi.fn()} connectionMode={connectionMode} onConnectionModeChange={vi.fn()} />);
+      render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode={connectionMode} onConnectionModeChange={vi.fn()} />);
 
       for (const control of screen.getAllByRole("switch")) {
         // Happy DOM does not lay out CSS. Pin the sizing contract here; check
@@ -662,7 +687,7 @@ describe("HostSetup", () => {
     it("supports native Space and Enter without submitting until Host is activated", async () => {
       const user = userEvent.setup();
       const onHost = vi.fn();
-      render(<HostSetup onHost={onHost} onBack={vi.fn()} connectionMode={connectionMode} onConnectionModeChange={vi.fn()} />);
+      render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode={connectionMode} onConnectionModeChange={vi.fn()} />);
 
       // Checked by default in both modes — which is what the hidden P2P
       // toggle used to submit with no way to change it.
@@ -708,7 +733,7 @@ describe("HostSetup", () => {
     it("clears a password when its named switch is turned off", async () => {
       const user = userEvent.setup();
       const onHost = vi.fn();
-      render(<HostSetup onHost={onHost} onBack={vi.fn()} connectionMode={connectionMode} onConnectionModeChange={vi.fn()} />);
+      render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode={connectionMode} onConnectionModeChange={vi.fn()} />);
 
       const passwordSwitch = screen.getByRole("switch", { name: "Set password" });
       await user.click(passwordSwitch);
@@ -736,7 +761,7 @@ describe("HostSetup", () => {
   it("updates switch names and sandbox help when the active locale changes", async () => {
     const user = userEvent.setup();
     i18n.addResourceBundle("de", "multiplayer", deMultiplayer, true, true);
-    render(<HostSetup onHost={vi.fn()} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
 
     const translations = [
       ["List in lobby", "In Lobby listen"],
@@ -764,8 +789,8 @@ describe("HostSetup", () => {
   });
 
   it("keeps sandbox descriptions associated with their own mounted form", () => {
-    const first = render(<HostSetup onHost={vi.fn()} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
-    const second = render(<HostSetup onHost={vi.fn()} onBack={vi.fn()} connectionMode="p2p" onConnectionModeChange={vi.fn()} />);
+    const first = render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+    const second = render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode="p2p" onConnectionModeChange={vi.fn()} />);
     expect(within(second.container).getByRole("region", { name: "Local network" })).toBeInTheDocument();
 
     const descriptionIds = [first, second].map(({ container }) => {
@@ -785,6 +810,7 @@ describe("HostSetup", () => {
 
     render(
       <HostSetup
+        preparationEpoch={testPreparationEpoch}
         onHost={onHost}
         onBack={vi.fn()}
         connectionMode="server"
@@ -814,6 +840,7 @@ describe("HostSetup", () => {
 
     render(
       <HostSetup
+        preparationEpoch={testPreparationEpoch}
         onHost={onHost}
         onBack={vi.fn()}
         connectionMode="server"
@@ -836,6 +863,7 @@ describe("HostSetup", () => {
 
     render(
       <HostSetup
+        preparationEpoch={testPreparationEpoch}
         onHost={onHost}
         onBack={vi.fn()}
         connectionMode="server"
@@ -885,6 +913,7 @@ describe("HostSetup", () => {
 
     render(
       <HostSetup
+        preparationEpoch={testPreparationEpoch}
         onHost={onHost}
         onBack={vi.fn()}
         connectionMode="server"
@@ -912,6 +941,7 @@ describe("HostSetup", () => {
 
     render(
       <HostSetup
+        preparationEpoch={testPreparationEpoch}
         onHost={vi.fn()}
         onBack={vi.fn()}
         connectionMode="server"
@@ -936,7 +966,7 @@ describe("HostSetup", () => {
     const user = userEvent.setup();
     const onHost = vi.fn();
 
-    render(<HostSetup onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
 
     // Commander's 40 is already in the box, so entering a non-standard value
     // means emptying it first. A per-keystroke clamp used to refill the box
@@ -959,7 +989,7 @@ describe("HostSetup", () => {
     const user = userEvent.setup();
     const onHost = vi.fn();
 
-    render(<HostSetup onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
 
     const life = screen.getByLabelText("Starting Life");
     await user.clear(life);
@@ -974,6 +1004,40 @@ describe("HostSetup", () => {
       }),
       expect.any(String),
     );
+  });
+
+  it("hosts with the poison-counter threshold the user typed", async () => {
+    const user = userEvent.setup();
+    const onHost = vi.fn();
+
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+
+    const poison = screen.getByLabelText("Poison Counters");
+    expect(poison).toHaveValue(10);
+    await user.clear(poison);
+    await user.type(poison, "15");
+
+    await user.click(screen.getByRole("button", { name: "Host Game" }));
+
+    expect(onHost).toHaveBeenCalledWith(
+      expect.objectContaining({
+        formatConfig: expect.objectContaining({ poison_counter_threshold: 15 }),
+      }),
+      expect.any(String),
+    );
+  });
+
+  it("offers no poison-counter threshold for Two-Headed Giant's team poison", async () => {
+    const user = userEvent.setup();
+
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+
+    expect(screen.getByLabelText("Poison Counters")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Format" }));
+    await user.click(screen.getByRole("option", { name: "Two-Headed Giant" }));
+
+    expect(screen.getByLabelText("Starting Life")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Poison Counters")).not.toBeInTheDocument();
   });
 
   /**
@@ -1000,6 +1064,7 @@ describe("HostSetup", () => {
         singleton: false,
         command_zone: false,
         commander_damage_threshold: null,
+        poison_counter_threshold: 10,
         range_of_influence: null,
         team_based: false,
         uses_commander: false,
@@ -1026,7 +1091,7 @@ describe("HostSetup", () => {
         });
 
         render(
-          <HostSetup onHost={vi.fn()} onBack={vi.fn()} connectionMode={connectionMode} onConnectionModeChange={vi.fn()} />,
+          <HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode={connectionMode} onConnectionModeChange={vi.fn()} />,
         );
 
         // Reached the rendered form at all — i.e. the seat-ceiling lookup did
@@ -1084,7 +1149,7 @@ describe("HostSetup", () => {
       printing_fidelity: "NotApplicable",
     });
 
-    render(<HostSetup onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
 
     expect(screen.getByRole("button", { name: "Host Game" })).toBeEnabled();
 
@@ -1155,7 +1220,7 @@ describe("HostSetup", () => {
       printing_fidelity: "NotApplicable",
     });
 
-    render(<HostSetup onHost={vi.fn()} onBack={vi.fn()} connectionMode="p2p" onConnectionModeChange={vi.fn()} />);
+    render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode="p2p" onConnectionModeChange={vi.fn()} />);
 
     expect(screen.queryByText(saved.name)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Use" })).not.toBeInTheDocument();
@@ -1187,6 +1252,7 @@ describe("HostSetup", () => {
 
     const { rerender } = render(
       <HostSetup
+        preparationEpoch={testPreparationEpoch}
         onHost={onHostSpy}
         onBack={vi.fn()}
         connectionMode="server"
@@ -1200,6 +1266,7 @@ describe("HostSetup", () => {
 
     rerender(
       <HostSetup
+        preparationEpoch={testPreparationEpoch}
         onHost={onHostSpy}
         onBack={vi.fn()}
         connectionMode="p2p"
@@ -1243,12 +1310,12 @@ describe("HostSetup", () => {
 
     // Server mode is unaffected — the game runs ON that server, so it lists.
     const { rerender } = render(
-      <HostSetup onHost={vi.fn()} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />,
+      <HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />,
     );
     expect(screen.getByRole("switch", { name: "List in lobby" })).toBeInTheDocument();
 
     rerender(
-      <HostSetup onHost={vi.fn()} onBack={vi.fn()} connectionMode="p2p" onConnectionModeChange={vi.fn()} />,
+      <HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode="p2p" onConnectionModeChange={vi.fn()} />,
     );
     expect(
       screen.getByRole("switch", { name: "List in lobby" }),
@@ -1264,7 +1331,7 @@ describe("HostSetup", () => {
       sourceStatus: new Map(),
     });
     const { rerender } = render(
-      <HostSetup onHost={vi.fn()} onBack={vi.fn()} connectionMode="p2p" onConnectionModeChange={vi.fn()} />,
+      <HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode="p2p" onConnectionModeChange={vi.fn()} />,
     );
     expect(screen.getByRole("switch", { name: "List in lobby" })).toBeInTheDocument();
 
@@ -1287,7 +1354,7 @@ describe("HostSetup", () => {
       ]),
     });
     rerender(
-      <HostSetup onHost={vi.fn()} onBack={vi.fn()} connectionMode="p2p" onConnectionModeChange={vi.fn()} />,
+      <HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode="p2p" onConnectionModeChange={vi.fn()} />,
     );
     expect(screen.getByRole("switch", { name: "List in lobby" })).toBeInTheDocument();
   });
@@ -1299,6 +1366,7 @@ describe("HostSetup", () => {
     const onConnectionModeChange = vi.fn();
     render(
       <HostSetup
+        preparationEpoch={testPreparationEpoch}
         onHost={vi.fn()}
         onBack={vi.fn()}
         connectionMode="server"
@@ -1332,6 +1400,7 @@ describe("HostSetup", () => {
     const onHost = vi.fn();
     const { rerender } = render(
       <HostSetup
+        preparationEpoch={testPreparationEpoch}
         onHost={onHost}
         onBack={vi.fn()}
         connectionMode="server"
@@ -1349,6 +1418,7 @@ describe("HostSetup", () => {
 
     rerender(
       <HostSetup
+        preparationEpoch={testPreparationEpoch}
         onHost={onHost}
         onBack={vi.fn()}
         connectionMode="p2p"
@@ -1405,6 +1475,7 @@ describe("HostSetup", () => {
 
       render(
         <HostSetup
+          preparationEpoch={testPreparationEpoch}
           onHost={onHost}
           onBack={vi.fn()}
           connectionMode="server"
@@ -1460,7 +1531,7 @@ describe("HostSetup", () => {
       });
 
       render(
-        <HostSetup onHost={vi.fn()} onBack={vi.fn()} connectionMode="p2p" onConnectionModeChange={vi.fn()} />,
+        <HostSetup preparationEpoch={testPreparationEpoch} onHost={vi.fn()} onBack={vi.fn()} connectionMode="p2p" onConnectionModeChange={vi.fn()} />,
       );
 
       // Reach guard for the seeded case: Commander at 4 seats over P2P does
@@ -1477,6 +1548,7 @@ describe("HostSetup", () => {
 
       render(
         <HostSetup
+          preparationEpoch={testPreparationEpoch}
           onHost={onHost}
           onBack={vi.fn()}
           connectionMode="server"
@@ -1503,6 +1575,7 @@ describe("HostSetup", () => {
 
       render(
         <HostSetup
+          preparationEpoch={testPreparationEpoch}
           onHost={onHost}
           onBack={vi.fn()}
           connectionMode="p2p"
@@ -1527,6 +1600,7 @@ describe("HostSetup", () => {
 
       render(
         <HostSetup
+          preparationEpoch={testPreparationEpoch}
           onHost={onHost}
           onBack={vi.fn()}
           connectionMode="p2p"
@@ -1567,7 +1641,7 @@ describe("HostSetup", () => {
     }
 
     function renderHost(onHost = vi.fn().mockResolvedValue(false)) {
-      render(<HostSetup onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
+      render(<HostSetup preparationEpoch={testPreparationEpoch} onHost={onHost} onBack={vi.fn()} connectionMode="server" onConnectionModeChange={vi.fn()} />);
       return onHost;
     }
 

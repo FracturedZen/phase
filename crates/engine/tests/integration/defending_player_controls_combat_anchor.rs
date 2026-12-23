@@ -34,6 +34,7 @@
 
 use engine::game::combat::AttackTarget;
 use engine::game::combat::CombatRequirement;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::ability::ChosenAttribute;
 use engine::types::card_type::{CoreType, Supertype};
@@ -827,8 +828,8 @@ fn sea_monster_attack_legality_follows_planeswalker_defending_player() {
 /// protector and printed defense — a local copy of
 /// `rules::battle::make_into_siege` (`crates/engine/tests/integration/rules/battle.rs:21-42`).
 /// That helper is private to the `rules` module tree and this file is a
-/// separate top-level `mod` in `tests/integration/main.rs`, so it isn't
-/// reachable from here; duplicating the same `state_mut()`-only construction
+/// separate top-level `mod` in `tests/integration/shard_3.rs`, a different test
+/// target, so it isn't reachable from here; duplicating the same `state_mut()`-only construction
 /// keeps this file's `GameScenario`/`GameRunner`-only style intact rather than
 /// reaching for `create_object` + raw `chosen_attributes` engine internals.
 fn make_into_siege(
@@ -842,13 +843,14 @@ fn make_into_siege(
     obj.card_types.core_types.push(CoreType::Battle);
     obj.card_types.subtypes = vec!["Siege".to_string()];
     obj.base_card_types = obj.card_types.clone();
-    obj.power = None;
-    obj.toughness = None;
-    obj.base_power = None;
-    obj.base_toughness = None;
-    obj.defense = Some(printed_defense);
+    obj.set_power(None);
+    obj.set_toughness(None);
+    obj.set_copiable_base_power(None);
+    obj.set_copiable_base_toughness(None);
+    obj.set_defense(Some(printed_defense));
     obj.base_defense = Some(printed_defense);
-    obj.counters.insert(CounterType::Defense, printed_defense);
+    obj.counters_mut(Reader::Outside)
+        .insert(CounterType::Defense, printed_defense);
     obj.chosen_attributes
         .push(ChosenAttribute::Player(protector));
 }
@@ -909,7 +911,7 @@ fn sea_monster_attack_legality_follows_battle_protector_defending_player() {
         let siege_obj = &runner.state().objects[&siege];
         assert!(
             siege_obj.card_types.core_types.contains(&CoreType::Battle)
-                && siege_obj.card_types.subtypes.contains(&"Siege".to_string()),
+                && siege_obj.card_types.subtypes.iter().any(|i| i == "Siege"),
             "the siege fixture must actually be a [Battle, Siege] permanent; \
              got {:?} / {:?}",
             siege_obj.card_types.core_types,

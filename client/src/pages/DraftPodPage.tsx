@@ -8,10 +8,12 @@
  * 4. Deckbuilding: LimitedDeckBuilder (reuses Quick Draft component)
  */
 
+import { AnimatePresence } from "framer-motion";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useLocation, useNavigate, useSearchParams } from "react-router";
+import { useLocation, useNavigate, useNavigationType, useSearchParams } from "react-router";
 
+import { ConfirmDialog } from "../components/ui/ConfirmDialog";
 import { MenuSelect } from "../components/ui/MenuSelect";
 import type { CardHoverInfo } from "../components/card/CardPreview";
 import { HoverCardPreview } from "../components/card/HoverCardPreview";
@@ -28,12 +30,12 @@ import { DraftIntro } from "../components/draft/DraftIntro";
 import { DraftPodLobby } from "../components/draft/DraftPodLobby";
 import { DraftProgress } from "../components/draft/DraftProgress";
 import { EliminationBracket } from "../components/draft/EliminationBracket";
-import { HostControls, useHostDraftTopActions } from "../components/draft/HostControls";
+import { HostControls, NativeHostStrip, useHostDraftTopActions } from "../components/draft/HostControls";
 import { LimitedDeckBuilder } from "../components/draft/LimitedDeckBuilder";
 import { PackDisplay, type PackDisplayController } from "../components/draft/PackDisplay";
 import { PickTimer } from "../components/draft/PickTimer";
 import { draftKindForEntry, type DraftKind } from "../components/draft/draftKind";
-import { distinctJoined, isSharedStackDistribution, type SharedStackPileDecision } from "../adapter/draft-adapter";
+import { distinctJoined, draftViewPresentation, isSharedStackDistribution, type SharedStackPileDecision } from "../adapter/draft-adapter";
 import type { DraftPauseReason } from "../network/draftProtocol";
 import { PodIcon } from "../components/draft/PodIcon";
 import { PoolPanel } from "../components/draft/PoolPanel";
@@ -50,11 +52,14 @@ import {
   repairDraftWorkspacePileScale,
   saveDraftWorkspacePreferences,
   setArrivingCardBoardPreferences,
+  withBuilderLayoutChoices,
   type DraftWorkspacePreferences,
   type ResponsiveDraftLayout,
 } from "../components/draft/workspace/workspacePreferences";
+import { useDraftWorkspacePreferences } from "../components/draft/workspace/useDraftWorkspacePreferences";
 import { DraftWorkspace } from "../components/draft/workspace/DraftWorkspace";
-import { resolveWorkspacePickPlacement } from "../components/draft/workspace/workspacePlacement";
+import type { WorkspaceOrderingSnapshot } from "../components/draft/workspace/usePoolOrdering";
+import { DEFAULT_PHYSICAL_DRAFT_ZONE, NO_DECK_ONLY_IDS, resolveWorkspacePickPlacement } from "../components/draft/workspace/workspacePlacement";
 import {
   useDraftWorkspaceDrag,
   type DraftDropRequest,
@@ -68,22 +73,38 @@ import { DialogShell } from "../components/modal/DialogShell";
 import { menuButtonClass } from "../components/menu/buttonStyles";
 import { MenuPanel, MenuShell } from "../components/menu/MenuShell";
 import {
+  presentRedirectedHostDeparture,
+  takeRedirectedHostDeparture,
+  scopeDraftPodTerminalPresentation,
+  type DraftRoomLeaveReference,
   COMMANDER_P2P_SEAT_CEILING,
+  currentDraftOwnerGeneration,
+  DraftDeckNotSubmittedError,
   draftPodScreen,
-  DRAFT_OFFLINE_ERROR,
   intergamePromptKey,
+  isDraftPodWorkspacePhase,
   isMultiplayerDraftPodLive,
+  podDeckRegistrationRoute,
   useMultiplayerDraftStore,
   type DraftPodScreen,
   type GuestDraftResumeOutcome,
 } from "../stores/multiplayerDraftStore";
 import type { DraftPickDestination, DraftPickPlacementHint } from "../stores/draftStore";
 import {
+  isDraftPodSessionHeld,
+  isHostedPodRecoveryFailureCurrent,
+  isHostedPodRecoveryInFlight,
+  hostedPodRouteIdentity,
   LOBBY_HOST_NAME_MAX_CHARS,
   LOBBY_LABEL_MAX_CHARS,
   LOBBY_LISTING_MAX_SEATS,
+  nativeDraftSetupRouteToken,
   podListingEligible,
+  storedDraftErrorMessage,
   useDraftPodStore,
+  type HostedPodRecoveryFailure,
+  type NativeDraftSetup,
+  type NativeEntryFailure,
 } from "../stores/draftPodStore";
 import { useEffectiveOffline } from "../stores/connectivityStore";
 
@@ -91,10 +112,24 @@ import { useEffectiveOffline } from "../stores/connectivityStore";
 
 type SetupMode = "choose" | "host" | "join";
 
+/** The pod store's workspace when a pending re-sort is ready to commit. */
+function readLatestWorkspace(): WorkspaceOrderingSnapshot | undefined {
+  const { view, workspaceState, pickInteractionLocked, paused } = useMultiplayerDraftStore.getState();
+  if (!view || !workspaceState) return undefined;
+  return {
+    workspace: workspaceState,
+    pool: view.pool,
+    groups: view.pool_groups,
+    locked: paused || pickInteractionLocked || draftViewPresentation(view).isReadOnly,
+    baseline: { view, workspace: workspaceState },
+  };
+}
+
 function readPickInteraction(): DraftPickInteractionSnapshot {
   const state = useMultiplayerDraftStore.getState();
   return {
     interactionGeneration: state.interactionGeneration,
+    interactionGenerationCause: state.interactionGenerationCause,
     pickInteractionLocked: state.pickInteractionLocked,
     pendingPickIntent: state.pendingPickIntent,
   };
@@ -113,14 +148,57 @@ function subscribePickInteraction(listener: () => void): () => void {
 /** Any entry of this length fits the lobby's byte bound for a password. */
 const POD_PASSWORD_MAX_LENGTH = 32;
 
-/** The offline sentinel is a translation key and is translated; any other
- *  message is shown as written. */
+/** On compact layouts Pause/Resume is the shell's top row's, so the compact panel repeats no top action. */
+const NO_COMPACT_HOST_TOP_ACTIONS: readonly DraftShellTopAction[] = [];
+
+/** A stored error in the reader's language, through the one mapping of stored error keys. */
 function usePodErrorMessage(error: string | null): string | null {
   const { t } = useTranslation("draft");
-  return error === DRAFT_OFFLINE_ERROR ? t("offline.startUnavailable") : error;
+  return error === null ? null : storedDraftErrorMessage(t, error);
 }
 
-function PodSetup() {
+/** Awaits the leave an exit has just called; true when no owner was installed, left or reset while it waited. */
+async function exitLeaveIsCurrent(leaving: Promise<void>): Promise<boolean> {
+  const generation = currentDraftOwnerGeneration();
+  await leaving;
+  return generation === currentDraftOwnerGeneration();
+}
+
+/** What a failed host recovery shows: its message, and whether it offers a retry. */
+function hostRecoveryFailurePresentation(kind: HostedPodRecoveryFailure["kind"]): {
+  messageKey: "podError.incompatible" | "podError.unreadable" | "podError.connection";
+  offersRetry: boolean;
+} {
+  switch (kind) {
+    case "incompatible":
+      return { messageKey: "podError.incompatible", offersRetry: true };
+    // A retry reads the same saved draft, which the engine still cannot read.
+    case "unreadable":
+      return { messageKey: "podError.unreadable", offersRetry: false };
+    case "readFailure":
+    case "initializationFailure":
+      return { messageKey: "podError.connection", offersRetry: true };
+  }
+}
+
+/**
+ * The pod setup forms. With `nativeSetup`, the server this navigation admitted,
+ * they create and join on that server: sets only, no password and no room
+ * name, each bound to the route entry `routeToken` reads when it starts.
+ * `nativeEntryFailure` is that route entry's failure: any step's shows on the
+ * choice screen, where a setup remounted after its failure lands; a create's
+ * also shows on the host form and a join's on the join form, and the seat
+ * recovery's on neither form.
+ */
+function PodSetup({
+  nativeSetup,
+  routeToken,
+  nativeEntryFailure,
+}: {
+  nativeSetup: NativeDraftSetup | null;
+  routeToken: () => number;
+  nativeEntryFailure: NativeEntryFailure | null;
+}) {
   const { t } = useTranslation("draft");
   const effectiveOffline = useEffectiveOffline();
   const [mode, setMode] = useState<SetupMode>("choose");
@@ -155,6 +233,9 @@ function PodSetup() {
   );
   const packDistribution = useDraftPodStore((s) => s.packDistribution);
   const allowedSetLayouts = useDraftPodStore((s) => s.allowedSetLayouts);
+  const postDraftPlay = useDraftPodStore((s) => s.postDraftPlay);
+  // Only an engine-published TournamentPairings procedure plays rounds; unpublished is not offered.
+  const playsRounds = postDraftPlay === "TournamentPairings";
   const packsPerPlayer = useDraftPodStore((s) => s.packsPerPlayer);
   const cubeMinDeckSize = useDraftPodStore((s) =>
     s.procedureCacheKey?.kind === s.config.kind
@@ -185,16 +266,13 @@ function PodSetup() {
   // which reaches this page with no `?kind=` deep link to load one.
   useEffect(() => {
     if (effectiveOffline) return;
+    // A host recovery that can still commit publishes its own procedure, and
+    // a refresh started here would supersede that recovery.
+    if (isHostedPodRecoveryInFlight()) return;
     void refreshProcedure();
   }, [effectiveOffline, refreshProcedure, config.kind, config.tournamentFormat]);
   // Total over `DraftKind`: a future kind is a TS2741 at this literal rather than
-  // a blank line under the radios. Values are already-resolved strings, which is
-  // the right shape regardless -- but NOT for the reason this comment used to
-  // give. It claimed `react-i18next.d.ts` types `t`'s key so a `t(variable)`
-  // lookup would not typecheck. Measured: it does not. `t()` keys are unchecked
-  // in this client, which is why the interpolated lookups elsewhere on this page
-  // and in the draft components were replaced with total `Record`s rather than
-  // trusted.
+  // a blank line under the radios. Values are already-resolved strings.
   const kindDescription: Record<Exclude<DraftKind, "Quick">, string> = {
     Premier: t("podSetup.kindPremierDesc"),
     Traditional: t("podSetup.kindTraditionalDesc"),
@@ -206,8 +284,8 @@ function PodSetup() {
     ? t("podSetup.tournamentSwissDesc")
     : t("podSetup.tournamentEliminationDesc");
   const policyDescription = config.podPolicy === "Competitive"
-    ? t("podSetup.policyCompetitiveDesc")
-    : t("podSetup.policyCasualDesc");
+    ? (playsRounds ? t("podSetup.policyCompetitiveDesc") : t("podSetup.policyCompetitiveNoRoundsDesc"))
+    : (playsRounds ? t("podSetup.policyCasualDesc") : t("podSetup.policyCasualNoRoundsDesc"));
   const podSizeDescription = t("podSetup.podSizeDesc", { count: config.podSize });
   const podSizeItems = useMemo(
     () => (allowedPodSizes ?? []).map((podSize) => ({
@@ -220,7 +298,13 @@ function PodSetup() {
     podSizeItems.find((item) => item.value === String(config.podSize))?.label ??
     t("podSetup.playerCount", { count: config.podSize });
   const configErrorMessage = usePodErrorMessage(configError);
-  const listingEligible = podListingEligible(config.podSize);
+  const nativeEntryMessage = usePodErrorMessage(nativeEntryFailure?.error ?? null);
+  const nativeCreateMessage = nativeEntryFailure?.step === "create" ? nativeEntryMessage : null;
+  const nativeJoinMessage = nativeEntryFailure?.step === "join" ? nativeEntryMessage : null;
+  // The native setup's create or join, bound to the route entry current when it starts.
+  const nativeEntry = () => nativeSetup && { setup: nativeSetup, routeToken: routeToken() };
+  // The seat ceiling is the lobby broker's; a server lists any pod it admits.
+  const listingEligible = nativeSetup !== null || podListingEligible(config.podSize);
   const listed = listing.isPublic && listingEligible;
   const hostName = hostDisplayName.trim();
 
@@ -292,6 +376,12 @@ function PodSetup() {
             <li>{t("podSetup.howItWorks4")}</li>
           </ul>
         </div>
+
+        {nativeEntryMessage && (
+          <div className="rounded-lg border border-red-400/20 bg-red-400/5 px-4 py-3 text-sm text-red-300">
+            {nativeEntryMessage}
+          </div>
+        )}
       </div>
     );
   }
@@ -360,16 +450,19 @@ function PodSetup() {
               />
               {t("podSetup.kindSealed")}
             </label>
-            <label className="flex min-h-11 items-center gap-2 py-2 text-sm text-white/70">
-              <input
-                type="radio"
-                name="draftKind"
-                checked={config.kind === "CommanderDraft"}
-                onChange={() => setConfig({ kind: "CommanderDraft" })}
-                className="accent-emerald-400"
-              />
-              {t("podSetup.kindCommanderDraft")}
-            </label>
+            {/* A native setup offers no Commander Draft: the server refuses its launch. */}
+            {nativeSetup === null && (
+              <label className="flex min-h-11 items-center gap-2 py-2 text-sm text-white/70">
+                <input
+                  type="radio"
+                  name="draftKind"
+                  checked={config.kind === "CommanderDraft"}
+                  onChange={() => setConfig({ kind: "CommanderDraft" })}
+                  className="accent-emerald-400"
+                />
+                {t("podSetup.kindCommanderDraft")}
+              </label>
+            )}
             <label className="flex min-h-11 items-center gap-2 py-2 text-sm text-white/70">
               <input
                 type="radio"
@@ -385,36 +478,38 @@ function PodSetup() {
         </div>
 
         {/* Tournament Format (D-04) */}
-        <div className="flex flex-col gap-1">
-          <label className="text-sm font-medium text-white/60">
-            {t("podSetup.tournamentFormat")}
-          </label>
-          <div className="flex gap-4">
-            <label className="flex items-center gap-2 text-sm text-white/70">
-              <input
-                type="radio"
-                name="tournamentFormat"
-                checked={config.tournamentFormat === "Swiss"}
-                onChange={() => setConfig({ tournamentFormat: "Swiss" })}
-                className="accent-emerald-400"
-              />
-              {t("podSetup.tournamentSwiss")}
+        {playsRounds && (
+          <div className="flex flex-col gap-1">
+            <label className="text-sm font-medium text-white/60">
+              {t("podSetup.tournamentFormat")}
             </label>
-            <label className="flex items-center gap-2 text-sm text-white/70">
-              <input
-                type="radio"
-                name="tournamentFormat"
-                checked={config.tournamentFormat === "SingleElimination"}
-                onChange={() =>
-                  setConfig({ tournamentFormat: "SingleElimination" })
-                }
-                className="accent-emerald-400"
-              />
-              {t("podSetup.tournamentElimination")}
-            </label>
+            <div className="flex gap-4">
+              <label className="flex items-center gap-2 text-sm text-white/70">
+                <input
+                  type="radio"
+                  name="tournamentFormat"
+                  checked={config.tournamentFormat === "Swiss"}
+                  onChange={() => setConfig({ tournamentFormat: "Swiss" })}
+                  className="accent-emerald-400"
+                />
+                {t("podSetup.tournamentSwiss")}
+              </label>
+              <label className="flex items-center gap-2 text-sm text-white/70">
+                <input
+                  type="radio"
+                  name="tournamentFormat"
+                  checked={config.tournamentFormat === "SingleElimination"}
+                  onChange={() =>
+                    setConfig({ tournamentFormat: "SingleElimination" })
+                  }
+                  className="accent-emerald-400"
+                />
+                {t("podSetup.tournamentElimination")}
+              </label>
+            </div>
+            <p className="text-xs text-white/40">{tournamentDescription}</p>
           </div>
-          <p className="text-xs text-white/40">{tournamentDescription}</p>
-        </div>
+        )}
 
         {/* Pod Policy (D-07) */}
         <div className="flex flex-col gap-1">
@@ -485,7 +580,7 @@ function PodSetup() {
               {t("podSetup.listingSeatLimit", { max: LOBBY_LISTING_MAX_SEATS })}
             </p>
           )}
-          {listed && (
+          {listed && nativeSetup === null && (
             <>
               <label className="flex min-h-11 items-center gap-2 py-2 text-sm text-white/70">
                 <input
@@ -535,34 +630,36 @@ function PodSetup() {
           )}
         </div>
 
-        {/* Pool source: Set vs Cube tab switch */}
-        <div className="flex gap-2 border-b border-white/10">
-          <button
-            type="button"
-            onClick={() => setPoolMode("set")}
-            className={
-              poolMode === "set"
-                ? "border-b-2 border-emerald-400 px-4 py-2 text-sm font-medium text-white"
-                : "border-b-2 border-transparent px-4 py-2 text-sm text-white/50 hover:text-white/75"
-            }
-          >
-            {t("podSetup.tabs.set")}
-          </button>
-          <button
-            type="button"
-            onClick={() => setPoolMode("cube")}
-            disabled={packDistribution === "AllAtOnce"}
-            className={
-              poolMode === "cube"
-                ? "border-b-2 border-emerald-400 px-4 py-2 text-sm font-medium text-white"
-                : "border-b-2 border-transparent px-4 py-2 text-sm text-white/50 hover:text-white/75"
-            }
-          >
-            {t("podSetup.tabs.cube")}
-          </button>
-        </div>
+        {/* Pool source: Set vs Cube tab switch. A native setup offers sets only. */}
+        {nativeSetup === null && (
+          <div className="flex gap-2 border-b border-white/10">
+            <button
+              type="button"
+              onClick={() => setPoolMode("set")}
+              className={
+                poolMode === "set"
+                  ? "border-b-2 border-emerald-400 px-4 py-2 text-sm font-medium text-white"
+                  : "border-b-2 border-transparent px-4 py-2 text-sm text-white/50 hover:text-white/75"
+              }
+            >
+              {t("podSetup.tabs.set")}
+            </button>
+            <button
+              type="button"
+              onClick={() => setPoolMode("cube")}
+              disabled={packDistribution === "AllAtOnce"}
+              className={
+                poolMode === "cube"
+                  ? "border-b-2 border-emerald-400 px-4 py-2 text-sm font-medium text-white"
+                  : "border-b-2 border-transparent px-4 py-2 text-sm text-white/50 hover:text-white/75"
+              }
+            >
+              {t("podSetup.tabs.cube")}
+            </button>
+          </div>
+        )}
 
-        {poolMode === "set" || packDistribution === "AllAtOnce" ? (
+        {nativeSetup !== null || poolMode === "set" || packDistribution === "AllAtOnce" ? (
           <>
             {/* A Chaos pod draws each (seat, round) booster from its own
                 privately-assigned set. A shared stack shuffles every booster
@@ -644,7 +741,7 @@ function PodSetup() {
                     setCode: distinctJoined(packs.map((pack) => pack.code), "+"),
                     setName: distinctJoined(packs.map((pack) => pack.name), " · "),
                   });
-                  void createPod();
+                  void createPod(nativeEntry());
                 }}
               />
             )}
@@ -664,6 +761,11 @@ function PodSetup() {
         {configErrorMessage && (
           <div className="rounded-lg border border-red-400/20 bg-red-400/5 px-4 py-3 text-sm text-red-300">
             {configErrorMessage}
+          </div>
+        )}
+        {nativeCreateMessage && (
+          <div className="rounded-lg border border-red-400/20 bg-red-400/5 px-4 py-3 text-sm text-red-300">
+            {nativeCreateMessage}
           </div>
         )}
 
@@ -720,9 +822,14 @@ function PodSetup() {
           {configErrorMessage}
         </div>
       )}
+      {nativeJoinMessage && (
+        <div className="rounded-lg border border-red-400/20 bg-red-400/5 px-4 py-3 text-sm text-red-300">
+          {nativeJoinMessage}
+        </div>
+      )}
 
       <button
-        onClick={() => void joinPod()}
+        onClick={() => void joinPod(nativeEntry())}
         disabled={!joinCode.trim() || !guestDisplayName.trim()}
         className={menuButtonClass({
           tone: "blue",
@@ -767,6 +874,8 @@ function MatchInProgressView() {
   const draftCardPreviewMode = usePreferencesStore((s) => s.draftCardPreviewMode);
   const navigate = useNavigate();
   const matchPairing = useMultiplayerDraftStore((s) => s.matchPairing);
+  // A native seat's match is the one the server announced and started for it.
+  const nativeMatchSeat = useMultiplayerDraftStore((s) => s.nativeMatchSeat);
   const startMatch = useMultiplayerDraftStore((s) => s.startMatch);
   const [showPool, setShowPool] = useState(false);
   const [hoveredCard, setHoveredCard] = useState<CardHoverInfo | null>(null);
@@ -774,7 +883,7 @@ function MatchInProgressView() {
     ? matchPairing.type === "Bot"
       ? matchPairing.botName
       : matchPairing.opponentName
-    : null;
+    : nativeMatchSeat?.opponentName ?? null;
   const isBotMatch = matchPairing?.type === "Bot";
   const isHost = matchPairing?.type === "HumanHost";
 
@@ -784,13 +893,13 @@ function MatchInProgressView() {
       <h2 className="text-center text-xl font-medium text-white">
         {t("podPhaseView.matchesInProgress")}
       </h2>
-      {matchPairing ? (
+      {matchPairing || nativeMatchSeat ? (
         <div className="rounded-xl border border-emerald-400/20 bg-emerald-400/5 p-4 text-center">
           <div className="text-sm text-white/50">{t("podPhaseView.yourMatch")}</div>
           <div className="text-lg text-white">
             {t("podPhaseView.versusOpponent", { name: opponentName })}
           </div>
-          {!isBotMatch && (
+          {matchPairing && !isBotMatch && (
             <div className="mb-3 mt-1 text-sm text-white/40">
               {isHost
                 ? t("podPhaseView.youAreHosting")
@@ -839,22 +948,64 @@ function MatchInProgressView() {
   );
 }
 
-function RoundCompleteView() {
+function RoundCompleteView({ responsiveLayout }: { responsiveLayout: ResponsiveDraftLayout }) {
   const { t } = useTranslation("draft");
   const podPolicy = useMultiplayerDraftStore((s) => s.view?.pod_policy);
+  // A server-hosted pod opens its next round only on the host's Advance, on
+  // every pod policy.
+  const nativeSession = useMultiplayerDraftStore((s) => s.transport === "native");
+  // Engine-published (MTR 7.3): true only where this pod may revise a deck
+  // between rounds. Absent from older hosts, so nothing new renders there.
+  const deckSubmissionOpen = useMultiplayerDraftStore((s) => s.view?.deck_submission_open === true);
+  const [editing, setEditing] = useState(false);
+
+  // On desktop a native host's controls sit in a strip at the top of this
+  // screen, the standings and the between-rounds editor alike, so none covers
+  // the editor's Deck footer or its Submit.
+  const hostStrip = responsiveLayout === "desktop" && <NativeHostStrip />;
+
+  if (deckSubmissionOpen && editing) {
+    return (
+      <div className="flex w-full flex-col gap-3">
+        {hostStrip}
+        <div className="flex flex-wrap items-center justify-between gap-3 px-2">
+          <p className="text-sm text-white/60">{t("podPhaseView.editDeckHint")}</p>
+          <button
+            onClick={() => setEditing(false)}
+            className={menuButtonClass({ tone: "neutral", size: "sm" })}
+          >
+            {t("podPhaseView.backToStandings")}
+          </button>
+        </div>
+        <PodDeckBuilder
+          responsiveLayout={responsiveLayout}
+          mode={{ kind: "betweenRounds", onSubmitted: () => setEditing(false) }}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 py-8">
+      {hostStrip}
       <PodErrorBanner />
       <h2 className="text-center text-xl font-medium text-white">
         {t("podPhaseView.roundComplete")}
       </h2>
       <FormatStandings />
       <p className="text-center text-sm text-white/50">
-        {podPolicy === "Casual"
+        {nativeSession || podPolicy === "Casual"
           ? t("podPhaseView.waitingNextRound")
           : t("podPhaseView.nextRoundShortly")}
       </p>
+      {deckSubmissionOpen && (
+        <button
+          onClick={() => setEditing(true)}
+          className={menuButtonClass({ tone: "emerald", size: "md", className: "self-center" })}
+        >
+          {t("podPhaseView.editDeck")}
+        </button>
+      )}
     </div>
   );
 }
@@ -883,11 +1034,11 @@ function BetweenGamesView({
   const view = useMultiplayerDraftStore((s) => s.view);
   const intergameWorkspace = useMultiplayerDraftStore((s) => s.intergameWorkspaceState);
   const tabletLayout = responsiveLayout === "tablet-portrait" || responsiveLayout === "tablet-landscape";
-  const [workspacePreferences, setWorkspacePreferences] = useState<DraftWorkspacePreferences>(loadDraftWorkspacePreferences);
+  const [workspacePreferences, setWorkspacePreferences] = useDraftWorkspacePreferences();
   const handlePreferencesChange = useCallback((next: DraftWorkspacePreferences) => {
     setWorkspacePreferences(next);
     saveDraftWorkspacePreferences(next);
-  }, []);
+  }, [setWorkspacePreferences]);
 
   // Play/draw choice prompt (shown to the loser of the previous game)
   if (playDrawPrompt) {
@@ -949,6 +1100,20 @@ function BetweenGamesView({
 
   // Sideboard editing (reuse deck from submitted or current mainDeck)
   if (sideboardPrompt && view && intergameWorkspace) {
+    const promptKey = intergamePromptKey({ sideboardPrompt, playDrawPrompt });
+    // A re-sort resolves against this prompt's workspace only: once the prompt
+    // ends or the sideboard is submitted, its result is discarded.
+    const readIntergameWorkspace = (): WorkspaceOrderingSnapshot | undefined => {
+      const state = useMultiplayerDraftStore.getState();
+      if (draftPodScreen(state) !== "betweenGames" || intergamePromptKey(state) !== promptKey
+        || state.sideboardSubmitted || !state.view || !state.intergameWorkspaceState) return undefined;
+      return {
+        pool: state.view.pool,
+        groups: state.view.pool_groups,
+        workspace: state.intergameWorkspaceState,
+        locked: false,
+      };
+    };
     const timerSec = timerRemainingMs != null ? Math.ceil(timerRemainingMs / 1000) : null;
 
     return (
@@ -972,12 +1137,14 @@ function BetweenGamesView({
         </p>
         <div className={tabletLayout ? "min-h-0 flex-1 overflow-hidden" : undefined}>
           <LimitedDeckBuilder
+            key={promptKey}
             local={{
               view,
               workspace: intergameWorkspace,
               preferences: workspacePreferences,
               interactionLocked: false,
               capabilities: { kind: "fixed-pool" },
+              readLatestWorkspace: readIntergameWorkspace,
               onWorkspaceChange: setIntergameWorkspaceState,
               onPreferencesChange: handlePreferencesChange,
               onSubmitDeck: (_commanders) => {
@@ -1030,7 +1197,7 @@ function DraftingPhaseContent({
   const draftDoubleClickConfirmPick = usePreferencesStore((s) => s.draftDoubleClickConfirmPick);
   const [hoveredCard, setHoveredCard] = useState<CardHoverInfo | null>(null);
   const [introDismissed, setIntroDismissed] = useState(false);
-  const [workspacePreferences, setWorkspacePreferences] = useState<DraftWorkspacePreferences>(loadDraftWorkspacePreferences);
+  const [workspacePreferences, setWorkspacePreferences] = useDraftWorkspacePreferences();
   const view = useMultiplayerDraftStore((s) => s.view);
   const selectedCard = useMultiplayerDraftStore((s) => s.selectedCard);
   const workspaceState = useMultiplayerDraftStore((s) => s.workspaceState);
@@ -1044,9 +1211,15 @@ function DraftingPhaseContent({
   // engine publishes `active_seat` but no viewer identity, and `active_pile` is
   // public, so the comparison needs the seat the transport assigned us.
   const seatIndex = useMultiplayerDraftStore((s) => s.seatIndex);
+  const presentation = view ? draftViewPresentation(view) : null;
   const phoneToolbarPinned = phoneLayout && !mobileWorkspaceOpen;
   const handlePreferencesChange = useCallback((next: DraftWorkspacePreferences) => {
-    if (useMultiplayerDraftStore.getState().pickInteractionLocked) return;
+    if (useMultiplayerDraftStore.getState().pickInteractionLocked) {
+      // Builder layout choices made in Settings move no card and are saved
+      // already: a pick in flight defers every other change, never these.
+      setWorkspacePreferences((current) => withBuilderLayoutChoices(current, next));
+      return;
+    }
     setWorkspacePreferences(next);
     saveDraftWorkspacePreferences(next);
     // SYNCHRONOUSLY, not from an effect. Cards reach the pool on paths that
@@ -1057,11 +1230,11 @@ function DraftingPhaseContent({
     // `installEventView` place and publish the arrivals against the PREVIOUS
     // columns. This is the only path that changes `deck`: the scale setters
     // below spread `current` and touch one numeric field.
-    setArrivingCardBoardPreferences(next.deck);
-  }, []);
+    setArrivingCardBoardPreferences(next.sideboard);
+  }, [setWorkspacePreferences]);
   // Mount only. The change path publishes for itself, above.
   useEffect(() => {
-    setArrivingCardBoardPreferences(loadDraftWorkspacePreferences().deck);
+    setArrivingCardBoardPreferences(loadDraftWorkspacePreferences().sideboard);
   }, []);
   const setPackScale = useCallback((next: number) => {
     setWorkspacePreferences((current) => {
@@ -1069,7 +1242,7 @@ function DraftingPhaseContent({
       saveDraftWorkspacePreferences(updated);
       return updated;
     });
-  }, []);
+  }, [setWorkspacePreferences]);
   // The pile surface's own scale, stored beside the pack surface's and never
   // shared with it: see `DRAFT_WORKSPACE_PILE_SCALE_DEFAULT`.
   const setPileScale = useCallback((next: number) => {
@@ -1078,7 +1251,7 @@ function DraftingPhaseContent({
       saveDraftWorkspacePreferences(updated);
       return updated;
     });
-  }, []);
+  }, [setWorkspacePreferences]);
   const handleDrop = useCallback((request: DraftDropRequest) => {
     const state = useMultiplayerDraftStore.getState();
     const outcome = request.source.kind === "pick"
@@ -1102,12 +1275,11 @@ function DraftingPhaseContent({
       Math.max(0, placement?.column ?? 0),
     );
   }, [workspacePreferences.sideboard.columnCount]);
-  const interactionLocked = paused || pickInteractionLocked;
+  const interactionLocked = paused || pickInteractionLocked || presentation?.isReadOnly === true;
   // Read once, so the surface selection and the two gates above it cannot drift.
   const sharedStack = view?.shared_stack ?? null;
   const dragController = useDraftWorkspaceDrag({
     enabled: introDismissed && !interactionLocked,
-    workspaceProjectionEnabled: responsiveLayout === "desktop",
     retainLastValidWorkspaceTarget: true,
     readPickInteraction,
     subscribePickInteraction,
@@ -1119,7 +1291,7 @@ function DraftingPhaseContent({
     placementHint?: DraftPickPlacementHint,
   ) => {
     const state = useMultiplayerDraftStore.getState();
-    if (placementHint !== undefined || destination !== "deck") {
+    if (placementHint !== undefined) {
       return state.confirmPick(destination, placementHint);
     }
     const card = state.view?.current_pack?.find((entry) => entry.instance_id === state.selectedCard);
@@ -1130,11 +1302,11 @@ function DraftingPhaseContent({
         state.view.pool,
         state.view.pool_groups,
         state.workspaceState,
-        workspacePreferences.deck,
+        workspacePreferences[destination],
       )
       : { column: 0 };
     return state.confirmPick(destination, resolvedPlacement);
-  }, [workspacePreferences.deck]);
+  }, [workspacePreferences]);
   const handleSharedStackDecision = useCallback((pile: number, decision: SharedStackPileDecision) => {
     void useMultiplayerDraftStore.getState().submitSharedStackDecision(pile, decision);
   }, []);
@@ -1146,16 +1318,16 @@ function DraftingPhaseContent({
         card.instance_id,
         resolveWorkspacePickPlacement(
           card,
-          "deck",
+          DEFAULT_PHYSICAL_DRAFT_ZONE,
           currentView.pool,
           currentView.pool_groups,
           workspaceState,
-          workspacePreferences.deck,
+          workspacePreferences.sideboard,
         ),
       ]))
       : undefined;
     return state.autoPickCard(placementHints);
-  }, [workspacePreferences.deck]);
+  }, [workspacePreferences.sideboard]);
   const packController = useMemo<PackDisplayController>(() => ({
     kind: "local-workspace",
     view,
@@ -1315,11 +1487,16 @@ function DraftingPhaseContent({
             <DraftWorkspace
               pool={view.pool}
               poolGroups={view.pool_groups}
+              distribution={view.distribution}
               workspace={workspaceState}
               preferences={workspacePreferences}
               interactionLocked={interactionLocked}
               dragController={dragController}
-              onWorkspaceChange={(next) => useMultiplayerDraftStore.getState().setWorkspaceState(next)}
+              // Grants are never offered while drafting: the drafting phase's workspace
+              // holds no Deck-only addition, so the capability is explicitly empty.
+              deckOnlyIds={NO_DECK_ONLY_IDS}
+              readLatestWorkspace={readLatestWorkspace}
+              onWorkspaceChange={(next, baseline) => useMultiplayerDraftStore.getState().setWorkspaceState(next, baseline)}
               onPreferencesChange={handlePreferencesChange}
               onCardHover={setHoveredCard}
               responsiveLayout={responsiveLayout}
@@ -1339,40 +1516,135 @@ function DraftingPhaseContent({
   );
 }
 
-function PodDeckBuilder({ responsiveLayout }: { responsiveLayout: ResponsiveDraftLayout }) {
+/** A deck submission held until the player answers the confirmation dialog. */
+interface PendingDeckSubmission {
+  commanders: string[];
+  companion?: string | null;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+}
+
+/**
+ * The context `PodDeckBuilder` is rendered in, chosen by its caller. Land
+ * suggestion is deckbuilding-only on both seams (the store's
+ * `autoSuggestLands` and the host's `suggestLandsForSeatInner`), so the
+ * between-rounds editor turns the builder's suggestion control off.
+ */
+type PodDeckBuilderMode =
+  | { kind: "deckbuilding" }
+  | { kind: "betweenRounds"; onSubmitted: () => void };
+
+function PodDeckBuilder({
+  responsiveLayout,
+  mode,
+  fillDesktopHeight = false,
+}: {
+  responsiveLayout: ResponsiveDraftLayout;
+  mode: PodDeckBuilderMode;
+  fillDesktopHeight?: boolean;
+}) {
+  const { t } = useTranslation("draft");
   const view = useMultiplayerDraftStore((s) => s.view);
   const workspace = useMultiplayerDraftStore((s) => s.workspaceState);
   const interactionLocked = useMultiplayerDraftStore((s) => s.pickInteractionLocked);
   const submitDeck = useMultiplayerDraftStore((s) => s.submitDeck);
+  // CR 702.139a: reopening a submitted deck starts from its designation, so a
+  // resubmission keeps an unchanged companion rather than silently clearing it.
+  const submittedCompanion = useMultiplayerDraftStore((s) => s.submittedCompanion);
   const autoSuggestLands = useMultiplayerDraftStore((s) => s.autoSuggestLands);
-  const submissionError = useMultiplayerDraftStore((s) => s.error);
-  const [preferences, setPreferences] = useState<DraftWorkspacePreferences>(loadDraftWorkspacePreferences);
+  const submissionError = usePodErrorMessage(useMultiplayerDraftStore((s) => s.error));
+  // The native server has no land-suggestion command, so its builder offers none.
+  const nativeSession = useMultiplayerDraftStore((s) => s.transport === "native");
+  const [preferences, setPreferences] = useDraftWorkspacePreferences();
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  // Single-use: `ConfirmDialog` exits through `AnimatePresence`, which keeps
+  // the exiting buttons clickable with their previous handlers. Each handler
+  // takes and clears this ref, so a second click during the exit finds
+  // nothing and the deck is submitted at most once.
+  const pendingSubmission = useRef<PendingDeckSubmission | null>(null);
   const handlePreferencesChange = useCallback((next: DraftWorkspacePreferences) => {
     setPreferences(next);
     saveDraftWorkspacePreferences(next);
-  }, []);
+  }, [setPreferences]);
 
   if (!view || !workspace) return null;
 
+  // The deck builder awaits this promise, so its submitting state and error
+  // display stay in force until the player answers the dialog: Confirm settles
+  // it with the store submission's outcome, Cancel resolves it unsubmitted.
+  const confirmSubmitDeck = (commanders: string[] = [], companion?: string | null) =>
+    new Promise<void>((resolve, reject) => {
+      pendingSubmission.current = { commanders, companion, resolve, reject };
+      setConfirmOpen(true);
+    });
+  const takePendingSubmission = () => {
+    const pending = pendingSubmission.current;
+    pendingSubmission.current = null;
+    setConfirmOpen(false);
+    return pending;
+  };
+  const handleConfirmSubmit = () => {
+    const pending = takePendingSubmission();
+    if (!pending) return;
+    const submission = pending.companion
+      ? submitDeck(pending.commanders, pending.companion)
+      : submitDeck(pending.commanders);
+    submission.then(() => {
+      if (mode.kind === "betweenRounds") mode.onSubmitted();
+      pending.resolve();
+    }, (error: unknown) => {
+      pending.reject(error instanceof DraftDeckNotSubmittedError ? new Error(t("limitedDeck.submitFailed")) : error);
+    });
+  };
+  const handleCancelSubmit = () => takePendingSubmission()?.resolve();
+
+  // Worded from engine-published facts only. A pod that plays no in-session
+  // rounds (`CompleteImmediately`, e.g. Commander Draft) — or an older host
+  // that omits `post_draft_play` — gets the wording that promises nothing.
+  const confirmMessage = () => {
+    if (view.post_draft_play !== "TournamentPairings") return t("deckSubmitConfirm.final");
+    return view.pod_policy === "Competitive"
+      ? t("deckSubmitConfirm.competitive")
+      : t("deckSubmitConfirm.casual");
+  };
+
   return (
-    <LimitedDeckBuilder
-      local={{
-        view,
-        workspace,
-        preferences,
-        interactionLocked,
-        capabilities: { kind: "editable-pool", suggestions: true },
-        onWorkspaceChange: (next) => useMultiplayerDraftStore.getState().setWorkspaceState(next),
-        onPreferencesChange: handlePreferencesChange,
-        onAddBasicLand: (name) => useMultiplayerDraftStore.getState().addBasicLand(name),
-        onRemoveBasicLand: (name) => useMultiplayerDraftStore.getState().removeBasicLand(name),
-        onAutoSuggestLands: autoSuggestLands,
-        onSubmitDeck: submitDeck,
-      }}
-      submissionError={submissionError}
-      showSuggestions
-      responsiveLayout={responsiveLayout}
-    />
+    <>
+      <LimitedDeckBuilder
+        local={{
+          view,
+          workspace,
+          preferences,
+          interactionLocked,
+          capabilities: { kind: "editable-pool", suggestions: mode.kind === "deckbuilding" && !nativeSession },
+          registrationRoute: podDeckRegistrationRoute(nativeSession, view),
+          readLatestWorkspace,
+          onWorkspaceChange: (next, baseline) => useMultiplayerDraftStore.getState().setWorkspaceState(next, baseline),
+          onWorkspaceTransaction: (next, baseline) => (useMultiplayerDraftStore.getState().setWorkspaceState(next, baseline)
+            ? useMultiplayerDraftStore.getState().workspaceState
+            : null),
+          onPreferencesChange: handlePreferencesChange,
+          onAddBasicLand: (name, stack) => useMultiplayerDraftStore.getState().addBasicLand(name, stack),
+          onRemoveBasicLand: (name) => useMultiplayerDraftStore.getState().removeBasicLand(name),
+          onAutoSuggestLands: autoSuggestLands,
+          onSubmitDeck: confirmSubmitDeck,
+          initialCompanion: submittedCompanion,
+        }}
+        submissionError={submissionError}
+        showSuggestions
+        responsiveLayout={responsiveLayout}
+        responsiveHeightMode={fillDesktopHeight ? "container" : "viewport"}
+      />
+      <ConfirmDialog
+        open={confirmOpen}
+        tone="primary"
+        title={t("deckSubmitConfirm.title")}
+        message={confirmMessage()}
+        confirmLabel={t("deckSubmitConfirm.confirm")}
+        onConfirm={handleConfirmSubmit}
+        onCancel={handleCancelSubmit}
+      />
+    </>
   );
 }
 
@@ -1398,13 +1670,9 @@ function CompleteView({ onLeave }: { onLeave: () => void }) {
   // without an optional chain, and keeps that read off every other role's path.
   const launchableView =
     view?.launch_capability === "CommanderMultiplayer" && role === "host" ? view : null;
-  // `commanderLaunch` is the store's ONLY observable of a launch. The host's is
-  // written by its own local emit on the FIRST iteration of
-  // `sendCommanderLaunches` — the host is pod seat 0, `liveSeatDecks` is built
-  // in `view.seats` order, and `sendToSeat`'s seat-0 arm turns that send into a
-  // local event. The loop is synchronous, so the position does not matter to
-  // behaviour; what matters is that the window between the CLICK and that write
-  // is the whole `hostRoom` round-trip, covered by the store's
+  // `commanderLaunch` is written by the host's local event after the finalizer
+  // awaits engine-seat installs and enqueues remote invitations. The whole
+  // bring-up window before that write is covered by the store's
   // `commanderLaunchInFlight` re-entry guard rather than by this flag.
   const launchInFlight = commanderLaunch !== null;
   // The invitation IS the authorization: a guest holds a `commanderLaunch` only
@@ -1519,27 +1787,38 @@ function PodErrorView({
   phase,
   onLeave,
   onRetry,
+  hostRecoveryFailure,
 }: {
   phase: "error" | "kicked" | "hostLeft";
   onLeave: () => void;
   onRetry: () => void;
+  hostRecoveryFailure?: HostedPodRecoveryFailure | null;
 }) {
   const { t } = useTranslation("draft");
   const recoveryFailure = useMultiplayerDraftStore((s) => s.guestRecoveryFailure);
   const reason = usePodErrorMessage(useMultiplayerDraftStore((s) => s.error));
-  // A recovery failure's own message wins over the store error, because a
+  const hostPresentation = hostRecoveryFailure ? hostRecoveryFailurePresentation(hostRecoveryFailure.kind) : null;
+  // A host recovery failure names itself: a session it covers keeps its own
+  // messages for its own screen. A save the draft engine cannot read offers no
+  // retry. A guest's recovery failure wins over the store error, because a
   // retry that fails offline writes the offline sentinel while the recovery
-  // failure and its retry stay.
+  // failure and its retry stay. A guest's compatibility refusal carries its
+  // code and shows the translated incompatibility message instead; its English
+  // message stays in the failure and the store error.
   const message =
     phase === "kicked"
       ? t("podError.kicked")
       : phase === "hostLeft"
         ? t("podError.hostLeft")
-        : recoveryFailure?.message ?? reason ?? t("podError.connection");
+        : hostPresentation
+          ? t(hostPresentation.messageKey)
+          : recoveryFailure?.kind === "incompatible" && recoveryFailure.code !== undefined
+            ? t("podError.incompatible")
+            : recoveryFailure?.message ?? reason ?? t("podError.connection");
   return (
     <div className="flex flex-col items-center justify-center gap-4 py-24">
       <div className="text-xl font-medium text-red-300">{message}</div>
-      {phase === "error" && recoveryFailure?.kind === "retryable" && (
+      {phase === "error" && (hostPresentation ? hostPresentation.offersRetry : recoveryFailure?.kind === "retryable") && (
         <button
           onClick={onRetry}
           className={menuButtonClass({ tone: "emerald", size: "md" })}
@@ -1561,6 +1840,7 @@ function PodErrorView({
 
 function phaseContent(
   screen: DraftPodScreen,
+  podSetup: React.ReactNode,
   onLeave: () => void,
   responsiveLayout: ResponsiveDraftLayout,
   fillEmbeddedHeight: boolean,
@@ -1575,10 +1855,11 @@ function phaseContent(
   switch (screen) {
     case "idle":
     case "connecting":
-      return <PodSetup />;
+      return podSetup;
     case "lobby":
       return <DraftPodLobby onLeave={onLeave} />;
     case "drafting":
+    case "review":
       return (
         <DraftingPhaseContent
           responsiveLayout={responsiveLayout}
@@ -1588,7 +1869,17 @@ function phaseContent(
         />
       );
     case "deckbuilding":
-      return <PodDeckBuilder responsiveLayout={responsiveLayout} />;
+      return (
+        <>
+          {/* A desktop build reserves a strip above the Deck rail for a native host's controls. */}
+          {responsiveLayout === "desktop" && <NativeHostStrip />}
+          <PodDeckBuilder
+            responsiveLayout={responsiveLayout}
+            mode={{ kind: "deckbuilding" }}
+            fillDesktopHeight={fillEmbeddedHeight && responsiveLayout === "desktop"}
+          />
+        </>
+      );
     case "betweenGames":
       return <BetweenGamesView responsiveLayout={responsiveLayout} fillEmbeddedHeight={fillEmbeddedHeight} onDismiss={onDismissOverlay} />;
     case "pairing":
@@ -1596,7 +1887,7 @@ function phaseContent(
     case "matchInProgress":
       return <MatchInProgressView />;
     case "roundComplete":
-      return <RoundCompleteView />;
+      return <RoundCompleteView responsiveLayout={responsiveLayout} />;
     case "complete":
       return <CompleteView onLeave={onLeave} />;
     case "error":
@@ -1623,10 +1914,25 @@ function DraftPodPageContent() {
   const leave = useMultiplayerDraftStore((s) => s.leave);
   const resumeDraft = useMultiplayerDraftStore((s) => s.resumeDraft);
   const resetPod = useDraftPodStore((s) => s.reset);
+  const resumeNativeDraftPod = useDraftPodStore((s) => s.resumeNativeDraftPod);
   const resumeHostedPod = useDraftPodStore((s) => s.resumeHostedPod);
+  const retireHostedPodRecoveryFailure = useDraftPodStore((s) => s.retireHostedPodRecoveryFailure);
+  const hostRecoveryFailure = useDraftPodStore((s) => s.hostRecoveryFailure);
   const enterKindForEntry = useDraftPodStore((s) => s.enterKindForEntry);
   const navigate = useNavigate();
   const location = useLocation();
+  const navigationType = useNavigationType();
+  const routeState = location.state as {
+    draftRoomCleanup?: DraftRoomLeaveReference;
+    draftDestinationVisit?: string;
+    joinedDraftPodVisit?: string;
+  } | null;
+  const cleanup = routeState?.draftRoomCleanup;
+  const guestCapabilityId = cleanup?.capabilityId;
+  const joinedVisit = navigationType === "POP" ? undefined : routeState?.joinedDraftPodVisit;
+  const destinationVisit = navigationType === "POP" ? undefined : routeState?.draftDestinationVisit;
+  const visitController = useRef<AbortController | null>(null);
+  const departureForVisit = useRef<{ visit: string; reason?: string } | null>(null);
   const [searchParams] = useSearchParams();
   const entryGeneration = useRef(0);
   const retryController = useRef<AbortController | null>(null);
@@ -1635,9 +1941,26 @@ function DraftPodPageContent() {
   // the fifth kind adds a map entry in `draftKind.ts` and nothing here.
   const requestedKind = draftKindForEntry(searchParams.get("kind"));
   const resumeRequested = searchParams.get("resume") === "1";
-  const entryMode = entry === "host" || entry === "guest" || entry === "auto"
+  const requestedEntry = entry === "host" || entry === "guest" || entry === "auto" || entry === "native"
     ? entry
     : resumeRequested ? "host" : "auto";
+  // A closed match's room reference names the guest capability to recover.
+  const entryMode = guestCapabilityId ? "guest" : requestedEntry;
+  // The URL names no server: a native setup has authority only when this
+  // navigation's history state names the setup the pod store admitted.
+  const routeSetupToken = entryMode === "native" ? nativeDraftSetupRouteToken(location.state) : null;
+  // The pod a hosted entry was opened from, when its navigation names one.
+  const shownHostedPod = useMemo(
+    () => (entryMode === "host" ? hostedPodRouteIdentity(location.state) : null),
+    [entryMode, location.state],
+  );
+  const nativeSetup = useDraftPodStore((s) =>
+    routeSetupToken !== null && s.nativeSetup?.token === routeSetupToken ? s.nativeSetup : null,
+  );
+  const nativeEntryFailure = useDraftPodStore((s) => s.nativeEntryFailure);
+  // Read when the setup starts a create or join, not at render: the entry
+  // effect advances the route token after the first render.
+  const currentRouteToken = useCallback(() => entryGeneration.current, []);
   const [responsiveViewport, setResponsiveViewport] = useState(() => ({
     width: window.innerWidth,
     height: window.innerHeight,
@@ -1646,6 +1969,19 @@ function DraftPodPageContent() {
   const [mobileWorkspaceOpen, setMobileWorkspaceOpen] = useState(false);
   const endingDraftLatch = useRef(false);
   const [endingDraft, setEndingDraft] = useState(false);
+  // A stored failure is not page state by itself. It is eligible only while
+  // the route token, orchestration generation, and full active capture that
+  // produced it still agree with this rendered route.
+  const visibleHostRecoveryFailure = isHostedPodRecoveryFailureCurrent(
+    hostRecoveryFailure,
+    entryGeneration.current,
+  ) ? hostRecoveryFailure : null;
+  // Both conditions: route tokens restart with each page mount, so a later
+  // mount's first token can equal an earlier mount's.
+  const visibleNativeEntryFailure = entryMode === "native"
+    && nativeEntryFailure?.routeToken === entryGeneration.current
+    ? nativeEntryFailure
+    : null;
 
   const responsiveLayout: ResponsiveDraftLayout = getResponsiveDraftLayout(
     responsiveViewport.width,
@@ -1654,8 +1990,10 @@ function DraftPodPageContent() {
   const phoneLayout = responsiveLayout === "phone-portrait" || responsiveLayout === "phone-landscape";
   const tabletLayout = responsiveLayout === "tablet-portrait" || responsiveLayout === "tablet-landscape";
   const compactHostControlsLayout = phoneLayout || tabletLayout;
-  const phoneDrafting = phase === "drafting" && phoneLayout;
-  const responsiveDrafting = phase === "drafting" && (phoneLayout || tabletLayout);
+  const nativeTransport = useMultiplayerDraftStore((s) => s.transport === "native");
+  const workspacePhase = isDraftPodWorkspacePhase(phase);
+  const phoneDrafting = workspacePhase && phoneLayout;
+  const responsiveDrafting = workspacePhase && (phoneLayout || tabletLayout);
   const phoneDeckbuilding = phase === "deckbuilding" && phoneLayout;
   const handleEndDraft = useCallback(() => {
     if (endingDraftLatch.current) return;
@@ -1665,7 +2003,11 @@ function DraftPodPageContent() {
     setEndingDraft(true);
     void (async () => {
       try {
-        await leave(false);
+        if (!(await exitLeaveIsCurrent(leave(false)))) {
+          endingDraftLatch.current = false;
+          setEndingDraft(false);
+          return;
+        }
         resetPod();
         navigate("/");
       } catch (err) {
@@ -1683,7 +2025,7 @@ function DraftPodPageContent() {
     onClick: handleEndDraft,
   }), [endingDraft, handleEndDraft, t]);
   const hostDraftTopActions = useHostDraftTopActions({
-    enabled: phase === "drafting" || phase === "deckbuilding",
+    enabled: workspacePhase || phase === "deckbuilding",
     endDraftAction,
   });
   const betweenGamesEditorActive = screen === "betweenGames"
@@ -1693,8 +2035,9 @@ function DraftPodPageContent() {
     && !sideboardSubmitted
     && playDrawPrompt === null;
   const tabletDeckbuilding = tabletLayout && (phase === "deckbuilding" || betweenGamesEditorActive);
+  const desktopDeckbuilding = screen === "deckbuilding" && responsiveLayout === "desktop";
   const fillEmbeddedHeight = useInShell()
-    && (responsiveDrafting || phoneDeckbuilding || tabletDeckbuilding);
+    && (responsiveDrafting || phoneDeckbuilding || tabletDeckbuilding || desktopDeckbuilding);
 
   useEffect(() => {
     const refreshViewport = () => setResponsiveViewport({
@@ -1741,9 +2084,11 @@ function DraftPodPageContent() {
         ? "phone-deckbuilding"
         : tabletDeckbuilding
           ? "tablet-deckbuilding"
-        : tabletLayout && phase === "drafting"
-          ? "tablet-drafting"
-          : "default",
+          : desktopDeckbuilding
+            ? "desktop-deckbuilding"
+            : tabletLayout && workspacePhase
+              ? "tablet-drafting"
+              : "default",
     phoneAction,
     "pod",
     !phoneLayout,
@@ -1754,8 +2099,23 @@ function DraftPodPageContent() {
     const generation = entryGeneration;
     const routeToken = ++generation.current;
     const controller = new AbortController();
+    visitController.current = controller;
+    scopeDraftPodTerminalPresentation(controller.signal, joinedVisit);
 
     void (async () => {
+      if (destinationVisit && departureForVisit.current?.visit !== destinationVisit) {
+        departureForVisit.current = { visit: destinationVisit, reason: takeRedirectedHostDeparture(destinationVisit) };
+      }
+      const departure = departureForVisit.current;
+      if (departure?.visit === destinationVisit && departure?.reason !== undefined
+        && presentRedirectedHostDeparture(departure.reason, controller.signal)) return;
+      if (entryMode === "native") {
+        // The tab's own native seat, if it holds one. This entry starts no pod
+        // operation; only an admitted setup's forms create or join.
+        retireHostedPodRecoveryFailure();
+        await resumeNativeDraftPod({ routeToken, signal: controller.signal });
+        return;
+      }
       if (entryMode === "host" || entryMode === "auto") {
         // A host locator gets first claim on automatic entry. A guest locator
         // is considered only after a terminal/invalid host locator has actually
@@ -1765,8 +2125,16 @@ function DraftPodPageContent() {
           entry: entryMode,
           routeToken,
           signal: controller.signal,
+          shownPod: shownHostedPod ?? undefined,
         });
         if (generation.current !== routeToken) return;
+        // The entry opened nothing: the stored locator no longer leads to the
+        // pod it was opened from, or this tab is installing another pod. The
+        // landing page reads the locator again and shows where it leads now.
+        if (outcome === "moved") {
+          navigate("/draft", { replace: true });
+          return;
+        }
         if (entryMode === "host" || outcome === "resumed" || outcome === "superseded") return;
 
         if (outcome === "absent" || outcome === "terminal" || outcome === "invalid") {
@@ -1778,9 +2146,13 @@ function DraftPodPageContent() {
           if (guestOutcome === "resumed" || guestOutcome === "failed") return;
         }
       } else {
+        // An intentional guest route retires any host error before it can
+        // cover this route or lend its retry CTA to a different locator.
+        retireHostedPodRecoveryFailure();
         const guestOutcome: GuestDraftResumeOutcome = await resumeDraft({
           routeToken,
           signal: controller.signal,
+          capabilityId: guestCapabilityId,
         });
         if (generation.current !== routeToken || guestOutcome === "superseded") return;
         return;
@@ -1788,21 +2160,46 @@ function DraftPodPageContent() {
     })();
     return () => {
       controller.abort();
+      visitController.current = null;
       retryController.current?.abort();
       retryController.current = null;
       if (generation.current === routeToken) generation.current++;
     };
-  }, [entryMode, location.pathname, location.search, resumeDraft, resumeHostedPod]);
+  }, [destinationVisit, entryMode, guestCapabilityId, joinedVisit, location.key, location.pathname, location.search, navigate, resumeDraft, resumeHostedPod, resumeNativeDraftPod, retireHostedPodRecoveryFailure, shownHostedPod]);
 
   const retryGuestRecovery = useCallback(() => {
     retryController.current?.abort();
     const controller = new AbortController();
     retryController.current = controller;
     const routeToken = ++entryGeneration.current;
-    void resumeDraft({ routeToken, signal: controller.signal }).finally(() => {
+    // The explicit retry supersedes a pending automatic entry recovery, the
+    // pod store's own steps included, and clears the failure it would leave.
+    retireHostedPodRecoveryFailure();
+    void resumeDraft({ routeToken, signal: controller.signal, ownerSignal: visitController.current?.signal, capabilityId: guestCapabilityId }).finally(() => {
       if (retryController.current === controller) retryController.current = null;
     });
-  }, [resumeDraft]);
+  }, [guestCapabilityId, resumeDraft, retireHostedPodRecoveryFailure]);
+
+  const retryHostedRecovery = useCallback((failure: HostedPodRecoveryFailure | null) => {
+    if (!failure || !isHostedPodRecoveryFailureCurrent(failure, entryGeneration.current)) return;
+    retryController.current?.abort();
+    const controller = new AbortController();
+    retryController.current = controller;
+    const routeToken = ++entryGeneration.current;
+    // A host failure retries the exact capture that rendered this button; it
+    // never borrows guest recovery or re-probes a replacement host locator.
+    // The controller stays until the next retry or the route's end, as an
+    // entry's does: a host this retry committed is bound to its signal, whatever
+    // outcome the retry reports, and nothing else listens to it once it settles.
+    void resumeHostedPod({
+      routeToken,
+      signal: controller.signal,
+      expectedFailure: failure,
+      shownPod: shownHostedPod ?? undefined,
+    }).then((outcome) => {
+      if (outcome === "moved" && entryGeneration.current === routeToken) navigate("/draft", { replace: true });
+    });
+  }, [navigate, resumeHostedPod, shownHostedPod]);
 
   useEffect(() => {
     // A resumed pod's kind comes from its persisted session, which is the higher
@@ -1812,11 +2209,33 @@ function DraftPodPageContent() {
     void enterKindForEntry(requestedKind);
   }, [requestedKind, enterKindForEntry, resumeRequested]);
 
+  // An exit whose owner changed while it waited leaves the pod store and the
+  // route to that successor.
   const handleLeave = useCallback(async () => {
-    await leave(false);
+    const leaving = exitLeaveIsCurrent(cleanup ? leave(false, cleanup) : leave(false));
+    const exited = await (cleanup ? leaving.catch((error: unknown) => {
+      console.warn("[DraftPodPage] Could not leave the draft:", error);
+      return false;
+    }) : leaving);
+    if (!exited) return;
     resetPod();
     navigate("/");
-  }, [leave, resetPod, navigate]);
+  }, [cleanup, leave, resetPod, navigate]);
+
+  // A host recovery failure is about a saved pod this tab is not running, so
+  // its exit gives up nothing: a held session keeps running, with its recovery
+  // and published setup. A session that has already failed ends with its
+  // recovery kept, as the recovery's own handover would have ended it.
+  const handleRecoveryFailureExit = useCallback(async () => {
+    if (isDraftPodSessionHeld(useMultiplayerDraftStore.getState())) {
+      retireHostedPodRecoveryFailure();
+    } else {
+      if (!(await exitLeaveIsCurrent(leave(true)))) return;
+      resetPod();
+    }
+    navigate("/");
+  }, [leave, navigate, resetPod, retireHostedPodRecoveryFailure]);
+  const handleExit = visibleHostRecoveryFailure ? handleRecoveryFailureExit : handleLeave;
 
   // A dismissal is scoped to the prompt it was made about, so it expires by
   // construction when the next game's prompt — or the same game's play/draw
@@ -1829,10 +2248,13 @@ function DraftPodPageContent() {
   // `draftPodScreen` returns verbatim — and it is a session-level affordance,
   // not a screen-level one.
   const showBack = phase === "idle" || phase === "connecting";
+  // The screens whose desktop layout carries a native host's controls inline.
+  const desktopNativeHostStrip = nativeTransport && responsiveLayout === "desktop"
+    && (visibleScreen === "deckbuilding" || visibleScreen === "roundComplete");
 
   return (
-    <div className={`menu-scene relative flex flex-col overflow-hidden ${fillEmbeddedHeight ? "h-full min-h-0 flex-1" : phoneDrafting ? "h-dvh min-h-0 overscroll-none" : tabletLayout && phase === "drafting" ? "h-full min-h-0" : "min-h-screen"}`}>
-      <ScreenChrome onBack={showBack ? handleLeave : undefined} />
+    <div className={`menu-scene relative flex flex-col ${desktopDeckbuilding && fillEmbeddedHeight ? "overflow-y-auto" : "overflow-hidden"} ${fillEmbeddedHeight ? "h-full min-h-0 flex-1" : phoneDrafting ? "h-dvh min-h-0 overscroll-none" : tabletLayout && workspacePhase ? "h-full min-h-0" : "min-h-screen"}`}>
+      <ScreenChrome onBack={showBack ? handleExit : undefined} />
 
       {/* Centered MenuShell column — same responsive framing as every other
           out-of-match surface. Each phase view renders its own heading, so no
@@ -1841,12 +2263,14 @@ function DraftPodPageContent() {
         layout="stacked"
         contentWidthClass="max-w-none"
         compactTopPadding={
-          (phoneLayout && (phase === "drafting" || phase === "deckbuilding"))
+          (phoneLayout && (workspacePhase || phase === "deckbuilding"))
           || tabletDeckbuilding
         }
         fillEmbeddedHeight={fillEmbeddedHeight}
+        embeddedOverflow={desktopDeckbuilding ? "grow" : "contain"}
       >
-        <div className={`flex w-full flex-col ${fillEmbeddedHeight ? "h-full min-h-0 flex-1" : ""}`}>
+        {/* The desktop builder page scrolls, so this column grows with the builder. */}
+        <div className={`flex w-full flex-col ${fillEmbeddedHeight ? desktopDeckbuilding ? "flex-1" : "h-full min-h-0 flex-1" : ""}`}>
           {screen === "betweenGames" && overlayDismissed && (
             <div
               role="status"
@@ -1863,34 +2287,62 @@ function DraftPodPageContent() {
               </button>
             </div>
           )}
-          {phaseContent(
-            visibleScreen,
-            handleLeave,
-            responsiveLayout,
-            fillEmbeddedHeight,
-            phoneLayout,
-            mobileWorkspaceOpen,
-            setMobileWorkspaceOpen,
-            () => setDismissedPromptKey(promptKey),
-            retryGuestRecovery,
-          )}
+          {visibleHostRecoveryFailure
+            ? <PodErrorView
+                phase="error"
+                onLeave={handleExit}
+                onRetry={() => retryHostedRecovery(visibleHostRecoveryFailure)}
+                hostRecoveryFailure={visibleHostRecoveryFailure}
+              />
+            : phaseContent(
+                visibleScreen,
+                <PodSetup
+                  nativeSetup={nativeSetup}
+                  routeToken={currentRouteToken}
+                  nativeEntryFailure={visibleNativeEntryFailure}
+                />,
+                handleLeave,
+                responsiveLayout,
+                fillEmbeddedHeight,
+                phoneLayout,
+                mobileWorkspaceOpen,
+                setMobileWorkspaceOpen,
+                () => setDismissedPromptKey(promptKey),
+                retryGuestRecovery,
+              )}
         </div>
       </MenuShell>
 
-      {podStatusOpen && (
-        <DialogShell
-          title={t("landing.podInProgress")}
-          onClose={() => setPodStatusOpen(false)}
-          size="sm"
-        >
-          <SeatStatusRing />
-        </DialogShell>
-      )}
+      <AnimatePresence>
+        {podStatusOpen && (
+          <DialogShell
+            key="pod-status-dialog"
+            title={t("landing.podInProgress")}
+            onClose={() => setPodStatusOpen(false)}
+            size="sm"
+          >
+            <SeatStatusRing />
+          </DialogShell>
+        )}
+      </AnimatePresence>
 
-      {!((phase === "drafting" || phase === "deckbuilding") && compactHostControlsLayout) && (
+      {/* The floating panel would cover the desktop Deck rail's Submit footer.
+          A desktop build in the shell moves a P2P host's actions to the top
+          row; a native host's controls sit in the strip a desktop deck build
+          and the round-complete screen (its standings and between-rounds
+          editor) reserve for them (`NativeHostStrip`), so neither mounts here. */}
+      {desktopNativeHostStrip ? null
+        : !(desktopDeckbuilding && fillEmbeddedHeight)
+        && !((workspacePhase || phase === "deckbuilding") && compactHostControlsLayout) ? (
         <HostControls
           draftTopActions={hostDraftTopActions}
           endDraftAction={endDraftAction}
+        />
+      ) : nativeTransport && (
+        <HostControls
+          draftTopActions={NO_COMPACT_HOST_TOP_ACTIONS}
+          endDraftAction={endDraftAction}
+          placement="compact"
         />
       )}
     </div>

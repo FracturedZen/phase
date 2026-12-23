@@ -1,117 +1,73 @@
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
-import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
-
-import type { TargetRef } from "../../adapter/types.ts";
 import {
-  CARD_SLAM_FLIGHT_MS,
-  DAMAGE_FLURRY_SOURCE_SAMPLE_LIMIT,
-  impactDelayMsForAnimationEvent,
-  isPlayerDamageAnimationEvent,
-  lifeChangeImpactDelayMs,
-  MELD_FORGE_PHASES,
-  type StepEffect,
-} from "../../animation/types.ts";
-import { getCardColors } from "../../animation/wubrgColors.ts";
-import { currentSnapshot } from "../../hooks/useGameDispatch.ts";
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { flushSync } from "react-dom";
+
+// The Director owns the one step clock that advances animationStore's active
+// step; the overlay only reports when it has presented a step.
+import { director } from "../../animation/director.ts";
+import { isDrawEffect } from "../../animation/cardDrawFlights.ts";
+import { cancelPresentationTails, drawCancelled, trackFlight, trackLandedVeil } from "../../animation/presentationTail.ts";
+import { clearCardLandings } from "../../animation/cardLanding.ts";
+import { clearReleaseOrigins } from "../../animation/releaseOrigin.ts";
+import { boardFlightTimingAtLaunch, stackSlideWaitMs } from "../../animation/boardMotion.ts";
+import { holdFlightVeil } from "../../animation/presenters/flightVeilHold.ts";
+import { cancelTargetsIllegalHolds, clearTargetsIllegalCues, cutTargetsIllegalAnnouncements, targetsIllegalHoldFor, type TargetsIllegalHold } from "../../animation/targetsIllegalCues.ts";
+import { presentEffect } from "../../animation/choreography/index.ts";
+import { createClassicPresenter, nextDeathCloneId } from "../../animation/presenters/classic.ts";
+import { createCardVfxPresenter } from "../../animation/presenters/cardVfx.ts";
+import { cancelLaterReturnedQuietRemoval, cancelReturnedQuietRemoval, releaseQuietRemovalVeil, veilQuietRemoval } from "../../animation/presenters/quietRemovalVeil.ts";
+import { skipsDrawMotion, subscribeDrawMotion } from "../../animation/cardFlightTiming.ts";
+import type {
+  ActiveCastArc,
+  CastArc,
+  ActiveFloat,
+  ActiveHandDraw,
+  ActiveMeldForge,
+  ActiveMillReveal,
+  ActiveReveal,
+  ActiveRippleReveal,
+  ActiveShatter,
+  ChoreographyContext,
+  DeathClone,
+  HandDrawRequest,
+  PendingDeath,
+  QuietRemoval,
+  QuietRemovalRequest,
+} from "../../animation/presenters/types.ts";
+import { stepLandings } from "../../animation/stepLandings.ts";
+import type { StepEffect } from "../../animation/types.ts";
+import { usePresentationPace } from "../../hooks/usePresentationPace.ts";
+import { getPerspectivePlayerId } from "../../hooks/usePlayerId.ts";
 import { useAnimationStore } from "../../stores/animationStore.ts";
 import { useGameStore } from "../../stores/gameStore.ts";
+import { useMultiplayerStore } from "../../stores/multiplayerStore.ts";
 import { usePreferencesStore } from "../../stores/preferencesStore.ts";
-import { resolvePileSeat } from "../../viewmodel/gameStateView.ts";
-import { audioManager } from "../../audio/AudioManager.ts";
-import { FORGE_YELLOW, hexToRgb } from "./particleEffects.ts";
+import { cancelCardSlams } from "./CardSlamAnimation.tsx";
 import { CardRevealBurst } from "./CardRevealBurst.tsx";
-import { applyCardKnockback, applyCardSlam } from "./CardSlamAnimation.tsx";
-import { CastArcAnimation } from "./CastArcAnimation.tsx";
+import { BoardFlightStill, CastArcAnimation } from "./CastArcAnimation.tsx";
+import { PendingCastHoldCard } from "./PendingCastHoldCard.tsx";
+import { CommanderCastBurstLayer } from "./CommanderCastAffordance.tsx";
 import { DamageVignette } from "./DamageVignette.tsx";
 import { DeathShatter } from "./DeathShatter.tsx";
 import { FloatingNumber } from "./FloatingNumber.tsx";
-import { MeldForgeAnimation, type MeldForgePiece } from "./MeldForgeAnimation.tsx";
+import { HandDrawAnimation } from "./HandDrawAnimation.tsx";
+import { MeldForgeAnimation } from "./MeldForgeAnimation.tsx";
 import { MillRevealAnimation } from "./MillRevealAnimation.tsx";
-import type { MillCard } from "./MillRevealAnimation.tsx";
+import { QuietRemovalAnimation } from "./QuietRemovalAnimation.tsx";
 import { RippleRevealAnimation } from "./RippleRevealAnimation.tsx";
-import { revealFanCards } from "./revealFanCards.ts";
 import { ParticleCanvas } from "./ParticleCanvas.tsx";
 import type { ParticleCanvasHandle } from "./ParticleCanvas.tsx";
-import {
-  ResolvedAnimationImage,
-  type AnimationImageSnapshot,
-  visibleAnimationImageSnapshot,
-} from "./ResolvedAnimationImage.tsx";
-import { applyScreenShake } from "./ScreenShake.tsx";
+import { ResolvedAnimationImage } from "./ResolvedAnimationImage.tsx";
 import { CardVfxLayer, type CardVfxLayerHandle, cardVfxSupported } from "./cardVfx/CardVfxLayer.tsx";
-import { castAnnounced } from "./cardVfx/cardFlightSpecs.ts";
-import {
-  cardVfxSpecFor,
-  type DamageBlowSpec,
-  type DamageKnockbackSpec,
-  damageCauseState,
-} from "./cardVfx/cardVfxSpecs.ts";
-
-
-interface ActiveFloat {
-  id: number;
-  value: number;
-  position: { x: number; y: number };
-  color: string;
-}
-
-interface DeathClone {
-  id: number;
-  position: { x: number; y: number; width: number; height: number };
-  cardName: string | null;
-}
-
-interface ActiveReveal {
-  id: number;
-  position: { x: number; y: number };
-  colors: string[];
-}
-
-interface ActiveShatter {
-  id: number;
-  position: { x: number; y: number; width: number; height: number };
-  image: HTMLImageElement;
-}
-
-interface ActiveCastArc {
-  id: number;
-  from: { x: number; y: number };
-  to: { x: number; y: number };
-  snapshot: AnimationImageSnapshot | null;
-  mode: "cast" | "resolve-permanent" | "resolve-spell";
-}
-
-interface ActiveMillReveal {
-  id: number;
-  cards: MillCard[];
-  startIndex: number;
-  from: { x: number; y: number };
-  to: { x: number; y: number };
-}
-
-interface ActiveMeldForge {
-  id: number;
-  center: { x: number; y: number };
-  cardSize: { width: number; height: number };
-  source: MeldForgePiece;
-  partner: MeldForgePiece;
-  result: AnimationImageSnapshot | null;
-  durationMs: number;
-}
-
-interface ActiveRippleReveal {
-  id: number;
-  cards: MillCard[];
-  from: { x: number; y: number };
-}
-
-interface PendingDeath {
-  id: number;
-  generation: number;
-  snapshot: AnimationImageSnapshot;
-  position: { x: number; y: number; width: number; height: number };
-  readinessDeadlineMs: number;
-}
 
 type DeathReadinessOutcome =
   | { type: "ready"; image: HTMLImageElement }
@@ -121,35 +77,7 @@ interface AnimationOverlayProps {
   containerRef: RefObject<HTMLDivElement | null>;
 }
 
-let floatIdCounter = 0;
-let revealIdCounter = 0;
-let shatterIdCounter = 0;
-let deathCloneIdCounter = 0;
-let castArcIdCounter = 0;
-let millRevealIdCounter = 0;
-let rippleRevealIdCounter = 0;
-let meldForgeIdCounter = 0;
-
-/** Card size used when neither meld card has a measured board position. */
-const MELD_FALLBACK_CARD_SIZE = { width: 80, height: 112 };
-
-const DEATH_IMAGE_READY_MAX_MS = 250;
-
-function visiblePreEventSnapshot(objectId: number): AnimationImageSnapshot | null {
-  return visibleAnimationImageSnapshot(
-    useGameStore.getState().gameState?.objects[objectId],
-  );
-}
-
-function rectCenter(rect: DOMRect): { x: number; y: number } {
-  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-}
-
-function visiblePostEventSnapshot(objectId: number): AnimationImageSnapshot | null {
-  return visibleAnimationImageSnapshot(
-    useAnimationStore.getState().animationNewState?.objects[objectId],
-  );
-}
+const NO_STEP_EFFECTS: readonly StepEffect[] = [];
 
 function PendingDeathImage({
   pending,
@@ -188,28 +116,14 @@ function PendingDeathImage({
   );
 }
 
-/**
- * Resolve the rendered card element for an object id. Collapsed identical-
- * permanent groups (GroupedPermanent collapsed mode) render only their
- * representative card, which carries `data-grouped-ids` listing every id it
- * stands in for — so a non-rendered swarm member falls back to that
- * representative instead of resolving to nothing (no slam, no impact FX).
- */
-function findCardElement(objectId: number): HTMLElement | null {
-  return (
-    document.querySelector<HTMLElement>(`[data-object-id="${objectId}"]`) ??
-    document.querySelector<HTMLElement>(`[data-grouped-ids~="${objectId}"]`)
-  );
-}
-
 export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
   const activeStep = useAnimationStore((s) => s.activeStep);
   const activeGeneration = useAnimationStore((s) => s.activeGeneration);
-  const advanceStep = useAnimationStore((s) => s.advanceStep);
   const getPosition = useAnimationStore((s) => s.getPosition);
   const particleRef = useRef<ParticleCanvasHandle>(null);
   const cardVfxRef = useRef<CardVfxLayerHandle>(null);
   const stepTimeoutsRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const presentationLifetimeRef = useRef<AbortController | null>(null);
   const [activeFloats, setActiveFloats] = useState<ActiveFloat[]>([]);
   const [activeDeathClones, setActiveDeathClones] = useState<DeathClone[]>([]);
   const [activeVignette, setActiveVignette] = useState<{
@@ -220,55 +134,34 @@ export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
   const [pendingDeaths, setPendingDeaths] = useState<PendingDeath[]>([]);
   const pendingDeathsRef = useRef<PendingDeath[]>([]);
   const [activeCastArcs, setActiveCastArcs] = useState<ActiveCastArc[]>([]);
+  const flyingCastIds = useMemo(() => new Set(activeCastArcs.map((arc) => arc.board.objectId)), [activeCastArcs]);
+  const boardCancels = useRef(new Set<() => void>());
+  const commitLaunchRef = useRef({ key: "", at: 0 });
+  const [activeHandDraws, setActiveHandDraws] = useState<ActiveHandDraw[]>([]);
+  const nextDrawId = useRef(0);
+  const drawsByObject = useRef(new Map<number, () => void>());
+  const [activeQuietRemovals, setActiveQuietRemovals] = useState<QuietRemoval[]>([]);
+  const nextQuietRemovalId = useRef(0);
   const [activeMillReveals, setActiveMillReveals] = useState<ActiveMillReveal[]>([]);
   const [activeRippleReveals, setActiveRippleReveals] = useState<ActiveRippleReveal[]>([]);
   const [activeMeldForges, setActiveMeldForges] = useState<ActiveMeldForge[]>([]);
 
   const vfxQuality = usePreferencesStore((s) => s.vfxQuality);
-  const speedMultiplier = usePreferencesStore((s) => s.animationSpeedMultiplier);
+  // One clock, one pace: the Director's speed × stack pressure while its run
+  // plays, else the speed preference. The overlay schedules no step timer.
+  const speedMultiplier = usePresentationPace();
+  const liveReducedMotion = useSyncExternalStore(subscribeDrawMotion, skipsDrawMotion, () => false);
   const reduceMotion = useReducedMotion();
+  const instant = usePreferencesStore((s) => s.animationSpeedMultiplier <= 0);
+  const motionEnabled = !reduceMotion && !liveReducedMotion && !instant;
   const cardAnimationStyle = usePreferencesStore((s) => s.cardAnimationStyle);
   // Style Classic, tier minimal, reduced motion and no WebGL 2 mount no layer,
   // so every effect takes the Classic path and no three.js is loaded.
   const cardVfxMounted =
     cardAnimationStyle === "webgl" &&
     vfxQuality !== "minimal" &&
-    !reduceMotion &&
+    motionEnabled &&
     cardVfxSupported();
-
-  const getObjectRect = useCallback(
-    (objectId: number): DOMRect | null =>
-      // Fallback chain: pre-dispatch snapshot, then live registry, then the
-      // group representative for a collapsed swarm member that has no node of
-      // its own (resolved live via data-grouped-ids — see findCardElement).
-      currentSnapshot.get(objectId) ??
-      getPosition(objectId) ??
-      findCardElement(objectId)?.getBoundingClientRect() ??
-      null,
-    [getPosition],
-  );
-
-  const getObjectPosition = useCallback(
-    (objectId: number): { x: number; y: number } | null => {
-      const rect = getObjectRect(objectId);
-      return rect ? rectCenter(rect) : null;
-    },
-    [getObjectRect],
-  );
-
-  /** Query the actual DOM position of a player's HUD element. */
-  const getPlayerHudPosition = useCallback(
-    (playerId: number): { x: number; y: number } => {
-      const el = document.querySelector(`[data-player-hud="${playerId}"]`);
-      if (el) {
-        const rect = el.getBoundingClientRect();
-        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-      }
-      // Fallback: center of screen
-      return { x: window.innerWidth / 2, y: window.innerHeight / 2 };
-    },
-    [],
-  );
 
   const scheduleStepTimeout = useCallback((callback: () => void, delay: number) => {
     const timeout = setTimeout(() => {
@@ -305,9 +198,10 @@ export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
       setActiveShatters((previous) => [
         ...previous,
         {
-          id: ++deathCloneIdCounter,
+          id: nextDeathCloneId(),
           position: pending.position,
           image: outcome.image,
+          timeScale: pending.timeScale,
         },
       ]);
     } else {
@@ -332,649 +226,462 @@ export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
     setPendingDeaths(current);
   }, [activeGeneration]);
 
-  /** A damage hit landing: its sound, number and shake, and for a player the
-   *  vignette. The presenter adds its own particles. */
-  const landDamageHit = useCallback(
-    (position: { x: number; y: number }, amount: number, isPlayerTarget: boolean) => {
-      audioManager.playSfx("DamageDealt");
-      const id = ++floatIdCounter;
-      setActiveFloats((prev) => [...prev, { id, value: -amount, position, color: "#ef4444" }]);
+  const spawnHandDraw = useCallback((draw: HandDrawRequest) => {
+    if (drawCancelled(draw)) return;
+    const id = ++nextDrawId.current;
+    const release = useAnimationStore.getState().holdDrawVeil(draw.objectId);
+    const complete = () => {
+      if (drawsByObject.current.get(draw.objectId) !== complete) return;
+      drawsByObject.current.delete(draw.objectId);
+      draw.signal?.removeEventListener("abort", complete);
+      release();
+      finish();
+      setActiveHandDraws((previous) => previous.filter((flight) => flight.id !== id));
+    };
+    const finish = trackFlight(draw.snapshotSeq, complete, true);
+    drawsByObject.current.get(draw.objectId)?.();
+    drawsByObject.current.set(draw.objectId, complete);
+    draw.signal?.addEventListener("abort", complete, { once: true });
+    setActiveHandDraws((previous) => [...previous, { ...draw, id, release, complete }]);
+  }, []);
 
-      if (vfxQuality === "full" && containerRef.current) {
-        const intensity = amount >= 7 ? "heavy" : amount >= 4 ? "medium" : "light";
-        applyScreenShake(containerRef.current, intensity, speedMultiplier);
-      }
-
-      if (isPlayerTarget) {
-        setActiveVignette({ damageAmount: amount });
-        setTimeout(() => setActiveVignette(null), 500 * speedMultiplier);
-      }
-    },
-    [containerRef, speedMultiplier, vfxQuality],
-  );
-
-  /** Where a damage event's target is on screen. */
-  const damageTargetPosition = useCallback(
-    (target: TargetRef): { x: number; y: number } =>
-      "Player" in target
-        ? getPlayerHudPosition(target.Player)
-        : (getObjectPosition(target.Object) ?? { x: window.innerWidth / 2, y: window.innerHeight / 2 }),
-    [getObjectPosition, getPlayerHudPosition],
-  );
-
-  /** Something a slam's impact lands under the New style: the layer's dust
-   *  and ring, or the struck card's knockback. Presented as the slam starts;
-   *  returns what runs as the slam lands, which runs `classic` if the layer
-   *  could not present it. A layer that gives up after the impact runs it then. */
-  const presentBlow = useCallback(
-    (spec: DamageBlowSpec | DamageKnockbackSpec, classic: () => void): (() => void) => {
-      const layer = cardVfxRef.current;
-      if (!layer) return classic;
-      let fellBack = false;
-      let landed = false;
-      layer.present(spec, () => {
-        fellBack = true;
-        if (landed) classic();
-      });
-      return () => {
-        landed = true;
-        if (fellBack) classic();
-      };
-    },
-    [],
-  );
-
-  const processClassicEffect = useCallback(
-    (effect: StepEffect, stepEffects: StepEffect[], owningStepMs: number) => {
-      const { event } = effect;
-
-      switch (event.type) {
-        case "GroupedDamageFlurry": {
-          const { player_id, source_ids, total_damage, hit_count } = event.data;
-          const to = getPlayerHudPosition(player_id);
-          const fromPoints = source_ids
-            .slice(0, DAMAGE_FLURRY_SOURCE_SAMPLE_LIMIT)
-            .map((sourceId) => getObjectPosition(sourceId))
-            .filter((position): position is { x: number; y: number } => position != null);
-          const origins = fromPoints.length > 0 ? fromPoints : [to];
-          const impactDelay = impactDelayMsForAnimationEvent(event) * speedMultiplier;
-          let landBlow = () => particleRef.current?.playerDamage(to.x, to.y, total_damage);
-
-          if (vfxQuality !== "minimal") {
-            particleRef.current?.damageFlurry(origins, to, hit_count, total_damage, impactDelay);
-            landBlow = presentBlow(
-              {
-                kind: "blow",
-                sourceId: null,
-                target: { Player: player_id },
-                amount: total_damage,
-                pace: speedMultiplier,
-                startMs: performance.now(),
-                impactDelayMs: impactDelay,
-              },
-              landBlow,
-            );
-          }
-
-          scheduleStepTimeout(() => {
-            audioManager.playSfx("DamageDealt");
-            const id = ++floatIdCounter;
-            setActiveFloats((prev) => [
-              ...prev,
-              { id, value: -total_damage, position: to, color: "#ef4444" },
-            ]);
-
-            if (vfxQuality !== "minimal") {
-              landBlow();
-              setActiveVignette({ damageAmount: total_damage });
-              scheduleStepTimeout(() => setActiveVignette(null), 500 * speedMultiplier);
-            }
-
-            if (vfxQuality === "full" && containerRef.current) {
-              const intensity = total_damage >= 20 ? "heavy" : total_damage >= 10 ? "medium" : "light";
-              applyScreenShake(containerRef.current, intensity, speedMultiplier);
-            }
-          }, impactDelay);
-          break;
+  const spawnBoardArc = useCallback((arc: CastArc) => {
+    const { board } = arc;
+    if (!motionEnabled || board.snapshotSeq <= 0 || document.hidden || board.signal?.aborted
+      || skipsDrawMotion() || usePreferencesStore.getState().animationSpeedMultiplier <= 0) {
+      board.onSettled?.();
+      return;
+    }
+    const initial = useGameStore.getState();
+    const lifetime = new AbortController();
+    let launchedTiming = board.timing;
+    let release: (() => void) | undefined;
+    let cancelHoldWait: (() => void) | undefined;
+    let waitingHold: TargetsIllegalHold | undefined;
+    const subscriptions: Array<() => void> = [];
+    let settled = false;
+    const complete = () => {
+      if (settled) return;
+      settled = true;
+      cancelHoldWait?.();
+      cancelHoldWait = undefined;
+      waitingHold = undefined;
+      lifetime.abort();
+      boardCancels.current.delete(complete);
+      for (const unsubscribe of subscriptions) unsubscribe();
+      board.signal?.removeEventListener("abort", complete);
+      release?.();
+      board.onSettled?.();
+      finish();
+      if (release) setActiveCastArcs((previous) => previous.filter((item) => item.id !== arc.id));
+    };
+    // Only a cancelled cast returning to the viewer's own hand yields to a
+    // press on the card or a change of hand surface (fan/drawer).
+    const returnsToOwnHand = board.flight?.returnsCancelledCast === true
+      && board.flight.route.to === "Hand"
+      && board.flight.route.ownerId === getPerspectivePlayerId()
+      && !useMultiplayerStore.getState().isSpectator;
+    const finish = trackFlight(board.snapshotSeq, complete, returnsToOwnHand);
+    let fellBack = false;
+    let launchedBoard: CastArc["board"] | undefined;
+    const boardAtLaunch = (): CastArc["board"] => {
+      if (launchedBoard) return launchedBoard;
+      const placement = board.launchPlacement?.();
+      launchedBoard = placement
+        ? { ...board, layer: placement.layer, opponentRow: placement.opponentRow === true }
+        : board;
+      return launchedBoard;
+    };
+    const classic = () => {
+      if (settled || fellBack) return;
+      fellBack = true;
+      setActiveCastArcs((previous) => [
+        ...previous.filter((item) => item.id !== arc.id),
+        { ...arc, board: { ...boardAtLaunch(), timing: launchedTiming }, complete, renderer: "classic" },
+      ]);
+    };
+    const onCommit = (game: typeof initial) => {
+      if (game.gameSessionGeneration !== initial.gameSessionGeneration || game.rewindCount !== initial.rewindCount
+        || game.pendingUndoId !== initial.pendingUndoId) {
+        complete();
+      } else if (release) {
+        // Travelling: later commits only end it once the card has moved on.
+        if (!board.stillThere(game.gameState)) {
+          const hold = waitingHold;
+          complete();
+          hold?.cancel();
         }
-
-        case "DamageDealt": {
-          const { source_id, target, amount } = event.data;
-          const pos = damageTargetPosition(target);
-
-          // Creature-on-creature: slam the actual card element (Arena-style)
-          if ("Object" in target && vfxQuality !== "minimal") {
-            // For bidirectional pairs (combat or fight), only slam the first direction.
-            // The second direction still gets its floating damage number below.
-            const effectIndex = stepEffects.indexOf(effect);
-            const isPairedReturn = stepEffects.slice(0, effectIndex).some(
-              (e) =>
-                e.event.type === "DamageDealt" &&
-                "Object" in e.event.data.target &&
-                e.event.data.source_id === (target as { Object: number }).Object &&
-                (e.event.data.target as { Object: number }).Object === source_id,
-            );
-
-            // Resolve via the group representative when this attacker is a
-            // non-rendered member of a collapsed swarm (findCardElement).
-            const sourceEl = isPairedReturn ? null : findCardElement(source_id);
-            const sourceAt = sourceEl && rectCenter(sourceEl.getBoundingClientRect());
-            // Under the New style the struck card rocks back from the blow.
-            const struckEl = cardVfxRef.current ? findCardElement(target.Object) : null;
-            let landBlow = () => particleRef.current?.slamImpact(pos.x, pos.y, amount);
-            let knockBack = () => {
-              if (struckEl && sourceAt) {
-                applyCardKnockback(struckEl, pos.x - sourceAt.x, pos.y - sourceAt.y, amount, speedMultiplier);
-              }
-            };
-            // One start for the slam and its blow, so both land on one frame.
-            const slamStartMs = performance.now();
-            const slammed = sourceEl
-              ? applyCardSlam(sourceEl, pos.x, pos.y, speedMultiplier, () => {
-                  // Impact effects: SFX, shockwave, floating number, screen shake
-                  landBlow();
-                  knockBack();
-                  landDamageHit(pos, amount, false);
-                }, slamStartMs)
-              : false;
-            if (slammed) {
-              const impactDelayMs = CARD_SLAM_FLIGHT_MS * speedMultiplier;
-              const slam = { amount, pace: speedMultiplier, startMs: slamStartMs, impactDelayMs };
-              landBlow = presentBlow({ kind: "blow", sourceId: source_id, target, ...slam }, landBlow);
-              if (struckEl) {
-                knockBack = presentBlow(
-                  {
-                    kind: "knockback",
-                    objectId: target.Object,
-                    face: visiblePreEventSnapshot(target.Object),
-                    sourceId: source_id,
-                    owningStepMs,
-                    ...slam,
-                  },
-                  knockBack,
-                );
-              }
-            }
-
-            if (!slammed) {
-              // Paired return, missing source element, or representative already
-              // mid-slam: show the floating damage number (+ SFX) without a slam.
-              audioManager.playSfx("DamageDealt");
-              const floatId = ++floatIdCounter;
-              setActiveFloats((prev) => [
-                ...prev,
-                { id: floatId, value: -amount, position: pos, color: "#ef4444" },
-              ]);
-            }
-            break;
+      } else if (game.lastCommittedSeq > board.snapshotSeq) {
+        complete();
+      } else if (game.lastCommittedSeq === board.snapshotSeq) {
+        if (!board.accepts(game.gameState, game.presentedEvents)) {
+          complete();
+        } else {
+          const commitKey = `${game.gameSessionGeneration}:${game.rewindCount}:${game.lastCommittedSeq}:${game.engineCommitEpoch}`;
+          if (commitLaunchRef.current.key !== commitKey) {
+            commitLaunchRef.current = { key: commitKey, at: performance.now() };
           }
-
-          // Creature-to-player: card slam at the player HUD
-          {
-            // Resolve via the group representative for a collapsed swarm member.
-            const sourceEl = vfxQuality !== "minimal" ? findCardElement(source_id) : null;
-            let landBlow = () => particleRef.current?.playerDamage(pos.x, pos.y, amount);
-            const slamStartMs = performance.now();
-            const slammed = sourceEl
-              ? applyCardSlam(sourceEl, pos.x, pos.y, speedMultiplier, () => {
-                  landBlow();
-                  landDamageHit(pos, amount, "Player" in target);
-                }, slamStartMs)
-              : false;
-            if (slammed) {
-              landBlow = presentBlow(
-                {
-                  kind: "blow",
-                  sourceId: source_id,
-                  target,
-                  amount,
-                  pace: speedMultiplier,
-                  startMs: slamStartMs,
-                  impactDelayMs: CARD_SLAM_FLIGHT_MS * speedMultiplier,
-                },
-                landBlow,
-              );
-            }
-
-            if (!slammed) {
-              audioManager.playSfx("DamageDealt");
-              const fid = ++floatIdCounter;
-              setActiveFloats((prev) => [
-                ...prev,
-                { id: fid, value: -amount, position: pos, color: "#ef4444" },
-              ]);
-            }
-          }
-          break;
-        }
-
-        case "LifeChanged": {
-          const { player_id, amount, new_total } = event.data;
-
-          // Tick every life readout the moment this hit lands, rather than
-          // leaving them on the pre-action snapshot until the whole step queue
-          // has drained. The engine supplies the resulting total, so nothing is
-          // derived here; an event from a peer that predates the field has none,
-          // and those readouts keep their snapshot value as before.
-          if (new_total !== undefined) {
-            const impactEpoch = useGameStore.getState().engineCommitEpoch;
-            scheduleStepTimeout(
-              () => useAnimationStore.getState().recordDisplayedLife(
-                player_id,
-                new_total,
-                impactEpoch,
-              ),
-              lifeChangeImpactDelayMs(effect, stepEffects, player_id, damageCauseState()) * speedMultiplier,
-            );
-          }
-
-          // Skip floating number when DamageDealt already covers this player
-          // in the same step (avoids duplicate floating numbers)
-          const hasDamageDealt = stepEffects.some(
-            (e) => isPlayerDamageAnimationEvent(e.event, player_id),
-          );
-          const groupedDamageEvent = effect.displayOnly
-            ? stepEffects.find((e) => e.event.type === "GroupedDamageFlurry")
-            : undefined;
-          const showLifeChange = () => {
-            const { x, y } = getPlayerHudPosition(player_id);
-            if (!hasDamageDealt) {
-              const id = ++floatIdCounter;
-              setActiveFloats((prev) => [
-                ...prev,
-                { id, value: amount, position: { x, y }, color: amount > 0 ? "#22c55e" : "#ef4444" },
-              ]);
-            }
-
-            const heal = () => {
-              if (amount > 0 && vfxQuality !== "minimal") particleRef.current?.healEffect(x, y, amount);
-            };
-            // Under the New style the layer shows the change, unless damage
-            // this step already shows the loss it causes (CR 120.3a: damage
-            // to a player makes them lose that much life). A gain is never
-            // damage's, so it always shows.
+          launchedTiming = boardFlightTimingAtLaunch(board.timing, commitLaunchRef.current.at);
+          // The hand can finish its cancelled-cast return early; all other
+          // surfaces remain hidden until the flight releases its veil.
+          release = holdFlightVeil(board.objectId, returnsToOwnHand
+            ? { kind: "cancelled-cast-return", complete }
+            : "all");
+          const launch = () => {
+            const currentBoard = boardAtLaunch();
             const layer = cardVfxRef.current;
-            const lossShownByDamage = amount < 0 && (hasDamageDealt || groupedDamageEvent !== undefined);
-            if (layer && !lossShownByDamage) {
-              layer.present({ kind: "life", playerId: player_id, amount, pace: speedMultiplier }, heal);
-            } else {
-              heal();
+            if (!layer || !board.flight || (currentBoard.layer ?? "board") !== "board" || currentBoard.opponentRow) {
+              classic();
+              return;
             }
+            setActiveCastArcs((previous) => [...previous, {
+              ...arc, board: { ...currentBoard, timing: launchedTiming }, complete, renderer: "webgl",
+            }]);
+            layer.present({
+              ...board.flight,
+              board: {
+                from: currentBoard.from, aim: currentBoard.aim, mode: arc.mode, timing: launchedTiming,
+                signal: lifetime.signal, complete,
+                onFirstFrame: () => {
+                  flushSync(() => {
+                    setActiveCastArcs((previous) => previous.map((item) => (
+                      item.id === arc.id ? { ...item, painted: true } : item
+                    )));
+                  });
+                },
+              },
+            }, classic);
           };
-
-          if (groupedDamageEvent) {
-            scheduleStepTimeout(
-              showLifeChange,
-              impactDelayMsForAnimationEvent(groupedDamageEvent.event) * speedMultiplier,
-            );
-          } else {
-            showLifeChange();
+          const hold = targetsIllegalHoldFor(board.objectId);
+          if (!hold) {
+            launch();
+            return;
           }
-          break;
-        }
-
-        case "CreatureDestroyed":
-        case "PermanentSacrificed": {
-          const { object_id } = event.data;
-          const imageSnapshot = visiblePreEventSnapshot(object_id);
-          const pos = getObjectPosition(object_id);
-          if (pos && vfxQuality !== "minimal") {
-            const colors = imageSnapshot
-              ? useGameStore.getState().gameState?.objects[object_id]?.color ?? []
-              : [];
-            const explosionColor = colors.length > 0 ? hexToRgb(getCardColors(colors)[0]) : undefined;
-            particleRef.current?.explosion(pos.x, pos.y, explosionColor);
-          }
-
-          const snapshotRect = currentSnapshot.get(object_id);
-          const registryRect = getPosition(object_id);
-          const rect = snapshotRect ?? registryRect;
-          if (rect) {
-            const position = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
-            if (
-              vfxQuality !== "minimal" &&
-              event.type === "CreatureDestroyed" &&
-              imageSnapshot
-            ) {
-              const generation = useAnimationStore.getState().activeGeneration;
-              addPendingDeath({
-                id: ++shatterIdCounter,
-                generation,
-                snapshot: imageSnapshot,
-                position,
-                readinessDeadlineMs: Math.min(
-                  DEATH_IMAGE_READY_MAX_MS,
-                  owningStepMs * 0.75,
-                ),
-              });
-            } else {
-              setActiveDeathClones((previous) => [
-                ...previous,
-                {
-                  id: ++deathCloneIdCounter,
-                  position,
-                  cardName: imageSnapshot?.cardName ?? null,
-                },
-              ]);
-            }
-          }
-          break;
-        }
-
-        case "SpellCast": {
-          const { object_id } = event.data;
-          const pos = getObjectPosition(object_id);
-          if (pos) {
-            const newObject = useAnimationStore.getState().animationNewState?.objects[object_id];
-            const snapshot = visiblePostEventSnapshot(object_id);
-            const colors = snapshot ? newObject?.color ?? [] : [];
-            const burstColor = getCardColors(colors)[0] ?? "#06b6d4";
-            // Under the New style a spell announced in an earlier batch
-            // already flew to the stack; only the burst marks its cast.
-            const flown =
-              useAnimationStore.getState().cardVfxReady &&
-              castAnnounced(object_id, useGameStore.getState().gameState);
-            if (vfxQuality !== "minimal") {
-              particleRef.current?.spellImpact(pos.x, pos.y, hexToRgb(burstColor));
-              if (!flown) {
-                const stackPos = { x: window.innerWidth * 0.75, y: window.innerHeight * 0.4 };
-                const id = ++castArcIdCounter;
-                setActiveCastArcs((previous) => [
-                  ...previous,
-                  { id, from: pos, to: stackPos, snapshot, mode: "cast" },
-                ]);
-              }
-            }
-          }
-          break;
-        }
-
-        case "TurnStarted":
-          // Handled directly in dispatch.ts via uiStore.flashTurnBanner
-          break;
-
-        case "ZoneChanged": {
-          const { object_id, from: fromZone, to: toZone } = event.data;
-          if (toZone === "Battlefield") {
-            const pos = getObjectPosition(object_id);
-            if (pos) {
-              const gameState = useGameStore.getState().gameState;
-              const colors = gameState?.objects[object_id]?.color ?? [];
-              const id = ++revealIdCounter;
-              setActiveReveals((prev) => [...prev, { id, position: pos, colors: getCardColors(colors) }]);
-
-              if (vfxQuality !== "minimal") {
-                const summonColor = colors.length > 0 ? hexToRgb(getCardColors(colors)[0]) : undefined;
-                particleRef.current?.summonBurst(pos.x, pos.y, summonColor);
-
-                if (fromZone === "Stack") {
-                  const snapshot = visiblePreEventSnapshot(object_id);
-                  const stackPos = { x: window.innerWidth * 0.75, y: window.innerHeight * 0.4 };
-                  const arcId = ++castArcIdCounter;
-                  setActiveCastArcs((previous) => [
-                    ...previous,
-                    {
-                      id: arcId,
-                      from: stackPos,
-                      to: pos,
-                      snapshot,
-                      mode: "resolve-permanent",
-                    },
-                  ]);
-                }
-              }
-            }
-          } else if (fromZone === "Stack" && toZone === "Graveyard") {
-            if (vfxQuality !== "minimal") {
-              const snapshot = visiblePreEventSnapshot(object_id);
-              const stackPos = { x: window.innerWidth * 0.75, y: window.innerHeight * 0.4 };
-              const arcId = ++castArcIdCounter;
-              setActiveCastArcs((previous) => [
-                ...previous,
-                {
-                  id: arcId,
-                  from: stackPos,
-                  to: stackPos,
-                  snapshot,
-                  mode: "resolve-spell",
-                },
-              ]);
-            }
-          } else if (fromZone === "Library" && toZone === "Graveyard") {
-            // CR 701.17a: each milled card goes from its owner's library to
-            // their graveyard. Every event presents its own card, leaving in
-            // its place in the step's order, so a card whose flight presents
-            // it is never shown twice and one that falls back is never dropped.
-            if (vfxQuality !== "minimal") {
-              const object = useAnimationStore.getState().animationNewState?.objects[object_id];
-              const snapshot = visibleAnimationImageSnapshot(object);
-              const card: MillCard = {
-                objectId: object_id,
-                snapshot,
-                colors: snapshot ? getCardColors(object?.color ?? []) : [],
-              };
-              const startIndex = stepEffects
-                .filter(
-                  ({ event: other }) =>
-                    other.type === "ZoneChanged" && other.data.from === "Library" && other.data.to === "Graveyard",
-                )
-                .indexOf(effect);
-              const ownerId = object?.owner ?? 0;
-              const pileState = useGameStore.getState().gameState;
-              const libSeat = resolvePileSeat(pileState, "library", ownerId);
-              const gySeat = resolvePileSeat(pileState, "graveyard", ownerId);
-              const libRect = document.querySelector(`[data-library-pile="${libSeat}"]`)?.getBoundingClientRect();
-              const gyRect = document.querySelector(`[data-graveyard-pile="${gySeat}"]`)?.getBoundingClientRect();
-              const hudFallback = getPlayerHudPosition(ownerId);
-              const id = ++millRevealIdCounter;
-              setActiveMillReveals((prev) => [
-                ...prev,
-                {
-                  id,
-                  cards: [card],
-                  startIndex: Math.max(startIndex, 0),
-                  from: libRect ? rectCenter(libRect) : hudFallback,
-                  to: gyRect ? rectCenter(gyRect) : hudFallback,
-                },
-              ]);
-            }
-          }
-          break;
-        }
-
-        case "Melded": {
-          // CR 701.42a: forge the pair on the board, then turn the fused blank
-          // over to the melded permanent's combined face.
-          if (owningStepMs <= 0) break;
-          const { object_id, partner_id } = event.data;
-          const sourceRect = getObjectRect(object_id);
-          const partnerRect = getObjectRect(partner_id);
-          const measured = [sourceRect, partnerRect].filter((rect): rect is DOMRect => rect != null);
-          const centers = measured.map(rectCenter);
-          const center = centers.length > 0
-            ? {
-                x: centers.reduce((sum, point) => sum + point.x, 0) / centers.length,
-                y: centers.reduce((sum, point) => sum + point.y, 0) / centers.length,
-              }
-            : { x: window.innerWidth / 2, y: window.innerHeight / 2 };
-          // A tapped card's rect is landscape; the forge works in portrait.
-          const cardSize = measured.length > 0
-            ? {
-                width: Math.min(measured[0].width, measured[0].height),
-                height: Math.max(measured[0].width, measured[0].height),
-              }
-            : MELD_FALLBACK_CARD_SIZE;
-          const piece = (objectId: number, rect: DOMRect | null, side: -1 | 1): MeldForgePiece => {
-            const at = rect ? rectCenter(rect) : null;
-            return {
-              snapshot: visiblePreEventSnapshot(objectId),
-              offset: at
-                ? { x: at.x - center.x, y: at.y - center.y }
-                : { x: side * cardSize.width * 1.5, y: 0 },
-            };
-          };
-          // The forge lifts both cards off the board, so their board cards hide
-          // for the rest of this step.
-          useAnimationStore.getState().veilObjects([object_id, partner_id]);
-          const id = ++meldForgeIdCounter;
-          setActiveMeldForges((previous) => [
-            ...previous,
-            {
-              id,
-              center,
-              cardSize,
-              source: piece(object_id, sourceRect, -1),
-              partner: piece(partner_id, partnerRect, 1),
-              result: visiblePostEventSnapshot(object_id),
-              durationMs: owningStepMs,
-            },
-          ]);
-
-          // The hammer blows always ring. Particles and screen shake move the
-          // board, so they honor reduced motion as well as the VFX quality —
-          // as the forge itself does by cross-fading instead.
-          const animatesVfx = vfxQuality !== "minimal" && !reduceMotion;
-          const at = (fraction: number) => fraction * owningStepMs;
-          if (animatesVfx) {
-            scheduleStepTimeout(
-              () => particleRef.current?.forgeHeat(
-                center.x,
-                center.y,
-                at(MELD_FORGE_PHASES.fused - MELD_FORGE_PHASES.gathered),
-              ),
-              at(MELD_FORGE_PHASES.gathered),
-            );
-          }
-          MELD_FORGE_PHASES.strikes.forEach((strikeAt, blow) => {
-            const isFinalBlow = blow === MELD_FORGE_PHASES.strikes.length - 1;
-            scheduleStepTimeout(() => {
-              audioManager.playSfx("DamageDealt", isFinalBlow ? 1 : 0.7);
-              if (!animatesVfx) return;
-              particleRef.current?.forgeStrike(
-                center.x,
-                center.y,
-                (blow + 1) / MELD_FORGE_PHASES.strikes.length,
-              );
-              if (vfxQuality === "full" && containerRef.current) {
-                applyScreenShake(containerRef.current, isFinalBlow ? "medium" : "light", speedMultiplier);
-              }
-            }, at(strikeAt));
+          waitingHold = hold;
+          cancelHoldWait = hold.whenEnded((how) => {
+            cancelHoldWait = undefined;
+            waitingHold = undefined;
+            if (how === "left") launch();
+            else complete();
           });
-          if (animatesVfx) {
-            scheduleStepTimeout(
-              () => particleRef.current?.summonBurst(center.x, center.y, FORGE_YELLOW),
-              at(MELD_FORGE_PHASES.flipped),
-            );
-          }
-          break;
         }
-
-        case "TokenCreated": {
-          const { object_id } = event.data;
-          const pos = getObjectPosition(object_id);
-          if (pos) {
-            const gameState = useGameStore.getState().gameState;
-            const colors = gameState?.objects[object_id]?.color ?? [];
-            const id = ++revealIdCounter;
-            setActiveReveals((prev) => [...prev, { id, position: pos, colors: getCardColors(colors) }]);
-
-            if (vfxQuality !== "minimal") {
-              const tokenColor = colors.length > 0 ? hexToRgb(getCardColors(colors)[0]) : undefined;
-              particleRef.current?.summonBurst(pos.x, pos.y, tokenColor);
-            }
-          }
-          break;
-        }
-
-        case "CardsRevealed": {
-          // CR 702.60a + CR 701.20b: Ripple (and other "reveal the top N")
-          // effects publish their pile without moving it. Fan the revealed
-          // cards out of the revealing player's library for every seat to read.
-          const { player, card_ids: cardIds = [], card_names: cardNames } = event.data;
-          if (vfxQuality === "minimal" || cardNames.length === 0) break;
-          const newState = useAnimationStore.getState().animationNewState;
-          const revealCards: MillCard[] = revealFanCards(cardIds, cardNames, newState?.objects);
-          const libEl = document.querySelector(
-            `[data-library-pile="${resolvePileSeat(useGameStore.getState().gameState, "library", player)}"]`,
-          );
-          const libRect = libEl?.getBoundingClientRect();
-          const fromPos = libRect
-            ? { x: libRect.x + libRect.width / 2, y: libRect.y + libRect.height / 2 }
-            : getPlayerHudPosition(player);
-          const id = ++rippleRevealIdCounter;
-          setActiveRippleReveals((prev) => [...prev, { id, cards: revealCards, from: fromPos }]);
-          break;
-        }
-
-        default:
-          break;
       }
-    },
+    };
+    boardCancels.current.add(complete);
+    board.signal?.addEventListener("abort", complete, { once: true });
+    subscriptions.push(useGameStore.subscribe(onCommit));
+    onCommit(initial);
+  }, [motionEnabled]);
+
+  const spawnQuietRemoval = useCallback((request: QuietRemovalRequest) => {
+    if (request.signal?.aborted || skipsDrawMotion() || !(request.timeScale > 0)
+      || usePreferencesStore.getState().animationSpeedMultiplier <= 0) {
+      request.onLanded();
+      return;
+    }
+    const id = ++nextQuietRemovalId.current;
+    let release: (() => void) | undefined;
+    let cancelWait: (() => void) | undefined;
+    let finishLandedVeil: (() => void) | undefined;
+    let cancelReturnWait: (() => void) | undefined;
+    let cancelLaterReturnWait: (() => void) | undefined;
+    let retired = false;
+    let landed = false;
+    const retire = () => {
+      if (retired) return;
+      retired = true;
+      request.signal?.removeEventListener("abort", cancel);
+      release?.();
+      finishLandedVeil?.();
+      cancelReturnWait?.();
+      cancelReturnWait = undefined;
+      cancelLaterReturnWait?.();
+      cancelLaterReturnWait = undefined;
+    };
+    const cancel = () => {
+      cancelWait?.();
+      retire();
+      complete();
+    };
+    const finishTail = trackFlight(request.snapshotSeq, cancel);
+    const complete = () => {
+      if (landed) return;
+      landed = true;
+      setActiveQuietRemovals((previous) => previous.filter((box) => box.id !== id));
+      if (retired || !release) retire();
+      else {
+        finishLandedVeil = trackLandedVeil(request.snapshotSeq, cancel);
+        cancelWait = releaseQuietRemovalVeil(request.objectId, request.look, request.snapshotSeq, retire, request);
+      }
+      finishTail();
+      request.onLanded();
+    };
+    const start = () => {
+      if (retired || release) return;
+      if (skipsDrawMotion() || usePreferencesStore.getState().animationSpeedMultiplier <= 0) {
+        cancel();
+        return;
+      }
+      release = veilQuietRemoval(request.objectId, request.departingSurface);
+    };
+    request.signal?.addEventListener("abort", cancel, { once: true });
+    cancelReturnWait = cancelReturnedQuietRemoval(request.snapshotSeq, cancel, request);
+    // A later board update can return the object to the zone it left while
+    // the box is still playing. Release the hold and drop the box now.
+    cancelLaterReturnWait = cancelLaterReturnedQuietRemoval(request.objectId, request.snapshotSeq, cancel, request);
+    if (retired) {
+      cancelReturnWait?.();
+      cancelLaterReturnWait?.();
+      cancelLaterReturnWait = undefined;
+      return;
+    }
+    setActiveQuietRemovals((previous) => [...previous, { ...request, id, start, complete }]);
+  }, []);
+
+  const classicPresenter = useMemo(
+    () =>
+      createClassicPresenter({
+        containerRef,
+        particleRef,
+        pace: speedMultiplier,
+        vfxQuality,
+        reduceMotion,
+        getPosition,
+        setFloats: setActiveFloats,
+        setDeathClones: setActiveDeathClones,
+        setReveals: setActiveReveals,
+        spawnBoardArc,
+        spawnHandDraw,
+        spawnQuietRemoval,
+        setMillReveals: setActiveMillReveals,
+        setRippleReveals: setActiveRippleReveals,
+        setMeldForges: setActiveMeldForges,
+        setVignette: setActiveVignette,
+        addPendingDeath,
+        scheduleStepTimeout,
+      }),
     [
-      getPosition,
-      getObjectPosition,
-      getObjectRect,
-      getPlayerHudPosition,
-      vfxQuality,
-      speedMultiplier,
-      reduceMotion,
       containerRef,
-      scheduleStepTimeout,
+      speedMultiplier,
+      vfxQuality,
+      reduceMotion,
+      getPosition,
       addPendingDeath,
-      damageTargetPosition,
-      landDamageHit,
-      presentBlow,
+      spawnBoardArc,
+      spawnHandDraw,
+      spawnQuietRemoval,
+      scheduleStepTimeout,
     ],
   );
 
-  // Under the New style a mounted layer presents the event's card VFX, or runs
-  // the Classic effect instead; never both, never neither.
-  const processEffect = useCallback(
-    (effect: StepEffect, stepEffects: StepEffect[], owningStepMs: number, snapshotSeq: number) => {
-      const classic = () => processClassicEffect(effect, stepEffects, owningStepMs);
-      const layer = cardVfxRef.current;
-      const spec = layer
-        ? cardVfxSpecFor(effect.event, {
-            pre: useGameStore.getState().gameState,
-            post: useAnimationStore.getState().animationNewState,
-            pace: speedMultiplier,
-            owningStepMs,
-            snapshotSeq,
-            stepEvents: stepEffects.map((stepEffect) => stepEffect.event),
-          })
-        : null;
-      const { event } = effect;
-      const onImpact =
-        event.type === "DamageDealt"
-          ? () => landDamageHit(damageTargetPosition(event.data.target), event.data.amount, "Player" in event.data.target)
-          : undefined;
-      if (layer && spec) layer.present(spec, classic, onImpact);
-      else classic();
-    },
-    [damageTargetPosition, landDamageHit, processClassicEffect, speedMultiplier],
+  const cardVfxPresenter = useMemo(
+    () => createCardVfxPresenter(() => cardVfxRef.current),
+    [],
   );
 
-  // Process effects when activeStep changes, then advance after its duration
+  const context = useMemo<ChoreographyContext>(
+    () => ({
+      stepEffects: activeStep?.effects ?? NO_STEP_EFFECTS,
+      owningStepMs: (activeStep?.duration ?? 0) * speedMultiplier,
+      snapshotSeq: activeStep?.snapshotSeq ?? 0,
+      pace: speedMultiplier,
+      vfxQuality,
+      reduceMotion: reduceMotion || liveReducedMotion,
+      classic: classicPresenter,
+      cardVfx: cardVfxPresenter,
+    }),
+    [
+      activeStep,
+      speedMultiplier,
+      vfxQuality,
+      reduceMotion,
+      liveReducedMotion,
+      classicPresenter,
+      cardVfxPresenter,
+    ],
+  );
+
+  const latestPresentation = useRef({ context, classicPresenter });
+  useLayoutEffect(() => {
+    latestPresentation.current = { context, classicPresenter };
+  }, [context, classicPresenter]);
+
+  useLayoutEffect(() => {
+    if (motionEnabled) return;
+    // A hold must not come back to life if motion is turned on again.
+    cancelTargetsIllegalHolds();
+    cancelPresentationTails();
+  }, [motionEnabled]);
+
+  // Explicit invalidation is independent of natural step promotion/drain. It
+  // also ends every live swing, so none outlives a skipped, abandoned or
+  // replaced presentation. A run that plays out leaves its swings to finish:
+  // at fast combat pacing a beat ends before the card is home.
+  useLayoutEffect(() => {
+    const boardFlights = boardCancels.current;
+    const cancel = () => {
+      for (const finish of boardFlights) finish();
+      const step = useAnimationStore.getState().activeStep;
+      if (step) stepLandings(step.effects).cancel();
+      presentationLifetimeRef.current?.abort();
+      presentationLifetimeRef.current = null;
+      clearTargetsIllegalCues();
+      cancelCardSlams();
+      clearCardLandings();
+      clearReleaseOrigins();
+    };
+    const unsubscribeAnimation = useAnimationStore.subscribe((next, previous) => {
+      if (next.presentationCancellationGeneration !== previous.presentationCancellationGeneration
+          || next.abandonedSnapshotSeq !== previous.abandonedSnapshotSeq) cancel();
+    });
+    const unsubscribeGame = useGameStore.subscribe((next, previous) => {
+      if ((next.pendingUndoId !== null && next.pendingUndoId !== previous.pendingUndoId)
+          || next.rewindCount !== previous.rewindCount) cutTargetsIllegalAnnouncements();
+      if (next.pendingUndoId !== previous.pendingUndoId
+          || next.rewindCount !== previous.rewindCount
+          || next.gameSessionGeneration !== previous.gameSessionGeneration) cancel();
+    });
+    return () => {
+      unsubscribeAnimation();
+      unsubscribeGame();
+      cancel();
+    };
+  }, []);
+
+  useEffect(() => director.attachPresenter(), []);
+
+  // A batch made only of all-targets-illegal reports has no timed step, so it
+  // is presented synchronously before its snapshot commits instead of waiting
+  // for a step render and clock. The cue starts against the still-committed
+  // board; StackDisplay's remembered previous commit keeps the held card when
+  // the snapshot lands in the same turn.
+  useEffect(() => director.attachImmediatePresenter((steps, snapshotSeq, pace) => {
+    if (!presentationLifetimeRef.current || presentationLifetimeRef.current.signal.aborted) {
+      presentationLifetimeRef.current = new AbortController();
+    }
+    const lifetime = presentationLifetimeRef.current;
+    const base = latestPresentation.current.context;
+    for (const step of steps) {
+      const context: ChoreographyContext = {
+        ...base,
+        stepEffects: step.effects,
+        owningStepMs: step.duration * pace,
+        snapshotSeq,
+        pace,
+        presentationLifetime: lifetime.signal,
+      };
+      for (const effect of step.effects) presentEffect(effect, context);
+    }
+  }), []);
+
+  // Present the active step's effects, then start the Director's clock for it.
+  // The cleanup only drops this step's own sub-step timers (impacts, flashes)
+  // so they cannot outlive it.
   useEffect(() => {
     if (!activeStep) return;
+    const { context, classicPresenter } = latestPresentation.current;
+    presentationLifetimeRef.current ??= new AbortController();
+    const landings = stepLandings(activeStep.effects);
+    const cancelLandings = () => landings.cancel();
+    presentationLifetimeRef.current.signal.addEventListener("abort", cancelLandings, { once: true });
 
-    for (const effect of activeStep.effects) {
-      processEffect(
-        effect,
-        activeStep.effects,
-        activeStep.duration * speedMultiplier,
-        activeStep.snapshotSeq,
-      );
+    let offered = 0;
+    let flew = 0;
+    // Only a skipped quiet removal, or a board flight whose wait is the shown
+    // stack slide rather than a fixed step, changes the non-draw wait; every
+    // other non-draw effect keeps main's duration regardless of what
+    // presentEffect returned. A board flight waits for the stack slide the
+    // Stack presenter reported showing (or, with no presenter mounted, for
+    // the board flight the presenter actually showed). The per-category maxima
+    // let the Director settle the step when either the quiet wave or the draw
+    // ends first.
+    const reportedBoardWaitMs = stackSlideWaitMs(activeStep);
+    let waitMs = 0;
+    let drawWaitMs = 0;
+    let nonDrawWaitMs = 0;
+    let plainMs = 0;
+    let quietMs = 0;
+    let quietShown = false;
+    let skippedRemoval = false;
+    let quietCues = 0;
+    let endedQuietCues = 0;
+    let quietWaitEnded = false;
+    let presenting = true;
+    const endQuietWaitIfDone = () => {
+      if (presenting || quietWaitEnded || quietCues === 0 || endedQuietCues < quietCues) return;
+      quietWaitEnded = true;
+      director.quietCuesEnded(activeStep);
+    };
+    const capturedContext = {
+      ...context,
+      presentationLifetime: presentationLifetimeRef.current.signal,
+      trackQuiet: (_effect: StepEffect) => {
+        quietCues += 1;
+        let ended = false;
+        return () => {
+          if (ended) return;
+          ended = true;
+          endedQuietCues += 1;
+          endQuietWaitIfDone();
+        };
+      },
+    };
+
+    // Board flights subscribe to the commit before an all-targets-illegal hold
+    // does, so a late commit takes the flight's own veil before the hold's
+    // release can uncover the card. The report cue itself paints from the same
+    // step render either way.
+    const presentOrder = activeStep.effects.some((effect) => effect.event.type === "StackResolved")
+      ? [
+          ...activeStep.effects.filter((effect) => effect.event.type !== "StackResolved"),
+          ...activeStep.effects.filter((effect) => effect.event.type === "StackResolved"),
+        ]
+      : activeStep.effects;
+    for (const effect of presentOrder) {
+      const shown = presentEffect(effect, capturedContext);
+      if (isDrawEffect(effect)) {
+        offered++;
+        if (shown) {
+          flew++;
+          waitMs = Math.max(waitMs, effect.duration);
+          drawWaitMs = Math.max(drawWaitMs, effect.duration);
+        }
+      } else if (effect.boardFlightPacing !== undefined) {
+        // The wait is the stack slide the presenter showed, not a fixed step.
+        skippedRemoval = true;
+        const wait = reportedBoardWaitMs ?? (shown ? effect.duration : 0);
+        waitMs = Math.max(waitMs, wait);
+        nonDrawWaitMs = Math.max(nonDrawWaitMs, wait);
+        plainMs = Math.max(plainMs, wait);
+      } else if (effect.quietRemoval == null) {
+        waitMs = Math.max(waitMs, effect.duration);
+        nonDrawWaitMs = Math.max(nonDrawWaitMs, effect.duration);
+        plainMs = Math.max(plainMs, effect.duration);
+      } else if (shown) {
+        waitMs = Math.max(waitMs, effect.duration);
+        nonDrawWaitMs = Math.max(nonDrawWaitMs, effect.duration);
+        quietMs = Math.max(quietMs, effect.duration);
+        quietShown = true;
+      } else skippedRemoval = true;
     }
+    director.presented(activeStep, {
+      ...(offered === 0 ? {} : { drawsFlew: flew > 0, drawWaitMs: waitMs }),
+      // Main's step length stands unless a quiet removal was skipped or a board flight's wait is the shown stack slide.
+      ...(skippedRemoval ? { nonDrawWaitMs } : {}),
+      // Let the Director recompute the wait as the quiet wave and/or draw end.
+      ...(quietShown ? { cues: { plainMs, quietMs, drawMs: drawWaitMs } } : {}),
+    });
+    presenting = false;
+    endQuietWaitIfDone();
 
-    const timer = setTimeout(advanceStep, activeStep.duration * speedMultiplier);
     return () => {
-      clearTimeout(timer);
+      presentationLifetimeRef.current?.signal.removeEventListener("abort", cancelLandings);
+      landings.cancel();
       for (const stepTimeout of stepTimeoutsRef.current) clearTimeout(stepTimeout);
       stepTimeoutsRef.current = [];
-      setActiveVignette(null);
+      classicPresenter.clearVignette();
     };
-  }, [activeStep, advanceStep, processEffect, speedMultiplier]);
+  }, [activeStep]);
 
   const handleFloatComplete = useCallback((id: number) => {
     setActiveFloats((prev) => prev.filter((f) => f.id !== id));
@@ -992,10 +699,6 @@ export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
     setActiveShatters((prev) => prev.filter((s) => s.id !== id));
   }, []);
 
-  const handleCastArcComplete = useCallback((id: number) => {
-    setActiveCastArcs((prev) => prev.filter((a) => a.id !== id));
-  }, []);
-
   const handleMillRevealComplete = useCallback((id: number) => {
     setActiveMillReveals((prev) => prev.filter((m) => m.id !== id));
   }, []);
@@ -1010,6 +713,8 @@ export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
 
   return (
     <>
+      <PendingCastHoldCard motionEnabled={motionEnabled} flyingIds={flyingCastIds} />
+      <CommanderCastBurstLayer />
       {/* Death clones overlay (z-45) */}
       <div
         style={{
@@ -1071,21 +776,29 @@ export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
           key={`shatter-${shatter.id}`}
           position={shatter.position}
           image={shatter.image}
+          timeScale={shatter.timeScale}
           onComplete={() => handleShatterComplete(shatter.id)}
         />
       ))}
 
       {/* Cast arc animations (z-45) */}
-      {activeCastArcs.map((arc) => (
+      {activeCastArcs.filter((arc) => arc.renderer === "classic").map((arc) => (
         <CastArcAnimation
           key={`arc-${arc.id}`}
-          from={arc.from}
-          to={arc.to}
           snapshot={arc.snapshot}
           mode={arc.mode}
-          onComplete={() => handleCastArcComplete(arc.id)}
+          board={arc.board}
+          timeScale={arc.timeScale}
+          onComplete={arc.complete}
         />
       ))}
+      {/* A card standing at its start pose until the WebGL flight paints. */}
+      {activeCastArcs.filter((arc) => arc.renderer === "webgl" && !arc.painted).map((arc) => (
+        <BoardFlightStill key={`still-${arc.id}`} board={arc.board} snapshot={arc.snapshot} mode={arc.mode} />
+      ))}
+
+      {activeHandDraws.map((draw) => <HandDrawAnimation key={draw.id} draw={draw} />)}
+      {activeQuietRemovals.map((box) => <QuietRemovalAnimation key={box.id} box={box} />)}
 
       {/* Card flights (z-45), the New style's shared WebGL overlay */}
       {cardVfxMounted && <CardVfxLayer ref={cardVfxRef} tier={vfxQuality} />}
@@ -1095,7 +808,8 @@ export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
         <MillRevealAnimation
           key={`mill-${mill.id}`}
           cards={mill.cards}
-          startIndex={mill.startIndex}
+          timing={mill.timing}
+          timeScale={mill.timeScale}
           from={mill.from}
           to={mill.to}
           onComplete={() => handleMillRevealComplete(mill.id)}
@@ -1108,6 +822,8 @@ export function AnimationOverlay({ containerRef }: AnimationOverlayProps) {
           key={`ripple-${ripple.id}`}
           cards={ripple.cards}
           from={ripple.from}
+          frame={ripple.frame}
+          timeScale={ripple.timeScale}
           onComplete={() => handleRippleRevealComplete(ripple.id)}
         />
       ))}

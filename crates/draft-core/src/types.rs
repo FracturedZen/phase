@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::validation::{LimitedDeckError, STANDARD_BASIC_LANDS};
+use crate::validation::{LimitedDeckError, BASIC_LAND_TYPE_SOURCES, STANDARD_BASIC_LANDS};
 use engine::types::card::DraftEffect;
+use engine::types::card_printing::{CardPrinting, DeckPrinting};
 use engine::types::match_config::{MatchConfig, MatchType};
 use engine::types::player::PlayerId;
 
@@ -20,11 +21,25 @@ pub enum TournamentFormat {
 /// Controls timer, disconnect handling, and round-advancement behavior.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PodPolicy {
-    /// Timed picks, auto-pick on timeout, 10s disconnect grace period, auto-advance rounds.
+    /// Timed picks, auto-pick on timeout, 10s disconnect grace period, auto-advance
+    /// rounds; submitted decks are final (MTR 7.3).
     #[default]
     Competitive,
-    /// No timer, no auto-pick, host controls round advancement, host notified on disconnect.
+    /// No timer, no auto-pick, host controls round advancement, host notified on
+    /// disconnect; decks may be revised between rounds (MTR 7.3).
     Casual,
+}
+
+impl PodPolicy {
+    /// MTR 7.3: at events without decklists players may change their decks between
+    /// matches; "This option is not available at Competitive or Professional Rules
+    /// Enforcement Level tournaments." A Competitive pod's submitted deck is final.
+    pub fn permits_deck_changes_between_matches(self) -> bool {
+        match self {
+            PodPolicy::Competitive => false,
+            PodPolicy::Casual => true,
+        }
+    }
 }
 
 /// Controls what spectators can see during a draft. Defaults to Public.
@@ -155,7 +170,8 @@ pub enum PackDistribution {
 /// Those spellings agreed on the four kinds that existed when they were
 /// written and disagree on any fifth, so the axis is named here instead.
 /// Not persisted: `DraftProcedure` is computed from `kind`, never stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// `Deserialize` exists only because `DraftPlayerView` publishes it to clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PostDraftPlay {
     /// The draft session ends at `DraftStatus::Complete`; play is arranged
     /// outside it. CR 903.13a: Commander Draft is "a draft ... followed by a
@@ -1188,6 +1204,30 @@ impl Default for DraftSource {
     }
 }
 
+/// The most custom names a cube's deck addables may list. Cube import refuses
+/// a longer list (`CubeImportError::TooManyAddableCards`), so no view's
+/// `addable_cards` holds more than [`MAX_VIEW_ADDABLE_CARDS`] names; a P2P guest
+/// refuses a view that does (`draftProtocol.ts`), so a peer cannot hand the
+/// deck workspace an unbounded list. An independent resource limit on how
+/// many names a cube may OFFER: it bounds the work every view, policy and
+/// analysis does per name. It is numerically aligned with, but not implied by,
+/// `workspace::MAX_MATERIALIZED_VIRTUAL_ADDITIONS`, which bounds how many
+/// COPIES a workspace materializes -- a player choosing one card from a longer
+/// list would still add only one copy.
+pub const MAX_CUSTOM_ADDABLE_CARDS: usize = 1000;
+
+/// The most names a view's `addable_cards` holds: the standard basic lands
+/// plus a cube's custom list.
+pub const MAX_VIEW_ADDABLE_CARDS: usize = STANDARD_BASIC_LANDS.len() + MAX_CUSTOM_ADDABLE_CARDS;
+
+/// A deck-addables list offering more custom names than every view may carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, Serialize)]
+#[error("too many custom addable cards: {count} (at most {max})")]
+pub struct TooManyAddableCards {
+    pub count: usize,
+    pub max: usize,
+}
+
 /// Which non-drafted cards are available in unlimited quantity while building
 /// a Limited deck.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1211,6 +1251,39 @@ impl DeckAddableCards {
             policy: DeckAddableCardPolicy::StandardBasics,
             custom: Vec::new(),
         }
+    }
+
+    /// The bound every view's `addable_cards` relies on: at most
+    /// [`MAX_CUSTOM_ADDABLE_CARDS`] distinct custom names. The single
+    /// authority, asked at cube import (`cube::resolve_addable_cards`) and
+    /// again when a saved session is admitted for restore, so no host --
+    /// however its session was built -- serves a list a guest refuses.
+    pub fn admit_custom_limit(&self) -> Result<(), TooManyAddableCards> {
+        let count = self.custom.iter().collect::<HashSet<_>>().len();
+        if count > MAX_CUSTOM_ADDABLE_CARDS {
+            return Err(TooManyAddableCards {
+                count,
+                max: MAX_CUSTOM_ADDABLE_CARDS,
+            });
+        }
+        Ok(())
+    }
+
+    /// CR 305.6: the authorized standard basic land that produces what the
+    /// basic land `basic` produces -- `basic` itself when the event authorizes
+    /// it, else the other basic of the same basic land type (its snow-covered
+    /// or plain form, CR 205.4g), else `None`: the event offers no basic
+    /// source of that mana.
+    pub fn authorized_basic_source(&self, basic: &str) -> Option<&'static str> {
+        if let Some(standard) = STANDARD_BASIC_LANDS.iter().find(|name| **name == basic) {
+            if self.is_addable(standard) {
+                return Some(standard);
+            }
+        }
+        BASIC_LAND_TYPE_SOURCES
+            .iter()
+            .find(|forms| forms.contains(&basic))
+            .and_then(|forms| forms.iter().copied().find(|form| self.is_addable(form)))
     }
 
     pub fn is_addable(&self, name: &str) -> bool {
@@ -1285,6 +1358,24 @@ pub enum DraftStatus {
     Abandoned,
 }
 
+impl DraftStatus {
+    /// Every status, in declaration order. The [`DraftKind::ALL`] idiom: the
+    /// serde round-trip folds this instead of a hand-written array, and
+    /// `draft_status_all_lists_every_variant` guards the list.
+    pub const ALL: [DraftStatus; 10] = [
+        DraftStatus::Lobby,
+        DraftStatus::Drafting,
+        DraftStatus::Review,
+        DraftStatus::Paused,
+        DraftStatus::Deckbuilding,
+        DraftStatus::Pairing,
+        DraftStatus::MatchInProgress,
+        DraftStatus::RoundComplete,
+        DraftStatus::Complete,
+        DraftStatus::Abandoned,
+    ];
+}
+
 /// A single card instance in a draft pack or pool.
 /// Lightweight collation type — NOT engine CardFace.
 /// Enriched with colors/cmc/type_line for bot AI color preference (Medium+),
@@ -1296,7 +1387,10 @@ pub struct DraftCardInstance {
     pub set_code: String,
     pub collector_number: String,
     pub rarity: String,
-    /// Color identity letters, e.g. ["W", "U"]. Populated at pack generation from set pool data.
+    /// Exact printing of an opened copy, when the source supplies one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printing: Option<CardPrinting>,
+    /// Card color letters, e.g. ["W", "U"]. Populated at pack generation from set pool data.
     #[serde(default)]
     pub colors: Vec<String>,
     /// Converted mana cost. Populated at pack generation from set pool data.
@@ -1384,9 +1478,7 @@ impl SeatFlags {
     }
 
     pub fn clear(&mut self) {
-        for flag in &mut self.0 {
-            *flag = false;
-        }
+        self.0.fill(false);
     }
 
     pub fn len(&self) -> usize {
@@ -1679,6 +1771,26 @@ pub enum DraftAction {
         /// [`MAX_COMMANDER_DESIGNATIONS`](crate::types::MAX_COMMANDER_DESIGNATIONS).
         #[serde(default)]
         commanders: Vec<String>,
+        /// CR 702.139a: the optional companion card name designated outside the
+        /// main deck from the player's pool. Absent when none is designated, so a
+        /// companion-free submission keeps its pre-companion bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        companion: Option<String>,
+        /// Ordered main-deck slots. A null slot is a virtual addable copy.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_copy_selection"
+        )]
+        copy_selection: Option<Vec<Option<String>>>,
+        /// Optional owner choices; native ingress bounds them before dispatch.
+        /// Name-only and server-generated submissions carry no annotations.
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            deserialize_with = "engine::types::card_printing::deserialize_deck_printings"
+        )]
+        printings: Vec<DeckPrinting>,
     },
     /// Generate the next round's pairings. Carries no round: the reducer is the
     /// single authority for which round that is (`DraftSession::next_pairing_round`).
@@ -1993,6 +2105,44 @@ pub struct DraftDeckSubmission {
     /// `validate_limited_deck`.
     #[serde(default)]
     pub commanders: Vec<String>,
+    /// CR 702.139a: the optional companion designation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion: Option<String>,
+    /// Snapshotted with the accepted names. Every accepted resubmission replaces
+    /// this vector, including an empty vector clearing previous owner choices.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "engine::types::card_printing::deserialize_deck_printings"
+    )]
+    pub printings: Vec<DeckPrinting>,
+    /// Exact main-deck printings accepted from the seat's physical pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_printings: Option<Vec<DeckPrinting>>,
+    /// Authoritative physical allocation, present for accepted explicit selections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_copy_partition: Option<AcceptedCopyPartition>,
+}
+
+/// Physical allocation snapshotted when the reducer accepts a deck.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptedCopyPartition {
+    /// One slot per submitted main-deck name. A virtual copy has no pool ID.
+    pub main_slots: Vec<Option<AcceptedPhysicalCopy>>,
+    /// CR 100.4b: unused pool copies in pool order, including the companion.
+    pub sideboard: Vec<AcceptedPhysicalCopy>,
+    /// The designated companion's index in the inclusive sideboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_index: Option<usize>,
+}
+
+/// Identity and optional printing of an accepted physical pool occurrence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptedPhysicalCopy {
+    pub instance_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printing: Option<CardPrinting>,
 }
 
 /// Win/loss record for a player in the draft event.
@@ -2127,6 +2277,80 @@ pub const MAX_DRAFT_DURATION_MS: u32 = 86_400_000;
 
 pub fn valid_draft_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_DRAFT_ID_BYTES && !id.chars().any(char::is_control)
+}
+
+/// Same slot budget as native main-deck lists.
+pub const MAX_DECK_COPY_SELECTION: usize = 500;
+
+/// The workspace allows 1,000 virtual basics in addition to the opened pool.
+/// A four-seat shared-stack cube can put the whole pod's cards in one pool.
+pub use engine::game::deck_loading::MAX_ACCEPTED_LIMITED_SLOTS as MAX_LOCAL_DECK_COPY_SELECTION;
+
+pub fn validate_copy_selection_bounds(
+    selection: &[Option<String>],
+    max_slots: usize,
+) -> Result<(), &'static str> {
+    if selection.len() > max_slots {
+        return Err("SubmitDeck.copy_selection exceeds the slot limit");
+    }
+    if selection.iter().flatten().any(|id| !valid_draft_id(id)) {
+        return Err("SubmitDeck.copy_selection contains an invalid card ID");
+    }
+    Ok(())
+}
+
+/// Bound the wire list while reading it, including null (virtual) slots.
+pub fn deserialize_copy_selection<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<Option<String>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_copy_selection_with_limit(deserializer, MAX_DECK_COPY_SELECTION)
+}
+
+pub fn deserialize_copy_selection_with_limit<'de, D>(
+    deserializer: D,
+    max_slots: usize,
+) -> Result<Option<Vec<Option<String>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct CopySelectionVisitor {
+        max_slots: usize,
+    }
+
+    impl<'de> serde::de::Visitor<'de> for CopySelectionVisitor {
+        type Value = Option<Vec<Option<String>>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an ordered array of draft card IDs or null slots")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            use serde::de::{Error, IgnoredAny};
+
+            let mut selection = Vec::new();
+            while selection.len() < self.max_slots {
+                match seq.next_element()? {
+                    Some(slot) => selection.push(slot),
+                    None => break,
+                }
+            }
+            if selection.len() == self.max_slots && seq.next_element::<IgnoredAny>()?.is_some() {
+                return Err(Error::custom(
+                    "SubmitDeck.copy_selection exceeds the slot limit",
+                ));
+            }
+            validate_copy_selection_bounds(&selection, self.max_slots).map_err(Error::custom)?;
+            Ok(Some(selection))
+        }
+    }
+
+    deserializer.deserialize_seq(CopySelectionVisitor { max_slots })
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2392,6 +2616,95 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retained_draft_submission_finishes_round_trip_in_actions_and_rows() {
+        use super::{DraftAction, DraftConfig, DraftDeckSubmission, DraftSession};
+        use engine::types::player::PlayerId;
+        use serde_json::json;
+
+        let mut printings = Vec::new();
+        for finish in [
+            None,
+            Some(json!(null)),
+            Some(json!({"foil": "future-treatment"})),
+            Some(json!({"foil": 7})),
+            Some(json!("etched")),
+        ] {
+            let mut row = json!({
+                "section":"main_deck", "name":"Eternal Witness", "count":1,
+                "printing":{"set_code":"cmm", "collector_number":"286"},
+            });
+            if let Some(finish) = finish {
+                row["printing"]["finish"] = finish;
+            }
+            printings.push(row);
+        }
+        let submission = json!({
+            "seat":0, "main_deck":vec!["Eternal Witness"; 5],
+            "commanders":[], "printings":printings,
+        });
+        let retained: DraftDeckSubmission = serde_json::from_value(submission.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&retained).unwrap(), submission);
+        let config: DraftConfig = serde_json::from_value(json!({
+            "set_code":"CMM", "kind":"Premier", "cards_per_pack":14, "pack_count":3, "rng_seed":42,
+        }))
+        .unwrap();
+        let mut session = DraftSession::new(config, Vec::new(), "FNISH1".into());
+        session.submitted_decks.insert(PlayerId(0), retained);
+        let stored = serde_json::to_value(&session).unwrap();
+        let restored: DraftSession = serde_json::from_value(stored).unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored.submitted_decks[&PlayerId(0)]).unwrap(),
+            submission,
+        );
+        let frame = json!({"type":"SubmitDeck", "data":submission});
+        let retained: DraftAction = serde_json::from_value(frame.clone()).unwrap();
+        assert_eq!(serde_json::to_value(retained).unwrap(), frame);
+    }
+
+    #[test]
+    fn submitted_printings_wire_compatibility() {
+        use super::{DraftAction, DraftDeckSubmission};
+        let old_data = r#"{"seat":0,"main_deck":["Plains"],"commanders":[]}"#;
+        let annotated_data = r#"{"seat":0,"main_deck":["Plains"],"commanders":[],"printings":[{"section":"main_deck","name":"Plains","count":1,"printing":{"set_code":"lea","collector_number":"001"}}]}"#;
+        for data in [old_data, annotated_data] {
+            let stored: DraftDeckSubmission = serde_json::from_str(data).unwrap();
+            assert_eq!(
+                serde_json::to_string(&stored).unwrap(),
+                data,
+                "stored wire bytes"
+            );
+            let expected = format!(r#"{{"type":"SubmitDeck","data":{data}}}"#);
+            for frame in [
+                expected.clone(),
+                format!(r#"{{"data":{data},"type":"SubmitDeck"}}"#),
+            ] {
+                let action: DraftAction = serde_json::from_str(&frame).unwrap();
+                assert_eq!(
+                    serde_json::to_string(&action).unwrap(),
+                    expected,
+                    "action wire bytes"
+                );
+            }
+        }
+        let explicit_empty = r#"{"seat":0,"main_deck":["Plains"],"commanders":[],"printings":[]}"#;
+        let stored: DraftDeckSubmission = serde_json::from_str(explicit_empty).unwrap();
+        assert_eq!(
+            serde_json::to_string(&stored).unwrap(),
+            old_data,
+            "empty sidecar preserves old stored bytes"
+        );
+        let action: DraftAction = serde_json::from_str(&format!(
+            r#"{{"type":"SubmitDeck","data":{explicit_empty}}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_string(&action).unwrap(),
+            format!(r#"{{"type":"SubmitDeck","data":{old_data}}}"#),
+            "empty sidecar preserves old action bytes"
+        );
+    }
+
     /// THE PUBLISHED CAPABILITY AND THE REFUSAL ARE ONE ANSWER.
     ///
     /// `allowed_set_layouts` is what the setup page renders; `validate_source`
@@ -3093,24 +3406,52 @@ mod tests {
         }
     }
 
+    /// `DraftStatus::ALL` must list every status once, in the form of
+    /// `draft_kind_all_lists_every_variant`. The `match` has no wildcard, so a
+    /// new status is a compile error here; the array type fixes the length;
+    /// and the sorted indices, derived from `DraftStatus::ALL.len()`, catch a
+    /// duplicate, or a status left out while a later one is listed.
+    #[test]
+    fn draft_status_all_lists_every_variant() {
+        fn index_of(status: DraftStatus) -> usize {
+            match status {
+                DraftStatus::Lobby => 0,
+                DraftStatus::Drafting => 1,
+                DraftStatus::Review => 2,
+                DraftStatus::Paused => 3,
+                DraftStatus::Deckbuilding => 4,
+                DraftStatus::Pairing => 5,
+                DraftStatus::MatchInProgress => 6,
+                DraftStatus::RoundComplete => 7,
+                DraftStatus::Complete => 8,
+                DraftStatus::Abandoned => 9,
+            }
+        }
+        let mut indices: Vec<usize> = DraftStatus::ALL.into_iter().map(index_of).collect();
+        // Reach: the fold saw the array. An empty array would pass the
+        // equality below without covering anything.
+        assert!(!indices.is_empty());
+        indices.sort_unstable();
+        assert_eq!(
+            indices,
+            (0..DraftStatus::ALL.len()).collect::<Vec<_>>(),
+            "DraftStatus::ALL must list every variant exactly once"
+        );
+    }
+
     #[test]
     fn serde_roundtrip_draft_status() {
-        let statuses = [
-            DraftStatus::Lobby,
-            DraftStatus::Drafting,
-            DraftStatus::Paused,
-            DraftStatus::Deckbuilding,
-            DraftStatus::Pairing,
-            DraftStatus::MatchInProgress,
-            DraftStatus::RoundComplete,
-            DraftStatus::Complete,
-            DraftStatus::Abandoned,
-        ];
-        for status in statuses {
+        for status in DraftStatus::ALL {
             let json = serde_json::to_string(&status).unwrap();
             let back: DraftStatus = serde_json::from_str(&json).unwrap();
             assert_eq!(status, back);
         }
+        // Reach: the fold covers Review, and Review keeps its wire name.
+        assert!(DraftStatus::ALL.contains(&DraftStatus::Review));
+        assert_eq!(
+            serde_json::to_string(&DraftStatus::Review).unwrap(),
+            "\"Review\""
+        );
     }
 
     #[test]
@@ -3171,6 +3512,41 @@ mod tests {
     #[test]
     fn spectator_visibility_default_is_public() {
         assert_eq!(SpectatorVisibility::default(), SpectatorVisibility::Public);
+    }
+
+    // CR 305.6: a color's basic source is the plain basic when the event
+    // authorizes it, else the snow-covered basic of the same basic land type
+    // (CR 205.4g), else none.
+    #[test]
+    fn a_basic_resolves_to_the_authorized_basic_of_its_type() {
+        let addable = |policy, custom: &[&str]| DeckAddableCards {
+            policy,
+            custom: custom.iter().map(|name| (*name).to_string()).collect(),
+        };
+        let snow_only = addable(DeckAddableCardPolicy::CustomOnly, &["Snow-Covered Swamp"]);
+        assert_eq!(
+            snow_only.authorized_basic_source("Swamp"),
+            Some("Snow-Covered Swamp")
+        );
+        assert_eq!(
+            snow_only.authorized_basic_source("Snow-Covered Swamp"),
+            Some("Snow-Covered Swamp")
+        );
+        assert_eq!(snow_only.authorized_basic_source("Island"), None);
+        assert_eq!(snow_only.authorized_basic_source("Wastes"), None);
+
+        let plain_only = addable(DeckAddableCardPolicy::CustomOnly, &["Island"]);
+        assert_eq!(
+            plain_only.authorized_basic_source("Snow-Covered Island"),
+            Some("Island")
+        );
+
+        let standard = DeckAddableCards::standard_basics();
+        for basic in STANDARD_BASIC_LANDS {
+            assert_eq!(standard.authorized_basic_source(basic), Some(*basic));
+        }
+        // Not a basic land: no source.
+        assert_eq!(standard.authorized_basic_source("Academy Ruins"), None);
     }
 
     #[test]

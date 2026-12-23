@@ -1,3 +1,6 @@
+// The auto-trait (`Send`) proof for the im-backed `GameState` exceeds the default
+// recursion limit of 128 (a future-incompatibility error on newer toolchains).
+#![recursion_limit = "512"]
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::Read;
@@ -18,7 +21,7 @@ use engine::types::game_state::{
 };
 use engine::types::identifiers::{CardId, ObjectId};
 use engine::types::log::{LogCategory, LogSegment};
-use engine::types::mana::{ManaColor, ManaType};
+use engine::types::mana::{ManaColor, ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use phase_ai::auto_play::{run_ai_actions, run_ai_actions_bounded, run_driver_loop, DriverExit};
@@ -131,6 +134,234 @@ fn saved_cosmic_crucible_mana_prompt_uses_an_issued_action_and_advances() {
     );
 }
 
+/// Saved positions mtg-bot's judge rated as clear mistakes (pattern "Timing: Priority"): the AI
+/// used a deferrable ability in its own upkeep or draw step, with an empty stack, instead of
+/// waiting for its precombat main phase. Returns the state, the acting seat, and that ability's
+/// activation, which the position must still offer (the reach guard).
+fn judged_early_activation(
+    gz: &[u8],
+    phase: Phase,
+    source_name: &str,
+) -> (engine::types::game_state::GameState, PlayerId, GameAction) {
+    let state = load_saved_game_state(&gunzip_fixture(gz)).expect("judged position deserializes");
+    let player = state.active_player;
+    assert_eq!(
+        state.phase, phase,
+        "reach: the capture is in the judged step"
+    );
+    assert!(state.stack.is_empty(), "reach: the stack is empty");
+    assert!(
+        matches!(state.waiting_for, WaitingFor::Priority { player: holder } if holder == player),
+        "reach: the active player holds priority"
+    );
+    let activation = engine::ai_support::AiDecisionContract::issue(&state, player)
+        .candidates
+        .into_iter()
+        .map(|candidate| candidate.action)
+        .find(|action| {
+            matches!(action, GameAction::ActivateAbility { source_id, .. }
+            if state.objects[source_id].name == source_name)
+        })
+        .unwrap_or_else(|| panic!("reach: {source_name}'s activation is offered"));
+    (state, player, activation)
+}
+
+/// The root ranking the chooser samples from (CR 117.3a: the AI holds priority) must put
+/// passing above the early activation, at the four-seat Hard configuration the games ran at.
+fn assert_pass_outranks(
+    state: &engine::types::game_state::GameState,
+    player: PlayerId,
+    activation: &GameAction,
+    message: &str,
+) {
+    let config = phase_ai::config::create_config_for_players(
+        AiDifficulty::Hard,
+        Platform::Native,
+        state.players.len() as u8,
+    )
+    .into_measurement(42);
+    let scores = phase_ai::score_candidates(state, player, &config);
+    let score = |action: &GameAction| {
+        scores
+            .iter()
+            .find(|(candidate, _)| candidate == action)
+            .map(|(_, score)| *score)
+            .unwrap_or_else(|| panic!("reach: {action:?} is scored"))
+    };
+    assert!(
+        score(&GameAction::PassPriority) > score(activation),
+        "{message}: {scores:?}"
+    );
+}
+
+/// Cryptbreaker ("{1}{B}, {T}, Discard a card: Create a 2/2 black Zombie creature token.") in
+/// the AI's own draw step, with nothing happening as the main phase begins that an activation
+/// now could change: the mana and card stay available for it there, and passing must rank first.
+#[test]
+fn judged_cryptbreaker_draw_step_activation_waits_for_the_main_phase() {
+    let (state, player, activation) = judged_early_activation(
+        include_bytes!("../fixtures/scenarios/judged-cryptbreaker-draw-step.json.gz"),
+        Phase::Draw,
+        "Cryptbreaker",
+    );
+    assert_pass_outranks(
+        &state,
+        player,
+        &activation,
+        "the AI must not activate Cryptbreaker in its draw step",
+    );
+}
+
+/// Karn's Bastion ("{4}, {T}: Proliferate.") in the AI's own upkeep at 14 life of 40: low life
+/// alone gives no reason to act before the main phase, since no opponent attacks first, and
+/// passing must rank first.
+#[test]
+fn judged_karns_bastion_upkeep_activation_waits_at_low_life() {
+    let (state, player, activation) = judged_early_activation(
+        include_bytes!("../fixtures/scenarios/judged-karns-bastion-upkeep.json.gz"),
+        Phase::Upkeep,
+        "Karn's Bastion",
+    );
+    assert_eq!(
+        state.players[player.0 as usize].life, 14,
+        "reach: the AI is below 40% of 40"
+    );
+    assert_pass_outranks(
+        &state,
+        player,
+        &activation,
+        "the AI must not activate Karn's Bastion in its upkeep",
+    );
+}
+
+/// Staff of Domination ("{2}, {T}: You gain 1 life.") in the AI's own upkeep, with two
+/// Mountains untapped. With {C}{C} of activation-only mana floating (Thran Turbine's "This
+/// mana can't be spent to cast spells"), activating now spends mana that empties as the step
+/// ends (CR 500.5), so the production root score must not carry the patience hold it carries
+/// when only the lands could pay.
+#[test]
+fn floating_upkeep_mana_is_not_held_for_the_main_phase() {
+    use engine::types::mana::ManaRestriction;
+    let margin = |floating: bool| {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::Upkeep);
+        let staff = scenario
+            .add_artifact_from_oracle(P0, "Staff of Domination", "{2}, {T}: You gain 1 life.")
+            .id();
+        scenario.add_basic_land(P0, ManaColor::Red);
+        scenario.add_basic_land(P0, ManaColor::Red);
+        if floating {
+            scenario.with_mana_pool(
+                P0,
+                vec![
+                    ManaUnit::new(
+                        ManaType::Colorless,
+                        ObjectId(9_900),
+                        false,
+                        vec![ManaRestriction::OnlyForActivation]
+                    );
+                    2
+                ],
+            );
+        }
+        let runner = scenario.build();
+        let state = runner.state();
+        assert!(
+            matches!(state.waiting_for, WaitingFor::Priority { player } if player == P0)
+                && state.active_player == P0
+                && state.stack.is_empty(),
+            "reach: P0 holds priority in its own upkeep with an empty stack"
+        );
+        let config = create_config(AiDifficulty::Hard, Platform::Native).into_measurement(42);
+        let scores = phase_ai::score_candidates(state, P0, &config);
+        let score = |pick: &dyn Fn(&GameAction) -> bool| {
+            scores
+                .iter()
+                .find(|(action, _)| pick(action))
+                .map(|(_, score)| *score)
+                .unwrap_or_else(|| panic!("reach: candidate scored in {scores:?}"))
+        };
+        score(
+            &|action| matches!(action, GameAction::ActivateAbility { source_id, .. } if *source_id == staff),
+        ) - score(&|action| matches!(action, GameAction::PassPriority))
+    };
+    let (held, floating) = (margin(false), margin(true));
+    assert!(
+        floating > held,
+        "floating mana must lift the activation's margin over passing: held {held}, floating {floating}"
+    );
+}
+
+/// Words of Worship ("{1}: The next time you would draw a card this turn, you gain 5 life
+/// instead.") in the AI's own upkeep after Phyrexian Arena's trigger, with one Plains untapped.
+/// CR 614.4: the replacement must exist before the draw step's draw, so the production root
+/// score must not carry the patience hold there. The reference is the same board with one
+/// colorless mana floating, which stands patience down through its own escape hatch, so the
+/// two margins must agree. (The draw-step control, where the replacement is held, is pinned at
+/// the policy level in `activation_patience_repro.rs`.)
+#[test]
+fn a_draw_replacement_is_not_held_in_the_upkeep() {
+    let margin = |phase: Phase, floating: bool| {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(phase);
+        scenario.add_enchantment_from_oracle(
+            P0,
+            "Phyrexian Arena",
+            "At the beginning of your upkeep, you draw a card and you lose 1 life.",
+        );
+        let words = scenario
+            .add_enchantment_from_oracle(
+                P0,
+                "Words of Worship",
+                "{1}: The next time you would draw a card this turn, you gain 5 life instead.",
+            )
+            .id();
+        scenario.add_basic_land(P0, ManaColor::White);
+        // A library, so the draw the replacement skips isn't a draw from an empty library.
+        scenario.with_library_top(P0, &["Plains"; 5]);
+        if floating {
+            scenario.with_mana_pool(
+                P0,
+                vec![ManaUnit::new(
+                    ManaType::Colorless,
+                    ObjectId(9_900),
+                    false,
+                    vec![],
+                )],
+            );
+        }
+        let runner = scenario.build();
+        let state = runner.state();
+        assert!(
+            matches!(state.waiting_for, WaitingFor::Priority { player } if player == P0)
+                && state.active_player == P0
+                && state.stack.is_empty(),
+            "reach: P0 holds priority in its own {phase:?} with an empty stack"
+        );
+        let config = create_config(AiDifficulty::Hard, Platform::Native).into_measurement(42);
+        let scores = phase_ai::score_candidates(state, P0, &config);
+        let score = |pick: &dyn Fn(&GameAction) -> bool| {
+            scores
+                .iter()
+                .find(|(action, _)| pick(action))
+                .map(|(_, score)| *score)
+                .unwrap_or_else(|| panic!("reach: candidate scored in {scores:?}"))
+        };
+        score(
+            &|action| matches!(action, GameAction::ActivateAbility { source_id, .. } if *source_id == words),
+        ) - score(&|action| matches!(action, GameAction::PassPriority))
+    };
+    // At Hard a patience hold would move the root margin by its full -1.68 verdict (the search
+    // root applies ActivationPatience unweighted) and lift Pass by the held line's continuation;
+    // with the draw replacement exempt, neither board is held, so the floating-mana reference
+    // must agree with the unfloated board well inside that.
+    let held = margin(Phase::Upkeep, true) - margin(Phase::Upkeep, false);
+    assert!(
+        held.abs() < 0.08,
+        "the upkeep must not hold the draw replacement (reference minus board: {held})"
+    );
+}
+
 #[test]
 fn scenario_prefers_opponent_target_over_self() {
     let mut runner = GameScenario::new().build();
@@ -152,6 +383,7 @@ fn scenario_prefers_opponent_target_over_self() {
             current_slot: 0,
             selected_slots: Vec::new(),
             current_legal_targets: vec![TargetRef::Player(P0), TargetRef::Player(P1)],
+            repair: None,
         },
         source_id: None,
         description: None,
@@ -225,6 +457,7 @@ fn scenario_blocks_lethal_attack_when_a_block_exists() {
             blocker_constraints: Default::default(),
             must_be_blocked_targets: Default::default(),
             block_capacities: Default::default(),
+            block_draft_rooms: Default::default(),
         };
     }
 
@@ -263,7 +496,11 @@ fn scenario_multiplayer_attacks_to_finish_exposed_player() {
         };
     }
 
-    let config = create_config(AiDifficulty::VeryHard, Platform::Native);
+    // Measurement mode: this assertion is about the attack a deterministic search
+    // finds, not about how much of that search fits in the wall-clock budget. A
+    // loaded CI shard can expire `AI_SEARCH_TIME_BUDGET_MS` mid-search, which
+    // degrades the action to "declined to attack" and fakes a regression.
+    let config = create_config(AiDifficulty::VeryHard, Platform::Native).into_measurement(14);
     let mut rng = SmallRng::seed_from_u64(14);
     let action = choose_action(runner.state(), P0, &config, &mut rng);
 
@@ -358,6 +595,7 @@ fn scenario_bounded_ai_sequence_progresses_without_panicking() {
             blocker_constraints: Default::default(),
             must_be_blocked_targets: Default::default(),
             block_capacities: Default::default(),
+            block_draft_rooms: Default::default(),
         };
     }
 
@@ -1237,46 +1475,54 @@ fn assert_no_fallback_cancel(run: &phase_ai::auto_play::AiActionsRun, what: &str
                 if matches!(**action, GameAction::CancelCast)
         ),
         "{what}: AI dead-ended on an unapplied fallback CancelCast ({:?})",
-        &run.stop,
+        run.stop,
     );
 }
 
 /// V3 sibling (mana-first, formerly the "no-witness" dead-end): board with
-/// exactly 3 artifacts (Mox + one plain artifact + Claws — itself an artifact),
-/// so EVERY eligible sacrifice would drop the artifact count to 2 → Metalcraft
-/// off. CR 601.2g pays {1} from the Mox on the INTACT 3-artifact board BEFORE the
-/// sacrifice, so the Claws activation is LEGAL and the AI loop completes it
-/// without dead-ending. REVERT-FAILING: reverting the mana-first detour restores
-/// the sacrifice-first ordering, where `can_pay` is rejected (or the activation
-/// dead-ends), so `legal_actions` no longer surfaces the Claws activation — the
-/// `activation_legal_for` precondition below is what fails, and the pending-cost
-/// loop then escapes through `fallback_action`'s `CancelCast`, which
-/// [`assert_no_fallback_cancel`] catches. (That branch used to `debug_assert!`
-/// with the message "AI fallback reached during pending cast …"; that string no
-/// longer exists — the surviving `tracing::error!` reads "AI fallback cancelled
-/// an uncompletable cast".)
+/// exactly 3 artifacts (printed Mox Opal + one plain artifact + printed Claws of
+/// Gix — itself an artifact), so sacrificing ANY artifact drops the artifact
+/// count to 2 → Metalcraft off. Mox Opal produces mana on the intact 3-artifact
+/// board before the player pays Claws' costs (CR 601.2g + CR 602.2b), and Phase
+/// spends that mana before opening the sacrifice prompt (CR 601.2h + CR 602.2b),
+/// so the Claws activation is legal and the AI loop completes it without
+/// dead-ending. REVERT-FAILING: reverting the
+/// mana-first detour restores sacrifice-before-mana ordering, where the
+/// post-activation sacrifice prompt opens with Mox still untapped (and, if the
+/// remaining {1} became unpayable, `activation_legal_for` drops the activation);
+/// the manifest below is what fails, and the pending-cost loop then escapes
+/// through `fallback_action`'s `CancelCast`, which [`assert_no_fallback_cancel`]
+/// catches. (That branch used to `debug_assert!` with the message "AI fallback
+/// reached during pending cast …"; that string no longer exists — the surviving
+/// `tracing::error!` reads "AI fallback cancelled an uncompletable cast".)
+///
+/// Ajani's Pridemate is a non-artifact lifegain payoff that makes the activation
+/// worth choosing under VeryHard search once a paid mana leg commits the
+/// activation and removes the old post-payment `CancelCast` escape. Because it is
+/// also an eligible non-artifact sacrifice, the test asserts the payment order
+/// directly from the post-activation state: Mox is already tapped (the spent
+/// mana leg), the committed sacrifice prompt is open, then the AI selects an
+/// artifact and puts the Claws ability on the stack while the Pridemate remains.
 #[test]
 fn scenario_claws_of_gix_mana_first_board_proposes_and_completes() {
+    use engine::database::CardDatabase;
+    use engine::game::scenario_db::GameScenarioDbExt;
+    use engine::types::zones::Zone;
+
+    let db = CardDatabase::from_integration_fixture_cached().expect("integration card fixture");
     let mut scenario = GameScenario::new();
-    {
-        let mut mox = scenario.add_creature(P0, "Mox Opal", 0, 0);
-        mox.as_artifact();
-        mox.with_ability_definition(metalcraft_mox_def());
-    }
-    // One plain artifact; with the Mox and the (artifact) Claws this is exactly
-    // 3 artifacts. Sacrificing ANY of the three drops the count to 2 → no
-    // Metalcraft → the {1} leg would be unpayable AFTER the sacrifice, but the
+    let mox = scenario.add_real_card(P0, "Mox Opal", Zone::Battlefield, &db);
+    // One plain artifact; with the printed Mox and printed Claws this is
+    // exactly 3 artifacts. Sacrificing ANY artifact drops the count to 2 → no
+    // Metalcraft → its {1} leg would be unpayable AFTER the sacrifice, but the
     // mana-first detour pays it on the intact board before that.
-    {
+    let plain_artifact = {
         let mut a = scenario.add_creature(P0, "Artifact 0", 0, 1);
         a.as_artifact();
-    }
-    let claws = {
-        let mut claws = scenario.add_creature(P0, "Claws of Gix", 0, 1);
-        claws.as_artifact();
-        claws.with_ability_definition(claws_of_gix_def());
-        claws.id()
+        a.id()
     };
+    let claws = scenario.add_real_card(P0, "Claws of Gix", Zone::Battlefield, &db);
+    let priddemate = scenario.add_real_card(P0, "Ajani's Pridemate", Zone::Battlefield, &db);
 
     let mut runner = scenario.build();
     {
@@ -1287,7 +1533,8 @@ fn scenario_claws_of_gix_mana_first_board_proposes_and_completes() {
         state.waiting_for = WaitingFor::Priority { player: P0 };
     }
 
-    // The activation is now legal because the {1} is paid on the intact board.
+    // The activation is legal on the intact board; the payment-order assertions
+    // below carry the mana-first proof directly.
     assert!(
         activation_legal_for(runner.state(), claws),
         "mana-first pays {{1}} on the intact 3-artifact board → Claws activation must be legal"
@@ -1307,20 +1554,105 @@ fn scenario_claws_of_gix_mana_first_board_proposes_and_completes() {
         &ai_session,
     );
     assert_no_fallback_cancel(&results, "mana-first board must not dead-end the AI loop");
-    // Positive half: "completes" must mean the activation actually happened, not
-    // merely that nothing cancelled. Without it the test would also pass on a board
-    // the AI simply passes priority on — which is what the witness sibling does.
+    // Positive half: VeryHard must choose the Claws activation at priority.
+    let activation = results
+        .results
+        .first()
+        .expect("the AI loop must take an action");
     assert!(
-        results
-            .results
-            .iter()
-            .any(|r| matches!(r.action, GameAction::ActivateAbility { .. })),
+        matches!(
+            activation.action,
+            GameAction::ActivateAbility { source_id, .. } if source_id == claws
+        ),
         "mana-first board must ACTIVATE the Claws (actions: {:?})",
         results
             .results
             .iter()
             .map(|r| &r.action)
             .collect::<Vec<_>>(),
+    );
+
+    // Manifest of the mana-first ordering: the {1} is already paid from Mox
+    // when the committed sacrifice prompt opens.
+    let after_activation = &activation.state;
+    assert!(
+        after_activation.objects[&mox].tapped,
+        "the {{1}} leg must be paid from Mox before the sacrifice prompt opens"
+    );
+    assert_eq!(
+        after_activation.players[P0.0 as usize].mana_pool.total(),
+        0,
+        "the {{1}} produced by the tapped Mox must already be spent at the sacrifice prompt"
+    );
+    assert!(
+        matches!(
+            after_activation.waiting_for,
+            WaitingFor::PayCost {
+                kind: engine::types::game_state::PayCostKind::Sacrifice,
+                ..
+            }
+        ),
+        "expected the post-mana sacrifice cost prompt, got {:?}",
+        after_activation.waiting_for
+    );
+    assert!(
+        after_activation
+            .waiting_for
+            .pending_cast_ref()
+            .is_some_and(|pending| pending.activation_cost_committed),
+        "the paid mana leg commits the activation at the sacrifice prompt"
+    );
+    assert!(
+        !after_activation.allows_cancel_cast,
+        "the committed sacrifice prompt must not publish cancellation"
+    );
+
+    // The AI must then pay with an artifact and put the Claws ability on the
+    // stack, rather than stalling at the committed cost prompt.
+    let sacrifice = results
+        .results
+        .get(1)
+        .expect("the AI must answer the sacrifice prompt");
+    let GameAction::SelectCards { cards } = &sacrifice.action else {
+        panic!(
+            "expected SelectCards for the sacrifice cost, got {:?}",
+            sacrifice.action
+        );
+    };
+    assert_eq!(cards.len(), 1, "exactly one permanent is sacrificed");
+    let chosen = cards[0];
+    let chosen_object = after_activation
+        .objects
+        .get(&chosen)
+        .expect("the sacrificed permanent exists");
+    assert!(
+        chosen_object
+            .card_types
+            .core_types
+            .contains(&CoreType::Artifact),
+        "the AI must sacrifice an artifact, not the nonartifact Pridemate"
+    );
+    assert!(
+        [mox, plain_artifact, claws].contains(&chosen),
+        "the sacrifice must be one of the three artifacts"
+    );
+    assert_ne!(chosen, priddemate);
+    assert_eq!(
+        sacrifice.state.objects[&chosen].zone,
+        Zone::Graveyard,
+        "the selected artifact was sacrificed"
+    );
+    assert_eq!(
+        sacrifice.state.objects[&priddemate].zone,
+        Zone::Battlefield,
+        "the lifegain payoff remains on the battlefield"
+    );
+    assert!(
+        sacrifice.state.stack.iter().any(|entry| matches!(
+            &entry.kind,
+            StackEntryKind::ActivatedAbility { source_id, .. } if *source_id == claws
+        )),
+        "the Claws activation is on the stack after paying the sacrifice"
     );
 }
 
@@ -2548,4 +2880,252 @@ fn dandan_shared_pile_ai_pair_both_act_and_draw() {
         pile_before - drew.values().sum::<usize>(),
         "every draw came out of the one pile"
     );
+}
+
+#[test]
+fn ai_survives_combat_with_mirris_one_blocker_cap() {
+    use engine::database::CardDatabase;
+    use engine::game::scenario_db::GameScenarioDbExt;
+    use engine::types::zones::Zone;
+
+    let db = CardDatabase::from_integration_fixture_cached().expect("integration card fixture");
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain).with_life(P1, 4);
+    let mirri = scenario.add_real_card(P0, "Mirri, Weatherlight Duelist", Zone::Battlefield, &db);
+    let bear = scenario.add_real_card(P0, "Grizzly Bears", Zone::Battlefield, &db);
+    let nighthawks =
+        [(); 2].map(|()| scenario.add_real_card(P1, "Vampire Nighthawk", Zone::Battlefield, &db));
+
+    let mut runner = scenario.build();
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[
+            (mirri, AttackTarget::Player(P1)),
+            (bear, AttackTarget::Player(P1)),
+        ])
+        .expect("declare both attackers");
+    assert_eq!(runner.state().stack.len(), 1);
+    assert_eq!(runner.state().stack[0].source_id, mirri);
+    runner.resolve_top();
+    assert!(runner.state().stack.is_empty());
+    for _ in 0..2 {
+        if !matches!(runner.state().waiting_for, WaitingFor::Priority { .. }) {
+            break;
+        }
+        runner.pass_holding_team().expect("pass toward blockers");
+    }
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::DeclareBlockers { player: P1, .. }
+    ));
+
+    let config = create_config(AiDifficulty::VeryHard, Platform::Native);
+    let action = choose_action(
+        runner.state(),
+        P1,
+        &config,
+        &mut SmallRng::seed_from_u64(314),
+    )
+    .expect("AI must choose a blocker declaration");
+    let GameAction::DeclareBlockers { assignments } = &action else {
+        panic!("expected a blocker declaration, got {action:?}");
+    };
+    let [(blocker, _)] = assignments.as_slice() else {
+        panic!("expected one blocker under Mirri's cap, got {assignments:?}");
+    };
+    assert!(nighthawks.contains(blocker));
+    runner.act(action).expect("AI block must be legal");
+
+    runner.combat_damage();
+    assert_eq!(runner.state().phase, Phase::EndCombat);
+    assert!(runner.life(P1) > 0);
+}
+
+#[test]
+fn ai_spends_mirris_one_blocker_on_the_lethal_attacker() {
+    use engine::database::CardDatabase;
+    use engine::game::scenario_db::GameScenarioDbExt;
+    use engine::types::zones::Zone;
+
+    let db = CardDatabase::from_integration_fixture_cached().expect("integration card fixture");
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain).with_life(P1, 4);
+    let mirri = scenario.add_real_card(P0, "Mirri, Weatherlight Duelist", Zone::Battlefield, &db);
+    let firecat = scenario.add_real_card(P0, "Regathan Firecat", Zone::Battlefield, &db);
+    let rats = [(); 2].map(|()| scenario.add_real_card(P1, "Typhoid Rats", Zone::Battlefield, &db));
+
+    let mut runner = scenario.build();
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[
+            (mirri, AttackTarget::Player(P1)),
+            (firecat, AttackTarget::Player(P1)),
+        ])
+        .expect("declare both attackers");
+    assert_eq!(runner.state().stack.len(), 1);
+    assert_eq!(runner.state().stack[0].source_id, mirri);
+    runner.resolve_top();
+    assert!(runner.state().stack.is_empty());
+    for _ in 0..2 {
+        if !matches!(runner.state().waiting_for, WaitingFor::Priority { .. }) {
+            break;
+        }
+        runner.pass_holding_team().expect("pass toward blockers");
+    }
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::DeclareBlockers { player: P1, .. }
+    ));
+
+    let config = create_config(AiDifficulty::VeryHard, Platform::Native);
+    let action = choose_action(
+        runner.state(),
+        P1,
+        &config,
+        &mut SmallRng::seed_from_u64(314),
+    )
+    .expect("AI must choose a blocker declaration");
+    let GameAction::DeclareBlockers { assignments } = &action else {
+        panic!("expected a blocker declaration, got {action:?}");
+    };
+    let [(blocker, attacker)] = assignments.as_slice() else {
+        panic!("expected one blocker under Mirri's cap, got {assignments:?}");
+    };
+    assert!(rats.contains(blocker));
+    assert_eq!(*attacker, firecat);
+    runner.act(action).expect("AI block must be legal");
+
+    runner.combat_damage();
+    assert_eq!(runner.state().phase, Phase::EndCombat);
+    assert_eq!(runner.life(P1), 1);
+}
+
+#[test]
+fn ai_blocks_both_attackers_with_one_rat_to_avoid_lethal_poison() {
+    use engine::database::CardDatabase;
+    use engine::game::scenario_db::GameScenarioDbExt;
+    use engine::types::zones::Zone;
+
+    let db = CardDatabase::from_integration_fixture_cached().expect("integration card fixture");
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain).with_life(P1, 3);
+    let mirri = scenario.add_real_card(P0, "Mirri, Weatherlight Duelist", Zone::Battlefield, &db);
+    let flensermite = scenario.add_real_card(P0, "Flensermite", Zone::Battlefield, &db);
+    let rats = [(); 2].map(|()| scenario.add_real_card(P1, "Typhoid Rats", Zone::Battlefield, &db));
+
+    scenario.add_real_card(P1, "Brave the Sands", Zone::Battlefield, &db);
+
+    let mut runner = scenario.build();
+    runner.state_mut().players[P1.0 as usize].poison_counters = 9;
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[
+            (mirri, AttackTarget::Player(P1)),
+            (flensermite, AttackTarget::Player(P1)),
+        ])
+        .expect("declare both attackers");
+    assert_eq!(runner.state().stack.len(), 1);
+    assert_eq!(runner.state().stack[0].source_id, mirri);
+    runner.resolve_top();
+    assert!(runner.state().stack.is_empty());
+    for _ in 0..2 {
+        if !matches!(runner.state().waiting_for, WaitingFor::Priority { .. }) {
+            break;
+        }
+        runner.pass_holding_team().expect("pass toward blockers");
+    }
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::DeclareBlockers { player: P1, .. }
+    ));
+
+    let config = create_config(AiDifficulty::VeryHard, Platform::Native);
+    let action = choose_action(
+        runner.state(),
+        P1,
+        &config,
+        &mut SmallRng::seed_from_u64(314),
+    )
+    .expect("AI must choose a blocker declaration");
+    let GameAction::DeclareBlockers { assignments } = &action else {
+        panic!("expected a blocker declaration, got {action:?}");
+    };
+    let [(blocker, first), (other_blocker, second)] = assignments.as_slice() else {
+        panic!("expected two assignments under Mirri's cap, got {assignments:?}");
+    };
+    assert!(rats.contains(blocker));
+    assert_eq!(blocker, other_blocker);
+    assert!([(*first, *second), (*second, *first)].contains(&(mirri, flensermite)));
+    let blocker = *blocker;
+    runner.act(action).expect("AI block must be legal");
+
+    runner.combat_damage();
+    assert_eq!(runner.state().phase, Phase::EndCombat);
+    // CR 509.1h: Flensermite stays blocked after Mirri kills the Rat in first strike.
+    assert_eq!(runner.life(P1), 3);
+    assert_eq!(runner.state().players[P1.0 as usize].poison_counters, 9);
+    assert_eq!(runner.state().objects[&blocker].zone, Zone::Graveyard);
+}
+
+#[test]
+fn ai_blocks_double_strike_attacker_to_avoid_lethal_toxic() {
+    use engine::database::CardDatabase;
+    use engine::game::scenario_db::GameScenarioDbExt;
+    use engine::types::zones::Zone;
+
+    let db = CardDatabase::from_integration_fixture_cached().expect("integration card fixture");
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain).with_life(P1, 6);
+    let mirri = scenario.add_real_card(P0, "Mirri, Weatherlight Duelist", Zone::Battlefield, &db);
+    let duelist = scenario.add_real_card(P0, "Jawbone Duelist", Zone::Battlefield, &db);
+    let queen = scenario.add_real_card(P1, "Hornet Queen", Zone::Battlefield, &db);
+
+    let mut runner = scenario.build();
+    runner.state_mut().players[P1.0 as usize].poison_counters = 8;
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[
+            (mirri, AttackTarget::Player(P1)),
+            (duelist, AttackTarget::Player(P1)),
+        ])
+        .expect("declare both attackers");
+    assert_eq!(runner.state().stack.len(), 1);
+    assert_eq!(runner.state().stack[0].source_id, mirri);
+    runner.resolve_top();
+    assert!(runner.state().stack.is_empty());
+    for _ in 0..2 {
+        if !matches!(runner.state().waiting_for, WaitingFor::Priority { .. }) {
+            break;
+        }
+        runner.pass_holding_team().expect("pass toward blockers");
+    }
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::DeclareBlockers { player: P1, .. }
+    ));
+
+    let config = create_config(AiDifficulty::VeryHard, Platform::Native);
+    let action = choose_action(
+        runner.state(),
+        P1,
+        &config,
+        &mut SmallRng::seed_from_u64(314),
+    )
+    .expect("AI must choose a blocker declaration");
+    let GameAction::DeclareBlockers { assignments } = &action else {
+        panic!("expected a blocker declaration, got {action:?}");
+    };
+    assert_eq!(
+        assignments.as_slice(),
+        &[(queen, duelist)],
+        "Hornet Queen must block Jawbone Duelist to prevent lethal poison"
+    );
+    runner.act(action).expect("AI block must be legal");
+
+    runner.combat_damage();
+    assert_eq!(runner.state().phase, Phase::EndCombat);
+    assert_eq!(runner.life(P1), 3);
+    let defender = &runner.state().players[P1.0 as usize];
+    assert_eq!(defender.poison_counters, 8);
+    assert!(!defender.is_eliminated);
 }

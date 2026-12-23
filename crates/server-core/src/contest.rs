@@ -204,6 +204,12 @@ impl GameSession {
         self.contest.last_progress = None;
     }
 
+    /// Whether this session's contest driver holds its claim: from a claim
+    /// until its release, through the driver's terminal retries.
+    pub fn contest_driver_claimed(&self) -> bool {
+        self.contest.driver_running
+    }
+
     /// Submit a click from the seat that owns `player_token`. The sender is
     /// resolved from the authenticated token and the instant from the server
     /// clock — nothing about timing or identity is taken from the payload.
@@ -461,9 +467,16 @@ impl GameSession {
     /// A restored session cannot continue a contest: its clock epoch is gone.
     /// Cancel it so the game resumes instead of waiting on a timer that no longer
     /// means anything.
-    pub fn cancel_contest_after_restore(&mut self) {
+    ///
+    /// # Errors
+    /// Rejects the candidate if its journal lacks restore capacity before or
+    /// after settlement. Discard the session on error.
+    pub fn cancel_contest_after_restore(&mut self) -> Result<(), String> {
+        self.state
+            .refuse_exhausted_rules_journal()
+            .map_err(|error| error.to_string())?;
         if !self.contest_active() {
-            return;
+            return Ok(());
         }
         let now = self.contest.clock.now_ms();
         let mut events = Vec::new();
@@ -474,10 +487,14 @@ impl GameSession {
             now,
             &mut events,
         );
+        self.state
+            .refuse_exhausted_rules_journal()
+            .map_err(|error| error.to_string())?;
         self.publish_contest_step(step, events);
         // Nobody is attached to receive this transition; a reconnecting client is
         // sent the full state instead.
         self.contest.outbox.clear();
+        Ok(())
     }
 
     /// Turn a contest step into a broadcastable transition. `Unchanged` steps and
@@ -698,6 +715,22 @@ mod tests {
         }
     }
 
+    /// Start the contest on an explicit host clock and return the instant at
+    /// which it is `Active`.
+    ///
+    /// A test that starts the contest and then sleeps races the engine's
+    /// inactivity deadline: on a starved runner a 10 ms sleep can overshoot the
+    /// 400 ms timeout, and the contest legitimately ends before the test's own
+    /// assertions. Stamping every input (as the transport does in production)
+    /// keeps the timeline exact no matter how the test process is scheduled.
+    fn start_active_contest(session: &mut GameSession) -> Instant {
+        let now = session.contest.clock.epoch + std::time::Duration::from_secs(1);
+        session.tick_contest_at(now - std::time::Duration::from_millis(10));
+        session.tick_contest_at(now);
+        assert_eq!(phase(session), ContestPhase::Active, "countdown completed");
+        now
+    }
+
     fn phase(session: &GameSession) -> ContestPhase {
         match &session.state.waiting_for {
             WaitingFor::PhysicalContest { contest, .. } => contest.phase,
@@ -862,27 +895,25 @@ mod tests {
     fn clicks_resolve_the_sender_from_the_token_and_never_before_go() {
         let mut mgr = session_with_contest(fast_policy());
         let session = only_session(&mut mgr);
+        let pending_at = session.contest.clock.epoch;
         assert_eq!(
-            session.handle_contest_click("nobody", 1, 1),
+            session.handle_contest_click_at("nobody", 1, 1, pending_at),
             ContestClickReceipt::UnknownSeat
         );
         // Pending: not started, so not counted.
         assert_eq!(
-            session.handle_contest_click(HOST, 1, 1),
+            session.handle_contest_click_at(HOST, 1, 1, pending_at),
             ContestClickReceipt::Ignored
         );
 
-        session.tick_contest();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        session.tick_contest();
-        assert_eq!(phase(session), ContestPhase::Active);
+        let now = start_active_contest(session);
 
         assert_eq!(
-            session.handle_contest_click(HOST, 1, 1),
+            session.handle_contest_click_at(HOST, 1, 1, now),
             ContestClickReceipt::Counted
         );
         assert_eq!(
-            session.handle_contest_click(HOST, 1, 1),
+            session.handle_contest_click_at(HOST, 1, 1, now),
             ContestClickReceipt::Ignored,
             "a duplicate delivery is not counted twice"
         );
@@ -902,12 +933,11 @@ mod tests {
         };
         let mut mgr = session_with_contest(policy);
         let session = only_session(&mut mgr);
-        session.tick_contest();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        session.tick_contest();
+        let now = start_active_contest(session);
 
+        // Every click lands at the same host instant, so only the burst can pass.
         let receipts: Vec<_> = (1..=50)
-            .map(|seq| session.handle_contest_click(HOST, 1, seq))
+            .map(|seq| session.handle_contest_click_at(HOST, 1, seq, now))
             .collect();
         assert!(receipts.contains(&ContestClickReceipt::Throttled));
         assert!(
@@ -924,12 +954,10 @@ mod tests {
     fn a_seat_dropping_pauses_the_contest_and_returning_resumes_it() {
         let mut mgr = session_with_contest(fast_policy());
         let session = only_session(&mut mgr);
-        session.tick_contest();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        session.tick_contest();
+        let now = start_active_contest(session);
         session.drain_contest_outbox();
 
-        session.mark_disconnected(PlayerId(1));
+        session.mark_disconnected_at(PlayerId(1), now);
         session.flush_contest_connections();
         let WaitingFor::PhysicalContest { contest, .. } = &session.state.waiting_for else {
             panic!("contest ended");
@@ -940,14 +968,15 @@ mod tests {
         );
         assert_eq!(session.drain_contest_outbox().transitions.len(), 1);
 
-        std::thread::sleep(std::time::Duration::from_millis(450));
-        session.tick_contest();
+        // Well past the inactivity deadline: the pause has to hold it off.
+        let later = now + std::time::Duration::from_millis(450);
+        session.tick_contest_at(later);
         assert!(
             session.contest_active(),
             "paused: no one lapses while a seat is away"
         );
 
-        session.mark_connected(PlayerId(1));
+        session.mark_connected_at(PlayerId(1), later);
         session.flush_contest_connections();
         let WaitingFor::PhysicalContest { contest, .. } = &session.state.waiting_for else {
             panic!("contest ended");
@@ -1473,7 +1502,10 @@ mod tests {
                 None,
             )
             .expect("a connected player can concede during a contest");
-        assert!(matches!(result.0.waiting_for, WaitingFor::GameOver { .. }));
+        assert!(matches!(
+            result.result.0.waiting_for,
+            WaitingFor::GameOver { .. }
+        ));
         session.advance_state_revision();
         let drain = session.drain_contest_outbox();
         assert!(
@@ -1546,18 +1578,15 @@ mod tests {
     fn a_click_addressed_to_another_contest_is_ignored() {
         let mut mgr = session_with_contest(fast_policy());
         let session = only_session(&mut mgr);
-        session.tick_contest();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        session.tick_contest();
-        assert_eq!(phase(session), ContestPhase::Active);
+        let now = start_active_contest(session);
 
         assert_eq!(
-            session.handle_contest_click(HOST, 99, 1),
+            session.handle_contest_click_at(HOST, 99, 1, now),
             ContestClickReceipt::Ignored,
             "a prior contest's frame is not activity in this one"
         );
         assert_eq!(
-            session.handle_contest_click(HOST, 1, 1),
+            session.handle_contest_click_at(HOST, 1, 1, now),
             ContestClickReceipt::Counted,
             "and it did not burn the sequence number the real click needs"
         );
@@ -1602,13 +1631,14 @@ mod tests {
         let session = only_session(&mut mgr);
         session.connected[1] = false;
 
-        session.tick_contest();
+        // The first tick records the absence. The second exceeds the 30 ms grace.
+        let now = session.contest.clock.epoch;
+        session.tick_contest_at(now);
         assert!(
             session.contest_active(),
             "within grace the contest only waits"
         );
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        session.tick_contest();
+        session.tick_contest_at(now + std::time::Duration::from_millis(60));
 
         assert!(
             !session.contest_active(),
@@ -1659,10 +1689,7 @@ mod tests {
             error.contains("contest"),
             "refused for the contest: {error}"
         );
-        assert!(
-            session.pending_takeback.is_none(),
-            "and no vote was installed"
-        );
+        assert!(!session.takeback.is_pending(), "and no vote was installed");
     }
 
     #[test]
@@ -1671,12 +1698,12 @@ mod tests {
         let session = only_session(&mut mgr);
         session.ai_seats.insert(PlayerId(1));
 
+        assert!(!session.contest_driver_claimed(), "no claim before one");
         assert!(session.claim_contest_driver());
+        assert!(session.contest_driver_claimed(), "the claim is held");
         assert!(!session.claim_contest_driver(), "one driver per contest");
 
-        session.tick_contest();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        session.tick_contest();
+        start_active_contest(session);
 
         let WaitingFor::PhysicalContest { contest, .. } = &session.state.waiting_for else {
             panic!("contest ended");
@@ -1689,6 +1716,10 @@ mod tests {
 
         session.release_contest_driver();
         assert!(
+            !session.contest_driver_claimed(),
+            "the release ends the claim"
+        );
+        assert!(
             session.claim_contest_driver(),
             "released claims can be retaken"
         );
@@ -1700,7 +1731,9 @@ mod tests {
         let session = only_session(&mut mgr);
         session.tick_contest();
 
-        session.cancel_contest_after_restore();
+        session
+            .cancel_contest_after_restore()
+            .expect("the journal admits settlement");
 
         assert!(!session.contest_active());
         assert!(matches!(
@@ -1710,6 +1743,146 @@ mod tests {
         assert!(
             session.drain_contest_outbox().transitions.is_empty(),
             "nobody is attached to receive it"
+        );
+    }
+
+    fn persisted_contest_session() -> GameSession {
+        use engine::database::{CardDatabase, ComboTable};
+        let mut mgr = session_with_contest(fast_policy());
+        let session = only_session(&mut mgr);
+        start_active_contest(session);
+        let restored = GameSession::from_persisted(
+            session.to_persisted(),
+            &std::sync::Arc::new(CardDatabase::default()),
+            &ComboTable::default(),
+        )
+        .expect("the active contest survives persistence");
+        assert_eq!(phase(&restored), ContestPhase::Active);
+        restored
+    }
+
+    #[test]
+    fn restore_session_refuses_exhaustion_before_indexing_a_contest() {
+        let limit = u64::MAX - engine::types::resolved_commands::RESTORE_ORDINAL_RESERVE;
+        for ordinal in [limit, u64::MAX] {
+            let mut session = persisted_contest_session();
+            let code = session.game_code.clone();
+            let mut journal = serde_json::to_value(&session.state.resolved_rules_journal).unwrap();
+            journal["next_command_ordinal"] = ordinal.into();
+            session.state.resolved_rules_journal = serde_json::from_value(journal).unwrap();
+            assert_eq!(
+                session.state.refuse_exhausted_rules_journal().is_ok(),
+                ordinal == limit
+            );
+
+            let mut manager = SessionManager::new();
+            let error = manager
+                .restore_session(session)
+                .expect_err("cannot install this contest");
+            assert!(
+                error.contains("persisted resolved-rules journal is exhausted"),
+                "{error}"
+            );
+            assert!(manager.session(&code).is_none());
+            assert_eq!(manager.game_for_token(HOST), None);
+            assert_eq!(manager.game_for_token(GUEST), None);
+        }
+    }
+
+    #[test]
+    fn restore_session_indexes_a_settled_contest_with_room_to_continue() {
+        let session = persisted_contest_session();
+        let code = session.game_code.clone();
+        let mut manager = SessionManager::new();
+        manager
+            .restore_session(session)
+            .expect("the settled contest can be installed");
+        assert_eq!(manager.game_for_token(HOST), Some(code.as_str()));
+        assert_eq!(manager.game_for_token(GUEST), Some(code.as_str()));
+        let restored = manager.session_exclusive(&code).unwrap();
+        assert!(matches!(
+            restored.state.waiting_for,
+            WaitingFor::Priority { .. }
+        ));
+        restored.state.refuse_exhausted_rules_journal().unwrap();
+        assert!(restored.drain_contest_outbox().transitions.is_empty());
+    }
+
+    /// CR 704.3 + CR 704.5a: the server host publishes a contest step with its
+    /// stepped state as both of `resolve_log_entries`' states. A settle that
+    /// ends the game still logs that game's end in that game.
+    #[test]
+    fn a_contest_settle_that_ends_a_game_logs_its_end_in_that_game() {
+        use engine::game::scenario::{GameScenario, P0, P1};
+        use engine::types::format::FormatConfig;
+        use engine::types::log::LogSegment;
+        use engine::types::match_config::{MatchConfig, MatchPhase, MatchType};
+        use std::time::Duration;
+
+        const EYE_TO_EYE: &str =
+            "You and target creature's controller have a staring contest. If you win, destroy that creature.";
+        const PLATINUM_ANGEL: &str =
+            "Flying\nYou can't lose the game and your opponents can't win the game.";
+
+        let mut mgr = session_with_contest(fast_policy());
+        let session = only_session(&mut mgr);
+
+        // Platinum Angel keeps P1 in the game at 0 life until Eye to Eye
+        // destroys it, in game 1 of a best-of-three.
+        let mut scenario = GameScenario::new_with_format(FormatConfig::freeform(), 2, 42);
+        scenario.at_phase(Phase::PreCombatMain).with_life(P1, 0);
+        let angel = scenario
+            .add_creature_from_oracle(P1, "Platinum Angel", 4, 4, PLATINUM_ANGEL)
+            .as_artifact_creature()
+            .id();
+        let spell = scenario
+            .add_spell_to_hand_from_oracle(P0, "Eye to Eye", true, EYE_TO_EYE)
+            .id();
+        let mut runner = scenario.build();
+        runner.state_mut().set_match_config(MatchConfig {
+            match_type: MatchType::Bo3,
+            ..MatchConfig::default()
+        });
+        crate::session::bind_fresh_interaction_session(runner.state_mut(), &session.game_code);
+        runner.cast(spell).target_objects(&[angel]).resolve();
+        session.state = runner.state().clone();
+        let WaitingFor::PhysicalContest { contest, .. } = &session.state.waiting_for else {
+            panic!(
+                "the cast parks the game on its staring contest: {:?}",
+                session.state.waiting_for
+            );
+        };
+        let contest = contest.id;
+
+        // Under `fast_policy` GO is at or before `now`, so P1's deadline,
+        // GO + 400 ms, has passed by `now` + 450 ms, while P0's click extends
+        // P0's to `now` + 600 ms.
+        let now = start_active_contest(session);
+        assert_eq!(
+            session.handle_contest_click_at(HOST, contest, 1, now + Duration::from_millis(200)),
+            ContestClickReceipt::Counted
+        );
+        session.tick_contest_at(now + Duration::from_millis(450));
+        let drain = session.drain_contest_outbox();
+
+        assert_eq!(session.state.match_phase, MatchPhase::BetweenGames);
+        assert_eq!(session.state.game_number, 2);
+        let entries: Vec<_> = drain
+            .transitions
+            .iter()
+            .flat_map(|transition| &transition.log_entries)
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.segments.iter().any(|segment| {
+                    matches!(segment, LogSegment::Text(text) if text.starts_with("Game over"))
+                })),
+            "the settle ended game 1: {entries:?}"
+        );
+        assert!(
+            entries.iter().all(|entry| entry.game_number == 1),
+            "game 1's end is logged in game 1: {entries:?}"
         );
     }
 

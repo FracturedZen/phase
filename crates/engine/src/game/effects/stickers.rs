@@ -27,6 +27,9 @@ pub(crate) fn recipient_ids(state: &GameState, ability: &ResolvedAbility) -> Vec
     let ids = if described {
         let effective = super::resolved_object_filter(state, ability, target);
         let ctx = FilterContext::from_ability(ability);
+        // CR 607.2a: a pile filter's direct `ExiledBySource` membership reads the link store once for this scan, not per candidate.
+        let pile = crate::game::filter::scan_linked_pile(state, &effective, &ctx);
+        let ctx = ctx.scoped_to(&pile);
         let mut zones = target.extract_zones();
         if zones.is_empty() {
             zones.push(Zone::Battlefield);
@@ -475,6 +478,7 @@ fn repeated_single_put_definition(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::game_object::ObjectIncarnationRefExt;
     use crate::game::scenario::{GameScenario, P0};
     use crate::game::stickers::set_player_sticker_sheets;
     use crate::game::zones::move_to_zone;

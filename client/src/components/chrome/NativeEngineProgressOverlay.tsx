@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { useTranslation } from "react-i18next";
@@ -16,7 +17,7 @@ const FAILURE_DISMISS_DELAY_MS = 5_000;
 
 function phaseLabel(
   phase: NativeEngineProgressPhase,
-  t: ReturnType<typeof useTranslation>["t"],
+  t: TFunction<"common">,
 ): string {
   switch (phase) {
     case "resolving":
@@ -133,8 +134,10 @@ export function NativeEngineProgressOverlay() {
             <p className="mt-2 text-sm text-cyan-100">
               {phaseLabel(progress?.phase ?? "resolving", t)}
             </p>
+            {/* Hidden from assistive tech: this live region is announced whole, and
+                a download updates its byte count about once a second for minutes. */}
             {progress?.detail && (
-              <p className="mt-3 break-all font-mono text-xs text-slate-400">
+              <p aria-hidden={progress.phase !== "failed"} className="mt-3 break-all font-mono text-xs text-slate-400">
                 {progress.detail}
               </p>
             )}

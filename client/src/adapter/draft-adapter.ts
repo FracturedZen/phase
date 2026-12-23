@@ -1,8 +1,9 @@
 import type * as DraftWasm from "@wasm/draft";
-import type { MatchConfig } from "./types";
+import type { CardPrinting, CardType, DeckPrinting, MatchConfig } from "./types";
 import type {
   LlmDraftOutcome,
   LlmDraftPickRequest,
+  LlmHttpRequestSpec,
 } from "../services/llm/types";
 
 /** One seat's LLM reply, handed back to the engine to resolve into a pick. */
@@ -18,12 +19,40 @@ export interface LlmDraftResponsePayload {
 
 // ── Types (mirror Rust serde output from draft-core) ────────────────────
 
+/** One slot per main-deck name, with null for a virtual addable copy. */
+export type DraftDeckCopySelection = ReadonlyArray<string | null>;
+
+export interface AcceptedDraftPhysicalCopy {
+  instance_id: string;
+  name: string;
+  printing?: CardPrinting;
+}
+
+export interface AcceptedDraftCopyPartition {
+  main_slots: Array<AcceptedDraftPhysicalCopy | null>;
+  sideboard: AcceptedDraftPhysicalCopy[];
+  companion_index?: number;
+}
+
+/** Private result of the P2P coordinator's seat submission. Remove before publishing the view. */
+export type DraftSeatDeckSubmission = DraftPlayerView & {
+  accepted_deck?: {
+    mainDeck: string[];
+    commanders: string[];
+    companion: string | null;
+    printings: DeckPrinting[];
+    copySelection?: DraftDeckCopySelection;
+    sideboardCopyIds?: string[];
+  } | null;
+};
+
 export interface DraftCardInstance {
   instance_id: string;
   name: string;
   set_code: string;
   collector_number: string;
   rarity: string;
+  printing?: CardPrinting;
   colors: string[];
   cmc: number;
   type_line: string;
@@ -98,6 +127,19 @@ export interface DraftWorkspaceRowClassification {
   noncreature_instance_ids: string[];
 }
 
+/** Secondary order key mirroring `draft_core::view::PoolOrderKey`. */
+export type PoolOrderKey = "mana_value" | "color" | "type" | "rarity" | "name";
+
+/** Primary grouping mirroring `draft_core::view::PoolGroupingKey`. */
+export type PoolGroupingKey = "mana_value" | "color" | "type" | "rarity";
+
+/** Inclusive mana-value bounds mirroring `draft_core::view::ManaValueRange`;
+ * `max: null` has no upper bound. */
+export interface ManaValueRange {
+  min: number;
+  max: number | null;
+}
+
 /** Typed filter contract mirroring `draft_core::view::PoolFilter` (#7546):
  * the display sends WHAT it asks for; the engine decides WHICH instances
  * match. Empty axis = unconstrained. */
@@ -106,6 +148,30 @@ export interface PoolFilter {
   types: DraftPoolGroupKind[];
   colors: DraftPoolGroupKind[];
   rarities: DraftPoolGroupKind[];
+  mana_value?: ManaValueRange | null;
+}
+
+/** One display request for a listing (`draft_core::view::PoolListingRequest`). */
+export interface PoolListingRequest {
+  distribution?: PackDistribution;
+  grouping: PoolGroupingKey;
+  order: PoolOrderKey | null;
+  filter: PoolFilter;
+}
+
+/** One primary group of a projected listing (`draft_core::view::PoolListingGroup`). */
+export interface PoolListingGroup {
+  kind: DraftPoolGroupKind;
+  instance_ids: string[];
+}
+
+/** The engine's final projection of a listing (`draft_core::view::PoolListingProjection`):
+ * the matching copies by primary group, each group in its final order, and the
+ * matching and total counts of the listing. */
+export interface PoolListingProjection {
+  groups: PoolListingGroup[];
+  matching: number;
+  total: number;
 }
 
 /** Engine-computed filter option lists (`draft_core::view::PoolFilterOptions`):
@@ -152,6 +218,8 @@ export const EMPTY_DRAFT_POOL_GROUPS: DraftPoolGroups = {
 
 // @sync-with: crates/draft-core/src/view.rs
 export interface SeatPublicView {
+  /** FIFO-only progress metadata. Legacy views omit it entirely. */
+  fifo_progress?: FifoProgressView;
   seat_index: number;
   display_name: string;
   is_bot: boolean;
@@ -185,6 +253,7 @@ export interface SeatPublicView {
 export type DraftStatus =
   | "Lobby"
   | "Drafting"
+  | "Review"
   | "Paused"
   | "Deckbuilding"
   | "Pairing"
@@ -396,6 +465,12 @@ export interface DraftProgressFields {
   pick_steps_per_pack: number;
   pack_count: number;
   pass_direction: "Left" | "Right";
+  /** The view's transport flow. Present only on a FIFO view; a legacy view omits it. */
+  flow?: "FifoAsync";
+  /** A player view's FIFO record or a spectator view's public FIFO state. */
+  fifo?: FifoPlayerView | FifoPublicView;
+  /** Every seat's public state; on a FIFO view each seat carries its own progress. */
+  seats?: readonly SeatPublicView[];
 }
 
 // @sync-with: crates/draft-core/src/view.rs
@@ -553,7 +628,502 @@ export interface SharedStackView {
 }
 
 // @sync-with: crates/draft-core/src/view.rs
-export interface SpectatorDraftView {
+/** Rust-mirrored FIFO identity, prompt, and clock metadata. Read only; never
+ * manufacture these identifiers or deadlines on the client. */
+export interface FifoPromptId {
+  session_id: string;
+  seat: number;
+  generation: number;
+}
+
+/** The FIFO selection policy a session asks for, mirrored for the native
+ * create's policy intent. The engine owns its meaning; no page sets it yet. */
+// @sync-with: crates/draft-core/src/types.rs
+export interface DraftSelectionPolicy {
+  burns_per_pick: number;
+  discard_threshold: number;
+}
+
+export interface MultiplayerDraftSettings {
+  selection_policy?: DraftSelectionPolicy;
+  review_seconds?: number;
+}
+
+// @sync-with: crates/draft-core/src/types.rs
+export interface DraftSelectAction {
+  type: "Select";
+  data: {
+    seat: number;
+    prompt_id: FifoPromptId;
+    picked_card_instance_ids: string[];
+    burned_card_instance_ids: string[];
+    effect_card_instance_ids: string[];
+  };
+}
+
+// @sync-with: crates/draft-core/src/types.rs
+export type PreparedDraftAction =
+  | DraftSelectAction
+  | {
+      type: "Control";
+      data: {
+        control:
+          | { type: "Pause"; reason: FifoPausedState["reason"] }
+          | { type: "Resume" };
+      };
+    }
+  | { type: "AdvanceClock" };
+
+// @sync-with: crates/draft-core/src/types.rs
+export type DraftDelta =
+  | { type: "DraftStarted" }
+  | {
+      type: "SelectionAccepted";
+      data: {
+        prompt_id: FifoPromptId;
+        seat: number;
+        picked_card_instance_ids: string[];
+        burned_card_instance_ids: string[];
+        returned_card_instance_ids: string[];
+        discarded_card_instance_ids: string[];
+      };
+    }
+  | { type: "CardPicked"; data: { seat: number; card_instance_id: string } }
+  | { type: "PackPassed" }
+  | { type: "PackExhausted"; data: { new_pack_number: number } }
+  | { type: "DeckSubmitted"; data: { seat: number } }
+  | { type: "TransitionedTo"; data: { status: DraftStatus } }
+  | { type: "PairingsGenerated"; data: { round: number } }
+  | { type: "MatchResultRecorded"; data: { match_id: string; winner_seat: number | null } }
+  | { type: "RoundAdvanced"; data: { new_round: number } }
+  | { type: "SeatReplacedWithBot"; data: { seat: number } }
+  | { type: "SeatConnectionChanged"; data: { seat: number; connected: boolean } }
+  | {
+      type: "SharedStackDecisionApplied";
+      data: { seat: number; pile: number; decision: SharedStackPileDecision };
+    };
+
+export type FifoClockTarget =
+  | { type: "Pick"; prompt_id: FifoPromptId }
+  | { type: "Review"; next_round: number };
+
+export type FifoClockState =
+  | { type: "Running"; deadline_ms: number }
+  | { type: "Frozen"; remaining_ms: number };
+
+export interface FifoClock {
+  target: FifoClockTarget;
+  state: FifoClockState;
+}
+
+export interface FifoPausedState {
+  phase: "Drafting" | "Review";
+  reason: "PlayerDisconnected" | "PausedByHost" | "DisconnectGraceExpired";
+}
+
+export interface FifoPublicView {
+  session_id: string;
+  revision: number;
+  paused: FifoPausedState | null;
+  review_clock: FifoClock | null;
+}
+
+export interface FifoProgressView {
+  completed_steps: number;
+  round_completed_steps: number;
+}
+
+export interface FifoHeadView {
+  pack_id: number;
+  opening_seat: number;
+  round: number;
+  original_size: number;
+}
+
+export interface FifoSelectionRequirements {
+  picks: number;
+  burns: number;
+}
+
+/** The draft-effect cards a seat may use on its head pack, and the exact
+ * picks and burns for each number of them it may use. */
+export interface FifoEffectOptions {
+  /** The seat's eligible draft-effect pool cards, in pool order. */
+  card_instance_ids: string[];
+  /** Entry `i` is the requirement when `i + 1` of those cards are used. */
+  requirements: FifoSelectionRequirements[];
+}
+
+export interface FifoPlayerView {
+  state: FifoPublicView;
+  progress: FifoProgressView;
+  queue_count: number;
+  head: FifoHeadView | null;
+  prompt_id: FifoPromptId | null;
+  requirements: FifoSelectionRequirements;
+  /** `null` when the seat is not drafting, holds no eligible card, or has a
+   * head that cannot supply one additional card. */
+  effects: FifoEffectOptions | null;
+  clock: FifoClock | null;
+}
+
+/** Legacy views omit both transport-flow fields rather than sending a value. */
+export interface LegacyDraftViewArm {
+  flow?: undefined;
+  fifo?: undefined;
+}
+
+/**
+ * A FIFO player view carries its FIFO data: the contract the core publishes.
+ * `isFifoPlayerView` stays the wire validator, and the presentation reads a
+ * received view's FIFO data only after that check passes.
+ */
+export interface FifoPlayerDraftViewArm {
+  flow: "FifoAsync";
+  fifo: FifoPlayerView;
+}
+
+export interface FifoSpectatorDraftViewArm {
+  flow: "FifoAsync";
+  fifo: FifoPublicView;
+}
+
+/**
+ * The owner draft-wasm issues to the local FIFO runtime's session on a local
+ * start or import. Only an engine answer mints one; every local FIFO export
+ * refuses any other.
+ */
+export type LocalFifoOwner = number & { readonly __brand: "LocalFifoOwner" };
+
+/**
+ * What a local start (`start_quick_draft`, `start_quick_cube_draft`) or
+ * `import_local_fifo_session` returns: the issued owner and seat 0's view.
+ */
+export interface LocalFifoSession {
+  owner: LocalFifoOwner;
+  view: DraftPlayerView;
+}
+
+// @sync-with: crates/draft-wasm/src/lib.rs
+/**
+ * The local human's composed selection on one prompt, exactly the four fields
+ * the engine accepts. It names no seat: the seat is the owner's.
+ */
+export interface LocalFifoSelection {
+  prompt_id: FifoPromptId;
+  picked_card_instance_ids: string[];
+  burned_card_instance_ids: string[];
+  effect_card_instance_ids: string[];
+}
+
+// @sync-with: crates/draft-wasm/src/lib.rs
+/** Whether the local runtime's bot seats are LLM drafters, as declared to the engine. */
+export type LocalFifoLlmDrafting = "EngineBots" | "LlmSeats";
+
+// @sync-with: crates/draft-wasm/src/lib.rs
+/**
+ * One head an LLM seat's drafter is answering: the engine-built request, or
+ * the engine's reason it could not build one. Every held head is listed.
+ */
+export type LocalFifoLlmPickRequest =
+  | {
+      kind: "request";
+      seat: number;
+      promptId: FifoPromptId;
+      fingerprint: string;
+      optionCount: number;
+      requiredPickCount: number;
+      /** Characters of prompt the request carries (system + user). */
+      promptChars: number;
+      request: LlmHttpRequestSpec;
+    }
+  | { kind: "unbuildable"; seat: number; promptId: FifoPromptId; error: string };
+
+// @sync-with: crates/draft-wasm/src/lib.rs
+/**
+ * One LLM seat's reply, bound to the prompt its request carried. It names no
+ * seat: the seat is the prompt's. `reply` is `null` when no reply came back.
+ */
+export interface LocalFifoLlmPickResolution {
+  promptId: FifoPromptId;
+  reply: { fingerprint: string; provider: string; status: number; body: string } | null;
+}
+
+/**
+ * Which draft-wasm runtime holds the Quick route's session: the legacy
+ * runtime, or the local FIFO runtime under the owner it issued.
+ */
+export type LocalDraftRuntime =
+  | { readonly kind: "legacy" }
+  | { readonly kind: "local-fifo"; readonly owner: LocalFifoOwner };
+
+/**
+ * The session operations both Quick runtimes serve, bound to one runtime by
+ * `DraftEngineOperationLease.quickSession`. `nowMs` is read by the local FIFO
+ * runtime only.
+ */
+export interface QuickDraftSession {
+  exportSession(): string;
+  boosterPackPoolForGame(): string[] | null;
+  botDeck(botSeat: number): SuggestedDeck;
+  suggestDeck(): SuggestedDeck;
+  suggestLands(spells: string[]): Record<string, number>;
+  submitDeck(
+    mainDeck: string[],
+    commanders: string[],
+    nowMs: number,
+    companion?: string | null,
+    copySelection?: DraftDeckCopySelection,
+  ): DraftPlayerView;
+}
+
+export type DraftViewPodPhase =
+  | "lobby"
+  | "drafting"
+  | "review"
+  | "deckbuilding"
+  | "pairing"
+  | "matchInProgress"
+  | "roundComplete"
+  | "complete"
+  | "error";
+
+export interface DraftViewPresentation {
+  podPhase: DraftViewPodPhase;
+  isReadOnly: boolean;
+}
+
+/** Where a view stands in the current round, read from what the engine publishes. */
+export type DraftProgressPresentation =
+  /** A legacy view: `pick_number`, the steps every seat has completed together. */
+  | { kind: "pod"; completedSteps: number }
+  /** A FIFO player view: the seat's own steps this round, its queued packs, and whether it holds a pack. */
+  | { kind: "seat"; completedSteps: number; queuedPacks: number; holdsHead: boolean }
+  /** A FIFO spectator view: each seat's own steps this round. */
+  | { kind: "seats"; seats: readonly { seatIndex: number; completedSteps: number }[] }
+  /** A view that claims FIFO and fails the wire check: it publishes no position. */
+  | { kind: "unavailable" };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object";
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isFifoPromptId(value: unknown): value is FifoPromptId {
+  return isRecord(value)
+    && typeof value.session_id === "string"
+    && isCount(value.seat)
+    && isCount(value.generation);
+}
+
+function isFifoClock(value: unknown): value is FifoClock {
+  if (!isRecord(value) || !isRecord(value.target) || !isRecord(value.state)) return false;
+  const target = value.target;
+  const state = value.state;
+  const validTarget = (target.type === "Pick" && isFifoPromptId(target.prompt_id))
+    || (target.type === "Review" && isCount(target.next_round));
+  const validState = (state.type === "Running" && isCount(state.deadline_ms))
+    || (state.type === "Frozen" && isCount(state.remaining_ms));
+  return validTarget && validState;
+}
+
+/** The public FIFO state a player view nests and a spectator view publishes directly. */
+function isFifoPublicState(value: unknown): value is FifoPublicView {
+  if (!isRecord(value)) return false;
+  const paused = value.paused;
+  const validPause = paused === null || (isRecord(paused)
+    && (paused.phase === "Drafting" || paused.phase === "Review")
+    && typeof paused.reason === "string");
+  return typeof value.session_id === "string"
+    && isCount(value.revision)
+    && validPause
+    && (value.review_clock === null || isFifoClock(value.review_clock));
+}
+
+/** A player view's FIFO record: its seat's progress, queue, head, prompt and options. */
+function isFifoPlayerData(value: unknown): value is FifoPlayerView {
+  if (!isRecord(value)) return false;
+  const validHead = value.head === null || (isRecord(value.head)
+    && isCount(value.head.pack_id)
+    && isCount(value.head.opening_seat)
+    && isCount(value.head.round)
+    && isCount(value.head.original_size));
+  const effects = value.effects;
+  const validEffects = effects === null || (isRecord(effects)
+    && Array.isArray(effects.card_instance_ids)
+    && effects.card_instance_ids.every((id) => typeof id === "string")
+    && Array.isArray(effects.requirements)
+    && effects.requirements.every((entry) => isRecord(entry)
+      && isCount(entry.picks)
+      && isCount(entry.burns)));
+  return isFifoPublicState(value.state)
+    && isRecord(value.progress)
+    && isCount(value.progress.completed_steps)
+    && isCount(value.progress.round_completed_steps)
+    && isCount(value.queue_count)
+    && validHead
+    && (value.prompt_id === null || isFifoPromptId(value.prompt_id))
+    && isRecord(value.requirements)
+    && isCount(value.requirements.picks)
+    && isCount(value.requirements.burns)
+    && validEffects
+    && (value.clock === null || isFifoClock(value.clock));
+}
+
+function isFifoPlayerView(view: DraftPlayerView): view is DraftPlayerViewFields & FifoPlayerDraftViewArm {
+  return view.flow === "FifoAsync" && isFifoPlayerData(view.fifo);
+}
+
+/**
+ * The sole received-view presentation decision. It represents FIFO metadata
+ * already emitted by Rust but never activates a transport or fabricates a
+ * missing FIFO identity, revision, clock, or paused effective phase.
+ */
+export function draftViewPresentation(view: DraftPlayerView): DraftViewPresentation {
+  switch (view.status) {
+    case "Lobby":
+      return { podPhase: "lobby", isReadOnly: false };
+    case "Drafting": {
+      const legacy = view.flow === undefined && view.fifo === undefined;
+      return { podPhase: "drafting", isReadOnly: !legacy && !isFifoPlayerView(view) };
+    }
+    case "Review":
+      return { podPhase: "review", isReadOnly: true };
+    case "Paused": {
+      if (isFifoPlayerView(view) && view.fifo.state.paused?.phase === "Review") {
+        return { podPhase: "review", isReadOnly: true };
+      }
+      // Legacy or incomplete FIFO pause data deliberately keeps the prior safe
+      // drafting composition locked instead of guessing an effective phase.
+      return { podPhase: "drafting", isReadOnly: true };
+    }
+    case "Deckbuilding":
+      return { podPhase: "deckbuilding", isReadOnly: false };
+    case "Pairing":
+      return { podPhase: "pairing", isReadOnly: false };
+    case "MatchInProgress":
+      return { podPhase: "matchInProgress", isReadOnly: false };
+    case "RoundComplete":
+      return { podPhase: "roundComplete", isReadOnly: false };
+    case "Complete":
+      return { podPhase: "complete", isReadOnly: false };
+    case "Abandoned":
+      return { podPhase: "error", isReadOnly: true };
+  }
+}
+
+/** The prompt a FIFO view publishes for its seat; `null` for every other view. */
+export function draftViewPrompt(view: DraftPlayerView): FifoPromptId | null {
+  return isFifoPlayerView(view) ? view.fifo.prompt_id : null;
+}
+
+/** The engine-issued session id of a FIFO view; `null` for every other view. */
+export function draftViewSessionId(view: DraftPlayerView): string | null {
+  return isFifoPlayerView(view) ? view.fifo.state.session_id : null;
+}
+
+/** Whether two engine prompt identities are the same prompt (both absent included). */
+export function sameDraftPrompt(left: FifoPromptId | null, right: FifoPromptId | null): boolean {
+  if (left === null || right === null) return left === right;
+  return left.session_id === right.session_id
+    && left.seat === right.seat
+    && left.generation === right.generation;
+}
+
+/**
+ * CR 905.1a + CR 905.2: the legacy reducer takes exactly two cards for its one
+ * face-up draft-effect card, Cogwork Librarian ("As you draft a card, you may
+ * draft an additional card from that booster pack."). Restored legacy sessions
+ * keep that rule; a FIFO view publishes its own count.
+ */
+// @sync-with: crates/draft-core/src/pick_pass.rs
+const LEGACY_DRAFT_EFFECT_PICKS = 2;
+
+/**
+ * The draft-effect cards a selection may use on this view, in the engine's
+ * order: a legacy view's `draft_effects`, or the pool cards a FIFO view
+ * publishes as eligible on its head. Empty when the view offers none.
+ */
+export function draftSelectionEffectCards(view: DraftPlayerView): DraftCardInstance[] {
+  if (view.flow === undefined && view.fifo === undefined) return view.draft_effects;
+  if (!isFifoPlayerView(view)) return [];
+  const effects = view.fifo.effects;
+  if (effects === null || effects.requirements.length === 0) return [];
+  return effects.card_instance_ids.flatMap((instanceId) => {
+    const card = view.pool.find((candidate) => candidate.instance_id === instanceId);
+    return card === undefined ? [] : [card];
+  });
+}
+
+/**
+ * How many cards one selection takes on this view, with no draft-effect card
+ * or with `effectCardInstanceId`. `null` when the view offers no such
+ * selection: a FIFO view that fails the wire check, or an effect card a
+ * FIFO view does not publish. A legacy view answers its reducer's two for
+ * any effect card; the engine checks the card.
+ */
+export function draftSelectionPickCount(
+  view: DraftPlayerView,
+  effectCardInstanceId: string | null,
+): number | null {
+  if (view.flow === undefined && view.fifo === undefined) {
+    return effectCardInstanceId === null
+      ? Math.max(1, view.required_pick_count)
+      : LEGACY_DRAFT_EFFECT_PICKS;
+  }
+  if (!isFifoPlayerView(view)) return null;
+  if (effectCardInstanceId === null) return view.fifo.requirements.picks;
+  const effects = view.fifo.effects;
+  if (effects === null || !effects.card_instance_ids.includes(effectCardInstanceId)) return null;
+  return effects.requirements[0]?.picks ?? null;
+}
+
+/** Whether a seat publishes its FIFO progress: a record whose two fields are counts. */
+function hasFifoProgress(seat: SeatPublicView): seat is SeatPublicView & { fifo_progress: FifoProgressView } {
+  return isRecord(seat.fifo_progress)
+    && isCount(seat.fifo_progress.completed_steps)
+    && isCount(seat.fifo_progress.round_completed_steps);
+}
+
+/**
+ * The engine's reading of where the draft stands, for the progress bar and the
+ * pack's position label. A legacy view's `pick_number` counts the steps every
+ * seat has completed together. CR 905.2a: during a draft there is no active player or
+ * system of priority, so on a FIFO view no one step number describes every
+ * seat: each seat publishes its own completed steps this round and its queue.
+ * A view that claims FIFO and cannot be read publishes no position; it never
+ * falls back to the legacy counter.
+ */
+export function draftProgressPresentation(view: DraftProgressFields): DraftProgressPresentation {
+  if (view.flow === undefined && view.fifo === undefined) {
+    return { kind: "pod", completedSteps: view.pick_number };
+  }
+  if (view.flow !== "FifoAsync") return { kind: "unavailable" };
+  if (isFifoPlayerData(view.fifo)) {
+    return {
+      kind: "seat",
+      completedSteps: view.fifo.progress.round_completed_steps,
+      queuedPacks: view.fifo.queue_count,
+      holdsHead: view.fifo.head !== null,
+    };
+  }
+  const seats: readonly SeatPublicView[] = view.seats ?? [];
+  if (isFifoPublicState(view.fifo) && seats.length > 0 && seats.every(hasFifoProgress)) {
+    return {
+      kind: "seats",
+      seats: seats.map((seat) => ({
+        seatIndex: seat.seat_index,
+        completedSteps: seat.fifo_progress.round_completed_steps,
+      })),
+    };
+  }
+  return { kind: "unavailable" };
+}
+
+export interface SpectatorDraftViewFields {
   status: DraftStatus;
   kind: DraftKind;
   /** Candidate intent only for Chaos; no seat assignment is present. */
@@ -614,7 +1184,10 @@ export interface GrantableCommanderFiller {
 }
 
 // @sync-with: crates/draft-core/src/view.rs
-export interface DraftPlayerView {
+export type SpectatorDraftView = SpectatorDraftViewFields
+  & (LegacyDraftViewArm | FifoSpectatorDraftViewArm);
+
+export interface DraftPlayerViewFields {
   status: DraftStatus;
   kind: DraftKind;
   /** Candidate intent plus the viewer-scoped Chaos metadata from the engine. */
@@ -652,6 +1225,16 @@ export interface DraftPlayerView {
   /** Engine-owned selection interaction, independent of the current count. */
   pick_selection_mode: "Direct" | "Ordered";
   pool: DraftCardInstance[];
+  /**
+   * CR 702.139a: the companion the viewer's host-ACCEPTED deck submission
+   * designated. Engine-published on the viewer's own view only; absent when
+   * nothing is accepted or the accepted deck designated none.
+   */
+  submitted_companion?: string;
+  submitted_main_deck?: string[];
+  submitted_main_printings?: DeckPrinting[];
+  /** Compatibility route for a restored Cube with unsupported exact additions. */
+  p2p_deck_submission?: "NamesOnly";
   draft_effects: DraftCardInstance[];
   /** Engine-owned grouping, ordering, and duplicate counts for the pool. */
   pool_groups: DraftPoolGroups;
@@ -712,6 +1295,22 @@ export interface DraftPlayerView {
   next_pairing_round: number;
   tournament_format: TournamentFormat;
   pod_policy: PodPolicy;
+  /**
+   * Engine-published procedure fact: whether a submitted deck faces in-session
+   * rounds (`TournamentPairings`) or the pod completes after deckbuilding
+   * (`CompleteImmediately`, Commander Draft). Optional because hosts predating
+   * the field omit it; absent is read as "unknown", which the submit
+   * confirmation words as a final deck — the wording that promises no later
+   * change the pod may not offer.
+   */
+  post_draft_play?: PostDraftPlay;
+  /**
+   * Whether the viewer may submit (or revise) a deck now. Engine-derived from
+   * `DraftSession::deck_submission_open` so clients never re-derive it from
+   * `status` + `pod_policy`. Defaulted for views from hosts predating it:
+   * absent is false.
+   */
+  deck_submission_open?: boolean;
   pairings: PairingView[];
   match_config: MatchConfig;
   /**
@@ -735,6 +1334,9 @@ export interface DraftPlayerView {
    */
   play_first_chooser?: number | null;
 }
+
+export type DraftPlayerView = DraftPlayerViewFields
+  & (LegacyDraftViewArm | FifoPlayerDraftViewArm);
 
 export type MultiplayerSeatDescriptor =
   | { type: "Human"; player_id: number; display_name: string }
@@ -819,6 +1421,8 @@ export function setPackSequence(
 
 export interface SuggestedDeck {
   main_deck: string[];
+  main_copy_ids?: string[];
+  main_printings?: DeckPrinting[];
   lands: Record<string, number>;
   /**
    * CR 903.3 + CR 903.5a: the designated commander(s). Every name here is also
@@ -844,6 +1448,187 @@ export interface CubeDraftSettings {
   };
 }
 
+/**
+ * The draft engine's verdict on a saved session, from
+ * `check_restorable_draft_session`: admitted or refused by its legacy
+ * admission, or unreadable as a draft session.
+ */
+export type RestorableDraftSessionVerdict =
+  | { type: "Admitted" }
+  | { type: "Incompatible" }
+  | { type: "Unreadable" };
+
+// ── Deck workspace policy and analysis ──────────────────────────────────
+
+// @sync-with: crates/draft-core/src/workspace.rs
+/** Where a virtual addition sits: the Deck, the Pool (sideboard), or a saved
+ *  copy whose placement is missing. */
+export type DraftWorkspaceZone = "deck" | "pool" | "unplaced";
+
+export interface DraftWorkspaceVirtualCopy {
+  instance_id: string;
+  name: string;
+  zone: DraftWorkspaceZone;
+}
+
+export interface DraftWorkspacePolicyRequest {
+  addable_cards: string[];
+  grantable_commander_fillers: GrantableCommanderFiller[];
+  virtual_copies: DraftWorkspaceVirtualCopy[];
+}
+
+export interface DraftWorkspaceAdditionCapacity {
+  name: string;
+  /** Already bounded by `remaining_materialization`. */
+  remaining: number;
+}
+
+/**
+ * The engine's addition capabilities for one workspace, measured after the
+ * repair it names. The display reads these and applies `remove_virtual_ids`;
+ * it never counts copies against a cap itself.
+ */
+export interface DraftWorkspacePolicy {
+  addable: DraftWorkspaceAdditionCapacity[];
+  remaining_materialization: number;
+  virtual_deck_only_ids: string[];
+  remove_virtual_ids: string[];
+}
+
+export type DraftWorkspaceSuggestionMode = "FullDeck" | "AutoLands";
+
+export interface DraftWorkspaceSuggestionRequest {
+  policy: DraftWorkspacePolicyRequest;
+  mode: DraftWorkspaceSuggestionMode;
+  requested: Record<string, number>;
+}
+
+export interface DraftWorkspaceAdditionQuantity {
+  name: string;
+  count: number;
+}
+
+export interface DraftWorkspaceSuggestionPlan {
+  remove_virtual_ids: string[];
+  additions: DraftWorkspaceAdditionQuantity[];
+}
+
+/** How a deck submission registers its main deck: by exact drafted copy, or by name. */
+export type DeckRegistrationRoute = "exact-copies" | "names";
+
+export interface DraftRegistrationCopy {
+  instance_id: string;
+  name: string;
+}
+
+export type DraftRegistrationSlot =
+  | { kind: "drafted"; instance_id: string }
+  | { kind: "added"; instance_id: string; name: string }
+  | { kind: "named"; name: string };
+
+export interface DraftRegistrationRequest {
+  route: DeckRegistrationRoute;
+  pool: DraftRegistrationCopy[];
+  main_deck: DraftRegistrationSlot[];
+}
+
+export interface DraftRegistrationStandIn {
+  added_instance_id: string;
+  drafted_instance_id: string;
+}
+
+/** The deck a submission registers (CR 100.4b: its sideboard is the drafted copies outside it). */
+export interface DraftRegistration {
+  main_deck: string[];
+  sideboard: string[];
+  sideboard_instance_ids: string[];
+  /** Names route only: the drafted copy each added main-deck copy registers as. */
+  stand_ins: DraftRegistrationStandIn[];
+}
+
+export interface DraftWorkspaceDeckRequest {
+  physical_deck: DraftCardInstance[];
+  deck_columns?: Record<string, number>;
+  virtual_deck: DraftWorkspaceVirtualCopy[];
+  authorized_addition_names: string[];
+}
+
+/** An authorized addition's engine classification; `null` throughout when the
+ *  card database does not know the name. */
+export interface DraftWorkspaceAddition {
+  name: string;
+  card_type: CardType | null;
+  basic_land: boolean | null;
+  land: boolean | null;
+  snow: boolean | null;
+  spell_stack: { row: number; column: number } | null;
+}
+
+export type DraftWorkspaceTypeRowKind =
+  | "Land"
+  | "Sorcery"
+  | "Creature"
+  | "Planeswalker"
+  | "Artifact"
+  | "Enchantment"
+  | "Instant";
+
+export interface DraftWorkspaceTypeRow {
+  core_type: DraftWorkspaceTypeRowKind;
+  count: number;
+}
+
+export interface DraftWorkspaceDeckStatistics {
+  lands: number;
+  spells: number;
+  basic_lands: number;
+  /** Nonland cards by mana value 0, 1, 2, 3, 4, 5 and 6+. */
+  curve: number[];
+  mean_mana_value: number;
+  type_rows: DraftWorkspaceTypeRow[];
+  /** Mana symbols per color, WUBRG. */
+  color_pips: number[];
+}
+
+export interface DraftWorkspaceDeckAnalysis {
+  additions: DraftWorkspaceAddition[];
+  total: number;
+  basic_land_ids: string[];
+  basic_land_count: number;
+  stack_counts: [number, number][];
+  virtual_spells: DraftCardInstance[];
+  nonbasic_physical_deck_ids: string[];
+  removable_virtual_ids: string[];
+  unresolved_ids: string[];
+  /** Absent whenever a Deck card is unresolved. */
+  statistics: DraftWorkspaceDeckStatistics | null;
+  /** The Deck's sections in display order (`draft_core::workspace::DraftWorkspaceDeckSection`). */
+  sections: DraftWorkspaceDeckSection[];
+  /** Every Deck copy that is a land, whatever its other card types (CR 205.2b). */
+  land_ids: string[];
+}
+
+/** Mirrors `draft_core::workspace::DraftWorkspaceDeckSectionKind`. */
+export type DraftWorkspaceDeckSectionKind = "creatures" | "noncreature_spells" | "lands" | "unresolved";
+
+/** Every copy of one name in one Deck section (`draft_core::workspace::DraftWorkspaceDeckRow`). */
+export interface DraftWorkspaceDeckRow {
+  name: string;
+  /** Physical copies in request order, then virtual ones. */
+  instance_ids: string[];
+  count: number;
+  mana_value: number | null;
+  colors: string[];
+  land_kind: "basic" | "nonbasic" | "nonland" | null;
+}
+
+/** One Deck section, its rows in order (`draft_core::workspace::DraftWorkspaceDeckSection`). */
+export interface DraftWorkspaceDeckSection {
+  kind: DraftWorkspaceDeckSectionKind;
+  rows: DraftWorkspaceDeckRow[];
+  count: number;
+}
+
 // ── Lazy WASM singleton ─────────────────────────────────────────────────
 
 let wasmModule: typeof DraftWasm | null = null;
@@ -857,45 +1642,461 @@ async function ensureDraftWasm(): Promise<typeof DraftWasm> {
   return wasmModule;
 }
 
+declare const draftSessionOwnerBrand: unique symbol;
+
+export interface DraftEngineSessionOwner {
+  readonly [draftSessionOwnerBrand]: true;
+}
+
+type DraftEngineRuntime =
+  | { type: "legacy"; difficulty: number }
+  | {
+      type: "local-fifo";
+      owner: LocalFifoOwner;
+      /** The owner callers were issued; it keeps naming this session after a restore re-issues `owner`. */
+      issuedOwner: LocalFifoOwner;
+      difficulty: number;
+      /** The drafting the engine was last told for this session. */
+      drafting: LocalFifoLlmDrafting;
+    };
+
+type DraftEngineCheckpoint =
+  | { type: "none" }
+  | { type: "session"; json: string; runtime: DraftEngineRuntime };
+
+export interface DraftEngineInstallation {
+  assertReady(): void;
+  commit(): void;
+  restore(): DraftEngineSessionOwner | null;
+  block(): void;
+}
+
+let engineSession: { owner: DraftEngineSessionOwner; runtime: DraftEngineRuntime } | null = null;
+let engineBlocked = false;
+const engineRetirements = new WeakMap<DraftEngineSessionOwner, () => void>();
+
+function mintEngineSessionOwner(): DraftEngineSessionOwner {
+  return Object.freeze({}) as DraftEngineSessionOwner;
+}
+
+function encodeDraftTime(nowMs: number): bigint {
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0) {
+    throw new Error("Invalid draft time");
+  }
+  return BigInt(nowMs);
+}
+
+function encodeDraftSeat(seat: number): number {
+  if (!Number.isInteger(seat) || seat < 0 || seat > 255) {
+    throw new Error("Invalid draft seat");
+  }
+  return seat;
+}
+
+/**
+ * Load the draft engine before any workspace is delivered, so the workspace
+ * policy (`resolveWorkspacePolicy`, `planWorkspaceSuggestion`) can answer
+ * synchronously wherever a workspace is reconciled.
+ */
+export async function prepareWorkspacePolicy(): Promise<void> {
+  await ensureDraftWasm();
+}
+
+/** Whether `prepareWorkspacePolicy` has completed, so a caller can skip awaiting it. */
+export function workspacePolicyPrepared(): boolean {
+  return wasmModule !== null;
+}
+
+/**
+ * The engine's workspace policy for `request`, or `null` while the draft engine
+ * is not prepared. Stateless: it reads no session and no card database, so it
+ * runs outside the operation queue.
+ */
+export function resolveWorkspacePolicy(
+  request: DraftWorkspacePolicyRequest,
+): DraftWorkspacePolicy | null {
+  const wasm = wasmModule;
+  if (wasm === null || typeof wasm.resolve_workspace_policy !== "function") return null;
+  return wasm.resolve_workspace_policy(JSON.stringify(request)) as DraftWorkspacePolicy;
+}
+
+/**
+ * The deck a submission registers (`draft_core::workspace::resolve_deck_registration`),
+ * or `null` while the draft engine is not prepared. Stateless: the P2P host
+ * launches with it, and every export, saved deck and Bo3 sideboarding seed
+ * reads it.
+ */
+export function resolveDeckRegistration(request: DraftRegistrationRequest): DraftRegistration | null {
+  const wasm = wasmModule;
+  if (wasm === null || typeof wasm.resolve_deck_registration !== "function") return null;
+  return wasm.resolve_deck_registration(JSON.stringify(request)) as DraftRegistration;
+}
+
+/** The engine's edit applying a suggestion, or `null` while it is not prepared. */
+export function planWorkspaceSuggestion(
+  request: DraftWorkspaceSuggestionRequest,
+): DraftWorkspaceSuggestionPlan | null {
+  const wasm = wasmModule;
+  if (wasm === null || typeof wasm.plan_workspace_suggestion !== "function") return null;
+  return wasm.plan_workspace_suggestion(JSON.stringify(request)) as DraftWorkspaceSuggestionPlan;
+}
+
+let cardDatabaseFetch: Promise<Uint8Array> | null = null;
+
+/**
+ * The card export's bytes for the draft engine. Concurrent callers share one
+ * fetch; nothing is retained once it settles, so a failure is retried by the
+ * next caller and the bytes are not held after they are loaded.
+ */
+export function fetchDraftCardDatabase(): Promise<Uint8Array> {
+  if (cardDatabaseFetch === null) {
+    const fetching = (async () => {
+      const response = await fetch(__CARD_DATA_URL__);
+      return new Uint8Array(await response.arrayBuffer());
+    })();
+    cardDatabaseFetch = fetching;
+    const release = () => {
+      if (cardDatabaseFetch === fetching) cardDatabaseFetch = null;
+    };
+    fetching.then(release, release);
+  }
+  return cardDatabaseFetch;
+}
+
+/**
+ * The engine's classification and statistics for a workspace's Deck. Loads the
+ * card export into the draft engine first when no database is installed; the
+ * fetch happens outside the operation queue and readiness is re-checked inside it.
+ */
+export async function analyzeWorkspaceDeck(
+  request: DraftWorkspaceDeckRequest,
+): Promise<DraftWorkspaceDeckAnalysis> {
+  const loaded = await withDraftEngineOperation((lease) => lease.cardDatabaseLoaded());
+  const database = loaded ? null : await fetchDraftCardDatabase();
+  return withDraftEngineOperation((lease) => {
+    if (!lease.cardDatabaseLoaded()) {
+      if (database === null) throw new Error("Card database is not loaded");
+      lease.loadCardDatabase(database);
+    }
+    return lease.analyzeWorkspaceDeck(request);
+  });
+}
+
 export class DraftEngineOperationLease {
+  private active = true;
+  private installation: DraftEngineInstallation | null = null;
+  private installationMutated = false;
+  private latestInstallation: DraftEngineInstallation | null = null;
+
   constructor(private readonly wasm: typeof DraftWasm) {}
 
-  initialize(setPoolJson: string, difficulty: number, seed: number): DraftPlayerView {
-    return this.wasm.start_quick_draft(setPoolJson, difficulty, seed) as DraftPlayerView;
+  assertActive(): void {
+    if (!this.active) {
+      throw new Error("Draft engine lease expired");
+    }
   }
 
-  filterPoolListing(listing: DraftCardInstance[], filter: PoolFilter): string[] {
-    return this.wasm.filter_pool_listing(
+  close(): void {
+    this.active = false;
+  }
+
+  private assertNotBlocked(): void {
+    if (engineBlocked) {
+      throw new Error("Draft engine authority blocked");
+    }
+  }
+
+  private engineOwner(owner: LocalFifoOwner): LocalFifoOwner {
+    const runtime = engineSession?.runtime;
+    return runtime?.type === "local-fifo" && runtime.issuedOwner === owner ? runtime.owner : owner;
+  }
+
+  currentOwner(): DraftEngineSessionOwner | null {
+    this.assertActive();
+    this.assertNotBlocked();
+    return engineSession?.owner ?? null;
+  }
+
+  private exportRuntimeSession(runtime: DraftEngineRuntime): string {
+    return runtime.type === "local-fifo"
+      ? this.wasm.export_local_fifo_session(runtime.owner)
+      : this.wasm.export_draft_session();
+  }
+
+  private checkpoint(): DraftEngineCheckpoint {
+    this.assertActive();
+    this.assertNotBlocked();
+    if (!engineSession) return { type: "none" };
+    return {
+      type: "session",
+      runtime: engineSession.runtime,
+      json: this.exportRuntimeSession(engineSession.runtime),
+    };
+  }
+
+  private restoreCheckpoint(checkpoint: DraftEngineCheckpoint): DraftEngineSessionOwner | null {
+    this.assertActive();
+    if (checkpoint.type === "none") {
+      engineSession = null;
+      engineBlocked = false;
+      return null;
+    }
+    if (checkpoint.runtime.type === "local-fifo") {
+      const restored = this.wasm.import_local_fifo_session(
+        checkpoint.json,
+        checkpoint.runtime.difficulty,
+      ) as LocalFifoSession;
+      this.wasm.local_fifo_set_llm_drafting(
+        restored.owner,
+        JSON.stringify(checkpoint.runtime.drafting),
+        BigInt(Date.now()),
+      );
+      const owner = mintEngineSessionOwner();
+      engineSession = {
+        owner,
+        runtime: {
+          type: "local-fifo",
+          owner: restored.owner,
+          issuedOwner: checkpoint.runtime.issuedOwner,
+          difficulty: checkpoint.runtime.difficulty,
+          drafting: checkpoint.runtime.drafting,
+        },
+      };
+      engineBlocked = false;
+      return owner;
+    }
+    this.wasm.import_draft_session(checkpoint.json, checkpoint.runtime.difficulty);
+    const owner = mintEngineSessionOwner();
+    engineSession = { owner, runtime: checkpoint.runtime };
+    engineBlocked = false;
+    return owner;
+  }
+
+  beginInstallation(): DraftEngineInstallation {
+    this.assertActive();
+    if (this.installation) {
+      throw new Error("Draft engine installation already entered");
+    }
+    const checkpoint = this.checkpoint();
+    const previous = engineSession?.owner ?? null;
+    let settled = false;
+    this.installationMutated = false;
+
+    const installation: DraftEngineInstallation = Object.freeze({
+      assertReady: () => {
+        this.assertActive();
+        if (settled || engineBlocked) {
+          throw new Error("Draft engine installation is not ready");
+        }
+      },
+      commit: () => {
+        installation.assertReady();
+        settled = true;
+        const mutated = this.installationMutated;
+        this.installation = null;
+        this.installationMutated = false;
+        if (!mutated) {
+          engineSession = null;
+          if (previous) engineRetirements.get(previous)?.();
+        } else if (previous && previous !== engineSession?.owner) {
+          engineRetirements.get(previous)?.();
+        }
+      },
+      restore: () => {
+        this.assertActive();
+        if (settled) {
+          throw new Error("Draft engine installation settled");
+        }
+        const mutated = this.installationMutated;
+        try {
+          const owner = mutated ? this.restoreCheckpoint(checkpoint) : previous;
+          settled = true;
+          this.installation = null;
+          this.installationMutated = false;
+          return owner;
+        } catch (error) {
+          engineBlocked = true;
+          settled = true;
+          this.installation = null;
+          this.installationMutated = false;
+          throw error;
+        }
+      },
+      block: () => {
+        this.assertActive();
+        if (this.latestInstallation !== installation) {
+          throw new Error("Draft engine installation superseded");
+        }
+        engineBlocked = true;
+        settled = true;
+        this.installation = null;
+        this.installationMutated = false;
+      },
+    });
+    this.installation = installation;
+    this.latestInstallation = installation;
+    return installation;
+  }
+
+  private replace<T>(
+    runtimeForResult: (result: T) => DraftEngineRuntime,
+    operation: () => T,
+  ): T {
+    this.assertActive();
+    this.assertNotBlocked();
+    const previous = engineSession?.owner ?? null;
+    const checkpoint = !this.installation && previous !== null && engineRetirements.has(previous)
+      ? this.checkpoint()
+      : null;
+    if (this.installation) {
+      this.installationMutated = true;
+    }
+    try {
+      const result = operation();
+      engineSession = {
+        owner: mintEngineSessionOwner(),
+        runtime: runtimeForResult(result),
+      };
+      if (!this.installation && previous) {
+        engineRetirements.get(previous)?.();
+      }
+      return result;
+    } catch (error) {
+      if (!this.installation && checkpoint && checkpoint.type === "session") {
+        let unchanged = false;
+        try {
+          unchanged = this.exportRuntimeSession(checkpoint.runtime) === checkpoint.json;
+        } catch {
+          unchanged = false;
+        }
+        if (!unchanged) {
+          try {
+            this.restoreCheckpoint(checkpoint);
+          } catch {
+            engineBlocked = true;
+          }
+          if (previous) {
+            engineRetirements.get(previous)?.();
+          }
+        }
+      }
+      throw error;
+    }
+  }
+
+  cardDatabaseLoaded(): boolean {
+    this.assertActive();
+    return this.wasm.card_database_loaded();
+  }
+
+  analyzeWorkspaceDeck(request: DraftWorkspaceDeckRequest): DraftWorkspaceDeckAnalysis {
+    this.assertActive();
+    return this.wasm.analyze_workspace_deck(JSON.stringify(request)) as DraftWorkspaceDeckAnalysis;
+  }
+
+  /** Opt the draft bots in or out of the built-in draft-guide pick enhancements. */
+  setPickEnhancements(enabled: boolean): void {
+    this.assertActive();
+    this.wasm.set_draft_pick_enhancements(enabled);
+  }
+
+  /** Start a Quick set draft on the local FIFO runtime with `drafting`, at `nowMs`. */
+  initialize(
+    setPoolJson: string,
+    difficulty: number,
+    seed: number,
+    drafting: LocalFifoLlmDrafting,
+    nowMs: number,
+  ): LocalFifoSession {
+    return this.replace(
+      (result) => ({
+        type: "local-fifo",
+        owner: result.owner,
+        issuedOwner: result.owner,
+        difficulty,
+        drafting,
+      }),
+      () => this.wasm.start_quick_draft(
+        setPoolJson,
+        difficulty,
+        seed,
+        JSON.stringify(drafting),
+        BigInt(nowMs),
+      ) as LocalFifoSession,
+    );
+  }
+
+  projectPoolListing(listing: readonly DraftCardInstance[], request: PoolListingRequest): PoolListingProjection {
+    this.assertActive();
+    return this.wasm.project_pool_listing(
       JSON.stringify(listing),
-      JSON.stringify(filter),
-    ) as string[];
+      JSON.stringify(request),
+    ) as PoolListingProjection;
   }
 
-  poolFilterOptions(pool: DraftCardInstance[]): PoolFilterOptions {
+  poolFilterOptions(pool: readonly DraftCardInstance[]): PoolFilterOptions {
+    this.assertActive();
     return this.wasm.pool_filter_options(JSON.stringify(pool)) as PoolFilterOptions;
   }
 
-  initializeSealed(setPoolJson: string, difficulty: number, seed: number): DraftPlayerView {
-    return this.wasm.start_sealed_draft(setPoolJson, difficulty, seed) as DraftPlayerView;
+  companionHasDraftedCopyOutsideDeck(
+    poolNames: readonly string[],
+    mainDeck: readonly string[],
+    companion: string,
+  ): boolean {
+    this.assertActive();
+    return this.wasm.companion_has_drafted_copy_outside_deck(
+      JSON.stringify(poolNames),
+      JSON.stringify(mainDeck),
+      companion,
+    );
   }
 
+  checkRestorableSession(json: string): RestorableDraftSessionVerdict {
+    this.assertActive();
+    return this.wasm.check_restorable_draft_session(json) as RestorableDraftSessionVerdict;
+  }
+
+  initializeSealed(setPoolJson: string, difficulty: number, seed: number): DraftPlayerView {
+    return this.replace(
+      () => ({ type: "legacy", difficulty }),
+      () => this.wasm.start_sealed_draft(setPoolJson, difficulty, seed) as DraftPlayerView,
+    );
+  }
+
+  /** Start a Quick cube draft on the local FIFO runtime with `drafting`, at `nowMs`. */
   initializeCube(
     cubeListText: string,
     cubeName: string,
     settings: CubeDraftSettings,
     difficulty: number,
     seed: number,
-  ): DraftPlayerView {
-    return this.wasm.start_quick_cube_draft(
-      cubeListText,
-      cubeName,
-      JSON.stringify(settings),
-      difficulty,
-      seed,
-    ) as DraftPlayerView;
+    drafting: LocalFifoLlmDrafting,
+    nowMs: number,
+  ): LocalFifoSession {
+    return this.replace(
+      (result) => ({
+        type: "local-fifo",
+        owner: result.owner,
+        issuedOwner: result.owner,
+        difficulty,
+        drafting,
+      }),
+      () => this.wasm.start_quick_cube_draft(
+        cubeListText,
+        cubeName,
+        JSON.stringify(settings),
+        difficulty,
+        seed,
+        JSON.stringify(drafting),
+        BigInt(nowMs),
+      ) as LocalFifoSession,
+    );
   }
 
   submitPick(cardInstanceId: string): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.submit_pick(cardInstanceId) as DraftPlayerView;
   }
 
@@ -910,6 +2111,8 @@ export class DraftEngineOperationLease {
     endpointJson: string,
     setNames: Record<string, string>,
   ): LlmDraftPickRequest[] {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.buildLlmDraftPickRequests(
       endpointJson,
       JSON.stringify(setNames),
@@ -927,6 +2130,8 @@ export class DraftEngineOperationLease {
     cardInstanceId: string,
     responses: LlmDraftResponsePayload[],
   ): { view: DraftPlayerView; llmOutcomes: LlmDraftOutcome[] } {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.submitPickWithLlmBotPicks(
       cardInstanceId,
       JSON.stringify(responses),
@@ -937,6 +2142,8 @@ export class DraftEngineOperationLease {
     effectCardInstanceId: string,
     cardInstanceIds: string[],
   ): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.submit_pick_with_draft_effect(
       effectCardInstanceId,
       JSON.stringify(cardInstanceIds),
@@ -944,14 +2151,40 @@ export class DraftEngineOperationLease {
   }
 
   autoPick(): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.auto_pick() as DraftPlayerView;
   }
 
   getView(): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.get_view() as DraftPlayerView;
   }
 
-  submitDeck(mainDeck: string[], commanders: string[]): DraftPlayerView {
+  submitDeck(
+    mainDeck: string[],
+    commanders: string[] = [],
+    companion?: string | null,
+    copySelection?: DraftDeckCopySelection,
+  ): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
+    if (copySelection !== undefined) {
+      return this.wasm.submit_deck(
+        JSON.stringify(mainDeck),
+        JSON.stringify(commanders),
+        companion,
+        JSON.stringify(copySelection),
+      ) as DraftPlayerView;
+    }
+    if (companion !== undefined && companion !== null) {
+      return this.wasm.submit_deck(
+        JSON.stringify(mainDeck),
+        JSON.stringify(commanders),
+        companion,
+      ) as DraftPlayerView;
+    }
     return this.wasm.submit_deck(
       JSON.stringify(mainDeck),
       JSON.stringify(commanders),
@@ -959,14 +2192,20 @@ export class DraftEngineOperationLease {
   }
 
   suggestDeck(): SuggestedDeck {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.suggest_deck() as SuggestedDeck;
   }
 
   suggestLands(spells: string[]): Record<string, number> {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.suggest_lands(JSON.stringify(spells)) as Record<string, number>;
   }
 
   suggestLandsForSeat(seat: number, spells: string[]): Record<string, number> {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.suggest_lands_for_seat(
       seat,
       JSON.stringify(spells),
@@ -974,19 +2213,32 @@ export class DraftEngineOperationLease {
   }
 
   getBotDeck(botSeat: number): SuggestedDeck {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.get_bot_deck(botSeat) as SuggestedDeck;
   }
 
-  loadCardDatabase(json: string): number {
-    return this.wasm.load_card_database(json);
+  prepareBotDeck(seat: number, mainDeck: string[], selection: DraftDeckCopySelection): AcceptedDraftCopyPartition {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.prepare_bot_deck(
+      seat, JSON.stringify(mainDeck), JSON.stringify(selection),
+    ) as AcceptedDraftCopyPartition;
+  }
+
+  loadCardDatabase(cardData: Uint8Array): number {
+    this.assertActive();
+    return this.wasm.load_card_database(cardData);
   }
 
   /**
-   * `difficulty` is LAST, mirroring the wasm export, and must stay last: the
-   * engine reads this boundary positionally and the host's tests read it back
-   * by index. It is the strength this pod's bot seats play at
-   * (`map_difficulty`, 0..=4), and passing it is what stops a pod inheriting
-   * the difficulty of whatever draft this tab ran before it — `DIFFICULTY` is
+   * The eight required base arguments end with `difficulty`, followed by
+   * optional `draftSettings`, mirroring the wasm export positionally so every
+   * existing 8-argument call and exact-arg mock stays unchanged.
+   *
+   * `difficulty` is the strength this pod's bot seats play at
+   * (`map_difficulty`, 0..=4), and passing it stops a pod inheriting the
+   * difficulty of whatever draft this tab ran before it — `DIFFICULTY` is
    * a per-thread cell in the engine with no reset.
    */
   createMultiplayerDraft(
@@ -998,20 +2250,27 @@ export class DraftEngineOperationLease {
     tournamentFormat: TournamentFormat,
     podPolicy: PodPolicy,
     difficulty: number,
+    draftSettings?: MultiplayerDraftSettings,
   ): DraftPlayerView {
-    return this.wasm.create_multiplayer_draft(
-      JSON.stringify(poolInput),
-      JSON.stringify(seats),
-      DRAFT_KIND_WIRE_NUMBER[kind],
-      seed,
-      draftCode,
-      tournamentFormat,
-      podPolicy,
-      difficulty,
-    ) as DraftPlayerView;
+    return this.replace(
+      () => ({ type: "legacy", difficulty }),
+      () => this.wasm.create_multiplayer_draft(
+        JSON.stringify(poolInput),
+        JSON.stringify(seats),
+        DRAFT_KIND_WIRE_NUMBER[kind],
+        seed,
+        draftCode,
+        tournamentFormat,
+        podPolicy,
+        difficulty,
+        ...(draftSettings === undefined ? [] : [JSON.stringify(draftSettings)]),
+      ) as DraftPlayerView,
+    );
   }
 
   submitPickForSeat(seat: number, cardInstanceIds: string[]): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.submit_pick_for_seat(
       seat,
       JSON.stringify(cardInstanceIds),
@@ -1023,6 +2282,8 @@ export class DraftEngineOperationLease {
     effectCardInstanceId: string,
     cardInstanceIds: string[],
   ): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.submit_pick_with_draft_effect_for_seat(
       seat,
       effectCardInstanceId,
@@ -1050,6 +2311,8 @@ export class DraftEngineOperationLease {
     pile: number,
     decision: SharedStackPileDecision,
   ): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
     this.wasm.apply_draft_action(
       JSON.stringify({ type: "SharedStackDecision", data: { seat, pile, decision } }),
     );
@@ -1074,6 +2337,8 @@ export class DraftEngineOperationLease {
    * persistence fence is owed.
    */
   resolveSharedStackBotTurns(): unknown[] {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.resolve_shared_stack_bot_turns() as unknown[];
   }
 
@@ -1089,30 +2354,58 @@ export class DraftEngineOperationLease {
    * rather than by construction. Choosing a rules outcome is the reducer's job.
    */
   sharedStackForcedDecision(seat: number): SharedStackPileDecision | null {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.shared_stack_forced_decision(seat) as SharedStackPileDecision | null;
   }
 
   submitDeckForSeat(
     seat: number,
     mainDeck: string[],
-    commanders: string[],
-  ): DraftPlayerView {
+    commanders: string[] = [],
+    companion?: string | null,
+    copySelection?: DraftDeckCopySelection,
+    printings?: readonly DeckPrinting[],
+  ): DraftSeatDeckSubmission {
+    this.assertActive();
+    this.assertNotBlocked();
+    if (copySelection !== undefined || printings !== undefined) {
+      return this.wasm.submit_deck_for_seat(
+        seat, JSON.stringify(mainDeck), JSON.stringify(commanders), companion,
+        copySelection === undefined ? undefined : JSON.stringify(copySelection),
+        printings === undefined ? undefined : JSON.stringify(printings),
+      ) as DraftSeatDeckSubmission;
+    }
+    if (companion !== undefined && companion !== null) {
+      return this.wasm.submit_deck_for_seat(
+        seat,
+        JSON.stringify(mainDeck),
+        JSON.stringify(commanders),
+        companion,
+      ) as DraftSeatDeckSubmission;
+    }
     return this.wasm.submit_deck_for_seat(
       seat,
       JSON.stringify(mainDeck),
       JSON.stringify(commanders),
-    ) as DraftPlayerView;
+    ) as DraftSeatDeckSubmission;
   }
 
   getViewForSeat(seat: number): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.get_view_for_seat(seat) as DraftPlayerView;
   }
 
   setSeatConnected(seat: number, connected: boolean): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.set_seat_connected(seat, connected) as DraftPlayerView;
   }
 
   exportSession(): string {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.export_draft_session();
   }
 
@@ -1121,14 +2414,288 @@ export class DraftEngineOperationLease {
    * projected onto a participant or spectator draft view.
    */
   boosterPackPoolForGame(): string[] | null {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.booster_pack_pool_for_game() as string[] | null;
   }
 
   importSession(json: string, difficulty: number): DraftPlayerView {
-    return this.wasm.import_draft_session(json, difficulty) as DraftPlayerView;
+    return this.replace(
+      () => ({ type: "legacy", difficulty }),
+      () => this.wasm.import_draft_session(json, difficulty) as DraftPlayerView,
+    );
+  }
+
+  /** Restore a local FIFO draft from its export; the engine issues a new owner. */
+  importLocalFifoSession(json: string, difficulty: number): LocalFifoSession {
+    return this.replace(
+      (result) => ({
+        type: "local-fifo",
+        owner: result.owner,
+        issuedOwner: result.owner,
+        difficulty,
+        drafting: "EngineBots",
+      }),
+      () => this.wasm.import_local_fifo_session(json, difficulty) as LocalFifoSession,
+    );
+  }
+
+  /** Apply the local human's selection on its prompt at `nowMs`. */
+  localFifoSelect(owner: LocalFifoOwner, selection: LocalFifoSelection, nowMs: number): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.local_fifo_select(
+      this.engineOwner(owner),
+      JSON.stringify(selection),
+      BigInt(nowMs),
+    ) as DraftPlayerView;
+  }
+
+  /** Let the engine make the local human's selection on `promptId` at `nowMs`. */
+  localFifoAutoSelect(owner: LocalFifoOwner, promptId: FifoPromptId, nowMs: number): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.local_fifo_auto_select(
+      this.engineOwner(owner),
+      JSON.stringify(promptId),
+      BigInt(nowMs),
+    ) as DraftPlayerView;
+  }
+
+  /** The local draft's current view: seat 0's projection. */
+  localFifoView(owner: LocalFifoOwner): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.local_fifo_view(this.engineOwner(owner)) as DraftPlayerView;
+  }
+
+  /** Declare whether the bot seats are LLM drafters at `nowMs`; the engine runs the bots it leaves to itself. */
+  localFifoSetLlmDrafting(
+    owner: LocalFifoOwner,
+    drafting: LocalFifoLlmDrafting,
+    nowMs: number,
+  ): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
+    const view = this.wasm.local_fifo_set_llm_drafting(
+      this.engineOwner(owner),
+      JSON.stringify(drafting),
+      BigInt(nowMs),
+    ) as DraftPlayerView;
+    const session = engineSession;
+    if (session?.runtime.type === "local-fifo" && session.runtime.issuedOwner === owner) {
+      engineSession = { ...session, runtime: { ...session.runtime, drafting } };
+    }
+    return view;
+  }
+
+  /** Engine-built LLM requests for every head an LLM seat's drafter is answering. Read-only. */
+  localFifoBuildLlmRequests(
+    owner: LocalFifoOwner,
+    endpointJson: string,
+    setNames: Record<string, string>,
+  ): LocalFifoLlmPickRequest[] {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.local_fifo_build_llm_requests(
+      this.engineOwner(owner),
+      endpointJson,
+      JSON.stringify(setNames),
+    ) as LocalFifoLlmPickRequest[];
+  }
+
+  /** Hand one LLM seat's reply to the engine at `nowMs`; the engine uses it or falls back for that seat. */
+  localFifoResolveLlmPick(
+    owner: LocalFifoOwner,
+    resolution: LocalFifoLlmPickResolution,
+    nowMs: number,
+  ): { view: DraftPlayerView; llmOutcome: LlmDraftOutcome } {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.local_fifo_resolve_llm_pick(
+      this.engineOwner(owner),
+      JSON.stringify(resolution),
+      BigInt(nowMs),
+    ) as { view: DraftPlayerView; llmOutcome: LlmDraftOutcome };
+  }
+
+  localFifoSubmitDeck(
+    owner: LocalFifoOwner,
+    mainDeck: string[],
+    commanders: string[],
+    nowMs: number,
+    companion?: string | null,
+    copySelection?: DraftDeckCopySelection,
+  ): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
+    if (copySelection !== undefined) {
+      return this.wasm.local_fifo_submit_deck(
+        this.engineOwner(owner),
+        JSON.stringify(mainDeck),
+        JSON.stringify(commanders),
+        BigInt(nowMs),
+        companion,
+        JSON.stringify(copySelection),
+      ) as DraftPlayerView;
+    }
+    if (companion !== undefined && companion !== null) {
+      return this.wasm.local_fifo_submit_deck(
+        this.engineOwner(owner),
+        JSON.stringify(mainDeck),
+        JSON.stringify(commanders),
+        BigInt(nowMs),
+        companion,
+      ) as DraftPlayerView;
+    }
+    return this.wasm.local_fifo_submit_deck(
+      this.engineOwner(owner),
+      JSON.stringify(mainDeck),
+      JSON.stringify(commanders),
+      BigInt(nowMs),
+    ) as DraftPlayerView;
+  }
+
+  localFifoSuggestDeck(owner: LocalFifoOwner): SuggestedDeck {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.local_fifo_suggest_deck(this.engineOwner(owner)) as SuggestedDeck;
+  }
+
+  localFifoSuggestLands(owner: LocalFifoOwner, spells: string[]): Record<string, number> {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.local_fifo_suggest_lands(
+      this.engineOwner(owner),
+      JSON.stringify(spells),
+    ) as Record<string, number>;
+  }
+
+  localFifoBotDeck(owner: LocalFifoOwner, botSeat: number): SuggestedDeck {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.local_fifo_bot_deck(this.engineOwner(owner), botSeat) as SuggestedDeck;
+  }
+
+  localFifoBoosterPackPoolForGame(owner: LocalFifoOwner): string[] | null {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.local_fifo_booster_pack_pool_for_game(this.engineOwner(owner)) as string[] | null;
+  }
+
+  exportLocalFifoSession(owner: LocalFifoOwner): string {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.export_local_fifo_session(this.engineOwner(owner));
+  }
+
+  /**
+   * Apply an explicit-time FIFO action (`Select`, `Control`, or `AdvanceClock`) at `nowMs`.
+   * The returned deltas include the selections the engine's bot seats committed after it.
+   */
+  applyDraftActionAt(
+    owner: LocalFifoOwner,
+    action: PreparedDraftAction,
+    nowMs: number,
+  ): DraftDelta[] {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.apply_draft_action_at(
+      this.engineOwner(owner),
+      JSON.stringify(action),
+      encodeDraftTime(nowMs),
+    ) as DraftDelta[];
+  }
+
+  /**
+   * Advance the active local FIFO session's core clock to `nowMs`.
+   * The returned deltas include the selections the engine's bot seats committed after it.
+   */
+  advanceDraftClock(owner: LocalFifoOwner, nowMs: number): DraftDelta[] {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.advance_draft_clock(
+      this.engineOwner(owner),
+      encodeDraftTime(nowMs),
+    ) as DraftDelta[];
+  }
+
+  /** Freeze the active local FIFO session's core clock at `nowMs`. */
+  freezeDraftClock(
+    owner: LocalFifoOwner,
+    reason: FifoPausedState["reason"],
+    nowMs: number,
+  ): DraftDelta[] {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.freeze_draft_clock(
+      this.engineOwner(owner),
+      JSON.stringify(reason),
+      encodeDraftTime(nowMs),
+    ) as DraftDelta[];
+  }
+
+  /**
+   * Resume the active local FIFO session's core clock at `nowMs`.
+   * The returned deltas include the selections the engine's bot seats committed after it.
+   */
+  resumeDraftClock(owner: LocalFifoOwner, nowMs: number): DraftDelta[] {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.resume_draft_clock(
+      this.engineOwner(owner),
+      encodeDraftTime(nowMs),
+    ) as DraftDelta[];
+  }
+
+  /** Read the clock-checked deterministic legal auto-selection for `seat` at `nowMs`. */
+  legalDraftAutoSelection(
+    owner: LocalFifoOwner,
+    seat: number,
+    nowMs: number,
+  ): DraftSelectAction | null {
+    this.assertActive();
+    this.assertNotBlocked();
+    return this.wasm.legal_draft_auto_selection(
+      this.engineOwner(owner),
+      encodeDraftSeat(seat),
+      encodeDraftTime(nowMs),
+    ) as DraftSelectAction | null;
+  }
+
+  /** The session operations of the runtime that holds the Quick route's session. */
+  quickSession(runtime: LocalDraftRuntime): QuickDraftSession {
+    this.assertActive();
+    this.assertNotBlocked();
+    switch (runtime.kind) {
+      case "legacy":
+        return {
+          exportSession: () => this.exportSession(),
+          boosterPackPoolForGame: () => this.boosterPackPoolForGame(),
+          botDeck: (botSeat) => this.getBotDeck(botSeat),
+          suggestDeck: () => this.suggestDeck(),
+          suggestLands: (spells) => this.suggestLands(spells),
+          submitDeck: (mainDeck, commanders, _nowMs, companion, copySelection) =>
+            this.submitDeck(mainDeck, commanders, companion, copySelection),
+        };
+      case "local-fifo": {
+        const owner = runtime.owner;
+        return {
+          exportSession: () => this.exportLocalFifoSession(owner),
+          boosterPackPoolForGame: () => this.localFifoBoosterPackPoolForGame(owner),
+          botDeck: (botSeat) => this.localFifoBotDeck(owner, botSeat),
+          suggestDeck: () => this.localFifoSuggestDeck(owner),
+          suggestLands: (spells) => this.localFifoSuggestLands(owner, spells),
+          submitDeck: (mainDeck, commanders, nowMs, companion, copySelection) =>
+            this.localFifoSubmitDeck(owner, mainDeck, commanders, nowMs, companion, copySelection),
+        };
+      }
+    }
   }
 
   allPicksSubmitted(): boolean {
+    this.assertActive();
+    this.assertNotBlocked();
     return this.wasm.all_picks_submitted();
   }
 
@@ -1136,6 +2703,7 @@ export class DraftEngineOperationLease {
     kind: Exclude<DraftKind, "Quick">,
     tournamentFormat: TournamentFormat,
   ): DraftProcedure {
+    this.assertActive();
     return this.wasm.draft_procedure(
       DRAFT_KIND_WIRE_NUMBER[kind],
       tournamentFormat,
@@ -1143,6 +2711,8 @@ export class DraftEngineOperationLease {
   }
 
   applyActionAndGetHostView(actionJson: string): DraftPlayerView {
+    this.assertActive();
+    this.assertNotBlocked();
     this.wasm.apply_draft_action(actionJson);
     return this.wasm.get_view_for_seat(0) as DraftPlayerView;
   }
@@ -1155,7 +2725,12 @@ export function withDraftEngineOperation<T>(
 ): Promise<T> {
   const operation = draftEngineOperationTail.then(async () => {
     const wasm = await ensureDraftWasm();
-    return work(new DraftEngineOperationLease(wasm));
+    const lease = new DraftEngineOperationLease(wasm);
+    try {
+      return await work(lease);
+    } finally {
+      lease.close();
+    }
   });
   draftEngineOperationTail = operation.then(
     () => undefined,
@@ -1178,28 +2753,143 @@ export async function drainDraftEngineOperations(): Promise<void> {
  * Per D-08: separate from engine-wasm, lazy-loaded only when entering draft.
  */
 export class DraftAdapter {
+  private binding: {
+    owner: DraftEngineSessionOwner | null;
+    retired: boolean;
+    onInvalidated: () => void;
+  } | null;
+  private scopedLease: DraftEngineOperationLease | null = null;
+
+  constructor(options?: { onInvalidated: () => void }) {
+    this.binding = options
+      ? { owner: null, retired: false, onInvalidated: options.onInvalidated }
+      : null;
+  }
+
+  static forLease(lease: DraftEngineOperationLease, binding: DraftAdapter): DraftAdapter {
+    lease.assertActive();
+    const scoped = new DraftAdapter();
+    scoped.binding = binding.binding;
+    scoped.scopedLease = lease;
+    return scoped;
+  }
+
+  rebind(owner: DraftEngineSessionOwner | null): void {
+    if (!this.binding || this.binding.retired) {
+      throw new Error("Stale draft engine binding");
+    }
+    const binding = this.binding;
+    binding.owner = owner;
+    if (owner !== null) {
+      engineRetirements.set(owner, () => {
+        if (!binding.retired && binding.owner === owner) {
+          binding.retired = true;
+          binding.owner = null;
+          binding.onInvalidated();
+        }
+      });
+    }
+  }
+
+  retire(): void {
+    if (!this.binding) return;
+    this.binding.retired = true;
+    this.binding.owner = null;
+  }
+
+  isCurrent(): boolean {
+    return (
+      !this.binding
+      || (
+        !this.binding.retired
+        && !engineBlocked
+        && (this.binding.owner === null || this.binding.owner === engineSession?.owner)
+      )
+    );
+  }
+
+  private execute<T>(
+    work: (lease: DraftEngineOperationLease) => T,
+    mode: "stateful" | "stateless" | "replace" = "stateful",
+  ): Promise<T> {
+    const run = (lease: DraftEngineOperationLease): T => {
+      lease.assertActive();
+      if (mode !== "stateless") {
+        if (engineBlocked) {
+          throw new Error("Draft engine authority blocked");
+        }
+        if (
+          this.binding
+          && (
+            this.binding.retired
+            || (this.binding.owner !== null && this.binding.owner !== lease.currentOwner())
+            || (mode === "stateful" && this.binding.owner === null)
+          )
+        ) {
+          throw new Error("Stale draft engine binding");
+        }
+      }
+      if (mode === "replace" && this.binding) {
+        const replacing = this.binding;
+        const previousBinding = replacing.owner;
+        const previousEngineOwner = engineSession?.owner ?? null;
+        replacing.owner = null;
+        try {
+          const result = work(lease);
+          this.rebind(lease.currentOwner());
+          return result;
+        } catch (error) {
+          if (!replacing.retired) {
+            const unchanged = !engineBlocked && (engineSession?.owner ?? null) === previousEngineOwner;
+            if (unchanged) {
+              this.rebind(previousBinding);
+            } else {
+              replacing.retired = true;
+              replacing.onInvalidated();
+            }
+          }
+          throw error;
+        }
+      }
+      return work(lease);
+    };
+
+    if (this.scopedLease) {
+      const lease = this.scopedLease;
+      try {
+        return Promise.resolve(run(lease));
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    }
+    return withDraftEngineOperation(run);
+  }
+
   async initialize(
     selection: SetPackSequence,
     difficulty: number,
     seed: number,
-  ): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) =>
-      lease.initialize(JSON.stringify(selection), difficulty, seed),
+    drafting: LocalFifoLlmDrafting,
+    nowMs: number,
+  ): Promise<LocalFifoSession> {
+    return this.execute(
+      (lease) => lease.initialize(JSON.stringify(selection), difficulty, seed, drafting, nowMs),
+      "replace",
     );
   }
 
   /**
-   * Narrow a limited-pool listing through the ENGINE's filtering authority
-   * (#7546 review). Each instance is classified inside draft-core — the
-   * wire-delivered groups are not an input, so a legacy (pre-v11) view
-   * filters every collapsed copy correctly. Stateless — works for P2P
-   * guests; no draft session is required.
+   * The engine's final projection of physical copies for one display request
+   * (`draft_core::view::project_pool_listing`): the copies the filter keeps by
+   * primary group, each group in its final order, with the listing's matching
+   * and total counts. Stateless — usable by P2P guests; no draft session is
+   * required.
    */
-  async filterPoolListing(
-    listing: DraftCardInstance[],
-    filter: PoolFilter,
-  ): Promise<string[]> {
-    return withDraftEngineOperation((lease) => lease.filterPoolListing(listing, filter));
+  async projectPoolListing(
+    listing: readonly DraftCardInstance[],
+    request: PoolListingRequest,
+  ): Promise<PoolListingProjection> {
+    return this.execute((lease) => lease.projectPoolListing(listing, request), "stateless");
   }
 
   /**
@@ -1207,8 +2897,33 @@ export class DraftAdapter {
    * alone — for views whose delivered groups predate the option fields
    * (review round 5). Never reconstructed in the display layer.
    */
-  async poolFilterOptions(pool: DraftCardInstance[]): Promise<PoolFilterOptions> {
-    return withDraftEngineOperation((lease) => lease.poolFilterOptions(pool));
+  async poolFilterOptions(pool: readonly DraftCardInstance[]): Promise<PoolFilterOptions> {
+    return this.execute((lease) => lease.poolFilterOptions(pool), "stateless");
+  }
+
+  /**
+   * CR 702.139a + CR 100.4b: whether a companion designation is backed by a
+   * drafted pool copy outside the main deck. The engine's one rule (the same
+   * one submission enforces); stateless, so P2P guests can ask it too.
+   */
+  async companionHasDraftedCopyOutsideDeck(
+    poolNames: readonly string[],
+    mainDeck: readonly string[],
+    companion: string,
+  ): Promise<boolean> {
+    return this.execute(
+      (lease) => lease.companionHasDraftedCopyOutsideDeck(poolNames, mainDeck, companion),
+      "stateless",
+    );
+  }
+
+  /**
+   * Ask the draft engine whether a saved session passes its legacy admission,
+   * without restoring it. Stateless: no draft session is installed, read or
+   * changed.
+   */
+  async checkRestorableSession(json: string): Promise<RestorableDraftSessionVerdict> {
+    return this.execute((lease) => lease.checkRestorableSession(json), "stateless");
   }
 
   async initializeSealed(
@@ -1216,8 +2931,9 @@ export class DraftAdapter {
     difficulty: number,
     seed: number,
   ): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) =>
-      lease.initializeSealed(JSON.stringify(selection), difficulty, seed),
+    return this.execute(
+      (lease) => lease.initializeSealed(JSON.stringify(selection), difficulty, seed),
+      "replace",
     );
   }
 
@@ -1227,65 +2943,77 @@ export class DraftAdapter {
     settings: CubeDraftSettings,
     difficulty: number,
     seed: number,
-  ): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) =>
-      lease.initializeCube(cubeListText, cubeName, settings, difficulty, seed),
+    drafting: LocalFifoLlmDrafting,
+    nowMs: number,
+  ): Promise<LocalFifoSession> {
+    return this.execute(
+      (lease) => lease.initializeCube(cubeListText, cubeName, settings, difficulty, seed, drafting, nowMs),
+      "replace",
     );
   }
 
   async submitPick(cardInstanceId: string): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) => lease.submitPick(cardInstanceId));
+    return this.execute((lease) => lease.submitPick(cardInstanceId));
   }
 
   async submitPickWithDraftEffect(
     effectCardInstanceId: string,
     cardInstanceIds: string[],
   ): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) =>
+    return this.execute((lease) =>
       lease.submitPickWithDraftEffect(effectCardInstanceId, cardInstanceIds),
     );
   }
 
   /** Let the bot AI pick the best card from the current pack for the player. */
   async autoPick(): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) => lease.autoPick());
+    return this.execute((lease) => lease.autoPick());
   }
 
   async getView(): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) => lease.getView());
+    return this.execute((lease) => lease.getView());
   }
 
-  async submitDeck(mainDeck: string[], commanders: string[]): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) => lease.submitDeck(mainDeck, commanders));
+  async submitDeck(
+    mainDeck: string[],
+    commanders: string[],
+    companion?: string | null,
+    copySelection?: DraftDeckCopySelection,
+  ): Promise<DraftPlayerView> {
+    return this.execute((lease) => lease.submitDeck(mainDeck, commanders, companion, copySelection));
   }
 
   async suggestDeck(): Promise<SuggestedDeck> {
-    return withDraftEngineOperation((lease) => lease.suggestDeck());
+    return this.execute((lease) => lease.suggestDeck());
   }
 
   async suggestLands(spells: string[]): Promise<Record<string, number>> {
-    return withDraftEngineOperation((lease) => lease.suggestLands(spells));
+    return this.execute((lease) => lease.suggestLands(spells));
   }
 
   async suggestLandsForSeat(seat: number, spells: string[]): Promise<Record<string, number>> {
-    return withDraftEngineOperation((lease) => lease.suggestLandsForSeat(seat, spells));
+    return this.execute((lease) => lease.suggestLandsForSeat(seat, spells));
   }
 
   async getBotDeck(botSeat: number): Promise<SuggestedDeck> {
-    return withDraftEngineOperation((lease) => lease.getBotDeck(botSeat));
+    return this.execute((lease) => lease.getBotDeck(botSeat));
+  }
+
+  async prepareBotDeck(seat: number, mainDeck: string[], selection: DraftDeckCopySelection): Promise<AcceptedDraftCopyPartition> {
+    return this.execute((lease) => lease.prepareBotDeck(seat, mainDeck, selection));
   }
 
   async boosterPackPoolForGame(): Promise<string[] | null> {
-    return withDraftEngineOperation((lease) => lease.boosterPackPoolForGame());
+    return this.execute((lease) => lease.boosterPackPoolForGame());
   }
 
-  async loadCardDatabase(json: string): Promise<number> {
-    return withDraftEngineOperation((lease) => lease.loadCardDatabase(json));
+  async loadCardDatabase(cardData: Uint8Array): Promise<number> {
+    return this.execute((lease) => lease.loadCardDatabase(cardData), "stateless");
   }
 
   // ── Multi-seat API (P2P Tournament Host) ─────────────────────────────
 
-  /** See the lease method for why `difficulty` is last and what it fixes. */
+  /** See the lease method for the positional parameter order ending in `difficulty` and optional `draftSettings`. */
   async createMultiplayerDraft(
     poolInput: PoolInput,
     seats: MultiplayerSeatDescriptor[],
@@ -1295,9 +3023,10 @@ export class DraftAdapter {
     tournamentFormat: TournamentFormat,
     podPolicy: PodPolicy,
     difficulty: number,
+    draftSettings?: MultiplayerDraftSettings,
   ): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) =>
-      lease.createMultiplayerDraft(
+    return this.execute(
+      (lease) => lease.createMultiplayerDraft(
         poolInput,
         seats,
         kind,
@@ -1306,8 +3035,42 @@ export class DraftAdapter {
         tournamentFormat,
         podPolicy,
         difficulty,
+        ...(draftSettings === undefined ? [] : [draftSettings]),
       ),
+      "replace",
     );
+  }
+
+  async applyDraftActionAt(
+    owner: LocalFifoOwner,
+    action: PreparedDraftAction,
+    nowMs: number,
+  ): Promise<DraftDelta[]> {
+    return this.execute((lease) => lease.applyDraftActionAt(owner, action, nowMs));
+  }
+
+  async advanceDraftClock(owner: LocalFifoOwner, nowMs: number): Promise<DraftDelta[]> {
+    return this.execute((lease) => lease.advanceDraftClock(owner, nowMs));
+  }
+
+  async freezeDraftClock(
+    owner: LocalFifoOwner,
+    reason: FifoPausedState["reason"],
+    nowMs: number,
+  ): Promise<DraftDelta[]> {
+    return this.execute((lease) => lease.freezeDraftClock(owner, reason, nowMs));
+  }
+
+  async resumeDraftClock(owner: LocalFifoOwner, nowMs: number): Promise<DraftDelta[]> {
+    return this.execute((lease) => lease.resumeDraftClock(owner, nowMs));
+  }
+
+  async legalDraftAutoSelection(
+    owner: LocalFifoOwner,
+    seat: number,
+    nowMs: number,
+  ): Promise<DraftSelectAction | null> {
+    return this.execute((lease) => lease.legalDraftAutoSelection(owner, seat, nowMs));
   }
 
   /**
@@ -1315,7 +3078,7 @@ export class DraftAdapter {
    * session-specific cardinality; this boundary serializes the full step.
    */
   async submitPickForSeat(seat: number, cardInstanceIds: string[]): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) => lease.submitPickForSeat(seat, cardInstanceIds));
+    return this.execute((lease) => lease.submitPickForSeat(seat, cardInstanceIds));
   }
 
   /**
@@ -1327,7 +3090,7 @@ export class DraftAdapter {
     pile: number,
     decision: SharedStackPileDecision,
   ): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) =>
+    return this.execute((lease) =>
       lease.submitSharedStackDecisionForSeat(seat, pile, decision));
   }
 
@@ -1336,11 +3099,11 @@ export class DraftAdapter {
    * for why the engine owns the loop and why the deltas are returned untyped.
    */
   async resolveSharedStackBotTurns(): Promise<unknown[]> {
-    return withDraftEngineOperation((lease) => lease.resolveSharedStackBotTurns());
+    return this.execute((lease) => lease.resolveSharedStackBotTurns());
   }
 
   async sharedStackForcedDecision(seat: number): Promise<SharedStackPileDecision | null> {
-    return withDraftEngineOperation((lease) => lease.sharedStackForcedDecision(seat));
+    return this.execute((lease) => lease.sharedStackForcedDecision(seat));
   }
 
   /** The engine-owned per-kind procedure axes; never re-derived by the UI. */
@@ -1348,7 +3111,7 @@ export class DraftAdapter {
     kind: Exclude<DraftKind, "Quick">,
     tournamentFormat: TournamentFormat,
   ): Promise<DraftProcedure> {
-    return withDraftEngineOperation((lease) => lease.draftProcedure(kind, tournamentFormat));
+    return this.execute((lease) => lease.draftProcedure(kind, tournamentFormat), "stateless");
   }
 
   async submitPickWithDraftEffectForSeat(
@@ -1356,7 +3119,7 @@ export class DraftAdapter {
     effectCardInstanceId: string,
     cardInstanceIds: string[],
   ): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) =>
+    return this.execute((lease) =>
       lease.submitPickWithDraftEffectForSeat(seat, effectCardInstanceId, cardInstanceIds),
     );
   }
@@ -1365,12 +3128,15 @@ export class DraftAdapter {
     seat: number,
     mainDeck: string[],
     commanders: string[],
-  ): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) => lease.submitDeckForSeat(seat, mainDeck, commanders));
+    companion?: string | null,
+    copySelection?: DraftDeckCopySelection,
+    printings?: readonly DeckPrinting[],
+  ): Promise<DraftSeatDeckSubmission> {
+    return this.execute((lease) => lease.submitDeckForSeat(seat, mainDeck, commanders, companion, copySelection, printings));
   }
 
   async getViewForSeat(seat: number): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) => lease.getViewForSeat(seat));
+    return this.execute((lease) => lease.getViewForSeat(seat));
   }
 
   /**
@@ -1378,25 +3144,25 @@ export class DraftAdapter {
    * `seats[*].connected` field on subsequent views.
    */
   async setSeatConnected(seat: number, connected: boolean): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) => lease.setSeatConnected(seat, connected));
+    return this.execute((lease) => lease.setSeatConnected(seat, connected));
   }
 
   async exportSession(): Promise<string> {
-    return withDraftEngineOperation((lease) => lease.exportSession());
+    return this.execute((lease) => lease.exportSession());
   }
 
   async importSession(json: string, difficulty: number): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) => lease.importSession(json, difficulty));
+    return this.execute((lease) => lease.importSession(json, difficulty), "replace");
   }
 
   async allPicksSubmitted(): Promise<boolean> {
-    return withDraftEngineOperation((lease) => lease.allPicksSubmitted());
+    return this.execute((lease) => lease.allPicksSubmitted());
   }
 
   // ── Tournament actions (route through apply_draft_action → get host view) ──
 
   private async applyActionAndGetHostView(actionJson: string): Promise<DraftPlayerView> {
-    return withDraftEngineOperation((lease) => lease.applyActionAndGetHostView(actionJson));
+    return this.execute((lease) => lease.applyActionAndGetHostView(actionJson));
   }
 
   async generatePairings(): Promise<DraftPlayerView> {

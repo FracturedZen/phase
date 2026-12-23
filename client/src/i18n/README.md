@@ -63,7 +63,7 @@ Namespaces: `common` (default), `menu`, `game`, `deck-builder`, `draft`,
 ## Conventions
 
 - Keys: nested dot paths, `camelCase` leaves, `<componentOrFeature>.<element>`.
-- Opt into a namespace: `const { t } = useTranslation("game")`. `common` is implicit.
+- Opt into a namespace: `const { t } = useTranslation("game")`. `useTranslation()` defaults to `common`. A `ns:`-prefixed key needs its namespace in the array: `useTranslation(["game", "common"])`, then `t("common:…")`.
 - Plurals: `key_one` / `key_other` + `t(key, { count })` (CLDR rules per locale).
   Don't hand-roll `count === 1 ? "" : "s"`.
 - Numbers needing locale grouping: `{{value, number}}`.
@@ -97,8 +97,10 @@ and persisted `ja-JP` normalization use the existing preferences store.
 This catalog localizes UI text, not card identity, Oracle text, engine-authored
 messages, or rules execution. Japanese card content uses the existing MTGJSON/Scryfall display-data pipeline:
 `oracle-gen --sidecar-dir client/public` emits `card-data.ja.json`, and
-`scripts/gen-scryfall-locale-images.sh` emits `scryfall-images.v2.ja.json`.
-Both files are in `data-files.json` for publication alongside other locales.
+`scripts/gen-scryfall-locale-images.sh` emits the per-oracle art shards
+`scryfall-images.v2.ja.shard-<prefix>.json`, projected from a whole map it
+keeps unpublished in `data/scryfall-locale-images/`. The text sidecar and the
+shard family are in `data-files.json` for publication alongside other locales.
 Regenerate and publish these assets when enabling Japanese; UI catalogs alone
 do not provide card content. Names and printed text currently cover single-faced
 cards, following the existing exporter restriction. Art keeps the chosen printing

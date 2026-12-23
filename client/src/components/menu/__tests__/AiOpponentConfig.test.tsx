@@ -36,6 +36,8 @@ function candidate(id: string, bracket: AiDeckCandidate["bracket"]): AiDeckCandi
     coveragePct: 100,
     archetype: null,
     bracket,
+    declaredBracket: bracket,
+    comboDeclaration: { kind: "undeclared" },
   };
 }
 
@@ -83,7 +85,7 @@ it("waits for catalog rows before offering a provider and keeps an explicit engi
   await act(async () => {
     resolveCatalog([{
       provider: "OpenAi", value: "OpenAi", displayName: "OpenAI", defaultBaseUrl: null,
-      defaultModel: "gpt-5", requiresApiKey: true, apiKeyUrl: "", models: [],
+      defaultModel: "gpt-5", requiresApiKey: true, apiKeyUrl: "", models: [], decisionContexts: ["selfContained"],
     }]);
   });
   const picker = await screen.findByRole("button", { name: /^Driven by$/i });
@@ -97,7 +99,7 @@ it("waits for catalog rows before offering a provider and keeps an explicit engi
 it("does not offer a profile absent from the loaded catalog", async () => {
   catalogMock.loadProviderCatalog.mockResolvedValue([{
     provider: "Gemini", value: "Gemini", displayName: "Gemini", defaultBaseUrl: null,
-    defaultModel: "gemini", requiresApiKey: true, apiKeyUrl: "", models: [],
+    defaultModel: "gemini", requiresApiKey: true, apiKeyUrl: "", models: [], decisionContexts: ["selfContained"],
   }]);
   useLlmStore.getState().addProfile({
     provider: "OpenAi", model: "gpt-5", apiKey: "key", enabled: true,
@@ -275,8 +277,8 @@ describe("AiOpponentConfig — bracket filter", () => {
     const user = userEvent.setup();
     render(<AiOpponentConfig selectedFormat="Commander" opponentCount={1} />);
 
-    await user.click(screen.getByRole("button", { name: "2 Core" }));
-    await user.click(screen.getByRole("button", { name: "4 Optimized" }));
+    await user.click(screen.getByRole("button", { name: "2 Battlecruiser" }));
+    await user.click(screen.getByRole("button", { name: "4 High-Power" }));
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /^Deck$/i })).toHaveTextContent(/Random \(2\)/);
@@ -288,7 +290,7 @@ describe("AiOpponentConfig — bracket filter", () => {
     render(<AiOpponentConfig selectedFormat="Commander" opponentCount={1} />);
 
     // No bracket-5 candidate in the pool — the filter matches nothing.
-    await user.click(screen.getByRole("button", { name: "5 cEDH" }));
+    await user.click(screen.getByRole("button", { name: "5 Unlimited" }));
 
     await waitFor(() => {
       expect(
@@ -301,7 +303,7 @@ describe("AiOpponentConfig — bracket filter", () => {
     const user = userEvent.setup();
     render(<AiOpponentConfig selectedFormat="Commander" opponentCount={1} />);
 
-    await user.click(screen.getByRole("button", { name: "2 Core" }));
+    await user.click(screen.getByRole("button", { name: "2 Battlecruiser" }));
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /^Deck$/i })).toHaveTextContent(/Random \(1\)/);
@@ -335,7 +337,7 @@ describe("AiOpponentConfig — bracket filter", () => {
     });
     render(<AiOpponentConfig selectedFormat="Commander" opponentCount={1} />);
 
-    await user.click(screen.getByRole("button", { name: "2 Core" }));
+    await user.click(screen.getByRole("button", { name: "2 Battlecruiser" }));
 
     // Only Untagged is selected, but bracket 2 keeps only Bracket2: the seat
     // falls back to the 1-deck bracket pool, and both the tree and the banner

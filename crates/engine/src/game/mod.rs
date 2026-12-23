@@ -13,8 +13,16 @@ pub mod blitz;
 #[cfg(test)]
 #[path = "blitz_tests.rs"]
 mod blitz_tests;
+mod block_requirement_solver;
 pub mod boosters;
 pub mod bracket_estimate;
+// The bracket corpus harness: labelled-deck fixtures, the scorer, and the
+// golden-expectation ratchet. Gated so it is excluded from the shipped lib /
+// WASM surface — it performs std::fs I/O and changes no game behavior.
+// Mirrors `analysis::corpus`'s `combo-verify` gate (analysis/mod.rs:43-46).
+#[cfg(any(test, feature = "bracket-corpus"))]
+pub mod bracket_corpus;
+pub mod bracket_explanation;
 pub mod card_subset;
 pub mod casting;
 pub(crate) mod casting_costs;
@@ -37,6 +45,7 @@ pub mod contraptions;
 mod contraptions_tests;
 pub mod cost_payability;
 pub(crate) mod costs;
+pub mod could_produce;
 pub mod coverage;
 pub mod crew_payment;
 pub mod dash;
@@ -46,6 +55,7 @@ mod dash_tests;
 pub mod day_night;
 pub mod deck_loading;
 pub mod deck_validation;
+pub mod decks;
 pub mod derived;
 pub mod derived_views;
 pub mod devotion;
@@ -54,6 +64,8 @@ pub mod effects;
 pub mod elimination;
 pub mod engine;
 pub(crate) mod engine_casting;
+#[cfg(feature = "test-support")]
+pub use engine_casting::CastUndoReferenceCheck;
 pub(crate) mod engine_combat;
 pub(crate) mod engine_debug;
 pub(crate) mod engine_modes;
@@ -67,6 +79,7 @@ pub(crate) mod engine_stack;
 pub mod end_continuous_effect;
 pub(crate) mod exert;
 pub(crate) mod exile_links;
+pub mod extremum;
 pub mod filter;
 // CR 710: Kamigawa flip cards (flipping, alternative-face application).
 pub mod flip;
@@ -84,6 +97,7 @@ pub mod keywords;
 pub mod layers;
 pub mod ledger;
 pub(crate) mod legend_scope;
+pub mod lethal_damage;
 pub mod library;
 pub mod life_costs;
 pub mod life_safety;
@@ -110,7 +124,9 @@ mod omnath_tests;
 // Tests for `merge` live in a sibling file (declared here, not in `merge.rs`,
 // so `merge.rs` stays implementation-only).
 pub mod archenemy;
+pub mod boss;
 pub mod conspiracy;
+pub mod horde;
 // Tests for `conspiracy` live in a sibling file (declared here, not in
 // `conspiracy.rs`, so `conspiracy.rs` stays implementation-only).
 #[cfg(test)]
@@ -121,10 +137,12 @@ mod conspiracy_tests;
 mod merge_tests;
 pub mod morph;
 pub mod mulligan;
+pub mod object_reads;
 pub mod object_state;
 pub(crate) mod off_zone_characteristics;
 pub mod pairing;
 pub mod perf_counters;
+pub mod period_batch;
 pub mod period_confirm;
 // Tests for `archenemy` live in a sibling file (declared here, not in
 // `archenemy.rs`, so `archenemy.rs` stays implementation-only).
@@ -142,7 +160,9 @@ pub mod planechase;
 #[path = "planechase_tests.rs"]
 mod planechase_tests;
 pub mod planeswalker;
+pub(crate) mod player_damage_history;
 pub mod players;
+pub(crate) mod pre_entry_view;
 pub(crate) mod precast_copy_shortcut;
 pub use precast_copy_shortcut::normalize_untrusted_restore;
 pub use precast_copy_shortcut::rekey_after_trusted_restore;
@@ -171,6 +191,7 @@ pub mod quantity;
 pub mod replacement;
 pub mod replay;
 pub(crate) mod resolution_prompt;
+pub(crate) mod restore_history_scan;
 pub mod restrictions;
 pub(crate) mod retarget_completion;
 pub mod room;
@@ -180,6 +201,7 @@ pub mod sba;
 pub mod scenario;
 #[cfg(any(test, feature = "test-support"))]
 pub mod scenario_db;
+pub(crate) mod scoped_unless_poll;
 pub mod specialize;
 pub mod speed;
 pub mod splice;
@@ -192,6 +214,7 @@ pub mod stickers;
 #[cfg(test)]
 #[path = "stickers_tests.rs"]
 mod stickers_tests;
+pub mod takeback;
 pub mod target_occurrences;
 pub mod targeting;
 pub mod text_substitution;
@@ -209,6 +232,7 @@ pub(crate) mod trigger_matchers;
 pub mod triggers;
 pub mod turn_control;
 pub mod turns;
+pub mod un_actions;
 pub mod visibility;
 pub(crate) mod wish_scope;
 pub mod zone_pipeline;
@@ -223,36 +247,62 @@ pub(crate) mod zones;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
 
-pub use ante::face_uses_ante;
+pub use ante::{ante_policy_admits_face, face_uses_ante};
+#[cfg(any(test, feature = "bracket-corpus"))]
+pub use bracket_corpus::{
+    assert_floor_matches_population, assert_ratchet_history, expectation_row_from_reading,
+    held_out_split, load_corpus_dir, load_expectations, parse_corpus_fixture, parse_expectations,
+    reading_from_estimate, rows_digest, score_corpus, unresolved_names, AxisMiss, AxisScore,
+    BandMiss, CorpusDispute, CorpusFixture, CorpusFixtureError, CorpusFraction, CorpusLabel,
+    CorpusLoadError, CorpusMiss, CorpusReading, CorpusRuleStatus, CorpusScore, CorpusSource,
+    CorpusSplit, ExpectationFiredRow, ExpectationRow, ExpectationsError, ExpectationsFile,
+    FiredState, GateRegime, LabelBasis, RatchetEntry, ARMED_RULES, HELD_OUT_MODULUS,
+    HELD_OUT_RESIDUE, HELD_OUT_RULE_SENTENCE, MIN_AXIS_POPULATION_N, MIN_BAND_POPULATION_N,
+};
 pub use bracket_estimate::{
-    estimate_bracket, BracketAxis, BracketAxisCounts, BracketContributingCards, BracketEstimate,
-    BracketViolation, CommanderBracketTier,
+    combo_declaration_floor, estimate_bracket, estimate_bracket_for_request, AxisReading,
+    Barometer, BarometerAuthority, BracketAxis, BracketCheck, BracketCheckOutcome, BracketCoverage,
+    BracketEstimate, BracketEstimateRequest, ComboBarometer, ComboCheck, ComboDeclaration,
+    ComboFloorRule, ComboFloorTrigger, ComboWindow, CommanderBracketTier, DeclarationVerdict,
+    EstimateConfidence, FloorRule, FloorRuleSource,
+};
+pub use bracket_explanation::{
+    BracketCard, BracketCardRole, BracketCut, BracketExplanation, BracketLadderStep, BracketReason,
+    BracketReasonSource, ExplainedCombo,
 };
 // Plumbing: read-only re-export of the X-affordability authority
-// (`max_x_value`) and the cost-leg extractor that feeds it
-// (`extract_x_mana_cost`) so the `phase-ai` consumer crate can price "the only
-// legal X is 0" without duplicating the cost machinery. `casting_costs` is otherwise
-// `pub(crate)`; this exposes exactly that one function from it. The governing
-// rule annotation lives on the function definition in `casting_costs.rs`, not
-// on this visibility re-export.
-pub use casting_costs::{extract_x_mana_cost, max_x_value};
+// (`max_x_value`) and the cost-leg extractors that feed it
+// (`extract_x_mana_cost`, `extract_mana_leg`) so the `phase-ai` consumer crate
+// can price "the only legal X is 0" and the mana an activation commits without
+// duplicating the cost machinery. `casting_costs` is otherwise `pub(crate)`;
+// this exposes exactly those functions from it. The governing rule annotations
+// live on the function definitions in `casting_costs.rs`, not on this
+// visibility re-export.
+#[cfg(feature = "test-support")]
+pub use casting_costs::{
+    alternative_mana_payable_with_nothing_held, oracle_alternative_reservation_verdict,
+    oracle_alternative_reservation_verdict_with_budget, ReservationVerdict,
+    RESERVATION_PROBE_BUDGET,
+};
+pub use casting_costs::{extract_mana_leg, extract_x_mana_cost, max_x_value};
 pub use deck_loading::{
     create_commander_from_card_face, load_and_hydrate_decks, load_deck_into_state,
     resolve_deck_list, resolve_player_deck_list, DeckEntry, DeckList, DeckPayload, PlayerDeckList,
 };
 pub use deck_validation::{
-    can_pair_commanders, companion_candidates, deck_copy_limit_for, evaluate_deck_compatibility,
-    is_brawl_commander_eligible, is_commander_eligible, is_freeform_commander_eligible,
+    can_pair_commanders, commander_candidates, companion_candidates, deck_copy_limit_for,
+    evaluate_deck_compatibility, infer_commander, is_brawl_commander_eligible,
+    is_card_commander_eligible_for_format, is_commander_eligible, is_freeform_commander_eligible,
     is_tiny_leader_eligible, max_deck_copies, signature_spell_selection_policy,
     validate_deck_for_format, validate_name_deck_for_format, validate_name_deck_for_format_full,
-    CompatibilityCheck, DeckCompatibilityRequest, DeckCompatibilityResult, DeckCoverage,
-    SignatureSpellSelectionPolicy, UnsupportedCard,
+    CommanderDeckComposition, CommanderInferenceRow, CompatibilityCheck, DeckCompatibilityRequest,
+    DeckCompatibilityResult, DeckCoverage, SignatureSpellSelectionPolicy, UnsupportedCard,
 };
 pub use engine::{
     apply, apply_as_current, apply_with_rejection, new_game, preflight_debug_action,
     preflight_debug_action_with_rejection, require_explicit_debug_permission,
     resolve_all_ready_prefix_with_rejection, start_game, start_game_skip_mulligan,
-    start_game_with_starting_player, EngineError,
+    start_game_winner_plays_first, start_game_with_starting_player, EngineError,
 };
 pub use engine_debug::{
     create_debug_cards, create_debug_cards_with_rejection, debug_card_entry_source,

@@ -68,6 +68,8 @@ afterEach(() => {
     previewPlacement: "cursor",
     previewSource: null,
     isDragging: false,
+    cardCarrySettleOwners: new Set(),
+    cardReturnPreviewOwners: new Set(),
     mobileHandGesture: null,
     shiftHeld: false,
     altHeld: false,
@@ -99,15 +101,20 @@ describe("GameCardPreview", () => {
     expect(screen.getAllByAltText("Pithing Needle").length).toBeGreaterThan(0);
   });
 
-  it("docks a preview opened from a modal even when cursor-follow is preferred", () => {
+  it("docks a preview opened from a modal even when cursor-follow is preferred", async () => {
     inspect(battlefieldObject());
     useUiStore.setState({ previewPlacement: "side" });
 
     const { container } = render(<GameCardPreview />);
 
-    expect(container.querySelector<HTMLElement>("[data-card-preview]")).toHaveStyle({
-      right: "calc(env(safe-area-inset-right) + 1rem + var(--game-right-rail-offset, 0px))",
+    fireEvent.mouseMove(window, { clientX: 320, clientY: 240 });
+    await act(async () => {
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
     });
+
+    expect(container.querySelector<HTMLElement>("[data-card-preview]")?.style.right).toBe(
+      "calc(env(safe-area-inset-right) + 1rem + var(--game-right-rail-offset, 0px))",
+    );
   });
 
   it("disables hand pointer interaction and clears a stale hand preview for a board choice", () => {
@@ -310,6 +317,20 @@ describe("GameCardPreview", () => {
 
     expect(container.firstChild).toBeNull();
     expect(screen.queryByAltText("Pithing Needle")).toBeNull();
+  });
+
+  it("does not open another card's preview while a carry is still returning", () => {
+    inspect(battlefieldObject({ name: "Preview Test Object" }));
+    const owner = Symbol("returning card");
+    useUiStore.getState().setCardCarrySettling(owner, true);
+    try {
+      render(<GameCardPreview />);
+      expect(screen.queryByAltText("Preview Test Object")).toBeNull();
+      act(() => useUiStore.getState().setCardCarrySettling(owner, false));
+      expect(screen.getAllByAltText("Preview Test Object").length).toBeGreaterThan(0);
+    } finally {
+      useUiStore.getState().setCardCarrySettling(owner, false);
+    }
   });
 
   it("suppresses the preview in shift mode when Shift is not held", () => {

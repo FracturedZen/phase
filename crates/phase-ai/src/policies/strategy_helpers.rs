@@ -1,3 +1,4 @@
+use engine::game::object_reads::Reader;
 use std::cmp::Ordering;
 
 use engine::game::commander::commander_tax;
@@ -39,8 +40,8 @@ pub(crate) fn board_presence_score(object: &GameObject) -> f64 {
     let mut score = 0.0;
 
     if object.card_types.core_types.contains(&CoreType::Creature) {
-        let power = object.power.unwrap_or(0).max(0) as f64;
-        let toughness = object.toughness.unwrap_or(0).max(0) as f64;
+        let power = object.power(Reader::Outside).unwrap_or(0).max(0) as f64;
+        let toughness = object.toughness(Reader::Outside).unwrap_or(0).max(0) as f64;
         score += ((power + toughness) / 8.0).min(0.45);
         score += keyword_pressure(object) * 0.04;
     } else if object
@@ -48,7 +49,7 @@ pub(crate) fn board_presence_score(object: &GameObject) -> f64 {
         .core_types
         .contains(&CoreType::Planeswalker)
     {
-        score += 0.28 + object.loyalty.unwrap_or(0) as f64 / 20.0;
+        score += 0.28 + object.loyalty(Reader::Outside).unwrap_or(0) as f64 / 20.0;
     } else if object.card_types.core_types.iter().any(|core_type| {
         matches!(
             core_type,
@@ -187,7 +188,7 @@ pub(crate) fn opponent_lethal_damage(state: &GameState, ai_player: PlayerId) -> 
         {
             continue;
         }
-        let power = obj.power.unwrap_or(0);
+        let power = obj.power(Reader::Outside).unwrap_or(0);
         let can_be_blocked = ai_blocker_ids
             .iter()
             .any(|&bid| slices.can_block_pair(state, bid, obj_id));
@@ -717,10 +718,11 @@ pub(crate) fn available_mana_after_spell(ctx: &PolicyContext<'_>) -> u32 {
         // sources count only if they have a mana ability and — for creatures —
         // aren't summoning-sick (CR 302.6).
         let is_pure_land = obj.card_types.core_types.contains(&CoreType::Land) && !is_creature;
+        // CR 701.10f: a pool doubling is a mana ability but adds no mana by itself.
         let is_usable_dork = obj
             .abilities
             .iter()
-            .any(engine::game::mana_abilities::is_mana_ability)
+            .any(engine::game::mana_abilities::is_mana_source_ability)
             && !(is_creature && engine::game::combat::has_summoning_sickness(obj));
         if is_pure_land || is_usable_dork {
             sources += 1;
@@ -750,36 +752,14 @@ pub(crate) fn available_mana_after_spell(ctx: &PolicyContext<'_>) -> u32 {
 fn total_poison_from_ward_cost(ctx: &PolicyContext<'_>, ward: &WardCost) -> Option<u32> {
     match ward {
         WardCost::GetPlayerCounters {
-            counter_kind: kind @ engine::types::player::PlayerCounterKind::Poison,
+            counter_kind: engine::types::player::PlayerCounterKind::Poison,
             count,
         } => {
-            match engine::game::effects::player_counter::preview_player_counter_addition(
-                ctx.state,
-                ctx.ai_player,
-                ctx.ai_player,
-                *kind,
-                *count,
-            ) {
-                engine::game::effects::player_counter::PlayerCounterAdditionPreview::Applied {
-                    count,
-                }
-                | engine::game::effects::player_counter::PlayerCounterAdditionPreview::Transformed {
-                    count,
-                } => Some(count),
-                // For poison-quantity projection only, prevention contributes zero counters.
-                // This does not mean the Ward cost is payable: `can_pay_ward_cost` separately
-                // rejects Prevented, ChoiceRequired, and Unsupported previews because the
-                // engine cannot successfully complete or safely project that payment.
-                engine::game::effects::player_counter::PlayerCounterAdditionPreview::Prevented => {
-                    Some(0)
-                }
-                engine::game::effects::player_counter::PlayerCounterAdditionPreview::ChoiceRequired {
-                    ..
-                }
-                | engine::game::effects::player_counter::PlayerCounterAdditionPreview::Unsupported => {
-                    None
-                }
-            }
+            // For poison-quantity projection only, prevention contributes zero counters.
+            // This does not mean the Ward cost is payable: `can_pay_ward_cost` separately
+            // rejects Prevented, ChoiceRequired, and Unsupported previews because the
+            // engine cannot successfully complete or safely project that payment.
+            super::poison::previewed_poison(ctx.state, ctx.ai_player, ctx.ai_player, *count)
         }
         WardCost::Compound(costs) => costs.iter().try_fold(0u32, |total, cost| {
             Some(total.saturating_add(total_poison_from_ward_cost(ctx, cost)?))
@@ -798,20 +778,24 @@ pub(crate) fn can_pay_ward_cost(
     ward: &WardCost,
     warded: &GameObject,
 ) -> bool {
-    // CR 104.3d: reject up front if the AGGREGATE poison this cost would
-    // ACTUALLY give (direct or across every Compound sub-cost, replacement-
-    // adjusted) reaches or crosses `LETHAL_POISON` — checked once, against
-    // the combined total, before any per-variant mechanical-affordability
-    // logic below. `None` means the replacement outcome couldn't be cleanly
-    // projected (a live choice or an unmodeled event rewrite) — conservatively
-    // decline rather than assume it's safe. The AI must never treat ending
+    // CR 704.5c / CR 704.6b: reject up front if the AGGREGATE poison this cost
+    // would ACTUALLY give (direct or across every Compound sub-cost,
+    // replacement-adjusted) reaches the AI's poison-loss threshold (team-shared
+    // in 2HG) — checked once, against the combined total, before any
+    // per-variant mechanical-affordability logic below. `None` means the
+    // replacement outcome couldn't be cleanly projected (a live choice or an
+    // unmodeled event rewrite) — conservatively decline rather than assume it's
+    // safe. The AI must never treat ending
     // its own game as an ordinary payable cost, for direct or compound Ward
-    // alike.
+    // alike. CR 810.8a + CR 101.2: a team that can't lose may cross the threshold.
     match total_poison_from_ward_cost(ctx, ward) {
         None => return false,
         Some(total_poison) if total_poison > 0 => {
-            let current = ctx.state.players[ctx.ai_player.0 as usize].poison_counters;
-            if current.saturating_add(total_poison) >= crate::features::poison::LETHAL_POISON {
+            let ai = &ctx.state.players[ctx.ai_player.0 as usize];
+            if players::poison_loss_measure(ctx.state, ai)
+                .is_some_and(|measure| super::poison::reaches_lethal(measure, total_poison))
+                && !engine::game::sba::player_has_cant_lose(ctx.state, ctx.ai_player)
+            {
                 return false;
             }
         }
@@ -826,7 +810,7 @@ pub(crate) fn can_pay_ward_cost(
         // that would drop it to 0 as unaffordable — it leaves at least 1 life.
         WardCost::PayLife(amount) => ctx.state.players[ctx.ai_player.0 as usize].life > *amount,
         WardCost::PayLifeEqualToPower => {
-            ctx.state.players[ctx.ai_player.0 as usize].life > warded.power.unwrap_or(0).max(0)
+            ctx.state.players[ctx.ai_player.0 as usize].life > warded.power(Reader::Outside).unwrap_or(0).max(0)
         }
         // CR 702.21a + CR 701.9a + CR 118.3: the cost can be paid only if the
         // hand holds `count` cards (other than the spell being cast, which is on
@@ -853,6 +837,12 @@ pub(crate) fn can_pay_ward_cost(
                 .count();
             eligible as u32 >= *count
         }
+        WardCost::Blight(count) => !engine::game::effects::blight::eligible_blight_creatures(
+            ctx.state,
+            ctx.ai_player,
+            *count,
+        )
+        .is_empty(),
         WardCost::Sacrifice { count, filter } => {
             let Some(source) = ctx.source_object() else {
                 return true;
@@ -890,6 +880,8 @@ pub(crate) fn can_pay_ward_cost(
                 ctx.ai_player,
                 *counter_kind,
                 *count,
+                // CR 614.16: this preview projects a cost payment — fail closed.
+                engine::types::proposed_event::CounterCause::Other,
             ),
             engine::game::effects::player_counter::PlayerCounterAdditionPreview::Applied { .. }
                 | engine::game::effects::player_counter::PlayerCounterAdditionPreview::Transformed { .. }
@@ -901,6 +893,21 @@ pub(crate) fn can_pay_ward_cost(
             .iter()
             .all(|cost| can_pay_ward_cost(ctx, cost, warded)),
     }
+}
+
+/// CR 702.21a + CR 102.3: The ward cost the AI's spell or ability faces when it
+/// targets `warded` — none unless an opponent controls it.
+pub(crate) fn ward_cost_against_ai<'a>(
+    ctx: &PolicyContext<'_>,
+    warded: &'a GameObject,
+) -> Option<&'a WardCost> {
+    if !players::is_opponent(ctx.state, warded.controller, ctx.ai_player) {
+        return None;
+    }
+    warded.keywords.iter().find_map(|keyword| match keyword {
+        Keyword::Ward(ward) => Some(ward),
+        _ => None,
+    })
 }
 
 fn keyword_pressure(object: &GameObject) -> f64 {
@@ -955,8 +962,8 @@ mod tests {
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Land);
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(power);
-        obj.toughness = Some(toughness);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
         id
     }
 
@@ -1064,8 +1071,8 @@ mod tests {
         {
             let obj = state.objects.get_mut(&bear).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.power = Some(2);
-            obj.toughness = Some(2);
+            obj.set_power(Some(2));
+            obj.set_toughness(Some(2));
         }
 
         assert_eq!(
@@ -1133,8 +1140,8 @@ mod tests {
             let id = create_object(&mut state, card, AI, "Bear".to_string(), Zone::Battlefield);
             let obj = state.objects.get_mut(&id).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.power = Some(2);
-            obj.toughness = Some(2);
+            obj.set_power(Some(2));
+            obj.set_toughness(Some(2));
             id
         };
 
@@ -1224,8 +1231,8 @@ mod tests {
         let id = create_object(state, card, AI, "Body".to_string(), Zone::Battlefield);
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(power);
-        obj.toughness = Some(toughness);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
         obj.tapped = tapped;
         id
     }
@@ -1533,8 +1540,8 @@ mod tests {
         {
             let obj = state.objects.get_mut(&commander).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.power = Some(4);
-            obj.toughness = Some(4);
+            obj.set_power(Some(4));
+            obj.set_toughness(Some(4));
             obj.is_commander = true;
             obj.mana_cost = ManaCost::Cost {
                 shards: vec![ManaCostShard::Red],

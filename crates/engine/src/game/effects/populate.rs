@@ -1,5 +1,6 @@
 use crate::types::ability::{
     Effect, EffectError, EffectKind, ResolvedAbility, TargetFilter, TargetRef,
+    TokenAttackDestination,
 };
 use crate::types::card_type::CoreType;
 use crate::types::events::GameEvent;
@@ -48,11 +49,11 @@ pub fn resolve(
         }
         // Multiple → player chooses which token to copy.
         _ => {
-            state.waiting_for = WaitingFor::PopulateChoice {
+            state.set_waiting_for(WaitingFor::PopulateChoice {
                 player: ability.controller,
                 source_id: ability.source_id,
                 valid_tokens,
-            };
+            });
         }
     }
 
@@ -76,6 +77,7 @@ pub fn create_token_copy(
             owner: TargetFilter::Controller,
             source_filter: None,
             enters_attacking: false,
+            attack_destination: TokenAttackDestination::ControllerChooses,
             tapped: false,
             count: crate::types::ability::QuantityExpr::Fixed { value: 1 },
             extra_keywords: vec![],
@@ -118,10 +120,10 @@ mod tests {
         obj.is_token = true;
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(1);
-        obj.toughness = Some(1);
-        obj.base_power = Some(1);
-        obj.base_toughness = Some(1);
+        obj.set_power(Some(1));
+        obj.set_toughness(Some(1));
+        obj.set_copiable_base_power(Some(1));
+        obj.set_copiable_base_toughness(Some(1));
         id
     }
 
@@ -215,7 +217,7 @@ mod tests {
                 }
             ),
             "anaphor should rewrite to GenericEffect LastCreated, got {:?}",
-            &*gains.effect
+            *gains.effect
         );
         let delayed = gains.sub_ability.as_ref().expect("delayed trigger sub");
         let (inner_target,) = match &*delayed.effect {

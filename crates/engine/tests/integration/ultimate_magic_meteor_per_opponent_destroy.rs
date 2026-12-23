@@ -17,11 +17,14 @@
 //! destroyed — including the creatures its own damage step published as a
 //! tracked set (CR 608.2c + CR 609.3).
 
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario};
 use engine::parser::oracle::{parse_oracle_text, ParsedAbilities};
 use engine::types::ability::{
-    AbilityCondition, AbilityDefinition, ContinuousModification, Duration, Effect, PerPlayerScope,
-    SubAbilityLink, TargetFilter, ZoneOwner,
+    filter_grammar_any, AbilityCondition, AbilityDefinition, CardTypeSetSource, Comparator,
+    ContinuousModification, ControllerRef, CopyChooseScope, Duration, Effect, FilterGrammarNode,
+    FilterProp, PerPlayerScope, PlayerFilter, QuantityExpr, QuantityRef, SubAbilityLink,
+    TargetFilter, ZoneOwner,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -236,7 +239,8 @@ fn resolve_with_order(
                 between(runner, prompts.len());
             }
             WaitingFor::Priority { .. } if !runner.state().stack.is_empty() => {
-                runner.act(GameAction::PassPriority).expect("pass priority");
+                // CR 805.5b: the holding team passes together.
+                let _ = runner.pass_holding_team();
             }
             _ => break,
         }
@@ -251,7 +255,8 @@ fn advance_to_per_player_prompt(runner: &mut GameRunner) {
             WaitingFor::ChooseFromZoneOpponentChooser { .. }
             | WaitingFor::ChooseFromZoneChoice { .. } => return,
             WaitingFor::Priority { .. } if !runner.state().stack.is_empty() => {
-                runner.act(GameAction::PassPriority).expect("pass priority");
+                // CR 805.5b: the holding team passes together.
+                let _ = runner.pass_holding_team();
             }
             ref other => panic!("no per-player prompt was reached: {other:?}"),
         }
@@ -432,7 +437,10 @@ fn foretold_meteor_destroys_one_chosen_artifact_or_land_per_opponent() {
     for id in [p1_land, p2_art, p0_art, p0_land, p2_giant] {
         assert!(on_battlefield(&runner, id), "{id:?} was not chosen");
     }
-    assert_eq!(runner.state().objects[&p2_giant].damage_marked, 7);
+    assert_eq!(
+        runner.state().objects[&p2_giant].damage_marked(Reader::Outside),
+        7
+    );
     assert!(
         !on_battlefield(&runner, p1_bear),
         "the 2/2 died to 7 damage"
@@ -484,7 +492,10 @@ fn meteor_cast_from_hand_chooses_and_destroys_nothing() {
         "reach: the damage step published a set containing the 2/8: {:?}",
         runner.state().tracked_object_sets
     );
-    assert_eq!(runner.state().objects[&wall].damage_marked, 7);
+    assert_eq!(
+        runner.state().objects[&wall].damage_marked(Reader::Outside),
+        7
+    );
     assert!(
         on_battlefield(&runner, wall),
         "the 2/8 survives: nothing was chosen"
@@ -562,7 +573,12 @@ fn opponent_who_left_before_resolution_is_not_iterated() {
     let mut runner = scenario.build();
 
     cast_from_exile(&mut runner, meteor);
-    engine::game::elimination::eliminate_player(runner.state_mut(), P1, &mut Vec::new());
+    engine::game::elimination::eliminate_player(
+        runner.state_mut(),
+        P1,
+        engine::types::events::LossReason::Conceded,
+        &mut Vec::new(),
+    );
     let prompts = resolve_with(&mut runner, |_, cards| vec![cards[0]], |_, _| {});
 
     assert_eq!(prompts.len(), 1, "only the live opponent: {prompts:?}");
@@ -742,7 +758,8 @@ fn damaged_artifact_creature_is_offered_and_destroyed_once() {
         |r, cards| {
             if cards.contains(&golem) {
                 let obj = &r.state().objects[&golem];
-                offered_while_damaged = obj.damage_marked == 7 && obj.zone == Zone::Battlefield;
+                offered_while_damaged =
+                    obj.damage_marked(Reader::Outside) == 7 && obj.zone == Zone::Battlefield;
                 vec![golem]
             } else {
                 vec![cards[0]]
@@ -895,30 +912,77 @@ fn chaos_defiler_random_consumer_stays_unsupported() {
     );
 }
 
-/// Highcliff Felidar's "greatest power among creatures that player controls" is
-/// a per-opponent comparison the search filter cannot express; the choice stays
-/// unparsed rather than comparing across every creature.
+/// Highcliff Felidar's "greatest power among creatures that player controls"
+/// ranks each opponent's creatures against that opponent's own (CR 608.2c):
+/// the per-opponent choice parses with its ranked population bound to the
+/// iterated player, followed by a destroy of the chosen set. Runtime in
+/// `highcliff_felidar_greatest_power_per_opponent`.
 #[test]
-fn highcliff_felidar_relative_superlative_stays_unsupported() {
+fn highcliff_felidar_superlative_is_scoped_to_each_opponent() {
     let text = "Vigilance\nWhen this creature enters, for each opponent, choose a creature with the greatest power among creatures that player controls. Destroy those creatures.";
     let parsed = parse(text, "Highcliff Felidar", &["Vigilance"], &["Creature"]);
+    assert!(has_per_opponent_choice(&parsed), "{:#?}", parsed.triggers);
+    assert!(has_set_destroy(&parsed), "{:#?}", parsed.triggers);
+    assert!(!has_unimplemented(&parsed), "{:#?}", parsed.triggers);
+    assert!(
+        parsed.triggers[0]
+            .execute
+            .as_deref()
+            .is_some_and(|execute| execute.repeat_for.is_none()),
+        "the opponent iteration is the choice's, not a repeat: {:#?}",
+        parsed.triggers
+    );
+    let Some(Effect::ChooseFromZone {
+        filter: Some(filter),
+        ..
+    }) = parsed.triggers[0].execute.as_deref().map(|d| &*d.effect)
+    else {
+        panic!("the trigger body is the choice: {:#?}", parsed.triggers);
+    };
+    let population_is_scoped = |pop: &TargetFilter| {
+        matches!(pop, TargetFilter::Typed(typed)
+            if typed.controller == Some(ControllerRef::ScopedPlayer))
+    };
+    assert!(
+        filter_grammar_any(filter, &|node| matches!(
+            node,
+            FilterGrammarNode::Prop(FilterProp::PtComparison {
+                comparator: Comparator::EQ,
+                value: QuantityExpr::Ref {
+                    qty: QuantityRef::PropertyAggregate(aggregate),
+                },
+                ..
+            }) if matches!(
+                aggregate.source(),
+                CardTypeSetSource::Objects { filter: pop } if population_is_scoped(pop)
+            )
+        )),
+        "the ranked population is the iterated opponent's creatures: {filter:#?}"
+    );
+}
+
+/// Benthic Anomaly's copy of one of the chosen creatures is the rule's second
+/// supported continuation: the controller's pick from the chosen set, whoever
+/// controls it (its runtime is in `benthic_anomaly_summed_copy`).
+#[test]
+fn benthic_anomaly_copy_consumer_is_the_controllers_pick() {
+    let text = "Devoid (This card has no color.)\nWhen you cast this spell, for each opponent, choose a creature that player controls. Create a token that's a copy of one of those creatures, except its power is equal to the total power of those creatures, its toughness is equal to the total toughness of those creatures, and it's a colorless Eldrazi creature.";
+    let parsed = parse(text, "Benthic Anomaly", &["Devoid"], &["Creature"]);
     let defs = all_defs(&parsed);
     assert!(
-        !defs
-            .iter()
-            .any(|d| matches!(&*d.effect, Effect::ChooseFromZone { .. })),
+        !defs.iter().any(|d| is_trailing_gap(d)),
         "{:#?}",
         parsed.triggers
     );
-    assert!(has_unimplemented(&parsed));
-}
-
-#[test]
-fn benthic_anomaly_copy_consumer_stays_unsupported() {
-    let text = "Devoid (This card has no color.)\nWhen you cast this spell, for each opponent, choose a creature that player controls. Create a token that's a copy of one of those creatures, except its power is equal to the total power of those creatures, its toughness is equal to the total toughness of those creatures, and it's a colorless Eldrazi creature.";
-    let parsed = parse(text, "Benthic Anomaly", &["Devoid"], &["Creature"]);
     assert!(
-        all_defs(&parsed).iter().any(|d| is_trailing_gap(d)),
+        defs.iter().any(|d| matches!(
+            &*d.effect,
+            Effect::EachPlayerCopyChosen {
+                choose_filter: TargetFilter::TrackedSet { .. },
+                choose_scope: CopyChooseScope::Any,
+                ..
+            }
+        ) && d.player_scope == Some(PlayerFilter::Controller)),
         "{:#?}",
         parsed.triggers
     );
@@ -1714,7 +1778,12 @@ fn hostile_legacy_pool_prompt_is_rejected_not_rebound() {
         "reach: the queue after P1 is empty"
     );
     make_frame_legacy(&mut runner);
-    engine::game::elimination::eliminate_player(runner.state_mut(), P1, &mut Vec::new());
+    engine::game::elimination::eliminate_player(
+        runner.state_mut(),
+        P1,
+        engine::types::events::LossReason::Conceded,
+        &mut Vec::new(),
+    );
     assert_eq!(
         controller(&runner, stolen),
         P2,
@@ -2532,6 +2601,7 @@ fn simultaneous_departure_of_every_opponent_ends_the_game_with_no_prompt() {
     engine::game::elimination::eliminate_players_simultaneously(
         runner.state_mut(),
         &[P1, P2],
+        engine::types::events::LossReason::Conceded,
         &mut Vec::new(),
     );
     assert_eq!(
@@ -2649,7 +2719,8 @@ fn caster_leaving_under_a_repeated_choice_keeps_resolving() {
                 );
             }
             WaitingFor::Priority { .. } if !runner.state().stack.is_empty() => {
-                runner.act(GameAction::PassPriority).expect("pass");
+                // CR 805.5b: the holding team passes together.
+                let _ = runner.pass_holding_team();
             }
             _ => break,
         }
@@ -2663,4 +2734,95 @@ fn caster_leaving_under_a_repeated_choice_keeps_resolving() {
         "nothing left parked"
     );
     assert!(runner.state().stack.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The cast-from-exile gate survives a damage pause
+// ---------------------------------------------------------------------------
+
+/// Soul-Scar Mage without Prowess: its trigger on casting Meteor is irrelevant
+/// to the replacement under test and would sit above Meteor on the stack.
+const SOUL_SCAR_MAGE: &str = "If a source you control would deal noncombat damage to a \
+creature an opponent controls, put that many -1/-1 counters on that creature instead.";
+const DOUBLING_SEASON: &str = "If an effect would create one or more tokens under your \
+control, it creates twice that many of those tokens instead.\nIf an effect would put one or \
+more counters on a permanent you control, it puts twice that many of those counters on that \
+permanent instead.";
+const VIZIER_OF_REMEDIES: &str = "If one or more -1/-1 counters would be put on a creature you \
+control, that many -1/-1 counters minus one are put on it instead.";
+
+/// CR 608.2c + CR 601.2a + CR 616.1g: a foretold Meteor under Soul-Scar Mage,
+/// against P1's creatures with Doubling Season and Vizier of Remedies. Each of
+/// P1's creatures orders its counter replacements, so the damage instruction
+/// pauses with recipients still to damage. The instruction after it is gated
+/// on the spell having been cast from exile; it must still see that it was
+/// once the damage completes: P0 chooses P1's artifact and it is destroyed.
+#[test]
+fn cast_from_exile_gate_holds_after_a_counter_order_pause() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_creature_from_oracle(P0, "Soul-Scar Mage", 1, 2, SOUL_SCAR_MAGE);
+    let first = scenario.add_creature(P1, "First Wall", 0, 20).id();
+    let second = scenario.add_creature(P1, "Second Wall", 0, 20).id();
+    let season = scenario
+        .add_enchantment_from_oracle(P1, "Doubling Season", DOUBLING_SEASON)
+        .id();
+    scenario.add_creature_from_oracle(P1, "Vizier of Remedies", 2, 1, VIZIER_OF_REMEDIES);
+    let relic = add_artifact(&mut scenario, P1, "P1 Relic");
+    let meteor = add_meteor(&mut scenario);
+    let mut runner = scenario.build();
+
+    cast_from_exile(&mut runner, meteor);
+    let mut counter_orders = 0usize;
+    let mut choices = 0usize;
+    for _ in 0..64 {
+        match runner.state().waiting_for.clone() {
+            WaitingFor::ReplacementChoice {
+                player, candidates, ..
+            } => {
+                assert_eq!(player, P1, "the affected creature's controller orders");
+                assert_eq!(
+                    choices, 0,
+                    "the gated choice follows the whole damage instruction"
+                );
+                let index = candidates
+                    .iter()
+                    .position(|c| c.source_id == season)
+                    .expect("Doubling Season is a candidate");
+                counter_orders += 1;
+                runner
+                    .act(GameAction::ChooseReplacement { index })
+                    .expect("order the counter replacements");
+            }
+            WaitingFor::ChooseFromZoneChoice { player, cards, .. } => {
+                assert_eq!(player, P0, "the spell's controller chooses");
+                assert!(
+                    cards.contains(&relic),
+                    "P1's artifact is offered: {cards:?}"
+                );
+                choices += 1;
+                runner
+                    .act(GameAction::SelectCards { cards: vec![relic] })
+                    .expect("choose P1's artifact");
+            }
+            WaitingFor::Priority { .. } if !runner.state().stack.is_empty() => {
+                runner.act(GameAction::PassPriority).expect("pass priority");
+            }
+            _ => break,
+        }
+    }
+
+    assert!(
+        counter_orders >= 2,
+        "the damage paused with recipients remaining ({counter_orders} orders)"
+    );
+    assert_eq!(choices, 1, "the cast-from-exile choice is made once");
+    assert_eq!(zone_of(&runner, relic), Some(Zone::Graveyard));
+    for wall in [first, second] {
+        assert_eq!(
+            runner.state().objects[&wall].damage_marked(Reader::Outside),
+            0,
+            "replaced damage"
+        );
+    }
 }

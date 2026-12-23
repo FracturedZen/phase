@@ -12,17 +12,48 @@ import type {
   EndContinuousEffectOffer,
   GameAction,
   PendingCast,
+  TakebackEvent,
 } from "../../adapter/types";
-import { buildGameState } from "../../test/factories/gameStateFactory";
+import { buildGameState, recommendedPassView } from "../../test/factories/gameStateFactory";
+import { passTurnEnvelopes } from "../../test/factories/passTurnEnvelopes";
 import {
   WIRE_PROTOCOL_VERSION,
   decodeWireMessage,
   encodeWireMessage,
   legalActionsFromWire,
   legalActionsToWire,
+  takebackEventFromWire,
+  takebackEventToWire,
   validateMessage,
 } from "../protocol";
 import type { P2PMessage } from "../protocol";
+
+describe("numeric P2P completion identities", () => {
+  it.each([
+    "action", "interaction", "state_update", "state_withheld", "state_ack",
+    "action_rejected", "action_failed", "action_noop", "preview_mana_payment",
+    "mana_payment_preview", "mana_payment_preview_rejected", "mana_payment_preview_failed",
+  ])("validates IDs on %s without requiring IDs on legacy frames", async (type) => {
+    for (const field of ["requestId", "completedRequestId"]) {
+      for (const id of [{ id: 1 }, [1], null, "1", 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+        const bytes = await encodeWireMessage({ type, [field]: id } as unknown as P2PMessage);
+        await expect(decodeWireMessage(bytes)).rejects.toThrow(`${field} must be a positive safe integer`);
+      }
+      for (const id of [1, Number.MAX_SAFE_INTEGER]) {
+        const frame = { type, [field]: id };
+        await expect(decodeWireMessage(await encodeWireMessage(frame as P2PMessage))).resolves.toEqual(frame);
+      }
+    }
+    await expect(decodeWireMessage(await encodeWireMessage({ type } as P2PMessage))).resolves.toEqual({ type });
+  });
+
+  it("keeps interaction-preview string identities separate", async () => {
+    const frame: P2PMessage = {
+      type: "interaction_preview", requestId: "preview-1", answer: { type: "failed", message: "Unavailable" },
+    };
+    await expect(decodeWireMessage(await encodeWireMessage(frame))).resolves.toEqual(frame);
+  });
+});
 
 const viewerInteractionWithProducedMana = {
   waitingForKind: { simultaneous: null, terminal: false, code: "choose" },
@@ -134,6 +165,28 @@ describe("encodeWireMessage / decodeWireMessage", () => {
   // `undefined` (the store applies its own `?? {}` default) rather than throwing.
   it("hydrates an absent activation-block read-out without crashing", () => {
     expect(legalActionsFromWire({ legalActions: [] }).activationBlockReasons).toBeUndefined();
+  });
+
+  // The reaction-aware Pass turn facts ride inside `viewerInteraction`. Both are
+  // optional, so `type-check` stays green if a hop drops them; this is the P2P
+  // host->guest instrument (an encoded JSON message, as on the wire).
+  it("round-trips the Pass turn hold and cancel facts host->guest", () => {
+    // The controller's real held envelope: reason and the controlled seat to cancel.
+    const { viewerInteraction } = passTurnEnvelopes.delegatedController;
+
+    const wire = legalActionsToWire({ actions: [], autoPassRecommended: false, viewerInteraction });
+    const hydrated = legalActionsFromWire(JSON.parse(JSON.stringify(wire)));
+
+    expect(viewerInteraction.passTurnResponseTo).toBeDefined();
+    expect(hydrated.viewerInteraction).toEqual(viewerInteraction);
+  });
+
+  it("keeps the Pass turn facts absent when the host published none", () => {
+    const wire = legalActionsToWire({ actions: [], autoPassRecommended: false, viewerInteraction: recommendedPassView("t") });
+    const hydrated = legalActionsFromWire(JSON.parse(JSON.stringify(wire)));
+
+    expect(hydrated.viewerInteraction?.passTurnResponseTo).toBeUndefined();
+    expect(hydrated.viewerInteraction?.passTurnCancelSeats).toBeUndefined();
   });
 
   it("preserves the engine-authored pay-to-end offer order and display payload", () => {
@@ -355,6 +408,43 @@ describe("encodeWireMessage / decodeWireMessage", () => {
     expect(waiting.data.options[0].authority?.announcement.grant_digest).toBe(digest);
   });
 
+  // CR 113.2c + CR 601.2b: each option names the keyword instance it pays, and
+  // the elected instance travels with the paused cast.
+  it("round-trips the alternative-cost keyword instance", async () => {
+    const lierFlashback = { Flashback: { type: "Mana", data: { type: "SelfManaCost" } } };
+    const msg: P2PMessage = {
+      type: "state_update",
+      state: buildGameState({
+        waiting_for: {
+          type: "CastingVariantChoice",
+          data: {
+            player: 0,
+            object_id: 7,
+            card_id: 7,
+            options: [
+              {
+                variant: { type: "Flashback" },
+                face: "Current",
+                mana_cost: { type: "Cost", shards: ["Blue"], generic: 3 },
+                alternative_cost_keyword: lierFlashback,
+              },
+            ],
+          },
+        },
+      }),
+      events: [],
+      legalActions: [],
+      manaPaymentShortcutActions: [],
+      viewerInteraction: viewerInteractionWithProducedMana,
+    };
+    const out = await decodeWireMessage(await encodeWireMessage(msg));
+    expect(out).toEqual(msg);
+    const decoded = out as Extract<P2PMessage, { type: "state_update" }>;
+    const waiting = decoded.state.waiting_for;
+    if (waiting.type !== "CastingVariantChoice") throw new Error("menu lost");
+    expect(waiting.data.options[0].alternative_cost_keyword).toEqual(lierFlashback);
+  });
+
   it("round-trips monarch-bounded exile links", async () => {
     const msg: P2PMessage = {
       type: "state_update",
@@ -489,6 +579,7 @@ describe("encodeWireMessage / decodeWireMessage", () => {
                   type: "Typed",
                   type_filters: [{ type: "Creature" }],
                 },
+                duration: "UntilEndOfTurn",
               },
             },
           },
@@ -568,6 +659,104 @@ describe("encodeWireMessage / decodeWireMessage", () => {
       .toThrow(/Invalid message type/);
   });
 
+  it("validates saying_result delivery values and rejects unknown ones", () => {
+    for (const delivery of [undefined, "withheld", "no-op", "advanced"] as const) {
+      const msg = {
+        type: "saying_result",
+        payment: 1,
+        seq: 1,
+        accepted: true,
+        ...(delivery !== undefined ? { delivery } : {}),
+      };
+      expect(validateMessage(msg)).toEqual(msg);
+    }
+    expect(() => validateMessage({
+      type: "saying_result",
+      payment: 1,
+      seq: 1,
+      accepted: true,
+      delivery: "applied",
+    })).toThrow(/saying_result delivery/);
+  });
+
+  it("validates completedSayings on state_update / state_withheld and ackedSayings on state_ack", () => {
+    const validUpdate = {
+      type: "state_update",
+      revision: 2,
+      state: {},
+      events: [],
+      completedSayings: [
+        { payment: 7, seq: 1 },
+        { payment: 7, seq: 2, delivery: "advanced" },
+      ],
+    };
+    expect(validateMessage(validUpdate)).toEqual(validUpdate);
+
+    const validWithheld = {
+      type: "state_withheld",
+      revision: 2,
+      completedSayings: [{ payment: 7, seq: 0, delivery: "withheld" }],
+    };
+    expect(validateMessage(validWithheld)).toEqual(validWithheld);
+
+    const validAck = {
+      type: "state_ack",
+      revision: 2,
+      ackedSayings: [{ payment: 7, seq: 1 }],
+    };
+    expect(validateMessage(validAck)).toEqual(validAck);
+
+    expect(() => validateMessage({
+      type: "state_update",
+      revision: 2,
+      state: {},
+      events: [],
+      completedSayings: "bad",
+    })).toThrow(/completedSayings must be an array/);
+
+    expect(() => validateMessage({
+      type: "state_update",
+      revision: 2,
+      state: {},
+      events: [],
+      completedSayings: [{ payment: -1, seq: 1 }],
+    })).toThrow(/completedSayings payment and seq/);
+
+    expect(() => validateMessage({
+      type: "state_withheld",
+      revision: 2,
+      completedSayings: [{ payment: 1, seq: 1, delivery: "no-op" }],
+    })).toThrow(/completedSayings delivery/);
+
+    expect(() => validateMessage({
+      type: "state_ack",
+      revision: 2,
+      ackedSayings: "bad",
+    })).toThrow(/ackedSayings must be an array/);
+
+    expect(() => validateMessage({
+      type: "state_ack",
+      revision: 2,
+      ackedSayings: [{ payment: 1, seq: 1.5 }],
+    })).toThrow(/ackedSayings payment and seq/);
+  });
+
+  it("accepts the durable terminal receipt tag and rejects a near miss", () => {
+    const result = {
+      key: "session-key",
+      lease: { sessionKey: "session-key", hostIncarnation: "host-1" },
+      recipient: 1,
+      revision: 7,
+      terminalId: "terminal-1:recipient:1",
+      finalStateCommitment: `sha256:${"0".repeat(64)}`,
+      display: { winner: 0, reason: "Game complete" },
+    };
+    expect(validateMessage({ type: "terminal_result_receipt", result, authority: result.lease }))
+      .toMatchObject({ type: "terminal_result_receipt", result });
+    expect(() => validateMessage({ type: "terminal_result_receipts" }))
+      .toThrow(/Invalid message type/);
+  });
+
   /**
    * Row 7, P2P half, at the real wire format: a decoder that does not know the
    * tag throws rather than passing it through. The KNOWN tag on the identical
@@ -608,6 +797,36 @@ describe("manual activation payment payload on the P2P wire", () => {
     });
     expect(wire.legalActions).toEqual([autoActivation, manualActivation]);
     expect(legalActionsFromWire(wire).actions).toEqual([autoActivation, manualActivation]);
+  });
+
+  // CR 605.3a: a land tap whose mana ability has a mana cost (Overflowing
+  // Basin's "{1}, {T}: Add {G}{U}.") has the same Auto and Manual siblings.
+  const landTapSelection: Extract<GameAction, { type: "TapLandForMana" }>["data"]["selection"] = {
+    source: { object_id: 9, incarnation: 0 },
+    ability_index: 0,
+    mana_type: "Green",
+    output: { type: "Concrete", data: "Green" },
+    atomic_combination: ["Green", "Blue"],
+    restrictions: [],
+    penalty: "None",
+    taps_for_mana: [],
+  };
+  const autoLandTap: GameAction = {
+    type: "TapLandForMana",
+    data: { selection: landTapSelection },
+  };
+  const manualLandTap: GameAction = {
+    type: "TapLandForMana",
+    data: { selection: landTapSelection, payment_mode: { type: "Manual" } },
+  };
+
+  it("keeps the Auto and Manual siblings of one land tap distinct in legal actions", () => {
+    const wire = legalActionsToWire({
+      actions: [autoLandTap, manualLandTap],
+      autoPassRecommended: false,
+    });
+    expect(wire.legalActions).toEqual([autoLandTap, manualLandTap]);
+    expect(legalActionsFromWire(wire).actions).toEqual([autoLandTap, manualLandTap]);
   });
 
   const pendingActivation = (intent?: ActivationPhyrexianIntent): PendingCast =>
@@ -713,5 +932,42 @@ describe("validateMessage", () => {
 
   it("rejects raw unbound match concessions", () => {
     expect(() => validateMessage({ type: "concede_match" })).toThrow(/Invalid message type/);
+  });
+});
+
+describe("takeback frames", () => {
+  const frames: P2PMessage[] = [
+    { type: "request_takeback" },
+    { type: "respond_takeback", approve: false },
+    { type: "cancel_takeback" },
+    { type: "takeback_requested", requester: 1, requesterName: "Guest", voters: [0, 2] },
+    { type: "takeback_resolved", resolution: "withdrawn", resolvedBy: 2 },
+    { type: "request_rejected", reason: "No takeback request is pending" },
+  ];
+
+  it.each(frames)("validateMessage admits $type", (frame) => {
+    expect(validateMessage(frame)).toEqual(frame);
+  });
+
+  it.each(["request_takebacks", "takeback_resolve"])("validateMessage rejects the neighbour %s", (type) => {
+    expect(() => validateMessage({ type })).toThrow(/Invalid message type/);
+  });
+
+  const events: TakebackEvent[] = [
+    { type: "takebackRequested", requester: 0, requesterName: "Host", voters: [1, 2] },
+    { type: "takebackResolved", resolution: "approved", resolvedBy: null },
+    { type: "requestRejected", reason: "Only the players asked to approve this takeback may respond" },
+  ];
+
+  it.each(events)("$type survives the wire mapping", (event) => {
+    expect(takebackEventFromWire(takebackEventToWire(event))).toEqual(event);
+  });
+
+  it("maps each event to its frame", () => {
+    expect(events.map(takebackEventToWire)).toEqual([
+      { type: "takeback_requested", requester: 0, requesterName: "Host", voters: [1, 2] },
+      { type: "takeback_resolved", resolution: "approved", resolvedBy: null },
+      { type: "request_rejected", reason: "Only the players asked to approve this takeback may respond" },
+    ]);
   });
 });

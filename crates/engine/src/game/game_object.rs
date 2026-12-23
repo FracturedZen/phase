@@ -3,100 +3,95 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::game::object_reads::Reader;
 use crate::types::ability::{
     additional_cost_instance_payment_count, additional_cost_instance_payment_count_for_ordinal,
     materialize_legacy_printed_trigger_entries, AbilityBlockEntry, AbilityDefinition,
     AbilityProvenance, AdditionalCost, AdditionalCostInstancePayment, AdditionalCostOrigin,
     BasicLandType, CastTimingPermission, CastVariantPaid, CastingPermission, CastingRestriction,
     CharacteristicSetRef, ChosenAttribute, ChosenSubtypeKind, CostPaidObjectSnapshot,
-    ExiledSpellRider, ModalChoice, ReplacementDefinition, SeatDirection, SolveCondition,
-    SpellCastingOption, StaticDefinition, TriggerBaseSetInstanceRef, TriggerDefinition,
-    TriggerDefinitionOccurrenceRef, TriggerEntry, TriggerOccurrenceState, TriggerPrintedOrigin,
+    DamageAssignmentBasis, DamageKindFilter, ExiledSpellRider, ModalChoice, ReplacementDefinition,
+    SeatDirection, SolveCondition, SpellCastingOption, StaticDefinition, TriggerBaseSetInstanceRef,
+    TriggerDefinition, TriggerDefinitionOccurrenceRef, TriggerEntry, TriggerOccurrenceState,
+    TriggerPrintedOrigin,
 };
 use crate::types::card::{
-    LayoutKind, PrintedCardRef, PrintedLoyalty, TokenArtDescriptor, TokenImageRef,
+    LayoutKind, PrintedCardRef, PrintedLoyalty, Rarity, TokenArtDescriptor, TokenImageRef,
 };
+use crate::types::card_printing::SharedPrinting;
 use crate::types::card_type::{CardType, CoreType};
 use crate::types::counter::{counter_map_serde, CounterType};
 use crate::types::definitions::Definitions;
+use crate::types::display_only::DisplayOnly;
 use crate::types::game_state::{
-    AttackDeclarationRecord, CastOccurrence, GameState, LKISnapshot, TriggerSourceContext,
+    AttackDeclarationRecord, CastOccurrence, FaceState, GameState, LKISnapshot,
+    TriggerSourceContext,
 };
 use crate::types::identifiers::{CardId, ObjectId, ObjectIdentityBinding, ObjectIncarnationRef};
 use crate::types::keywords::{Keyword, KeywordKind, PartnerType};
 use crate::types::mana::{ColoredManaCount, ManaColor, ManaCost, ManaPip, ManaType};
 use crate::types::player::PlayerId;
+use crate::types::proposed_event::CopiedFaceUp;
 use crate::types::stickers::AppliedSticker;
 use crate::types::zones::Zone;
 
-/// Image-lookup routing hint for the display layer.
-///
-/// The frontend uses this to decide whether a `GameObject`'s art should be
-/// fetched from the real-card database (Scryfall/MTGJSON entry keyed by name)
-/// or from Scryfall's generic-token database. The two are disjoint: a
-/// real-card name like "Lightning Bolt" never appears in the token database,
-/// and a generic-token name like "Treasure" never appears in the card
-/// database. Without this hint the frontend would have to infer routing from
-/// `card_id == 0`, conflating "object has no card-database entry" with "art
-/// should be looked up as a token" — which is wrong for token-copies of real
-/// cards (Twinflame, Helm of the Host, Mirage Mirror, Vaultborn Tyrant LTB,
-/// etc.) where `is_token = true` but the art belongs to a real card.
-///
-/// Independent of `is_token` (which is the CR 111.1 game-rules concept). A
-/// token-copy of Bahamut has `is_token = true` AND
-/// `display_source = DisplaySource::Card`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum DisplaySource {
-    /// Image lives in the real-card database (looked up by name).
-    /// Default for fresh `GameObject`s including token-copies of real cards.
-    #[default]
-    Card,
-    /// Image lives in Scryfall's generic-token database (Treasure, Spirit
-    /// 1/1, Soldier 1/1, Saproling, Incubator, Army, etc.). Set explicitly
-    /// at the few token-construction sites that fabricate a token from a
-    /// `TokenSpec` rather than copying an existing object.
-    Token,
+pub use crate::types::object_data::{
+    AttachTarget, BackFaceData, DisplayIdentity, DisplaySource, RoomDoor,
+};
+
+/// The [`ObjectIncarnationRef`] constructor and check that read a live
+/// [`GameObject`] or [`GameState`], defined here beside the object they read.
+pub trait ObjectIncarnationRefExt {
+    /// Convenience: capture the current incarnation of a live object.
+    fn from_object(obj: &GameObject) -> Self;
+
+    /// CR 400.7: True when this pinned reference still names the live object it
+    /// was captured from. An object that changed zones became a new object and
+    /// bumped its incarnation (`GameObject::bump_incarnation`), so a stale pin
+    /// matches nothing even though the engine reuses the `ObjectId` as storage
+    /// identity.
+    fn is_current(&self, state: &crate::types::game_state::GameState) -> bool;
 }
 
-/// Image-routing identity of a copy source, bundled so every carrier of it
-/// (`ContinuousModification::CopyValues`, `LatchedCopiableSnapshot`,
-/// `PrecomputedCopyValues`, `CopyTokenSpec`, the merge layer effect) moves the
-/// same four fields together and cannot drop one.
-///
-/// NONE of these fields are CR 707.2 copiable values (status/art are not copied
-/// per CR 707.2) — they are display routing only, deliberately kept off
-/// `CopiableValues`, and mirror the flat `GameObject` storage (`display_source`
-/// discriminates: `Card` => read `printed_ref`; `Token` => read
-/// `token_image_ref`).
-///
-/// CR 111.1 + CR 707.2: a permanent that becomes a copy of a *token* stays a
-/// nontoken (token-ness is created by a token-making effect per CR 111.1, and
-/// is not among the CR 707.2 copiable values), but its name is the token's,
-/// which only resolves in the token art database — so the source's
-/// `display_source = Token` and `token_image_ref` must ride along, not just
-/// `printed_ref`.
-///
-/// Serialized with `#[serde(flatten)]` by every carrier; every field defaults,
-/// so payloads that predate any of the keys still deserialize.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct DisplayIdentity {
-    #[serde(default)]
-    pub display_source: DisplaySource,
-    /// Scryfall oracle-id pointer of the source when it is a printed card.
-    /// `None` when the source is a true token (then `token_image_ref` carries
-    /// the routing).
-    #[serde(default)]
-    pub printed_ref: Option<PrintedCardRef>,
-    /// Exact token-art pointer of the source when it is a true token.
-    /// `None` for printed-card sources.
-    #[serde(default)]
-    pub token_image_ref: Option<TokenImageRef>,
-    /// Intrinsic token-art body of the source, carried so a copy of a token
-    /// without an exact ref still renders from the source's shape rather than
-    /// the recipient's stale descriptor. `None` for printed-card sources and
-    /// pre-descriptor snapshots.
-    #[serde(default)]
-    pub token_art: Option<TokenArtDescriptor>,
+impl ObjectIncarnationRefExt for ObjectIncarnationRef {
+    fn from_object(obj: &GameObject) -> Self {
+        Self {
+            object_id: obj.id,
+            incarnation: obj.incarnation,
+        }
+    }
+
+    fn is_current(&self, state: &crate::types::game_state::GameState) -> bool {
+        state
+            .objects
+            .get(&self.object_id)
+            .is_some_and(|object| Self::from_object(object) == *self)
+    }
+}
+
+/// The [`ObjectIdentityBinding`] constructor and check that read a live
+/// [`GameObject`] or [`GameState`].
+pub trait ObjectIdentityBindingExt {
+    /// Convenience: capture the current incarnation and zone of a live object.
+    fn from_object(obj: &GameObject) -> Self;
+
+    /// CR 400.7: whether this binding still matches the live object — the same
+    /// incarnation still in its expected zone.
+    fn is_current(&self, state: &crate::types::game_state::GameState) -> bool;
+}
+
+impl ObjectIdentityBindingExt for ObjectIdentityBinding {
+    fn from_object(obj: &GameObject) -> Self {
+        Self::new(ObjectIncarnationRef::from_object(obj), obj.zone)
+    }
+
+    fn is_current(&self, state: &crate::types::game_state::GameState) -> bool {
+        self.reference.is_current(state)
+            && state
+                .objects
+                .get(&self.reference.object_id)
+                .is_some_and(|object| object.zone == self.expected_zone)
+    }
 }
 
 impl GameObject {
@@ -259,6 +254,49 @@ mod bestow_form_serde {
     }
 }
 
+/// Serde adapter for `GameObject::damage_assignment_basis`.
+///
+/// The current field serializes as a [`DamageAssignmentBasis`] value. Legacy
+/// saves carried the toughness rule as `assigns_damage_from_toughness: true`
+/// (aliased onto this field); the untagged input accepts both the basis value
+/// and that legacy boolean. SAVED-GAME MIGRATION
+/// (LEGACY_ASSIGN_DAMAGE_FROM_TOUGHNESS_2026Q4): remove with the tag alias in
+/// `phase-ast`; see `docs/LEGACY-COMPAT.md`.
+mod damage_assignment_basis_serde {
+    use super::DamageAssignmentBasis;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum WireIn {
+        Basis(DamageAssignmentBasis),
+        LegacyFlag(bool),
+    }
+
+    pub(super) fn serialize<S>(
+        value: &Option<DamageAssignmentBasis>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        value.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<Option<DamageAssignmentBasis>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(match Option::<WireIn>::deserialize(deserializer)? {
+            Some(WireIn::Basis(basis)) => Some(basis),
+            Some(WireIn::LegacyFlag(true)) => Some(DamageAssignmentBasis::Toughness),
+            Some(WireIn::LegacyFlag(false)) | None => None,
+        })
+    }
+}
+
 /// CR 712.4c / CR 730.2: Which merge keyword built a merged permanent.
 /// Disambiguates Meld (cannot transform — CR 712.4c) from Mutate, which
 /// `merged_components.len()` alone cannot, since a two-creature mutate also
@@ -354,134 +392,24 @@ pub enum PhaseOutCause {
     Indirectly,
 }
 
-/// Stored back-face data for double-faced cards (DFCs).
-/// Populated when a Transform-layout card enters the game.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackFaceData {
-    pub name: String,
-    pub power: Option<i32>,
-    pub toughness: Option<i32>,
-    pub loyalty: Option<u32>,
-    /// CR 306.5b: The face's printed loyalty determines loyalty counters on entry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub printed_loyalty: Option<PrintedLoyalty>,
-    /// CR 310.4: Defense of a battle (printed number while off the battlefield).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub defense: Option<u32>,
-    pub card_types: CardType,
-    pub mana_cost: ManaCost,
-    pub keywords: Vec<Keyword>,
-    pub abilities: Vec<AbilityDefinition>,
-    /// Stored card-face payload. Live object definitions are materialized with
-    /// recipient-local occurrence provenance when this face is installed.
-    pub trigger_definitions: Definitions<TriggerDefinition>,
-    /// Semantic printed identity for each trigger slot when this face is a
-    /// snapshot of copied values. Empty means derive identity from `printed_ref`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub trigger_printed_origins: Vec<Option<TriggerPrintedOrigin>>,
-    pub replacement_definitions: Definitions<ReplacementDefinition>,
-    pub static_definitions: Definitions<StaticDefinition>,
-    pub color: Vec<ManaColor>,
-    pub printed_ref: Option<PrintedCardRef>,
-    pub modal: Option<ModalChoice>,
-    pub additional_cost: Option<AdditionalCost>,
-    pub strive_cost: Option<ManaCost>,
-    pub casting_restrictions: Vec<CastingRestriction>,
-    pub casting_options: Vec<SpellCastingOption>,
-    /// Parser diagnostics for THIS face — the `BackFaceData` half of
-    /// [`GameObject::parse_warnings`], and per-face for the same reason `abilities`
-    /// is: the two faces are parsed independently, so a card whose front reads
-    /// cleanly and whose back does not is the normal case rather than a corner one.
-    ///
-    /// Without this field the diagnostic was not a per-face fact at all. Face
-    /// application copies field by field, so a transform kept the FRONT face's
-    /// diagnostics on the object while displaying the back face's rules text: a
-    /// front-clean card looked clean after transforming into a back face the parser
-    /// could not fully read, and a front-dirty one kept a diagnostic that no longer
-    /// described anything. `ai_support::shortcut_efficacy` reads the object field as
-    /// evidence that the printed rules text is fully modelled, so the stale answer
-    /// was load-bearing in both directions.
-    ///
-    /// `serde(default)` keeps every persisted dump loadable — an older
-    /// `BackFaceData` simply carries no diagnostics — and `skip_serializing_if`
-    /// keeps a clean parse byte-identical on the way out.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parse_warnings: Vec<crate::parser::oracle_ir::diagnostic::OracleDiagnostic>,
-    /// Source layout kind — distinguishes Modal DFCs from Transform DFCs
-    /// so the engine can offer face-choice for MDFCs (CR 712.12).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub layout_kind: Option<LayoutKind>,
-    /// #7565: set when this stored face is a swap SNAPSHOT of the object's
-    /// other half (the live face is currently the alternative). Replaces the
-    /// old implicit contract "snapshot => layout_kind erased", which muted the
-    /// layout for every other consumer (cast-face prompt, MDFC land checks).
-    /// `false` for a still-unswapped printed back face.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub is_swap_snapshot: bool,
-}
-
-/// CR 719.3b: Tracks the solve state of a Case enchantment.
+/// CR 719.3a + CR 719.3b: a permanent's designation and its own "To solve" condition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaseState {
     pub is_solved: bool,
-    pub solve_condition: SolveCondition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solve_condition: Option<Arc<SolveCondition>>,
 }
 
-/// CR 303.4 + CR 301.5: The host an attachment (Aura, Equipment, Fortification)
-/// is attached to. Equipment and Fortification can attach only to objects
-/// (CR 301.5 / CR 301.6); Auras can attach to objects OR players, depending on
-/// the Aura's `Enchant <type>` keyword (CR 303.4 / CR 702.5).
-///
-/// Storing the host as a typed enum (rather than `Option<ObjectId>` plus a
-/// parallel `Option<PlayerId>`) keeps "attached to whom" a single source of
-/// truth and lets exhaustive `match` arms force every consumer to handle both
-/// variants. Equipment-only call sites use `as_object()` with a CR-cited
-/// `expect` to assert the rules invariant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "type", content = "data")]
-pub enum AttachTarget {
-    /// CR 301.5 / CR 303.4f: attached to a permanent.
-    Object(ObjectId),
-    /// CR 303.4 + CR 702.5: attached to a player (Curse cycle, Faith's
-    /// Fetters-class). Equipment can never be in this variant — CR 301.5
-    /// restricts Equipment hosts to creatures.
-    Player(PlayerId),
-}
-
-impl AttachTarget {
-    /// Returns `Some(ObjectId)` for `Object`, `None` for `Player`. Use this at
-    /// call sites that have a CR-grounded reason to expect an object host
-    /// (e.g., Equipment per CR 301.5) — pair with `.expect("CR …")` to make
-    /// the invariant explicit.
-    pub fn as_object(&self) -> Option<ObjectId> {
-        match self {
-            AttachTarget::Object(id) => Some(*id),
-            AttachTarget::Player(_) => None,
-        }
-    }
-
-    /// Returns `Some(PlayerId)` for `Player`, `None` for `Object`. Mirror of
-    /// `as_object`; used by player-aura code paths (Curse cycle, SBA CR 704.5n).
-    pub fn as_player(&self) -> Option<PlayerId> {
-        match self {
-            AttachTarget::Player(pid) => Some(*pid),
-            AttachTarget::Object(_) => None,
-        }
-    }
-}
-
-impl From<ObjectId> for AttachTarget {
-    fn from(id: ObjectId) -> Self {
-        AttachTarget::Object(id)
-    }
-}
-
-/// CR 709.5c: Which half, or door, of a shared-type-line split permanent is
-/// being locked or unlocked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum RoomDoor {
-    Left,
-    Right,
+/// CR 709.5: where a Room object's door assignment comes from as it enters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoomDoorAssignment {
+    /// CR 709.5 + CR 709.5d: a Room card's own printed halves. Entry assigns each
+    /// unassigned definition to the live face's door and installs the other half's text.
+    PrintedHalves,
+    /// CR 707.2 + CR 709.5: the object's base is copiable values, which already say which
+    /// half each characteristic is in. Entry assigns nothing; a definition they leave
+    /// unassigned is in neither half — an ability the copy gained (CR 707.9a).
+    CopiableValues,
 }
 
 /// CR 709.5c: Unlocked designations carried by a Room permanent.
@@ -548,6 +476,11 @@ pub struct EmblemSource {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub printed_ref: Option<PrintedCardRef>,
+    /// The source card's printing, rendered on the emblem chip. Display-only: CR 203.1 +
+    /// CR 206.1, a printing has no effect on game play, so no rules or AI path reads it.
+    /// Absent from the wire when empty.
+    #[serde(default, skip_serializing_if = "DisplayOnly::is_none")]
+    pub printing: DisplayOnly<Option<SharedPrinting>>,
 }
 
 /// CR 607.1d + CR 607.5 + CR 400.7: an emblem's pairing identity — the exact
@@ -560,17 +493,146 @@ pub struct LinkedAbilitySource {
     pub characteristic_set: CharacteristicSetRef,
 }
 
+/// CR 607.2a + CR 607.5: the characteristic occurrence within the supplying set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data")]
+pub enum CharacteristicTriggerSlot {
+    Printed {
+        base_set: TriggerBaseSetInstanceRef,
+        printed_index: usize,
+    },
+    CopiedValue {
+        copied_slot: usize,
+    },
+}
+
+impl CharacteristicTriggerSlot {
+    pub(super) fn from_occurrence(occurrence: &TriggerDefinitionOccurrenceRef) -> Option<Self> {
+        match occurrence {
+            TriggerDefinitionOccurrenceRef::Printed {
+                base_set,
+                printed_index,
+            } => Some(Self::Printed {
+                base_set: *base_set,
+                printed_index: *printed_index,
+            }),
+            TriggerDefinitionOccurrenceRef::CopiedValue {
+                copied_slot,
+                printed_origin: Some(_),
+                ..
+            } => Some(Self::CopiedValue {
+                copied_slot: *copied_slot,
+            }),
+            TriggerDefinitionOccurrenceRef::CopiedValue {
+                printed_origin: None,
+                ..
+            }
+            | TriggerDefinitionOccurrenceRef::KeywordCompanion { .. }
+            | TriggerDefinitionOccurrenceRef::CopyRetained { .. }
+            | TriggerDefinitionOccurrenceRef::Granted { .. }
+            | TriggerDefinitionOccurrenceRef::ExpandedGrant { .. }
+            | TriggerDefinitionOccurrenceRef::Unmaterialized => None,
+        }
+    }
+}
+
+/// CR 607.2a: older links carry the characteristic pair alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedExileSupplier {
+    #[serde(flatten)]
+    pub pair: LinkedAbilitySource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<CharacteristicTriggerSlot>,
+}
+
+impl From<LinkedAbilitySource> for PairedExileSupplier {
+    fn from(pair: LinkedAbilitySource) -> Self {
+        Self { pair, slot: None }
+    }
+}
+
+/// CR 607.1 + CR 607.5 + CR 613.1f: known provenance of a linked exile.
+/// `Granted` is foreign to every characteristic pair and is never mirrored
+/// to an emblem. The grant's effect identity is not tracked (CR 607.5), and this
+/// implementation does not model the printed self-grant exception of CR 607.1a. A tracked exile from a runtime
+/// slot classified as granted (such as equip or cycling) also records `Granted`.
+///
+/// `PartialEq`/`Eq` exist only because the containing link types derive `Eq`;
+/// two `Granted` suppliers are equal but don't establish a strict pair.
+/// Use [`ExileSupplier::pairs_with`] for strict pairing. Latched and LKI
+/// trigger reads apply a separate compatibility fallback
+/// (`pair_compatible` in `game/players.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data")]
+pub enum ExileSupplier {
+    Paired(PairedExileSupplier),
+    Granted,
+}
+
+impl ExileSupplier {
+    /// CR 607.1 + CR 607.5: strict pairing requires the same characteristic pair.
+    pub(crate) fn pairs_with(self, reader: Self) -> bool {
+        use ExileSupplier::{Granted, Paired};
+
+        match (self, reader) {
+            (Paired(supplier), Paired(reader)) => supplier.pair == reader.pair,
+            (Granted, Paired(_) | Granted) | (Paired(_), Granted) => false,
+        }
+    }
+}
+
 /// CR 702.16p: Start-time attachment exemption captured for one continuous
-/// protection modification (`static_definitions` index + `modifications` index
-/// on the grant source) and host.
+/// protection modification and host (see [`ProtectionStartKey`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtectionStartSnapshot {
     pub resolved_quality: crate::types::keywords::ProtectionTarget,
     pub attachment_ids: Vec<ObjectId>,
 }
 
-/// `(static_definitions index, modifications index, host object id)`.
-pub type ProtectionEffectHostKey = (usize, usize, ObjectId);
+/// CR 702.16p: the protection effect a start snapshot belongs to, held on the
+/// object that has the static: the grant occurrence, its protection
+/// modification, and the exact host incarnation the effect started applying
+/// to. A granted static is named by its producer, not the slot it is
+/// installed in, and a source's own static keeps its index because installed
+/// grants follow every own static (`ProtectionGrantOccurrence::Static`). So
+/// the snapshot survives other grants starting or ending, and a host that
+/// re-enters (CR 400.7) starts a new one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProtectionStartKey {
+    pub occurrence: crate::types::layers::ProtectionGrantOccurrence,
+    pub mod_index: usize,
+    pub host: ObjectIncarnationRef,
+}
+
+/// The pre-occurrence snapshot key older saves carry:
+/// `(static_definitions index, modifications index, host object id)`. Read only
+/// to migrate (see `GameObject::legacy_protection_start_exempt_attachments`).
+pub type LegacyProtectionStartKey = (usize, usize, ObjectId);
+
+/// CR 702.16p: one ridered protection effect the last layer pass applied to
+/// this object, whether or not a later effect removed the protection. The
+/// start-snapshot refresh reads these after the pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectionStartGrant {
+    /// The object that has the static, which holds the snapshot.
+    pub source: ObjectId,
+    pub key: ProtectionStartKey,
+    pub resolved_quality: crate::types::keywords::ProtectionTarget,
+}
+
+pub use crate::types::layers::ProtectionRiderGrant;
+
+/// CR 702.16m + CR 613.1f: one protection instance the layer pass left on this
+/// object. `keywords` deduplicates redundant instances (CR 702.16m); this list
+/// keeps each contributor so an attachment is exempt only when every surviving
+/// instance of the matching quality exempts it (CR 702.16n).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectionProvenance {
+    pub quality: crate::types::keywords::ProtectionTarget,
+    /// `None` = an instance with no rider: printed or copiable, transient,
+    /// retained-other-abilities, or from a static without a rider.
+    pub rider: Option<ProtectionRiderGrant>,
+}
 
 /// Stable art family name for one printed keyword.
 ///
@@ -808,7 +870,91 @@ pub fn token_art_derivation_count() -> usize {
     TOKEN_ART_DERIVATION_COUNT.with(std::cell::Cell::get)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// CR 120.2a / CR 120.2b: which kinds of damage this permanent has dealt since
+/// it entered the battlefield (CR 400.7). Two monotone latches (a source can
+/// have dealt both); `DamageKindFilter::Any` is their union. Written only by the
+/// damage-history authority (`ledger::apply_resolved_ledger_edit`'s
+/// `DamageDealt` arm, shared by live and replayed records) for
+/// battlefield sources, on a nonzero amount actually dealt (CR 120.8); cleared
+/// only by `GameObject::retire_dealt_damage_kinds`, which
+/// `GameObject::reset_for_battlefield_exit` calls and which
+/// `zones::retire_damage_history_on_zone_change` (the state-level owner, live
+/// cleanup and zone-command replay) also calls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DealtDamageKinds {
+    #[serde(default, skip_serializing_if = "is_false")]
+    combat: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    noncombat: bool,
+}
+
+impl DealtDamageKinds {
+    /// True when no damage of either kind has been recorded.
+    pub fn is_empty(&self) -> bool {
+        !self.combat && !self.noncombat
+    }
+
+    /// Records one nonzero damage event of the given kind (CR 120.2a combat /
+    /// CR 120.2b noncombat). Returns true when this changed the latch state.
+    pub(crate) fn record(&mut self, is_combat: bool) -> bool {
+        let slot = if is_combat {
+            &mut self.combat
+        } else {
+            &mut self.noncombat
+        };
+        !std::mem::replace(slot, true)
+    }
+
+    /// True when `record(is_combat)` would change the latch state (the kind's
+    /// slot is not yet set). Lets the damage-history authority skip a mutable
+    /// borrow — and the copy-on-write unshare it implies — on a repeat hit.
+    pub(crate) fn would_record(&self, is_combat: bool) -> bool {
+        if is_combat {
+            !self.combat
+        } else {
+            !self.noncombat
+        }
+    }
+
+    /// True when damage of the selected `kind` has been recorded.
+    pub fn has(&self, kind: DamageKindFilter) -> bool {
+        match kind {
+            DamageKindFilter::Any => !self.is_empty(),
+            DamageKindFilter::CombatOnly => self.combat,
+            DamageKindFilter::NoncombatOnly => self.noncombat,
+        }
+    }
+}
+
+/// CR 601.2a + CR 400.1: the zone a cast starts from, together with that
+/// zone's owner. Each player has their own library, hand and graveyard
+/// (CR 400.1), and an object there is in its owner's zone (CR 400.3), so an
+/// origin restriction scoped to "your graveyard" (CR 109.5) needs both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CastOrigin {
+    pub zone: Zone,
+    pub zone_owner: PlayerId,
+}
+
+impl CastOrigin {
+    /// The origin of a cast of `obj` from where it is now.
+    pub fn of(obj: &GameObject) -> Self {
+        Self {
+            zone: obj.zone,
+            zone_owner: obj.owner,
+        }
+    }
+
+    /// CR 707.12: A copy of a card is created in the original's zone and cast
+    /// from there. When synthesized physically in `Zone::Exile`, `copied_from_zone`
+    /// records the logical cast origin (zone + zone owner); all non-copy objects
+    /// fall back to their current `(zone, owner)`.
+    pub fn effective(obj: &GameObject) -> Self {
+        obj.copied_from_zone.unwrap_or_else(|| Self::of(obj))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GameObject {
     pub id: ObjectId,
     pub card_id: CardId,
@@ -875,24 +1021,75 @@ pub struct GameObject {
     pub cast_face_committed: bool,
 
     // Combat
-    pub damage_marked: u32,
+    damage_marked: u32,
     pub dealt_deathtouch_damage: bool,
+    /// CR 120.2a / CR 120.2b + CR 400.7: kinds of damage this permanent has
+    /// dealt since entering the battlefield. Backs
+    /// `StaticCondition::SourceHasDealtDamage { kind: CombatOnly | NoncombatOnly }`
+    /// ("has hexproof as long as they haven't dealt combat damage yet"); the
+    /// `Any` kind reads `GameState::objects_that_dealt_damage`, written together
+    /// with this field. Both are retired on a battlefield departure by
+    /// `zones::retire_damage_history_on_zone_change` (live and replay); the
+    /// latch reset itself is `GameObject::retire_dealt_damage_kinds`. Absent
+    /// from the wire while empty.
+    #[serde(default, skip_serializing_if = "DealtDamageKinds::is_empty")]
+    pub dealt_damage_kinds: DealtDamageKinds,
 
     // Attachments
     /// CR 303.4 + CR 301.5: Host this attachment is attached to.
     /// `None` if unattached. See `AttachTarget` for variants.
     pub attached_to: Option<AttachTarget>,
     pub attachments: Vec<ObjectId>,
-    /// CR 702.16p: Per [`StaticGateKey::def_index`] on this source and enchanted
-    /// host, the controlled attachments matching that effect's resolved protection
-    /// quality when it first started applying to that host.
+    /// CR 702.16p: per protection effect this object's statics produce and per
+    /// host incarnation, the controlled attachments matching that effect's
+    /// resolved protection quality when it first started applying to that host.
     #[serde(
         default,
         skip_serializing_if = "HashMap::is_empty",
         with = "crate::types::deterministic_serde::hash_map_entries"
     )]
-    pub protection_start_exempt_attachments:
-        HashMap<ProtectionEffectHostKey, ProtectionStartSnapshot>,
+    pub protection_start_snapshots: HashMap<ProtectionStartKey, ProtectionStartSnapshot>,
+    /// CR 702.16p: snapshots an older save stored under slot keys. Read, never
+    /// written; preparing a persisted restore
+    /// (`PersistedGameState::prepare_for_restore`) and decoding a canceled
+    /// cast's recorded inverse (`restore_sparse_cast_fields`) migrate each one
+    /// whose host is still present to [`Self::protection_start_snapshots`]
+    /// and empty this map. The older
+    /// writer held entries only on battlefield sources and cleared them on
+    /// zone exit, so the migration's battlefield scan reaches every entry.
+    #[serde(
+        default,
+        rename = "protection_start_exempt_attachments",
+        skip_serializing,
+        deserialize_with = "crate::types::deterministic_serde::hash_map_entries::deserialize"
+    )]
+    pub legacy_protection_start_exempt_attachments:
+        HashMap<LegacyProtectionStartKey, ProtectionStartSnapshot>,
+    /// CR 702.16p: the protection effects with the "already attached" rider that
+    /// the last layer pass applied to this object. Layer-derived (reset with
+    /// `keywords` when a pass derives this object, but not by later removal of
+    /// the keyword) and not serialized. A phased-out object is not derived, so
+    /// its list is frozen; the start-snapshot refresh reads phased-in hosts
+    /// only.
+    #[serde(skip)]
+    pub protection_start_grants: Vec<ProtectionStartGrant>,
+    /// CR 702.16 + CR 613.1f: provenance of the protection abilities in
+    /// `keywords` after the last layer pass. Layer-derived and reset with
+    /// `keywords` through the `GameObject` keyword methods. A `Protection(q)`
+    /// in `keywords` with no entry for `q` came from a writer that runs before
+    /// layer 6 and records none (printed, copy layer, stickers); none of those
+    /// carries a rider. Retained abilities (layer 1,
+    /// `RetainAllOtherAbilitiesFromSource`) record a rider-less entry.
+    /// Not serialized: every layer flush rebuilds it. A decode starts with
+    /// layers dirty (`GameState::layers_dirty` defaults to `Full`). Every
+    /// persisted restore finalizes through
+    /// `PreparedPersistedGameState::finish_after_rehydration` →
+    /// `finalize_persisted_restore` → `finalize_rules_state` → `flush_layers`
+    /// before the state is installed, so no reader sees the decoded empty list.
+    /// The cast-undo restore instead marks layers full, and the next flush
+    /// rebuilds it.
+    #[serde(skip)]
+    pub protection_provenance: Vec<ProtectionProvenance>,
     /// CR 702.95b-d: Soulbond pair relationship. Pairing is symmetric:
     /// if `A.paired_with == Some(B)`, then `B.paired_with == Some(A)`.
     /// This is independent from attachments; paired creatures are not
@@ -911,7 +1108,7 @@ pub struct GameObject {
 
     // Counters
     #[serde(with = "counter_map_serde")]
-    pub counters: HashMap<CounterType, u32>,
+    counters: HashMap<CounterType, u32>,
 
     /// Alchemy Intensity — a per-card escalating value (digital-only, no CR
     /// entry). Initialized from the card's "Starting intensity N" at first
@@ -930,20 +1127,20 @@ pub struct GameObject {
 
     // Characteristics
     pub name: String,
-    pub power: Option<i32>,
-    pub toughness: Option<i32>,
+    power: Option<i32>,
+    toughness: Option<i32>,
     /// CR 208.4b + CR 613.4a-b: Current base power after layer 7a/7b set effects.
     /// `base_power` remains the printed/copiable baseline; this derived carrier
     /// is reset from it at the start of each layer pass and is updated by
     /// layer-7a/7b setters, before layer-7c modifications are applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub layer_base_power: Option<i32>,
+    layer_base_power: Option<i32>,
     /// CR 208.4b + CR 613.4a-b: Current base toughness after layer 7a/7b set
     /// effects. `base_toughness` remains the printed/copiable baseline; this
     /// carrier stays paired with `layer_base_power` through layer evaluation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub layer_base_toughness: Option<i32>,
-    pub loyalty: Option<u32>,
+    layer_base_toughness: Option<i32>,
+    loyalty: Option<u32>,
     /// CR 306.5b: Printed loyalty is the entry-counter baseline; battlefield
     /// loyalty itself is counter-derived (CR 306.5c).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -951,7 +1148,7 @@ pub struct GameObject {
     /// CR 310.4c: Defense of a battle on the battlefield — derived from defense
     /// counters. Kept in sync with `CounterType::Defense` by layer evaluation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub defense: Option<u32>,
+    defense: Option<u32>,
     /// CR 111.10: printed rules text for predefined tokens (Lander, etc.).
     /// Populated at token creation so the frontend can render alt-text / an
     /// `aria-label` when the Scryfall token image is unavailable. `None` for
@@ -970,6 +1167,35 @@ pub struct GameObject {
     /// (command zone), tracked via `Player::contraption_deck`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub in_contraption_deck: bool,
+    /// Horde enemy-deck token instance (casual Horde Magic variant): a token
+    /// that IS a Horde deck card, so it lives outside the battlefield by
+    /// design — library placeholders, the Boss pile, the command zone, and
+    /// (in boss-deck games) graveyard instances awaiting recursion. While
+    /// flagged it is exempt from the CR 704.5d cease-to-exist sweep
+    /// (`check_token_cease_to_exist`) AND from the CR 111.8 "can't change
+    /// zones" movement freeze (`token_cannot_change_zones`): boss-deck loops
+    /// move these tokens by design (Events library↔graveyard, Shredder's
+    /// Challenge returns, stage-clear exiles). Classic decks never move
+    /// theirs, so the freeze carve-out is inert there. Not a CR-sanctioned
+    /// rule; Horde Magic is casual, so the flag names the mechanism.
+    /// (Renamed from `in_horde_library` when boss decks widened it past the
+    /// library; the alias keeps old saves loading.) Skipped on the wire when
+    /// false so hidden stubs of ordinary objects carry no horde marker.
+    #[serde(
+        default,
+        alias = "in_horde_library",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub is_horde_deck_token: bool,
+    /// The card's rarity while it sits in the Horde library, consulted by
+    /// `WaveTermination::UntilRarityAtLeast` to decide when a reveal-and-resolve
+    /// wave ends (the D&D Horde: a wave ends when an uncommon-or-better card is
+    /// revealed). Set from the resolved card face's lowest printing rarity when
+    /// the library is seeded; `None` for every non-Horde object and for library
+    /// tokens (which have no rarity and never end a rarity wave). Not a CR
+    /// concept — Horde Magic is a casual community format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horde_library_rarity: Option<Rarity>,
     /// Unstable Contraptions: the sprocket this Contraption occupies on the
     /// battlefield. `None` when it is not assembled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -988,6 +1214,11 @@ pub struct GameObject {
     pub trigger_definitions: Definitions<TriggerEntry>,
     pub replacement_definitions: Definitions<ReplacementDefinition>,
     pub static_definitions: Definitions<StaticDefinition>,
+    /// CR 613.7a: timestamps of live grants, indexed by the installed static.
+    /// Derived during layer application, never persisted: the live granting
+    /// effects already carry the authoritative timestamps.
+    #[serde(skip)]
+    pub static_grant_timestamps: smallvec::SmallVec<[(usize, u64); 1]>,
     /// CR 702.148a-b + CR 612: When this object is a cleave spell, the alternate
     /// ability set produced by removing every square-bracketed span from its
     /// rules text. Projected from `CardFace::cleave_variant`. The casting flow
@@ -999,6 +1230,11 @@ pub struct GameObject {
     pub color: Vec<ManaColor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub printed_ref: Option<PrintedCardRef>,
+    /// The printing of the physical card this object represents, as its owner chose it.
+    /// Display-only: CR 203.1 + CR 206.1, a printing has no effect on game play, so no rules or
+    /// AI path reads it. Absent from the wire when empty.
+    #[serde(default, skip_serializing_if = "DisplayOnly::is_none")]
+    pub printing: DisplayOnly<Option<SharedPrinting>>,
     /// Exact token-art lookup metadata, populated only when the engine can
     /// identify one printed token catalog entry without guessing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1057,6 +1293,18 @@ pub struct GameObject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub back_face: Option<BackFaceData>,
 
+    /// CR 707.8a + CR 722.2b + CR 709.5b: the alternative characteristics a double-faced copy
+    /// token's copied values carry — a prepare spell, or a Room's other half — which every other
+    /// object keeps in `back_face`. A double-faced token's `back_face` holds its other face, so the
+    /// copy-token materializer stores them here. Both faces share them: no printed double-faced
+    /// card has a prepare spell or a Room half, so they reach a token only through values a copy
+    /// effect gave the copied object, and CR 707.8a gives each face those values "as modified by
+    /// any other copy effects that apply to that object". Written once at the token's birth.
+    /// Read through `printed_cards::stored_alternative_face`, and by
+    /// `transform::stored_double_face`'s Room gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub double_faced_token_alternative: Option<BackFaceData>,
+
     /// Digital-only Specialize: specialized faces keyed by added color pip.
     #[serde(
         default,
@@ -1070,8 +1318,8 @@ pub struct GameObject {
     pub specialized_color: Option<ManaColor>,
 
     // Base characteristics (for layer system)
-    pub base_power: Option<i32>,
-    pub base_toughness: Option<i32>,
+    base_power: Option<i32>,
+    base_toughness: Option<i32>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub base_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1141,6 +1389,17 @@ pub struct GameObject {
     /// `base_name`/`name` pair so a temporary copy's art reverts on expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_printed_ref: Option<PrintedCardRef>,
+    /// The physical card's submitted printing; transform, flip, control change and zone changes
+    /// leave it unchanged. Paired with `printing` as `base_printed_ref` is with `printed_ref`,
+    /// but card-level: no face install or copy changes it. Both printings are cleared by
+    /// `conceal_printing` when the object becomes able to hide its name (turned face down, or
+    /// merged) and no later face write returns them; the one authority that replays recorded
+    /// values, the cast reversal (CR 733.1), can return the printing held before a cast. Deck
+    /// loading never stamps a token; a token that is a resolved copy of a permanent spell
+    /// (CR 707.10f) carries the printing cloned from the spell it copies. Display-only: CR 203.1 + CR 206.1, a printing has no effect on game
+    /// play, so no rules or AI path reads it. Absent from the wire when empty.
+    #[serde(default, skip_serializing_if = "DisplayOnly::is_none")]
+    pub base_printing: DisplayOnly<Option<SharedPrinting>>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub base_characteristics_initialized: bool,
 
@@ -1215,6 +1474,17 @@ pub struct GameObject {
     /// a re-entering permanent is a new object with no memory of how it arrived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entered_via_ability_source: Option<ObjectId>,
+
+    /// CR 613.7m: the simultaneous battlefield entry this permanent took part in, named by the
+    /// lowest timestamp among the permanents that entered together. Written only when the
+    /// entry's logical zone-change group completes with two or more entrants
+    /// (`triggers::stamp_entry_groups`); `None` for a permanent that did not enter with others. Two permanents with the same
+    /// `Some` value entered at one moment, whose relative timestamp order the engine invented
+    /// rather than the controller chose (it does not yet offer that choice). Read by the
+    /// hand-size composition (`turns::entered_together`), on any later turn too. Cleared on
+    /// battlefield entry and exit per CR 400.7: a re-entering permanent is a new object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_group: Option<u64>,
 
     /// CR 601.3b + CR 702.8a: Which cast-timing permission was used to cast
     /// the spell that became this permanent, and on which turn. Used by trigger
@@ -1347,16 +1617,26 @@ pub struct GameObject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_merge_is_token: Option<bool>,
 
+    /// CR 730.2e: this object's own face-down status as a component of the merged
+    /// permanent it survives as, while `face_down` holds the topmost component's
+    /// status, and the two differ. `None` otherwise. Written by
+    /// `merge::merge_object_onto`; read through `is_face_down_component`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component_face_down: Option<bool>,
+
     /// CR 730.3c: When a merged permanent leaves the battlefield it "becomes"
     /// multiple new objects (CR 730.3 / CR 400.7). Each absorbed component records
-    /// the surviving object's id here, so that an effect which finds the object
-    /// the merged permanent became — a flicker/blink referencing "it" — returns
-    /// ALL of the components, not just the survivor (see
+    /// the incarnation the surviving object holds after its leave move (CR 400.7)
+    /// here, so that an effect which finds the object the merged permanent
+    /// became — a flicker/blink referencing "it" — returns ALL of the
+    /// components, not just the survivor (see
     /// `merge::expand_returned_merge_components`). Set when the component is split
     /// out on battlefield exit; cleared on any battlefield (re-)entry. `None` for
-    /// objects that were never split out of a merged permanent this way.
+    /// objects that were never split out of a merged permanent this way. A
+    /// survivor that changes zones again no longer matches, so the component is
+    /// not collected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub split_from_merge_survivor: Option<ObjectId>,
+    pub split_from_merge_survivor: Option<ObjectIncarnationRef>,
 
     /// CR 702.148a-b + CR 612: `Some(_)` while this object's cleave
     /// text-changing effect is live (the spell was cast for its cleave cost).
@@ -1460,6 +1740,22 @@ pub struct GameObject {
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_emblem: bool,
 
+    /// CR 905: True when this game object represents a conspiracy card in the
+    /// command zone. Stamped at creation so the object's identity as a conspiracy
+    /// is preserved even while face down (CR 905.4a), when all rules characteristics
+    /// (name, card types, abilities) are blanked (CR 315.5b). Not a characteristic:
+    /// it is the public display classification, since a face-down card in the
+    /// command zone is visibly a conspiracy without revealing which one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_conspiracy: bool,
+
+    /// CR 702.106a / CR 702.106f: How many card names this conspiracy's agenda
+    /// secretly chooses (1 for hidden agenda, 2 for double agenda, 0 otherwise).
+    /// Stamped at creation because a face-down conspiracy has no text to read.
+    /// Private until revealed: CR 702.106f hides that more than one name exists.
+    #[serde(default, skip_serializing_if = "is_zero_u8_field")]
+    pub agenda_name_count: u8,
+
     /// CR 114: Display-only provenance of the source that created this emblem
     /// (planeswalker, spell, etc.). Populated at creation in `create_emblem`;
     /// `None` for every non-emblem object. See [`EmblemSource`].
@@ -1488,6 +1784,15 @@ pub struct GameObject {
     /// Cipher's encode-on-resolution, CR 702.99a).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_copy: bool,
+
+    /// CR 707.13 + CR 400.11: this object was created OUTSIDE the game (the copy
+    /// Garth One-Eye creates "of the card with the chosen name"). Outside the game
+    /// is not a zone, but every object carries a `zone`, so such a copy is staged
+    /// in one (see `create_card_copy_by_name::STAGING_ZONE`); this marker is what
+    /// tells every cast-origin reader that a cast of it (CR 601.2a) is NOT a cast
+    /// from that staging zone. Read through [`GameObject::cast_origin_zone`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub created_outside_game: bool,
 
     /// Image-lookup routing hint for the display layer. See `DisplaySource`
     /// for the rationale. Independent of `is_token` — a token-copy of a
@@ -1537,6 +1842,14 @@ pub struct GameObject {
     /// Persists for the object's lifetime on the battlefield.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chosen_attributes: Vec<ChosenAttribute>,
+
+    /// CR 702.106a / CR 702.106f: Secretly chosen card names for face-down
+    /// hidden-agenda / double-agenda conspiracies in the command zone.
+    /// Kept secret from observers until the conspiracy is turned face up,
+    /// at which point they are revealed and transferred to `chosen_attributes`
+    /// as `ChosenAttribute::CardName` (CR 702.106c).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_chosen_names: Vec<String>,
 
     /// CR 701.15c: Which players have goaded this creature. A goaded creature must attack
     /// each combat if able and must attack a player other than the goading player(s) if able.
@@ -1615,10 +1928,23 @@ pub struct GameObject {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saddled_by: Vec<ObjectId>,
 
-    /// CR 613.11 + CR 510.1a: This creature assigns combat damage equal to its
-    /// toughness rather than its power. Set after object-characteristic layers.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub assigns_damage_from_toughness: bool,
+    /// CR 510.1a + CR 101.1 + CR 613.11: Which characteristic this creature
+    /// uses to assign combat damage in place of its power. `Some`
+    /// carries the active rule's basis; `None` uses power. Set after
+    /// object-characteristic layers; `Toughness` takes precedence over
+    /// `PositivePower` when both rules apply (Loot ruling 2026-08-21).
+    ///
+    /// Legacy saves carried the toughness rule as the sibling bool
+    /// `assigns_damage_from_toughness`; the field alias and adapter decode it
+    /// as `Some(Toughness)`.
+    #[serde(
+        default,
+        alias = "assigns_damage_from_toughness",
+        deserialize_with = "damage_assignment_basis_serde::deserialize",
+        serialize_with = "damage_assignment_basis_serde::serialize",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub damage_assignment_basis: Option<DamageAssignmentBasis>,
 
     /// CR 510.1c: This creature assigns combat damage as though it weren't blocked.
     /// Set after object-characteristic layers.
@@ -1630,7 +1956,7 @@ pub struct GameObject {
     #[serde(default, skip_serializing_if = "is_false")]
     pub assigns_no_combat_damage: bool,
 
-    /// CR 719.3b: Case enchantment solve state. Present only on Case permanents.
+    /// CR 719.3b: a permanent retains its solved designation even if it stops being a Case.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_state: Option<CaseState>,
 
@@ -1655,6 +1981,9 @@ pub struct GameObject {
     /// object's own stored `back_face` while a copy effect applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copied_prepare_face: Option<Arc<BackFaceData>>,
+    /// CR 707.2a: ability data from the winning Layer-1 copy, cleared when it ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_solve_condition: Option<Arc<SolveCondition>>,
 
     /// CR 707.9b: where the LAST Layer-1 copy naming of this object came
     /// from this pass — `None` when no copy effect named it. An `Exception`
@@ -1699,10 +2028,34 @@ pub struct GameObject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cast_from_zone: Option<Zone>,
 
+    /// CR 707.12 + CR 400.1: where the object this copy was made from was when
+    /// the copy was created: its zone and that zone's owner (the original's
+    /// owner, CR 400.3). A copy of a card is created in that zone and, if cast,
+    /// is cast from there, so the copy's own origin restrictions
+    /// (`CastingRestriction::OnlyFromZones`, including whose graveyard) are
+    /// checked against it. Written once by the copy-creating effects
+    /// (`CopySpell`, `CastCopyOfCard`); `None` on every object that isn't such
+    /// a copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_from_zone: Option<CastOrigin>,
+
     /// CR 601.2i + CR 707.10: Exact turn-journal coordinate of this cast while
     /// it remains a spell on the stack. Cleared on every Stack exit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cast_occurrence: Option<CastOccurrence>,
+
+    /// CR 614.1d + CR 607.1c + CR 707.10: the "if you cast a spell this way,
+    /// that artifact enters tapped" rider of the graveyard permission this
+    /// spell was cast through (Edgar, Master Machinist), written at
+    /// finalization from the announced permission's latch. Offered as a
+    /// CR 616.1 replacement candidate when this spell resolves onto the
+    /// battlefield. Stack-scoped like `cast_occurrence`: cleared on every
+    /// Stack exit and on a copy (a copy of a spell isn't cast).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::types::zones::EtbTapState::is_unspecified"
+    )]
+    pub cast_permission_enter_tapped: crate::types::zones::EtbTapState,
 
     /// CR 601.2a + CR 400.7: this spell's identity while it is announced and on
     /// the stack (`GameState::mint_spell_announcement`). Survives the
@@ -1720,7 +2073,7 @@ pub struct GameObject {
     /// CR 611.2f: Spell keywords effective AT CAST TIME (printed + statically /
     /// transiently granted), snapshotted during `finalize_cast` BEFORE
     /// `record_spell_cast_from_zone` increments the turn's spell history. Cast-time
-    /// "first qualifying spell each turn" grants (a `SpellsCastThisTurn == 0`-gated
+    /// "first qualifying spell each turn" grants (a `SpellsCast == 0`-gated
     /// `CastWithKeyword` static) must attach to THIS spell at the moment it is put
     /// on the stack; re-querying the grant in `process_triggers` (post-record)
     /// would see the spell already counted and wrongly drop the grant. Consumed by
@@ -1831,7 +2184,7 @@ pub struct GameObject {
     pub phase_status: PhaseStatus,
 
     /// CR 106.1b + CR 602.2b (issue #6504): Mana type(s) spent to pay this
-    /// object's own activated-ability mana cost, stamped by
+    /// object's own activated-ability mana cost, and each unit's source, stamped by
     /// `pay_ability_mana_cost_with_choices_excluding_and_parent` at
     /// activation-time payment. PURELY A BRIDGE: `push_ability_entry` (the
     /// single authority where an activated ability reaches the stack)
@@ -1846,15 +2199,18 @@ pub struct GameObject {
     /// stack cannot corrupt what that earlier instance observed. Always
     /// empty except transiently between the payment stamp and the very next
     /// `push_ability_entry` call for the same source.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mana_spent_to_activate: Vec<ManaType>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::types::ability::ActivationManaSpend::is_empty"
+    )]
+    pub mana_spent_to_activate: crate::types::ability::ActivationManaSpend,
 }
 
 /// CR 104.4b compile-time totality guard for `objects_content_eq`/`object_content_eq`
-/// (types/game_state.rs). `GameObject` deliberately
-/// does NOT derive `PartialEq` (constant-depth loop detection must omit `timestamp`
-/// / `incarnation`), so the row comparator is hand-rolled and needs this no-`..`
-/// destructure: adding a field breaks the build until it is classified into a
+/// (types/game_state.rs). Exact `PartialEq` also compares timestamps and
+/// incarnations for scratch-cache reuse. Constant-depth loop detection must
+/// omit those axes, so its row comparator remains hand-rolled and needs this
+/// no-`..` destructure: adding a field breaks the build until it is classified into a
 /// bucket (compared / omitted-safe-by-write-site / immutable / projected). Fail-
 /// closed — a new per-object accumulator cannot silently escape the partition.
 #[cfg(test)]
@@ -1879,6 +2235,7 @@ fn _gameobject_partition_is_total(o: &GameObject) {
         cast_face_committed: _,
         damage_marked: _,
         dealt_deathtouch_damage: _,
+        dealt_damage_kinds: _,
         attached_to: _,
         attachments: _,
         paired_with: _,
@@ -1907,9 +2264,14 @@ fn _gameobject_partition_is_total(o: &GameObject) {
         trigger_definitions: _,
         replacement_definitions: _,
         static_definitions: _,
+        // Derived from the same layer inputs as static_definitions.
+        static_grant_timestamps: _,
         cleave_variant: _,
         color: _,
         printed_ref: _,
+        // OMITTED, DISPLAY-ONLY: CR 203.1 + CR 206.1, a printing has no effect on game play, and
+        // `DisplayOnly` is always equal, so no comparator could tell two printings apart.
+        printing: _,
         token_image_ref: _,
         token_art: _,
         source_related_token_ids: _,
@@ -1926,6 +2288,10 @@ fn _gameobject_partition_is_total(o: &GameObject) {
         // the §5.2c ADD set exists to catch.
         parse_warnings: _,
         back_face: _,
+        // OMITTED, SAFE BY WRITE SITE: written only at a double-faced copy token's birth
+        // (`materialize_token_copy_body`) and cleared by the prepared-copy strip; nothing
+        // mutates it while the object exists, so two compared states of one object agree on it.
+        double_faced_token_alternative: _,
         specialize_faces: _,
         specialized_color: _,
         base_power: _,
@@ -1947,6 +2313,8 @@ fn _gameobject_partition_is_total(o: &GameObject) {
         base_static_definitions: _,
         base_color: _,
         base_printed_ref: _,
+        // OMITTED, DISPLAY-ONLY (see `printing`).
+        base_printing: _,
         base_characteristics_initialized: _,
         timestamp: _,
         incarnation: _,
@@ -1957,6 +2325,7 @@ fn _gameobject_partition_is_total(o: &GameObject) {
         cast_variant_paid: _,
         cast_cost_paid_object: _,
         entered_via_ability_source: _,
+        entry_group: _,
         cast_timing_permission: _,
         cost_x_paid: _,
         fused_split_spell: _,
@@ -1973,6 +2342,7 @@ fn _gameobject_partition_is_total(o: &GameObject) {
         merge_kind: _,
         merge_layer_effect_id: _,
         pre_merge_is_token: _,
+        component_face_down: _,
         split_from_merge_survivor: _,
         cleave_form: _,
         unimplemented_mechanics: _,
@@ -1992,11 +2362,14 @@ fn _gameobject_partition_is_total(o: &GameObject) {
         commander_tax: _,
         is_renowned: _,
         is_emblem: _,
+        is_conspiracy: _,
+        agenda_name_count: _,
         emblem_source: _,
         // omitted-safe-by-write-site: written once at emblem creation, immutable after.
         linked_ability_source: _,
         is_token: _,
         is_copy: _,
+        created_outside_game: _,
         display_source: _,
         modal: _,
         additional_cost: _,
@@ -2007,6 +2380,7 @@ fn _gameobject_partition_is_total(o: &GameObject) {
         foretold: _,
         exiled_by: _,
         chosen_attributes: _,
+        secret_chosen_names: _,
         goaded_by: _,
         detained_by: _,
         is_suspected: _,
@@ -2016,24 +2390,30 @@ fn _gameobject_partition_is_total(o: &GameObject) {
         prepared_copy_source: _,
         is_saddled: _,
         saddled_by: _,
-        assigns_damage_from_toughness: _,
+        damage_assignment_basis: _,
         assigns_damage_as_though_unblocked: _,
         assigns_no_combat_damage: _,
         case_state: _,
         room_unlocks: _,
         copied_room_halves: _,
         copied_prepare_face: _,
+        copied_solve_condition: _,
         layer1_name_origin: _,
         granted_abilities_from: _,
         layer1_copy_effect: _,
         base_name_origin: _,
         class_level: _,
         cast_from_zone: _,
+        // omitted-safe-by-write-site: written once when a copy is created.
+        copied_from_zone: _,
         // COMPARED: finalized-cast provenance can affect resolution semantics while
         // this object remains a spell on the stack (types/game_state.rs).
         cast_occurrence: _,
         // COMPARED: which spell on the stack this object is (CR 601.2a).
         spell_announcement: _,
+        // COMPARED: the cast-this-way enters-tapped rider changes how this
+        // spell's entry resolves (CR 614.1d) while it is on the stack.
+        cast_permission_enter_tapped: _,
         cast_controller: _,
         cast_spell_keywords: _,
         cast_casualty_grant_sources: _,
@@ -2046,12 +2426,22 @@ fn _gameobject_partition_is_total(o: &GameObject) {
         phyrexian_life_paid: _,
         mana_spent_source_snapshots: _,
         phase_status: _,
-        protection_start_exempt_attachments: _,
+        protection_start_snapshots: _,
+        // OMITTED, LEGACY DECODE ONLY: emptied by the persisted-restore migration.
+        legacy_protection_start_exempt_attachments: _,
+        // OMITTED, LAYER-DERIVED: re-derived with `keywords` by every layer flush.
+        protection_provenance: _,
+        protection_start_grants: _,
         // Activation-cost-payment latch — same omission class as
         // `mana_spent_to_cast`/`colors_spent_to_cast` above: drained
         // synchronously by `push_ability_entry` into the resolving
         // `ResolvedAbility`'s own `noted_mana_payment` snapshot (§5.2c).
         mana_spent_to_activate: _,
+        // Horde-deck-token provenance: compared in `object_content_eq`
+        // (fail-closed — the flag flips alongside the zone change on reveal,
+        // and rarity is immutable display info).
+        is_horde_deck_token: _,
+        horde_library_rarity: _,
     } = o;
 }
 
@@ -2081,6 +2471,138 @@ impl GameObject {
         } = rules;
         self.loyalty_activations_this_turn = loyalty_activations_this_turn;
         self.extra_loyalty_activations_this_turn = extra_loyalty_activations_this_turn;
+    }
+}
+
+/// The typed read authority for a live object's power, toughness, loyalty,
+/// defense, marked damage and counters (`game::object_reads`).
+impl GameObject {
+    #[inline]
+    pub fn power(&self, _by: Reader) -> Option<i32> {
+        self.power
+    }
+
+    #[inline]
+    pub fn set_power(&mut self, power: Option<i32>) {
+        self.power = power;
+    }
+
+    #[inline]
+    pub fn toughness(&self, _by: Reader) -> Option<i32> {
+        self.toughness
+    }
+
+    #[inline]
+    pub fn set_toughness(&mut self, toughness: Option<i32>) {
+        self.toughness = toughness;
+    }
+
+    /// CR 510.1a + CR 101.1 + CR 613.11: Record a rule effect that changes the
+    /// basis this creature uses to assign combat damage. Toughness takes
+    /// precedence when both bases apply (Loot, the Anomaly ruling 2026-08-21),
+    /// independent of effect order.
+    pub fn apply_damage_assignment_basis(&mut self, basis: DamageAssignmentBasis) {
+        self.damage_assignment_basis = Some(match basis {
+            DamageAssignmentBasis::Toughness => basis,
+            DamageAssignmentBasis::PositivePower => self.damage_assignment_basis.unwrap_or(basis),
+        });
+    }
+
+    /// CR 707.2: the copiable baseline each layer pass starts from.
+    #[inline]
+    pub fn copiable_base_power(&self, _by: Reader) -> Option<i32> {
+        self.base_power
+    }
+
+    #[inline]
+    pub fn set_copiable_base_power(&mut self, power: Option<i32>) {
+        self.base_power = power;
+    }
+
+    /// CR 707.2: the copiable baseline each layer pass starts from.
+    #[inline]
+    pub fn copiable_base_toughness(&self, _by: Reader) -> Option<i32> {
+        self.base_toughness
+    }
+
+    #[inline]
+    pub fn set_copiable_base_toughness(&mut self, toughness: Option<i32>) {
+        self.base_toughness = toughness;
+    }
+
+    #[inline]
+    pub fn layer_base_power(&self, _by: Reader) -> Option<i32> {
+        self.layer_base_power
+    }
+
+    #[inline]
+    pub fn set_layer_base_power(&mut self, power: Option<i32>) {
+        self.layer_base_power = power;
+    }
+
+    #[inline]
+    pub fn layer_base_toughness(&self, _by: Reader) -> Option<i32> {
+        self.layer_base_toughness
+    }
+
+    #[inline]
+    pub fn set_layer_base_toughness(&mut self, toughness: Option<i32>) {
+        self.layer_base_toughness = toughness;
+    }
+
+    /// CR 208.4b + CR 613.4a + CR 613.4b: base power is the value after layers
+    /// 7a and 7b, which is the copiable baseline when no layer pass set it.
+    #[inline]
+    pub fn effective_base_power(&self, _by: Reader) -> Option<i32> {
+        self.layer_base_power.or(self.base_power)
+    }
+
+    /// CR 208.4b + CR 613.4a + CR 613.4b: base toughness is the value after
+    /// layers 7a and 7b, which is the copiable baseline when no layer pass set it.
+    #[inline]
+    pub fn effective_base_toughness(&self, _by: Reader) -> Option<i32> {
+        self.layer_base_toughness.or(self.base_toughness)
+    }
+
+    #[inline]
+    pub fn loyalty(&self, _by: Reader) -> Option<u32> {
+        self.loyalty
+    }
+
+    #[inline]
+    pub fn set_loyalty(&mut self, loyalty: Option<u32>) {
+        self.loyalty = loyalty;
+    }
+
+    #[inline]
+    pub fn defense(&self, _by: Reader) -> Option<u32> {
+        self.defense
+    }
+
+    #[inline]
+    pub fn set_defense(&mut self, defense: Option<u32>) {
+        self.defense = defense;
+    }
+
+    #[inline]
+    pub fn damage_marked(&self, _by: Reader) -> u32 {
+        self.damage_marked
+    }
+
+    #[inline]
+    pub fn set_damage_marked(&mut self, damage: u32) {
+        self.damage_marked = damage;
+    }
+
+    #[inline]
+    pub fn counters(&self, _by: Reader) -> &HashMap<CounterType, u32> {
+        &self.counters
+    }
+
+    /// Tagged because the returned map can be read as well as written.
+    #[inline]
+    pub fn counters_mut(&mut self, _by: Reader) -> &mut HashMap<CounterType, u32> {
+        &mut self.counters
     }
 }
 
@@ -2136,8 +2658,9 @@ impl GameObject {
     /// stamping a real `Printed` occurrence ref for the new slot.
     ///
     /// This is the single authority for "this object gains a trigger that is
-    /// part of what it *is*" (CR 111.3 token abilities, CR 707.9a copiable
-    /// values, synthesized printed riders). It exists so callers never push a
+    /// part of what it *is*" (CR 111.3 token abilities, synthesized printed
+    /// riders). One that a copy effect adds (CR 707.9a) goes through
+    /// [`Self::push_copy_exception_trigger`]. It exists so callers never push a
     /// bare `TriggerDefinition` into the live list: that conversion stamps
     /// `TriggerDefinitionOccurrenceRef::Unmaterialized`, which
     /// [`Self::validate_trigger_definitions`] rejects from an observable state
@@ -2149,23 +2672,15 @@ impl GameObject {
     /// `Granted`/`ExpandedGrant` producer key instead.
     pub fn push_printed_trigger(&mut self, definition: TriggerDefinition) {
         let base_set = self.trigger_base_set_instance;
-        let printed_index = {
-            let base = Arc::make_mut(&mut self.base_trigger_definitions);
-            let index = base.len();
-            base.push(definition.clone());
-            index
-        };
-        if !self.base_trigger_printed_origins.is_empty() {
-            self.base_trigger_printed_origins
-                .push(
-                    self.base_printed_ref
-                        .clone()
-                        .map(|printed_ref| TriggerPrintedOrigin {
-                            printed_ref,
-                            printed_occurrence: printed_index,
-                        }),
-                );
-        }
+        let printed_index = self.push_base_trigger(definition.clone(), |object, printed_index| {
+            object
+                .base_printed_ref
+                .clone()
+                .map(|printed_ref| TriggerPrintedOrigin {
+                    printed_ref,
+                    printed_occurrence: printed_index,
+                })
+        });
         self.trigger_definitions.push(TriggerEntry::new(
             TriggerDefinitionOccurrenceRef::Printed {
                 base_set,
@@ -2173,6 +2688,51 @@ impl GameObject {
             },
             definition,
         ));
+    }
+
+    /// CR 707.9a: appends one trigger that a copy effect adds to the copy
+    /// ("except it has ..."). It is one of the copy's copiable values, but no
+    /// card's printed slot, so its origin is `None`.
+    ///
+    /// A copy of a card without triggers has no origin list, and the added trigger
+    /// would count as the first one printed on that card. The list is therefore
+    /// written out.
+    pub(crate) fn push_copy_exception_trigger(&mut self, definition: TriggerDefinition) {
+        let origins = crate::game::printed_cards::base_trigger_printed_origins(self);
+        self.push_printed_trigger(definition);
+        if self.base_printed_ref.is_some() || !self.base_trigger_printed_origins.is_empty() {
+            self.base_trigger_printed_origins = origins.iter().cloned().chain([None]).collect();
+        }
+    }
+
+    /// Appends one trigger that is not a printed slot of any card, such as the
+    /// one CR 702.152a gives a permanent whose blitz cost was paid, and rebuilds
+    /// the live list from the base triggers.
+    ///
+    /// An explicit origin list gets `None` for it: an invented "this card,
+    /// trigger number n" could name another trigger that the card really prints.
+    /// An object without such a list still derives an origin for every slot,
+    /// this one included.
+    pub(crate) fn push_synthesized_trigger(&mut self, definition: TriggerDefinition) {
+        self.push_base_trigger(definition, |_, _| None);
+        self.materialize_base_trigger_definitions();
+    }
+
+    /// Appends one base trigger and returns its slot. `origin` is asked only when
+    /// this object carries an origin list; an empty list stays empty, because it
+    /// means that every origin is derived.
+    fn push_base_trigger(
+        &mut self,
+        definition: TriggerDefinition,
+        origin: impl FnOnce(&Self, usize) -> Option<TriggerPrintedOrigin>,
+    ) -> usize {
+        let printed_index = self.base_trigger_definitions.len();
+        Arc::make_mut(&mut self.base_trigger_definitions).push(definition);
+        if !self.base_trigger_printed_origins.is_empty() {
+            let origin = origin(self, printed_index);
+            self.base_trigger_printed_origins.push(origin);
+        }
+        printed_index
     }
 
     /// Refreshes the live entry for a printed slot that already exists in
@@ -2226,8 +2786,9 @@ impl GameObject {
             .collect();
     }
 
-    /// CR 611.2a + CR 611.2c + CR 613.1: install a replacement effect created by the
-    /// RESOLUTION of a spell or ability onto this object as its HOST.
+    /// CR 611.2a + CR 614.3 + CR 613.1: install a replacement effect created by the
+    /// resolution of a spell or ability onto this object as its host, including a
+    /// cast-grant redirect attached when the spell commits to the stack.
     ///
     /// THE single authority for resolution-time object installs. Callers must never
     /// push onto `replacement_definitions` or `base_replacement_definitions`
@@ -2242,22 +2803,16 @@ impl GameObject {
     /// it is also what makes the carry-over idempotent under mid-pass re-entry
     /// (see `reseed_replacements_carrying_resolution_effects`).
     pub(crate) fn install_resolution_replacement(&mut self, mut def: ReplacementDefinition) {
-        // CR 611.2a: a `Resolution`-origin def is carried across every CR 613.1
-        // reset, so its SCHEDULED removal paths are an expiry prune (`turns.rs`, all
-        // three of which key on `expiry` alone) and a zone change. (Three face
-        // rewrites — transform/specialize, flip, morph — also drop it in place; see
-        // `reseed_replacements_carrying_resolution_effects`. Those are unscheduled
-        // shield-loss and cannot be relied on to end anything.) A def with no expiry
-        // has no scheduled end at all — carrying it would make it immortal. Fail
-        // CLOSED:
-        // install it live-only, exactly as this call site behaved before the
-        // authority existed, so it is still reset away at the next pass. The one
-        // caller that can reach this arm is `add_target_replacement`'s
-        // unstated-duration NON-shield rider (`with_resolution_shield_expiry` is
-        // gated on `shield_kind.is_shield()` precisely so those keep `None`);
-        // `prevent_damage`, `create_damage_replacement` and `regenerate` all stamp
-        // an expiry unconditionally.
-        if def.expiry.is_none() {
+        // CR 614.3 / CR 615.3: a `Resolution`-origin def is carried across every CR 613.1
+        // reset. Only carry effects with a scheduled end: an explicit expiry
+        // or a stack-bound cast redirect. CR 400.7h: stack-exit cleanup retires
+        // the redirect by purpose when its host leaves the stack. Effects
+        // without either lifetime stay live-only and fall away at reseed.
+        let expires_on_stack_exit = self.zone == Zone::Stack
+            && def.purpose
+                == Some(crate::types::ability::ReplacementPurpose::CastGrantedGraveyardRedirect)
+            && def.active_zones.as_slice() == [Zone::Stack];
+        if def.expiry.is_none() && !expires_on_stack_exit {
             self.replacement_definitions.push(def);
             return;
         }
@@ -2266,14 +2821,12 @@ impl GameObject {
         // `reseed_replacements_carrying_resolution_effects` needs to stay
         // idempotent, and violating it causes unbounded per-pass duplication.
         //
-        // Deliberately NOT `base.contains(&def)`. That older form compared the
+        // Deliberately NOT `base.contains(&def)`. That form compares the
         // incoming def — necessarily still `Characteristic` at this point, since the
         // stamp is applied below — against base by full structural equality, so it
-        // fired on a legitimate shape: a turn-bound rider installed through this arm
-        // onto an object that already carries a structurally identical rider written
-        // to base by `add_target_replacement`'s `install_to_base` trio (two Auras or
-        // two triggers granting the same rider). That is legal and harmless, and it
-        // would have aborted debug and test builds.
+        // can collide with an identical `Characteristic` definition already in the
+        // baseline. Structural equality cannot distinguish that legitimate base
+        // member from a `Resolution`-origin member that would violate the invariant.
         //
         // Placed after the fail-closed return because an unbounded def is never
         // stamped and so cannot break the invariant either way. This form would also
@@ -2287,7 +2840,7 @@ impl GameObject {
             "base must never hold a `Resolution`-origin replacement: the CR 613.1 \
              carry-over would then re-add it every pass, duplicating the effect"
         );
-        def.origin = crate::types::ability::ReplacementOrigin::Resolution;
+        def.origin = crate::types::ability::DefinitionOrigin::Resolution;
         self.replacement_definitions.push(def);
     }
 
@@ -2325,6 +2878,72 @@ impl GameObject {
         Ok(())
     }
 
+    /// CR 708.2a + CR 315.5b: turning a permanent or a conspiracy face down
+    /// clears its underlying trigger text. Empties the base triggers, their
+    /// origins and the live list. Another effect can still grant a trigger to
+    /// the face-down object; the next layer pass adds it to the live list.
+    ///
+    /// This is not a new base set, so no generation is allocated: an empty set
+    /// has no slot to tell apart, and turning the object face up installs one.
+    pub(crate) fn clear_trigger_base_definitions(&mut self) {
+        self.base_trigger_definitions = Arc::new(Vec::new());
+        self.base_trigger_printed_origins.clear();
+        self.trigger_definitions = Definitions::default();
+    }
+
+    /// Keeps the base triggers that satisfy `keep`, each with its own origin,
+    /// and gives the live entries of the kept ones their new slot number.
+    ///
+    /// The base set stays the same generation. Live entries that are not slots
+    /// of this set (granted or copied ones) are left alone.
+    pub(crate) fn retain_trigger_base_definitions(
+        &mut self,
+        keep: impl Fn(&TriggerDefinition) -> bool,
+    ) {
+        if self.base_trigger_definitions.iter().all(&keep) {
+            return;
+        }
+        // Indexed by old slot: its new slot, or `None` for a dropped trigger.
+        let mut kept = 0;
+        let new_slots: Vec<Option<usize>> = self
+            .base_trigger_definitions
+            .iter()
+            .map(|definition| {
+                keep(definition).then(|| {
+                    kept += 1;
+                    kept - 1
+                })
+            })
+            .collect();
+
+        let mut slots = new_slots.iter();
+        Arc::make_mut(&mut self.base_trigger_definitions)
+            .retain(|_| slots.next().is_some_and(Option::is_some));
+        // An empty origin list means that every origin is derived; it stays empty.
+        let mut slots = new_slots.iter();
+        self.base_trigger_printed_origins
+            .retain(|_| slots.next().is_some_and(Option::is_some));
+
+        let current_set = self.trigger_base_set_instance;
+        self.trigger_definitions = self
+            .trigger_definitions
+            .iter_all()
+            .cloned()
+            .filter_map(|mut entry| {
+                if let TriggerDefinitionOccurrenceRef::Printed {
+                    base_set,
+                    printed_index,
+                } = &mut entry.occurrence
+                {
+                    if *base_set == current_set {
+                        *printed_index = new_slots.get(*printed_index).copied().flatten()?;
+                    }
+                }
+                Some(entry)
+            })
+            .collect();
+    }
+
     /// Returns the exact source-side identity for a currently materialized
     /// trigger entry.
     pub fn trigger_definition_ref(
@@ -2335,6 +2954,19 @@ impl GameObject {
             source: crate::types::identifiers::ObjectIncarnationRef::from_object(self),
             occurrence: entry.occurrence.clone(),
         }
+    }
+
+    /// True only for the same live source and materialized trigger occurrence.
+    pub(crate) fn carries_trigger_definition(
+        &self,
+        reference: &crate::types::ability::TriggerDefinitionRef,
+    ) -> bool {
+        self.id == reference.source.object_id
+            && self.incarnation == reference.source.incarnation
+            && self
+                .trigger_definitions
+                .iter_all()
+                .any(|entry| self.trigger_definition_ref(entry) == *reference)
     }
 
     /// Validates the object-local portion of trigger occurrence provenance.
@@ -2371,11 +3003,40 @@ impl GameObject {
         Ok(())
     }
 
+    /// CR 708.2a: older saves hold face-down permanents whose triggers were
+    /// cleared but whose printed origins were not. Clears those origins.
+    ///
+    /// Only for the shape that turning one permanent face down left behind: no
+    /// base trigger, and exactly the origins that its real face, stored in
+    /// `back_face`, also has. With no base trigger there is nothing left for an
+    /// origin to name, and turning the permanent face up reads the stored face.
+    ///
+    /// Any other mismatch is left for [`Self::validate_trigger_definitions`] to
+    /// refuse. A stored face with origins, but not one per trigger, can't be
+    /// turned face up, and a merged permanent also has copy values that can hold
+    /// a wrong origin.
+    fn clear_leftover_face_down_trigger_origins(&mut self) {
+        let Some(real_face) = &self.back_face else {
+            return;
+        };
+        if self.zone == Zone::Battlefield
+            && self.face_down
+            && self.merged_components.is_empty()
+            && self.component_face_down.is_none()
+            && self.base_trigger_definitions.is_empty()
+            && real_face.trigger_definitions.len() == real_face.trigger_printed_origins.len()
+            && self.base_trigger_printed_origins == real_face.trigger_printed_origins
+        {
+            self.base_trigger_printed_origins.clear();
+        }
+    }
+
     /// Promotes a legacy payload-only live list only when its persisted base
     /// slots prove the exact ordered printed mapping. Copied and granted
     /// runtime payloads are rejected rather than guessed from equal definition
     /// bytes.
     pub fn migrate_legacy_trigger_definitions(&mut self) -> Result<(), &'static str> {
+        self.clear_leftover_face_down_trigger_origins();
         let mut entries = self.trigger_definitions.iter_all().cloned().collect();
         materialize_legacy_printed_trigger_entries(
             &mut entries,
@@ -2760,32 +3421,55 @@ impl GameObject {
     /// CR 709.4. `room_unlocks` is populated on any Room card regardless of zone
     /// (see `apply_card_face_to_object`), so the gate keys on the actual zone —
     /// a Room card in hand/graveyard/exile has `zone != Battlefield` and combines.
-    fn split_half_to_combine(&self) -> Option<&BackFaceData> {
+    fn split_half_to_combine(&self, zone: Zone) -> Option<&BackFaceData> {
         let bf = self.back_face.as_ref()?;
         if bf.layout_kind != Some(LayoutKind::Split) {
             return None;
         }
         // CR 709.5c: a Room on the battlefield is characterized by its unlocked
         // halves, not a naive combine.
-        let is_battlefield_room = self.zone == Zone::Battlefield && self.room_unlocks.is_some();
+        let is_battlefield_room = zone == Zone::Battlefield && self.room_unlocks.is_some();
         if is_battlefield_room {
             return None;
         }
         // CR 202.3d + CR 709.4d: combine off the stack, or on the stack when this
         // is a fused split spell. A non-fused split spell on the stack keeps the
         // chosen half only.
-        let combine = self.zone != Zone::Stack || self.fused_split_spell;
+        let combine = zone != Zone::Stack || self.fused_split_spell;
         combine.then_some(bf)
+    }
+
+    /// CR 709.3a + CR 709.4b: An elected split half may lose the other
+    /// half's mana value and colors as it moves to the stack.
+    pub(super) fn cast_changes_own_targeting_characteristics(&self) -> bool {
+        self.split_half_to_combine(self.zone).is_some()
+            != self.split_half_to_combine(Zone::Stack).is_some()
     }
 
     /// CR 202.3d + CR 709.4b: This object's mana value accounting for the split
     /// card rule. Off the stack, a split card's mana value is the combined mana
-    /// value of both halves; in every other case it is this object's own cost
-    /// (including announced X while on the stack, per CR 202.3e). Every off-stack
+    /// value of both halves. A nonmodal back-face permanent uses its front mana cost
+    /// under CR 202.3b, subject to the copy exception. Other objects use their
+    /// applicable current cost (including announced X on the stack, CR 202.3e). Every off-stack
     /// mana-value read for a split-capable object must route through here rather
     /// than reading `self.mana_cost.mana_value()` directly.
     pub fn effective_mana_value(&self) -> u32 {
-        match self.split_half_to_combine() {
+        // CR 202.3b + CR 707.8a: a nonmodal double-faced permanent uses its
+        // own front cost, including a two-faced token. A layer-1 effect copying
+        // another permanent's face supplies that face's cost instead.
+        if self.zone == Zone::Battlefield
+            && self.merge_kind.is_none()
+            && !self.face_down
+            && self.layer1_copy_effect.is_none()
+            && super::transform::face_up(self) == CopiedFaceUp::TransformedBack
+        {
+            if let Some(front) = super::transform::stored_double_face(self)
+                .filter(|face| matches!(face.layout_kind, None | Some(LayoutKind::Transform)))
+            {
+                return front.mana_cost.mana_value();
+            }
+        }
+        match self.split_half_to_combine(self.zone) {
             // CR 202.3e: X = 0 off the stack, so `mana_value()` (X treated as 0)
             // on each half is the correct combined off-stack mana value. A fused
             // split spell on the stack also reaches this arm; no printed Fuse card
@@ -2803,13 +3487,38 @@ impl GameObject {
     /// colors. The union is de-duplicated in canonical WUBRG order
     /// (`ManaColor::ALL`) so the result is deterministic and order-stable.
     pub fn effective_colors(&self) -> Vec<ManaColor> {
-        match self.split_half_to_combine() {
-            Some(bf) => ManaColor::ALL
-                .into_iter()
-                .filter(|c| self.color.contains(c) || bf.color.contains(c))
-                .collect(),
+        match self.split_half_to_combine(self.zone) {
+            Some(half) => self.combined_split_colors(half).collect(),
             None => self.color.clone(),
         }
+    }
+
+    pub(crate) fn with_effective_colors<T>(&self, read: impl FnOnce(&[ManaColor]) -> T) -> T {
+        self.with_effective_colors_in_zone(self.zone, read)
+    }
+
+    pub(super) fn with_effective_colors_in_zone<T>(
+        &self,
+        zone: Zone,
+        read: impl FnOnce(&[ManaColor]) -> T,
+    ) -> T {
+        match self.split_half_to_combine(zone) {
+            Some(bf) => {
+                let colors: smallvec::SmallVec<[ManaColor; 5]> =
+                    self.combined_split_colors(bf).collect();
+                read(&colors)
+            }
+            None => read(&self.color),
+        }
+    }
+
+    fn combined_split_colors<'a>(
+        &'a self,
+        half: &'a BackFaceData,
+    ) -> impl Iterator<Item = ManaColor> + 'a {
+        ManaColor::ALL
+            .into_iter()
+            .filter(move |color| self.color.contains(color) || half.color.contains(color))
     }
 
     /// The other Split half to combine when this object is being cast as a FUSED
@@ -2861,6 +3570,22 @@ impl GameObject {
             None => self
                 .mana_cost
                 .mana_value_with_x(self.zone, self.cost_x_paid),
+        }
+    }
+
+    /// CR 601.2a + CR 202.3e: The mana value of the spell this object represents
+    /// once its caster has announced `x` for the `{X}` in its mana cost. A spell
+    /// being cast is on the stack (CR 601.2a), so its announced X counts — even
+    /// though the engine keeps the card in its origin zone until the cast is
+    /// finalized and only stamps `cost_x_paid` after payment. Casting-legality
+    /// checks that read the spell's qualities after the X announcement project
+    /// the mana value through here rather than through the zone-gated
+    /// [`spell_mana_value_for`](Self::spell_mana_value_for).
+    pub fn spell_mana_value_with_announced_x(&self, fused: bool, x: u32) -> u32 {
+        match self.fused_split_half_for(fused) {
+            // Fuse cards carry no {X} in either half (see `spell_mana_value_for`).
+            Some(bf) => self.mana_cost.mana_value() + bf.mana_cost.mana_value(),
+            None => self.mana_cost.mana_value_with_x(Zone::Stack, Some(x)),
         }
     }
 
@@ -2964,6 +3689,8 @@ impl GameObject {
             supertypes: self.card_types.supertypes.clone(),
             keywords: self.keywords.clone(),
             trigger_definitions: self.trigger_definitions.iter_all().cloned().collect(),
+            departure_copy: None,
+            pile_hand_controller: None,
             trigger_source_context: Some(TriggerSourceContext {
                 identity: ObjectIdentityBinding::new(
                     ObjectIncarnationRef::from_object(self),
@@ -2972,17 +3699,22 @@ impl GameObject {
                 lki: self.snapshot_public_characteristics(),
                 card_id: self.card_id,
                 printed_ref: self.printed_ref.clone(),
+                printing: self.printing.clone(),
                 is_token: self.is_token,
+                created_outside_game: self.created_outside_game,
                 face_down: self.face_down,
                 mana_cost: self.mana_cost.clone(),
                 transformed: self.transformed,
+                // CR 701.27g: latch the authority's answer for this incarnation; the raw bit
+                // above stays for reconstruction.
+                transformed_permanent: crate::game::transform::is_transformed_permanent(self),
                 is_renowned: self.is_renowned,
                 is_saddled: self.is_saddled,
                 echo_due: self.echo_due,
                 harnessed: self.harnessed,
                 saddled_by: self.saddled_by.clone(),
                 convoked_creatures: self.convoked_creatures.clone(),
-                case_state: self.case_state.clone(),
+                case_state: crate::game::printed_cards::effective_case_state(self),
                 class_level: self.class_level,
                 trigger_entries: self.trigger_definitions.iter_all().cloned().collect(),
                 timestamp: self.timestamp,
@@ -3017,18 +3749,20 @@ impl GameObject {
                 kickers_paid: self.kickers_paid.clone(),
                 additional_cost_payment_count: self.additional_cost_payment_count,
                 additional_cost_payments: self.additional_cost_payments.clone(),
+                gift_recipient: self.gift_recipient,
                 cast_cost_paid_object: self.cast_cost_paid_object.clone(),
                 granting_object: None,
+                subject_scope: crate::types::game_state::SubjectIncarnationScope::Live,
             }),
-            power: self.power,
-            toughness: self.toughness,
+            power: (self.power).into(),
+            toughness: (self.toughness).into(),
             // CR 208.4b + CR 613.4b: Snapshot the layer-7b base values the same
             // way `power`/`toughness` capture the post-layer-7 current values,
             // so `PtComparison { scope: Base }` look-back filters read the
             // event-time base (a base-1/1 with a +1/+1 counter records base 1,
             // current 2).
-            base_power: self.layer_base_power.or(self.base_power),
-            base_toughness: self.layer_base_toughness.or(self.base_toughness),
+            base_power: (self.effective_base_power(Reader::Bookkeeping)).into(),
+            base_toughness: (self.effective_base_toughness(Reader::Bookkeeping)).into(),
             // CR 709.4b: Off the stack, a split card's colors are the combined
             // colors of both halves (`effective_colors` no-ops for single-face).
             colors: self.effective_colors(),
@@ -3038,6 +3772,7 @@ impl GameObject {
             mana_value: self.effective_mana_value(),
             controller: self.controller,
             owner: self.owner,
+            library_pile_seat: Default::default(),
             arrival: crate::types::game_state::ArrivalIdentity {
                 owner: self.owner,
                 controller: self.controller,
@@ -3053,7 +3788,12 @@ impl GameObject {
             // "whenever a creature token dies").
             is_token: self.is_token,
             combat_status: Default::default(),
+            // CR 509.1g: filled in by the zone-change authority from live combat
+            // (`combat::live_block_pairs_of`); the object alone cannot answer it.
+            block_pairs: Vec::new(),
             co_departed: Vec::new(),
+            co_entered: Vec::new(),
+            instruction_lead: None,
             attached_to: self.attached_to,
             // CR 400.7: filled in by `move_to_zone` from the live object AFTER the
             // battlefield-entry incarnation bump; `None` here (pre-entry snapshot).
@@ -3069,6 +3809,10 @@ impl GameObject {
             // departed source's intervening-if recheck ("isn't prepared")
             // reads the exit-time value through the LKI record.
             was_prepared: self.prepared.is_some(),
+            departed_face_down: Some(FaceState::from_face_down(self.face_down)),
+            // CR 800.4a: stamped by the player-leaves-game procedure, which owns
+            // that fact; every other move is an ordinary move.
+            departure: crate::types::game_state::ZoneDeparture::Moved,
         }
     }
 
@@ -3115,11 +3859,11 @@ impl GameObject {
         self.materialize_test_fixture_trigger_base();
         if self.base_replacement_definitions.is_empty() && !self.replacement_definitions.is_empty()
         {
-            // CR 611.2c: a resolution-created continuous effect is NOT a printed
-            // characteristic, so it must never be back-filled into the base store.
-            // Doing so would put it in base AND in the carried set, double-applying
-            // it and resurrecting its consumed/depleted runtime state at the next
-            // CR 613.1 reseed. This function is the ONLY production path in the tree
+            // CR 613.1: a layer baseline back-fill must not capture a live
+            // resolution-created replacement. Doing so would put it in base AND
+            // in the carried set, double-applying it and resurrecting its
+            // consumed/depleted runtime state at the next reseed. This function is
+            // the ONLY production path in the tree
             // that can copy the live store into base; the filter is what makes
             // `reseed_replacements_carrying_resolution_effects`'s idempotence
             // invariant ("no baseline ever contains a `Resolution` member")
@@ -3192,9 +3936,13 @@ impl GameObject {
             cast_face_committed: false,
             damage_marked: 0,
             dealt_deathtouch_damage: false,
+            dealt_damage_kinds: DealtDamageKinds::default(),
             attached_to: None,
             attachments: Vec::new(),
-            protection_start_exempt_attachments: HashMap::new(),
+            protection_start_snapshots: HashMap::new(),
+            legacy_protection_start_exempt_attachments: HashMap::new(),
+            protection_provenance: Vec::new(),
+            protection_start_grants: Vec::new(),
             paired_with: None,
             pair_controller: None,
             counters: HashMap::new(),
@@ -3213,6 +3961,8 @@ impl GameObject {
             attraction_lights: Vec::new(),
             in_attraction_deck: false,
             in_contraption_deck: false,
+            is_horde_deck_token: false,
+            horde_library_rarity: None,
             contraption_sprocket: None,
             stickers: Vec::new(),
             mana_cost: ManaCost::default(),
@@ -3221,15 +3971,19 @@ impl GameObject {
             trigger_definitions: Definitions::default(),
             replacement_definitions: Definitions::default(),
             static_definitions: Definitions::default(),
+            static_grant_timestamps: smallvec::SmallVec::new(),
             color: Vec::new(),
             printed_ref: None,
+            printing: DisplayOnly::default(),
             base_printed_ref: None,
+            base_printing: DisplayOnly::default(),
             token_image_ref: None,
             token_art: None,
             source_related_token_ids: Vec::new(),
             spellbook: Vec::new(),
             parse_warnings: Vec::new(),
             back_face: None,
+            double_faced_token_alternative: None,
             specialize_faces: None,
             specialized_color: None,
             base_power: None,
@@ -3260,6 +4014,7 @@ impl GameObject {
             cast_variant_paid: None,
             cast_cost_paid_object: None,
             entered_via_ability_source: None,
+            entry_group: None,
             cast_timing_permission: None,
             cost_x_paid: None,
             fused_split_spell: false,
@@ -3275,6 +4030,7 @@ impl GameObject {
             merged_components: Vec::new(),
             merge_kind: None,
             pre_merge_is_token: None,
+            component_face_down: None,
             merge_layer_effect_id: None,
             split_from_merge_survivor: None,
             cleave_form: None,
@@ -3293,10 +4049,13 @@ impl GameObject {
             commander_tax: None,
             is_renowned: false,
             is_emblem: false,
+            is_conspiracy: false,
+            agenda_name_count: 0,
             emblem_source: None,
             linked_ability_source: None,
             is_token: false,
             is_copy: false,
+            created_outside_game: false,
             display_source: DisplaySource::Card,
             modal: None,
             additional_cost: None,
@@ -3307,6 +4066,7 @@ impl GameObject {
             foretold: false,
             exiled_by: None,
             chosen_attributes: Vec::new(),
+            secret_chosen_names: Vec::new(),
             goaded_by: std::collections::HashSet::new(),
             detained_by: std::collections::HashSet::new(),
             is_suspected: false,
@@ -3316,20 +4076,23 @@ impl GameObject {
             prepared_copy_source: None,
             is_saddled: false,
             saddled_by: Vec::new(),
-            assigns_damage_from_toughness: false,
+            damage_assignment_basis: None,
             assigns_damage_as_though_unblocked: false,
             assigns_no_combat_damage: false,
             case_state: None,
             room_unlocks: None,
             copied_room_halves: None,
             copied_prepare_face: None,
+            copied_solve_condition: None,
             layer1_name_origin: None,
             granted_abilities_from: None,
             layer1_copy_effect: None,
             base_name_origin: None,
             class_level: None,
             cast_from_zone: None,
+            copied_from_zone: None,
             cast_occurrence: None,
+            cast_permission_enter_tapped: crate::types::zones::EtbTapState::Unspecified,
             spell_announcement: None,
             cast_controller: None,
             cast_spell_keywords: Vec::new(),
@@ -3343,8 +4106,18 @@ impl GameObject {
             phyrexian_life_paid: 0,
             mana_spent_source_snapshots: Vec::new(),
             phase_status: PhaseStatus::PhasedIn,
-            mana_spent_to_activate: Vec::new(),
+            mana_spent_to_activate: crate::types::ability::ActivationManaSpend::default(),
         }
+    }
+
+    /// CR 708.2 + CR 708.5: forget the physical card's printing on the authoritative object at the
+    /// moment the object becomes able to hide its name (turned face down, or merged). Nothing writes a
+    /// printing after an object is created except a clone of an existing object, so a concealed
+    /// printing stays concealed through every later face rewrite (turn up, flip, specialize,
+    /// transform, reload) and every capture of the object carries none.
+    pub(crate) fn conceal_printing(&mut self) {
+        self.printing = DisplayOnly::default();
+        self.base_printing = DisplayOnly::default();
     }
 
     /// Capture public object characteristics for event-time look-back queries.
@@ -3352,12 +4125,12 @@ impl GameObject {
         LKISnapshot {
             name: self.name.clone(),
             token_image_ref: self.token_image_ref.clone(),
-            power: self.power,
-            toughness: self.toughness,
+            power: (self.power).into(),
+            toughness: (self.toughness).into(),
             // CR 208.4b + CR 613.4b: Layer-7b base values, mirroring how
             // `power`/`toughness` capture the post-layer-7 current values.
-            base_power: self.layer_base_power.or(self.base_power),
-            base_toughness: self.layer_base_toughness.or(self.base_toughness),
+            base_power: (self.effective_base_power(Reader::Bookkeeping)).into(),
+            base_toughness: (self.effective_base_toughness(Reader::Bookkeeping)).into(),
             // CR 202.3d + CR 709.4b: combined mana value / colors for a split card
             // off the stack (no-op for single-face, on-stack, and battlefield
             // Rooms, which gate out) so look-back queries read the CR-correct
@@ -3371,7 +4144,7 @@ impl GameObject {
             keywords: self.keywords.clone(),
             colors: self.effective_colors(),
             chosen_attributes: self.chosen_attributes.clone(),
-            counters: self.counters.clone(),
+            counters: (self.counters.clone()).into(),
             // CR 110.5: Capture live tap status. This snapshot is taken while the
             // object is still in its public zone (mana-spent / attack-declaration
             // captures), so `self.tapped` is authoritative.
@@ -3384,6 +4157,10 @@ impl GameObject {
             // object is still in its public zone, so `self.prepared` is
             // authoritative.
             was_prepared: self.prepared.is_some(),
+            // CR 701.54b: the designation lives in game state, which this
+            // object-only snapshot cannot read; the protection matcher reads a
+            // departed source's exit snapshot (`zones::capture_exit_lki`), not this.
+            ring_bearer_of: None,
             // Empty by construction, NOT by choice: classifying an attachment as
             // Aura/Equipment requires looking each attached object up in `GameState`
             // (see `zones::capture_attachment_snapshot`), and this method has only
@@ -3393,6 +4170,14 @@ impl GameObject {
             // snapshots that use this method never ask an attachment predicate, so an
             // empty set here is the same fail-closed answer they got before.
             attachments: Vec::new(),
+            // Empty by construction, NOT by choice: CR 106.7 needs `&GameState`
+            // (e.g. a Reflecting Pool's could-produce set reads the lands its
+            // controller controls). State-aware captures fill it via
+            // `mana_sources::snapshot_with_produceable_mana_types`.
+            produceable_mana_types: Vec::new(),
+            // CR 608.2h: the trigger-time copy a latched source falls back to
+            // when no exit record survives for its incarnation.
+            intensity: self.intensity,
         }
     }
 
@@ -3405,6 +4190,9 @@ impl GameObject {
     /// projection's state-level relationships with no `GameObject` counterpart
     /// (`linked_exile_snapshot`, `cards_exiled_this_turn`, `combat_status`, `granting_object`)
     /// are left to their state-level authorities.
+    /// `transformed_permanent` is a derived rules answer with no `GameObject` field and is not
+    /// written back; the skeleton view in `filter::matches_target_filter_on_entry_observation`
+    /// installs it.
     pub(crate) fn overlay_source_projection(&mut self, context: &TriggerSourceContext) {
         let lki = &context.lki;
         // Identity.
@@ -3416,10 +4204,10 @@ impl GameObject {
         self.token_image_ref = lki.token_image_ref.clone();
         // Public characteristics (layer-applied at observation time).
         self.name = lki.name.clone();
-        self.power = lki.power;
-        self.toughness = lki.toughness;
-        self.layer_base_power = lki.base_power;
-        self.layer_base_toughness = lki.base_toughness;
+        self.power = lki.power.read(Reader::Bookkeeping);
+        self.toughness = lki.toughness.read(Reader::Bookkeeping);
+        self.layer_base_power = lki.base_power.read(Reader::Bookkeeping);
+        self.layer_base_toughness = lki.base_toughness.read(Reader::Bookkeeping);
         self.controller = lki.controller;
         self.owner = lki.owner;
         self.card_types.core_types = lki.card_types.clone();
@@ -3428,9 +4216,10 @@ impl GameObject {
         self.keywords = lki.keywords.clone();
         self.color = lki.colors.clone();
         self.chosen_attributes = lki.chosen_attributes.clone();
-        self.counters = lki.counters.clone();
+        self.counters = lki.counters.read(Reader::Bookkeeping).clone();
         self.tapped = lki.tapped;
         self.is_suspected = lki.is_suspected;
+        self.intensity = lki.intensity;
         // Relationships.
         self.attachments = context
             .attachments
@@ -3442,6 +4231,7 @@ impl GameObject {
         self.pair_controller = context.pair_controller;
         // Object status and as-cast / as-entered facts.
         self.is_token = context.is_token;
+        self.created_outside_game = context.created_outside_game;
         self.face_down = context.face_down;
         self.mana_cost = context.mana_cost.clone();
         self.transformed = context.transformed;
@@ -3471,6 +4261,7 @@ impl GameObject {
         self.kickers_paid = context.kickers_paid.clone();
         self.additional_cost_payment_count = context.additional_cost_payment_count;
         self.additional_cost_payments = context.additional_cost_payments.clone();
+        self.gift_recipient = context.gift_recipient;
         self.cast_cost_paid_object = context.cast_cost_paid_object.clone();
     }
 
@@ -3487,6 +4278,7 @@ impl GameObject {
         AttackDeclarationRecord {
             object_id,
             incarnation: Some(self.incarnation),
+            ordinal_this_turn: None,
             lki: self.snapshot_public_characteristics(),
             is_token: self.is_token,
             is_commander: self.is_commander,
@@ -3505,7 +4297,25 @@ impl GameObject {
     /// CR 400.7: Reset transient battlefield state when a permanent enters the battlefield.
     /// A permanent entering the battlefield is a new object with no memory of its previous
     /// existence. Callers that need enter_tapped=true override `tapped` after this call.
+    ///
+    /// A Room entering this way is a Room card's own printed halves
+    /// (`RoomDoorAssignment::PrintedHalves`).
     pub fn reset_for_battlefield_entry(&mut self, turn_number: u32, timestamp: u64) {
+        self.reset_for_battlefield_entry_with_room_text(
+            turn_number,
+            timestamp,
+            RoomDoorAssignment::PrintedHalves,
+        );
+    }
+
+    /// CR 400.7: `reset_for_battlefield_entry`, with where a Room's door
+    /// assignment comes from (CR 709.5).
+    pub(crate) fn reset_for_battlefield_entry_with_room_text(
+        &mut self,
+        turn_number: u32,
+        timestamp: u64,
+        room_text: RoomDoorAssignment,
+    ) {
         // CR 400.7: This (re-)entry creates a new object at the same storage id.
         // Bump the incarnation so self-references captured by abilities created
         // for the previous incarnation no longer match this permanent.
@@ -3566,6 +4376,7 @@ impl GameObject {
         // it here so the set-block in `deliver_replaced_zone_change` repopulates
         // it only for ability-effect-driven entries (Kodama anti-recursion guard).
         self.entered_via_ability_source = None;
+        self.entry_group = None;
         self.cast_timing_permission = None;
         // CR 400.7d + CR 702.33d: cast provenance and kicker payments are
         // bound to the casting event that produced this object. A re-entering
@@ -3602,7 +4413,11 @@ impl GameObject {
         }
         if self.card_types.subtypes.iter().any(|s| s == "Room") {
             self.room_unlocks = Some(RoomUnlockState::default());
-            self.install_room_door_text();
+            match room_text {
+                RoomDoorAssignment::PrintedHalves => self.install_room_door_text(),
+                // CR 707.2 + CR 709.5 + CR 707.9a: the copiable values assign the doors.
+                RoomDoorAssignment::CopiableValues => {}
+            }
         }
     }
 
@@ -3619,86 +4434,26 @@ impl GameObject {
     ///
     /// The live face's door follows the cast orientation (`modal_back_face`
     /// records that the right half is showing — the CR 709.5d mapping,
-    /// see `room::live_face_door`). Idempotent: a `None` stamp is claimed
-    /// once, and the other half is merged only while absent.
+    /// see `room::live_face_door`). The assignment itself is
+    /// `room::door_assigned_text`, the single door-assignment authority this
+    /// entry and an off-battlefield Room's copiable values share; it is
+    /// idempotent.
+    ///
+    /// CR 709.5b + CR 707.8a: the other half is read where the object stores its
+    /// alternative characteristics (`printed_cards::stored_alternative_face`). A
+    /// double-faced copy token keeps a copied Room's other half there as identity
+    /// only, because its copied values already carry both halves' door-stamped
+    /// text; its `back_face` is its other face, whose text is that same copied
+    /// text, so installing from it would give the token a second copy of a door's
+    /// text under the other door.
     fn install_room_door_text(&mut self) {
-        let live_door = crate::game::room::live_face_door(self);
-        let other_door = match live_door {
-            RoomDoor::Left => RoomDoor::Right,
-            RoomDoor::Right => RoomDoor::Left,
-        };
-        let should_install_other_door = {
-            let base = Arc::make_mut(&mut self.base_trigger_definitions);
-            for definition in base.iter_mut() {
-                if definition.room_door.is_none() {
-                    definition.room_door = Some(live_door);
-                }
-            }
-            self.back_face.as_ref().is_some_and(|_| {
-                !base
-                    .iter()
-                    .any(|definition| definition.room_door == Some(other_door))
-            })
-        };
-        if should_install_other_door {
-            let mut origins = crate::game::printed_cards::base_trigger_printed_origins(self)
-                .as_ref()
-                .clone();
-            let back = self
-                .back_face
-                .as_ref()
-                .expect("other Room door requires a stored face");
-            let back_origins =
-                back.trigger_definitions
-                    .iter_all()
-                    .enumerate()
-                    .map(|(printed_occurrence, _)| {
-                        back.trigger_printed_origins
-                            .get(printed_occurrence)
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                back.printed_ref
-                                    .clone()
-                                    .map(|printed_ref| TriggerPrintedOrigin {
-                                        printed_ref,
-                                        printed_occurrence,
-                                    })
-                            })
-                    });
-            origins.extend(back_origins);
-            Arc::make_mut(&mut self.base_trigger_definitions).extend(
-                back.trigger_definitions.iter_all().map(|printed| {
-                    let mut definition = printed.clone();
-                    definition.room_door = Some(other_door);
-                    definition
-                }),
-            );
-            self.base_trigger_printed_origins = origins;
-        }
+        let text = crate::game::room::door_assigned_text(self);
+        self.base_trigger_definitions = text.triggers;
+        self.base_trigger_printed_origins = text.trigger_printed_origins;
         self.materialize_base_trigger_definitions();
-
-        // CR 709.5: same install for the halves' static abilities — a locked
-        // half doesn't have its rules text, so both halves' statics live
-        // door-stamped in the base set and the functioning gathers decide.
-        let base_statics = Arc::make_mut(&mut self.base_static_definitions);
-        for definition in base_statics.iter_mut() {
-            if definition.room_door.is_none() {
-                definition.room_door = Some(live_door);
-            }
-        }
-        if let Some(back) = &self.back_face {
-            if !base_statics
-                .iter()
-                .any(|definition| definition.room_door == Some(other_door))
-            {
-                base_statics.extend(back.static_definitions.iter_all().map(|printed| {
-                    let mut definition = printed.clone();
-                    definition.room_door = Some(other_door);
-                    definition
-                }));
-            }
-        }
+        self.base_static_definitions = text.statics;
         self.static_definitions = Arc::clone(&self.base_static_definitions).into();
+        self.static_grant_timestamps.clear();
     }
 
     /// CR 613.1a + CR 607.5: the copiable-value set that supplies this object's
@@ -3707,6 +4462,94 @@ impl GameObject {
     pub fn characteristic_set(&self) -> CharacteristicSetRef {
         self.layer1_copy_effect
             .map_or(CharacteristicSetRef::Own, CharacteristicSetRef::Copied)
+    }
+
+    /// CR 607.2a + CR 607.5: bind a printed reader to its one producer in the
+    /// selected characteristic set, including a currently suppressed occurrence.
+    pub fn bind_linked_exile_reader(
+        &self,
+        creator: ObjectIncarnationRef,
+        provenance: Option<AbilityProvenance>,
+        locator: &crate::types::ability::PrintedTriggerLocator,
+    ) -> Option<PairedExileSupplier> {
+        let AbilityProvenance::Characteristic(characteristic_set) = provenance? else {
+            return None;
+        };
+        if creator != ObjectIncarnationRef::from_object(self)
+            || characteristic_set != self.characteristic_set()
+        {
+            return None;
+        }
+        let matches_origin = |origin: &TriggerPrintedOrigin| {
+            origin.printed_ref.face_name == locator.face_name
+                && origin.printed_occurrence == locator.printed_index
+        };
+        let slot = match characteristic_set {
+            CharacteristicSetRef::Own => {
+                // The intrinsic set survives independent suppression of its trigger.
+                let printed_index = if self.base_trigger_printed_origins.is_empty() {
+                    if self
+                        .base_printed_ref
+                        .as_ref()
+                        .is_some_and(|face| face.face_name != locator.face_name)
+                    {
+                        return None;
+                    }
+                    self.base_trigger_definitions.get(locator.printed_index)?;
+                    locator.printed_index
+                } else {
+                    let mut slots = (0..self.base_trigger_definitions.len()).filter(|index| {
+                        crate::types::game_state::printed_trigger_origin(self, *index)
+                            .as_ref()
+                            .is_some_and(matches_origin)
+                    });
+                    let index = slots.next()?;
+                    if slots.next().is_some() {
+                        return None;
+                    }
+                    index
+                };
+                CharacteristicTriggerSlot::Printed {
+                    base_set: self.trigger_base_set_instance,
+                    printed_index,
+                }
+            }
+            CharacteristicSetRef::Copied(effect) => {
+                let mut slots =
+                    self.trigger_definitions.iter_all().filter_map(|entry| {
+                        match &entry.occurrence {
+                            TriggerDefinitionOccurrenceRef::CopiedValue {
+                                copy_effect,
+                                copied_slot,
+                                printed_origin: Some(origin),
+                            } => (*copy_effect == effect && matches_origin(origin))
+                                .then_some(*copied_slot),
+                            TriggerDefinitionOccurrenceRef::Printed { .. }
+                            | TriggerDefinitionOccurrenceRef::CopiedValue {
+                                printed_origin: None,
+                                ..
+                            }
+                            | TriggerDefinitionOccurrenceRef::KeywordCompanion { .. }
+                            | TriggerDefinitionOccurrenceRef::CopyRetained { .. }
+                            | TriggerDefinitionOccurrenceRef::Granted { .. }
+                            | TriggerDefinitionOccurrenceRef::ExpandedGrant { .. }
+                            | TriggerDefinitionOccurrenceRef::Unmaterialized => None,
+                        }
+                    });
+                let copied_slot = slots.next()?;
+                if slots.next().is_some() {
+                    return None;
+                }
+                CharacteristicTriggerSlot::CopiedValue { copied_slot }
+            }
+        };
+        Some(PairedExileSupplier {
+            pair: LinkedAbilitySource {
+                creator,
+                characteristic_set,
+            },
+            slot: Some(slot),
+        })
     }
 
     /// CR 607.1 + CR 607.5 + CR 613.1f: whether the live activated-ability slot
@@ -3724,6 +4567,67 @@ impl GameObject {
         } else {
             AbilityProvenance::Characteristic(self.characteristic_set())
         }
+    }
+
+    /// CR 702.16 + CR 613.1f: replace the live keyword set with the printed
+    /// baseline and drop the provenance that described the previous live set.
+    pub(crate) fn reset_keywords_to_base(&mut self) {
+        self.keywords = self.base_keywords.clone();
+        self.protection_provenance.clear();
+        self.protection_start_grants.clear();
+    }
+
+    /// CR 613.1f: remove every live keyword and the provenance that described it.
+    /// `protection_start_grants` is kept: an effect that removes abilities does
+    /// not stop a protection grant from applying, so its CR 702.16p start
+    /// snapshot must survive. Only the per-pass reset
+    /// (`reset_keywords_to_base`) clears it.
+    pub(crate) fn clear_keywords(&mut self) {
+        self.keywords.clear();
+        self.protection_provenance.clear();
+    }
+
+    /// CR 613.1a + CR 707.2: replace the live keyword set with another
+    /// object's or face's values, and drop the provenance that described the
+    /// replaced set. A later copy effect in the same pass can overwrite a
+    /// protection keyword an earlier one retained; its provenance must not
+    /// outlive it. `protection_start_grants` is kept, as in `clear_keywords`.
+    pub(crate) fn replace_keywords(&mut self, keywords: Vec<Keyword>) {
+        self.keywords = keywords;
+        self.protection_provenance.clear();
+    }
+
+    /// CR 613.1f: keep only the live keywords `keep` accepts, and drop the
+    /// provenance of every protection instance it removed.
+    pub(crate) fn retain_keywords(&mut self, keep: impl Fn(&Keyword) -> bool) {
+        self.keywords.retain(&keep);
+        self.protection_provenance
+            .retain(|entry| keep(&Keyword::Protection(entry.quality.clone())));
+    }
+
+    /// CR 702.16m + CR 702.16n: record one surviving protection instance before
+    /// its keyword is pushed. When the quality is already live with no recorded
+    /// instance (printed or copiable protection), record a rider-less instance
+    /// first, so a ridered co-contributor cannot exempt an Aura on its own.
+    pub(crate) fn record_protection_provenance(
+        &mut self,
+        quality: crate::types::keywords::ProtectionTarget,
+        rider: Option<ProtectionRiderGrant>,
+    ) {
+        let keyword = Keyword::Protection(quality.clone());
+        if self.keywords.contains(&keyword)
+            && !self
+                .protection_provenance
+                .iter()
+                .any(|entry| entry.quality == quality)
+        {
+            self.protection_provenance.push(ProtectionProvenance {
+                quality: quality.clone(),
+                rider: None,
+            });
+        }
+        self.protection_provenance
+            .push(ProtectionProvenance { quality, rider });
     }
 
     /// CR 613.1 + CR 400.7: Revert layer-derived characteristics to the object's
@@ -3744,24 +4648,82 @@ impl GameObject {
         self.defense = self.base_defense;
         self.card_types = self.base_card_types.clone();
         self.mana_cost = self.base_mana_cost.clone();
-        self.keywords = self.base_keywords.clone();
+        self.reset_keywords_to_base();
         self.abilities = Arc::clone(&self.base_abilities);
         self.granted_abilities_from = None;
         self.layer1_copy_effect = None;
         self.copied_prepare_face = None;
+        self.copied_solve_condition = None;
         self.materialize_base_trigger_definitions();
         self.replacement_definitions = Arc::clone(&self.base_replacement_definitions).into();
         self.static_definitions = Arc::clone(&self.base_static_definitions).into();
+        self.static_grant_timestamps.clear();
         self.color = self.base_color.clone();
         self.printed_ref = self.base_printed_ref.clone();
         self.controller = self.base_controller.unwrap_or(self.owner);
-        self.assigns_damage_from_toughness = false;
+        self.damage_assignment_basis = None;
         self.assigns_damage_as_though_unblocked = false;
         self.assigns_no_combat_damage = false;
         // The copy marker is cleared above; restore the art baseline with it
         // so a departed copy never carries its source's descriptor with no
         // marker flagging the overwrite.
         self.restore_token_art_baseline();
+    }
+
+    /// CR 613.7a: retain the grant's live timestamp when materializing a static.
+    /// A structurally deduplicated slot represents every identical grant, so
+    /// its latest contributor determines its timestamp. Ungranted definitions
+    /// continue to use the object's timestamp.
+    pub(crate) fn install_granted_static_definition(
+        &mut self,
+        definition: StaticDefinition,
+        timestamp: u64,
+    ) {
+        let existing = self
+            .static_definitions
+            .iter_all()
+            .position(|current| current == &definition);
+        let index = existing.unwrap_or_else(|| {
+            let index = self.static_definitions.len();
+            self.static_definitions.push(definition);
+            index
+        });
+        if let Some((_, current)) = self
+            .static_grant_timestamps
+            .iter_mut()
+            .find(|(slot, _)| *slot == index)
+        {
+            *current = (*current).max(timestamp);
+        } else {
+            self.static_grant_timestamps.push((index, timestamp));
+        }
+    }
+
+    /// CR 613.7a: a granted static uses the later recipient/grant timestamp.
+    pub(crate) fn static_definition_timestamp(&self, index: usize) -> u64 {
+        self.static_grant_timestamps
+            .iter()
+            .find(|(slot, _)| *slot == index)
+            .map_or(self.timestamp, |(_, grant)| self.timestamp.max(*grant))
+    }
+
+    /// Keep the timestamp slots aligned when ability removal compacts statics.
+    pub(crate) fn retain_resolution_static_definitions(&mut self) {
+        let definitions = &self.static_definitions;
+        self.static_grant_timestamps.retain_mut(|(index, _)| {
+            let old_index = *index;
+            if !definitions[old_index].is_resolution_installed() {
+                return false;
+            }
+            *index = definitions
+                .iter_all()
+                .take(old_index)
+                .filter(|definition| definition.is_resolution_installed())
+                .count();
+            true
+        });
+        self.static_definitions
+            .retain(|definition| definition.is_resolution_installed());
     }
 
     /// Derive this token's intrinsic art body from its printed (`base_*`)
@@ -3818,13 +4780,41 @@ impl GameObject {
         }
     }
 
+    /// CR 400.7 + CR 120.2a / CR 120.2b: retire this object's damage-kind
+    /// history; the old incarnation's damage belongs to it, and a new object
+    /// has dealt no damage of either kind. The single definition of the latch
+    /// reset: called by `reset_for_battlefield_exit` (live exit and the
+    /// prepared-copy strip) and by `zones::retire_damage_history_on_zone_change`
+    /// (live cleanup and zone-command replay). Returns true when the latch was
+    /// non-empty, i.e. when this call changed anything.
+    pub(crate) fn retire_dealt_damage_kinds(&mut self) -> bool {
+        let had_history = !self.dealt_damage_kinds.is_empty();
+        self.dealt_damage_kinds = DealtDamageKinds::default();
+        had_history
+    }
+
     /// CR 400.7: Clear battlefield-only designations when a permanent leaves the battlefield.
     /// Separate from entry reset because some state (counters, transform) is already handled
     /// by `apply_zone_exit_cleanup` in zones.rs.
     pub fn reset_for_battlefield_exit(&mut self) {
         self.base_controller = Some(self.owner);
+        // CR 719.3b: keep the designation through copy changes, not through battlefield exit.
+        if let Some(case) = &mut self.case_state {
+            case.is_solved = false;
+            if case.solve_condition.is_none() {
+                self.case_state = None;
+            }
+        }
+        // CR 400.7: Marked damage belongs to the departing battlefield object and
+        // is not carried by the new object in its destination zone.
+        self.damage_marked = 0;
+        self.dealt_deathtouch_damage = false;
         // CR 701.37b: Monstrous designation clears when a permanent leaves the battlefield.
         self.monstrous = false;
+        // CR 400.7: the damage-kind history belongs to the old object; a
+        // re-entering permanent has dealt no damage of either kind
+        // (CR 120.2a / CR 120.2b).
+        self.retire_dealt_damage_kinds();
         // CR 701.64b: Harnessed designation clears when a permanent leaves the battlefield.
         self.harnessed = false;
         // CR 701.15a / CR 701.35a: Goad and detain are battlefield-only designations.
@@ -3861,6 +4851,11 @@ impl GameObject {
         // runs (zones.rs: exit seam → snapshot → reset), so latched trigger
         // contexts keep the payment record of the departing incarnation.
         self.clear_cast_payment_stamps();
+        // CR 400.7 + CR 702.33d: kicker declarations belong to the cast that
+        // produced this permanent; the object that leaves the battlefield is a
+        // new object, so a later unkicked recast of the card must not inherit
+        // the previous incarnation's kicked stamp.
+        self.kickers_paid.clear();
         // CR 400.7 + CR 702.174a: Gift recipient is the same cast-link class as
         // kickers_paid / payment stamps — a blinked or reanimated permanent must
         // not deliver (or condition on) a prior incarnation's Gift promise.
@@ -3873,10 +4868,12 @@ impl GameObject {
         // scoped — a permanent that leaves the battlefield is a new object on any
         // re-entry. Clear conservatively on exit, mirroring `cast_from_zone`.
         self.entered_via_ability_source = None;
+        self.entry_group = None;
         // CR 305.1 + CR 603.4: Land-play provenance is likewise battlefield-
         // entry scoped and must not survive a later zone change.
         self.played_from_zone = None;
-        self.protection_start_exempt_attachments.clear();
+        self.protection_start_snapshots.clear();
+        self.legacy_protection_start_exempt_attachments.clear();
         self.convoked_creatures.clear();
         // CR 702.103f: `bestow_form` is intentionally NOT cleared here.
         // The zone-exit cleanup in `apply_zone_exit_cleanup` (zones.rs) reads
@@ -3902,6 +4899,8 @@ impl GameObject {
         // this reset runs; clear it defensively so a re-entering object never
         // carries a stale override value.
         self.pre_merge_is_token = None;
+        // CR 730.2e + CR 400.7: component status belongs to this battlefield object.
+        self.component_face_down = None;
         // CR 730.3 + CR 400.7: merge copy effects are battlefield-scoped and are
         // pruned at the battlefield-exit seam before this reset. Clear the stored
         // id so a re-entering object cannot point at a stale transient effect.
@@ -3943,6 +4942,29 @@ impl GameObject {
             || !self.mana_spent_source_snapshots.is_empty()
     }
 
+    /// CR 601.2h: Whether `self` and `other` carry payment stamps no reader can
+    /// tell apart — the same fields [`Self::clear_cast_payment_stamps`] resets,
+    /// with the source snapshots compared as a multiset of last-known
+    /// characteristics (two identical sources' mana reads the same).
+    pub fn cast_payment_stamps_equivalent(&self, other: &Self) -> bool {
+        if self.mana_spent_to_cast != other.mana_spent_to_cast
+            || self.colors_spent_to_cast != other.colors_spent_to_cast
+            || self.mana_spent_to_cast_amount != other.mana_spent_to_cast_amount
+            || self.phyrexian_life_paid != other.phyrexian_life_paid
+            || self.mana_spent_source_snapshots.len() != other.mana_spent_source_snapshots.len()
+        {
+            return false;
+        }
+        let mut unmatched: Vec<_> = other.mana_spent_source_snapshots.iter().collect();
+        self.mana_spent_source_snapshots.iter().all(|snapshot| {
+            unmatched
+                .iter()
+                .position(|candidate| candidate.lki == snapshot.lki)
+                .map(|index| unmatched.swap_remove(index))
+                .is_some()
+        })
+    }
+
     /// Check if this object has a specific keyword, using discriminant-based matching.
     pub fn has_keyword(&self, keyword: &Keyword) -> bool {
         super::keywords::has_keyword(self, keyword)
@@ -3971,16 +4993,25 @@ impl GameObject {
     /// | `face_down` (CR 708.9) | `from == Battlefield \|\| (from == Stack && to != Battlefield)` | reverts |
     ///
     /// **Each flag INDEPENDENTLY reverts for `Battlefield -> Graveyard`** (CR
-    /// 701.21a's transition), which is what the disjunction below relies on. The
-    /// claim is deliberately per-flag: the disjunction also admits flag
-    /// COMBINATIONS, and one is real and handled in-tree — see the next section.
+    /// 701.21a's transition), which is what the read below relies on. The
+    /// claim is deliberately per-flag: the read also admits flag COMBINATIONS,
+    /// and two are real and handled in-tree — see the next section.
     /// None of the three is exact for a battlefield-to-STACK move, where the
     /// `modal_back_face` gate does not fire. A destination parameter is not added:
     /// only the battlefield-exit value is proven, and a parameter with one proven
     /// value is speculative generality. Add it when a second transition earns its
-    /// own per-flag proof.
+    /// own per-flag proof. The two orientation flags are read through
+    /// `transform::face_up`, so a front-face-up permanent with both set reads its base.
     ///
-    /// # The one flag combination that occurs, and why it is still correct
+    /// # The flag combinations that occur, and why each is correct
+    ///
+    /// A modal card cast back face up and then transformed (Valentin, Dean of the
+    /// Vein cast as Lisette, Dean of the Root, then Moonmist: "Transform all
+    /// Humans.") sets `transformed` AND `modal_back_face`. `transform::face_up`
+    /// reads that pair as front face up, so the base is read: CR 712.8a + CR 712.8d,
+    /// the card leaves as Valentin ({B}).
+    ///
+    /// The other combination:
     ///
     /// A **flipped permanent that is then turned face down** (Ixidron, Cyber
     /// Conversion — CR 712.16 does not cover flip cards, so this is legal) sets
@@ -4025,27 +5056,27 @@ impl GameObject {
     /// `ManaCost::NoCost` (CR 708.2a). For those objects `base_mana_cost` describes
     /// the face currently shown, not the face the card will show off the battlefield.
     ///
-    /// # Known residual, stated per flag rather than as a blanket claim
+    /// # Which snapshot the stash holds
     ///
     /// The `back_face` slot is **shared** by the transform, MDFC, face-down and flip
-    /// stashes, and its writers do not agree on which snapshot they take:
-    ///   * `transform::transform_permanent`'s two `back_face` stashes call
-    ///     `printed_cards::snapshot_object_face`, which
-    ///     captures the **live** `mana_cost` (the `mana_cost: obj.mana_cost.clone()`
-    ///     field of the `BackFaceData` it builds). A permanent
-    ///     transformed while already under a mana-cost-altering copy effect therefore
-    ///     parks a polluted value, and this method will read it.
-    ///   * `effects::turn_face_down::turn_permanent_face_down` stashes
-    ///     `snapshot_object_base_face` — the
-    ///     **printed** baseline. That path is clean.
-    ///     The divergence is **BIDIRECTIONAL**, not downward-only: `intrinsic_copiable_
-    ///     values` sources `obj.base_mana_cost` from the COPY
-    ///     SOURCE and `apply_copiable_values` writes it to the RECIPIENT's live field
-    ///     with no clamp, so a `{1}{U}` Clone copying a fifteen-drop ends with live 15
-    ///     against base 2. Tracked as task #36; the fix is an engine change at the
-    ///     transform site and is out of this unit's scope.
+    /// stashes. Every face swap (the `transform.rs` stash and
+    /// `printed_cards::swap_object_faces`), flip, and
+    /// `effects::turn_face_down::turn_permanent_face_down` store
+    /// `printed_cards::snapshot_object_base_face`: the face's copiable values
+    /// (CR 707.2 + CR 613.1). A Layer-1 copy effect's `mana_cost`, which
+    /// `apply_copiable_values` writes to the live field only, therefore never
+    /// reaches the stash this method reads. The face-down entry profile
+    /// (`zone_pipeline::apply_face_down_entry_profile`) still stores the live
+    /// `printed_cards::snapshot_object_face`.
     pub fn mana_value_on_battlefield_exit(&self) -> u32 {
-        let shows_stashed_face = self.transformed || self.modal_back_face || self.face_down;
+        // CR 712.8a + CR 712.8d: a front-face-up permanent shows its front face, which is the
+        // face it keeps off the battlefield, even with both flags set (Lisette Moonmisted into
+        // Valentin).
+        let shows_stashed_face = self.face_down
+            || match crate::game::transform::face_up(self) {
+                CopiedFaceUp::Front => false,
+                CopiedFaceUp::TransformedBack | CopiedFaceUp::ModalBack => true,
+            };
         match self.back_face.as_ref().filter(|_| shows_stashed_face) {
             Some(stashed) => stashed.mana_cost.mana_value(),
             // CR 613.1: "For a card, [the characteristics are] the values printed on
@@ -4064,6 +5095,21 @@ impl GameObject {
     /// as though they do not exist.
     pub fn is_phased_out_permanent(&self) -> bool {
         self.zone == Zone::Battlefield && self.is_phased_out()
+    }
+
+    /// CR 110.1 + CR 702.26b: Whether this object is a permanent that exists:
+    /// on the battlefield and phased in. Phasing does not move a permanent
+    /// (CR 702.26d), so on the battlefield this is exactly the negation of
+    /// [`Self::is_phased_out_permanent`], and in any other zone neither holds.
+    /// `pub` so `phase-ai` asks the engine which objects are phased-in
+    /// permanents instead of re-deriving it.
+    pub fn is_phased_in_permanent(&self) -> bool {
+        self.zone == Zone::Battlefield && self.is_phased_in()
+    }
+
+    /// CR 730.2e + CR 708.2: the component's own status, before adopting its topmost's.
+    pub fn is_face_down_component(&self) -> bool {
+        self.component_face_down.unwrap_or(self.face_down)
     }
 
     pub fn has_keyword_kind(&self, kind: KeywordKind) -> bool {
@@ -4150,10 +5196,10 @@ impl GameObject {
     /// with `chosen_card_name` so a same-clause read of "the last chosen name and
     /// creature type" (Psychic Paper) reports both halves from the same choice.
     pub fn chosen_creature_type(&self) -> Option<&str> {
-        self.chosen_attributes.iter().rev().find_map(|a| match a {
-            ChosenAttribute::CreatureType(s) => Some(s.as_str()),
-            _ => None,
-        })
+        self.chosen_attributes
+            .iter()
+            .rev()
+            .find_map(ChosenAttribute::creature_type)
     }
 
     /// CR 612.8 + CR 613.7: The most recently chosen card name (Psychic Paper's
@@ -4275,12 +5321,35 @@ impl GameObject {
         })
     }
 
-    /// CR 111.1 + CR 707.10 + CR 707.12a: Whether this object is "represented by
-    /// a card" — i.e. a real card, not a token (CR 111.1) and not a copy
-    /// (CR 707.10/707.12a). Abilities that act "if this spell is represented by a
-    /// card" (Cipher's encode-on-resolution, CR 702.99a) gate on this.
+    /// CR 108.2 + CR 707.10 + CR 707.12: a token or a copy of a card or
+    /// spell is not represented by a card.
     pub fn is_represented_by_a_card(&self) -> bool {
-        !self.is_token && !self.is_copy
+        self.represented_by_card_with_token_status(self.is_token)
+    }
+
+    /// CR 730.2d: the topmost component can mask this component's token status.
+    pub(crate) fn component_is_represented_by_a_card(&self) -> bool {
+        self.represented_by_card_with_token_status(self.pre_merge_is_token.unwrap_or(self.is_token))
+    }
+
+    fn represented_by_card_with_token_status(&self, is_token: bool) -> bool {
+        !is_token && !self.is_copy
+    }
+
+    /// CR 601.2a + CR 707.13: the ZONE this object was cast from, `None` when it
+    /// was not cast OR was cast from outside the game (CR 400.11: not a zone).
+    /// Every "cast from [zone]" predicate compares through this, never through
+    /// the raw `cast_from_zone` stamp, which for an outside-the-game cast holds
+    /// only the staging zone.
+    pub fn cast_origin_zone(&self) -> Option<Zone> {
+        self.cast_from_zone.filter(|_| !self.created_outside_game)
+    }
+
+    /// CR 707.13 + CR 400.11: whether this object was created outside the game (Garth
+    /// One-Eye's copy). It is staged in a zone for the casting pipeline's bookkeeping,
+    /// but outside the game is not a zone, so no zone's public listing may show it.
+    pub fn is_outside_game(&self) -> bool {
+        self.created_outside_game
     }
 
     /// CR 108.2 + CR 109.1: Whether this object belongs to the population of
@@ -4357,6 +5426,7 @@ impl GameObject {
     /// uses `None` to mean "not a Saga to begin with" and CR 714.3c / CR 714.4
     /// both exempt a Saga with no chapter abilities from the lore turn-based
     /// action and the sacrifice.
+    #[expect(clippy::disallowed_methods, reason = "printed chapter number")]
     pub fn final_chapter_number(&self) -> Option<u32> {
         self.saga_chapter_numbers().max()
     }
@@ -4428,6 +5498,10 @@ impl GameObject {
 }
 
 /// Serde helper: skip serialization when a `u32` field is zero.
+fn is_zero_u8_field(n: &u8) -> bool {
+    *n == 0
+}
+
 fn is_zero_u32_field(n: &u32) -> bool {
     *n == 0
 }
@@ -4471,20 +5545,13 @@ pub(crate) fn source_chosen_player(state: &GameState, source_id: ObjectId) -> Op
         })
 }
 
-/// CR 611.2c + CR 613.1: rebuild a live replacement store from a baseline while
-/// CARRYING FORWARD every replacement created by the resolution of a spell or
-/// ability.
+/// CR 613.1: rebuild a live replacement store from a characteristic baseline
+/// while carrying forward every still-live resolution-installed effect.
 ///
-/// CR 613.1 governs an object's CHARACTERISTICS. CR 611.2c settles that a
-/// prevention shield is not one — CR 611.2c's EXAMPLE block says so outright:
-/// "An effect that reads 'Prevent all damage creatures would deal this turn'
-/// doesn't modify any object's characteristics, so it's modifying the rules of
-/// the game." (That sentence is the Example, not the rule text proper; the rule
-/// itself is the surrounding CR 611.2c paragraph on continuous effects from
-/// resolution.) A shield is merely stored on an
-/// object so the pipeline can find it, and CR 611.2a gives it the lifetime the
-/// ability stated, not "until the next layer pass". CR 615.3 ends it when it is
-/// used up or its duration expires.
+/// Replacement and prevention effects have their own lifetime: CR 614.3 and
+/// CR 615.3 keep them active until used or their duration expires. A layer
+/// baseline write therefore must preserve their live state without copying them
+/// into the characteristic baseline.
 ///
 /// Carried entries keep their runtime state — CR 615.3 consumption, CR 615.7
 /// depletion, CR 701.19a regeneration — because the carried VALUE is copied
@@ -4521,16 +5588,15 @@ pub(crate) fn source_chosen_player(state: &GameState, source_id: ObjectId) -> Op
 ///      anywhere in the tree that can copy the LIVE store INTO base, and it filters
 ///      `Resolution` defs out.
 ///   3. `printed_cards::apply_back_face_to_object` writes a `BackFaceData` snapshot
-///      to base. That snapshot comes from `printed_cards::snapshot_object_face`,
-///      which copies the LIVE store — so it MUST filter `Resolution` defs out, and
-///      does. This leg was previously (and wrongly) written as "a parsed / printed /
-///      face / snapshot source" being safe by construction; it is not, and a
-///      transform round-trip (`transform.rs` stashes the live face and restores it,
-///      also reachable via `turn_face_up.rs`, `morph.rs`, `zones.rs`, `casting.rs`,
-///      `specialize.rs`) put a `Resolution` def into base and made this function
-///      compute `base ++ live_resolution` on EVERY pass — unbounded per-pass
-///      duplication of the shield. Pinned by
-///      `printed_cards::tests::transform_round_trip_does_not_duplicate_a_resolution_shield`.
+///      to base, then reseeds the same object's still-live `Resolution` entries
+///      into the live store. Face swaps (`transform.rs`,
+///      `printed_cards::swap_object_faces`), flip and `turn_face_down` take the
+///      snapshot from `snapshot_object_base_face`, whose replacement store is base
+///      and so holds no `Resolution` def by legs 1, 2 and 4. The remaining live
+///      writers (`zone_pipeline::apply_face_down_entry_profile`, `specialize.rs`,
+///      `conspiracy.rs`, the reload fallback) take it from
+///      `printed_cards::snapshot_object_face`, which copies the LIVE store and
+///      filters those entries out, so base remains free of runtime effects.
 ///   4. EVERY other production write to `base_replacement_definitions` sources its
 ///      content from a parsed / printed source, or is a RETAIN over what is already
 ///      there, or is a `#[cfg(test)]` fixture. Regenerate that audit with:
@@ -4540,17 +5606,11 @@ pub(crate) fn source_chosen_player(state: &GameState, source_id: ObjectId) -> Op
 ///      which `copiable_replacement_definitions` derives from base — so it inherits
 ///      the invariant rather than threatening it.)
 ///
-/// REMOVAL PATHS, stated accurately. The expiry prunes (`turns.rs`: cleanup,
-/// end-of-combat teardown, untap step) and a zone change
-/// (`revert_layered_characteristics_to_base`, CR 400.7) are the SCHEDULED ends. They
-/// are not the only ones: three in-place face rewrites also drop a carried shield,
-/// because each wholesale-assigns the live store from a face snapshot —
-/// `printed_cards::apply_back_face_to_object` (transform / specialize),
-/// `flip.rs` (CR 710.1b), and `morph.rs` (turn face down, CR 708.2a). Those three
-/// are shield-LOSS, not duplication, and are a known limitation rather than a
-/// correctness hazard; CR 611.2a argues the shield should survive them, and this
-/// comment is that limitation's only record. Do not restate the old "removed ONLY
-/// by an expiry prune or a zone change" claim — it is false.
+/// REMOVAL PATHS: expiry prunes (`turns.rs`: cleanup, end-of-combat teardown,
+/// untap step) and a battlefield exit (`revert_layered_characteristics_to_base`,
+/// CR 400.7) remove carried entries. Same-object face, flip, and copy rebaselines
+/// preserve the current live entries while replacing only the characteristic
+/// baseline.
 ///
 /// The carried set is therefore invariant across all three IN-PASS rewrites, for
 /// every baseline the two callers can supply. That is why this function takes the
@@ -4702,6 +5762,79 @@ mod tests {
         assert_cast_payment_stamps_default(&obj, "after clear_cast_payment_stamps");
     }
 
+    /// CR 601.2h: `cast_payment_stamps_equivalent` compares every field the
+    /// clear resets — each one flipped alone breaks equivalence — and reads the
+    /// source snapshots as a multiset of characteristics, so two identical
+    /// sources (different ids) and a reordering compare equal.
+    #[test]
+    fn cast_payment_stamps_equivalent_compares_every_stamp() {
+        let spell = || {
+            GameObject::new(
+                ObjectId(1),
+                CardId(1),
+                PlayerId(0),
+                "Stamped".to_string(),
+                Zone::Stack,
+            )
+        };
+        let source = |id: u64, name: &str| {
+            let object = GameObject::new(
+                ObjectId(id),
+                CardId(id),
+                PlayerId(0),
+                name.to_string(),
+                Zone::Battlefield,
+            );
+            crate::types::game_state::ManaSpentSourceSnapshot {
+                source_id: object.id,
+                lki: object.snapshot_for_mana_spent(),
+            }
+        };
+        let mut stamped = spell();
+        stamp_cast_payment(&mut stamped);
+        assert!(stamped.cast_payment_stamps_equivalent(&stamped.clone()));
+        assert!(!stamped.cast_payment_stamps_equivalent(&spell()));
+
+        /// Changes one payment stamp of an already stamped object.
+        type Flip = fn(&mut GameObject);
+        let flips: Vec<(&str, Flip)> = vec![
+            ("mana_spent_to_cast", |obj| obj.mana_spent_to_cast = false),
+            ("colors_spent_to_cast", |obj| {
+                obj.colors_spent_to_cast
+                    .add(crate::types::mana::ManaColor::Green, 1)
+            }),
+            ("mana_spent_to_cast_amount", |obj| {
+                obj.mana_spent_to_cast_amount += 1
+            }),
+            ("phyrexian_life_paid", |obj| obj.phyrexian_life_paid += 1),
+            ("mana_spent_source_snapshots", |obj| {
+                obj.mana_spent_source_snapshots[0].lki.name = "Other Source".to_string()
+            }),
+        ];
+        assert_eq!(flips.len(), 5);
+        for (field, flip) in flips {
+            let mut changed = stamped.clone();
+            flip(&mut changed);
+            assert!(
+                !stamped.cast_payment_stamps_equivalent(&changed),
+                "{field} alone must break equivalence"
+            );
+        }
+
+        let mut by_two_ogres = spell();
+        by_two_ogres.mana_spent_source_snapshots =
+            vec![source(2, "Treasonous Ogre"), source(3, "Island")];
+        let mut by_one_ogre = spell();
+        by_one_ogre.mana_spent_source_snapshots =
+            vec![source(4, "Island"), source(5, "Treasonous Ogre")];
+        assert!(
+            by_two_ogres.cast_payment_stamps_equivalent(&by_one_ogre),
+            "identical sources compare by characteristics, as a multiset"
+        );
+        by_one_ogre.mana_spent_source_snapshots[0] = source(4, "Treasonous Ogre");
+        assert!(!by_two_ogres.cast_payment_stamps_equivalent(&by_one_ogre));
+    }
+
     /// CR 108.2 + CR 109.1 + CR 722.3c: `is_card_population_member` excludes
     /// non-card objects (tokens, copies of cards) from the exile card
     /// population only; every other zone keeps its full population (library,
@@ -4808,6 +5941,62 @@ mod tests {
             obj.gift_recipient.is_none(),
             "gift_recipient must clear on battlefield exit (CR 400.7)"
         );
+    }
+
+    /// W6 - CR 400.7 + CR 120.2a / CR 120.2b: the damage-kind history belongs to
+    /// the old object; a battlefield exit clears both latches.
+    #[test]
+    fn reset_for_battlefield_exit_clears_dealt_damage_kinds() {
+        let mut obj = GameObject::new(
+            ObjectId(1),
+            CardId(1),
+            PlayerId(0),
+            "Ruric Thar, Magecrusher".to_string(),
+            Zone::Battlefield,
+        );
+        assert!(obj.dealt_damage_kinds.record(true));
+        assert!(obj.dealt_damage_kinds.record(false));
+        // Reach-guard: both latches really set; a repeat records no change.
+        assert!(!obj.dealt_damage_kinds.record(true));
+        assert!(obj.dealt_damage_kinds.has(DamageKindFilter::CombatOnly));
+        assert!(obj.dealt_damage_kinds.has(DamageKindFilter::NoncombatOnly));
+
+        obj.reset_for_battlefield_exit();
+
+        assert!(obj.dealt_damage_kinds.is_empty());
+        assert!(!obj.dealt_damage_kinds.has(DamageKindFilter::Any));
+    }
+
+    /// W6 serde: an empty history emits no `dealt_damage_kinds` key (stubs and
+    /// untouched objects keep their wire shape), a populated one round-trips,
+    /// and JSON written before the field existed deserializes to empty.
+    #[test]
+    fn dealt_damage_kinds_wire_shape() {
+        let mut obj = GameObject::new(
+            ObjectId(1),
+            CardId(1),
+            PlayerId(0),
+            "Ruric Thar, Magecrusher".to_string(),
+            Zone::Battlefield,
+        );
+        let empty = serde_json::to_value(&obj).unwrap();
+        assert!(
+            empty.get("dealt_damage_kinds").is_none(),
+            "default history must not be serialized: {empty}"
+        );
+        let legacy: GameObject = serde_json::from_value(empty).unwrap();
+        assert!(legacy.dealt_damage_kinds.is_empty());
+
+        obj.dealt_damage_kinds.record(true);
+        let populated = serde_json::to_value(&obj).unwrap();
+        assert_eq!(
+            populated.get("dealt_damage_kinds"),
+            Some(&serde_json::json!({"combat": true}))
+        );
+        let back: GameObject = serde_json::from_value(populated).unwrap();
+        assert_eq!(back.dealt_damage_kinds, obj.dealt_damage_kinds);
+        assert!(back.dealt_damage_kinds.has(DamageKindFilter::CombatOnly));
+        assert!(!back.dealt_damage_kinds.has(DamageKindFilter::NoncombatOnly));
     }
 
     /// CR 400.7d: Entry reset also clears Gift recipient so effect-driven puts
@@ -5035,6 +6224,87 @@ mod tests {
             .expect("Room trigger definitions and origins remain aligned");
     }
 
+    /// CR 709.5b + CR 707.8a: a double-faced copy token of a Room keeps the
+    /// Room's other half beside its other face, as identity only. Its copied
+    /// values already carry both halves' door-stamped text, and so does its other
+    /// face, so battlefield entry installs nothing more: each door keeps exactly
+    /// one copy of its text. The control is a Room whose other half is in
+    /// `back_face`, whose text is installed under the other door.
+    #[test]
+    fn room_door_install_reads_a_double_faced_tokens_room_half_beside_its_other_face() {
+        let left_trigger = TriggerDefinition {
+            room_door: Some(RoomDoor::Left),
+            ..TriggerDefinition::new(TriggerMode::Attacks)
+        };
+        let right_static = StaticDefinition {
+            room_door: Some(RoomDoor::Right),
+            ..StaticDefinition::new(crate::types::statics::StaticMode::Continuous)
+        };
+        let copied_face = BackFaceData {
+            name: "Left Door".to_string(),
+            trigger_definitions: vec![left_trigger.clone()].into(),
+            static_definitions: vec![right_static.clone()].into(),
+            layout_kind: Some(LayoutKind::Transform),
+            ..Default::default()
+        };
+        let door_count = |object: &GameObject| {
+            let triggers = |door| {
+                object
+                    .base_trigger_definitions
+                    .iter()
+                    .filter(|definition| definition.room_door == Some(door))
+                    .count()
+            };
+            let statics = |door| {
+                object
+                    .base_static_definitions
+                    .iter()
+                    .filter(|definition| definition.room_door == Some(door))
+                    .count()
+            };
+            (
+                triggers(RoomDoor::Left),
+                triggers(RoomDoor::Right),
+                statics(RoomDoor::Left),
+                statics(RoomDoor::Right),
+            )
+        };
+        let token = |alternative: Option<BackFaceData>| {
+            let mut object = trigger_test_object();
+            object.is_token = true;
+            object.card_types.subtypes.push("Room".to_string());
+            object.base_trigger_definitions = Arc::new(vec![left_trigger.clone()]);
+            object.base_static_definitions = Arc::new(vec![right_static.clone()]);
+            object.back_face = Some(copied_face.clone());
+            object.double_faced_token_alternative = alternative;
+            object
+        };
+
+        let mut slotted = token(Some(BackFaceData {
+            name: "Right Door".to_string(),
+            ..Default::default()
+        }));
+        slotted.install_room_door_text();
+        assert_eq!(
+            door_count(&slotted),
+            (1, 0, 0, 1),
+            "CR 709.5: each door keeps exactly its own copied text"
+        );
+        // CR 707.8a + CR 712.8f: a back-face-up token reads the same doors.
+        let mut back_up = token(Some(BackFaceData {
+            name: "Right Door".to_string(),
+            ..Default::default()
+        }));
+        back_up.modal_back_face = true;
+        back_up.install_room_door_text();
+        assert_eq!(door_count(&back_up), (1, 0, 0, 1));
+
+        // Control: a stored face in `back_face` is read as the other half.
+        let mut unslotted = token(None);
+        unslotted.install_room_door_text();
+        assert_eq!(door_count(&unslotted), (1, 1, 0, 1));
+    }
+
     #[test]
     fn legacy_game_object_payload_defaults_printed_loyalty_provenance() {
         let mut obj = GameObject::new(
@@ -5123,6 +6393,76 @@ mod tests {
     }
 
     #[test]
+    fn linked_exile_reader_binds_only_one_characteristic_printed_origin() {
+        use crate::types::ability::{CopyEffectInstanceRef, PrintedTriggerLocator};
+
+        // Synthetic mixed-origin set: both component faces have a zero ordinal.
+        let mut object = trigger_test_object();
+        let creator = ObjectIncarnationRef::from_object(&object);
+        let locator = PrintedTriggerLocator {
+            face_name: "Supplier face".into(),
+            printed_index: 0,
+        };
+        let origin = |name: &str| TriggerPrintedOrigin {
+            printed_ref: PrintedCardRef {
+                oracle_id: "component".into(),
+                face_name: name.into(),
+            },
+            printed_occurrence: 0,
+        };
+        let origins = vec![Some(origin("Other face")), Some(origin("Supplier face"))];
+        for _ in &origins {
+            object.push_printed_trigger(TriggerDefinition::new(TriggerMode::ChangesZone));
+        }
+        object.base_trigger_printed_origins = origins.clone();
+        object.trigger_definitions.clear();
+        let bind = |object: &GameObject, provenance| {
+            object.bind_linked_exile_reader(creator, provenance, &locator)
+        };
+        let own = Some(AbilityProvenance::Characteristic(CharacteristicSetRef::Own));
+        assert_eq!(
+            bind(&object, own).unwrap().slot,
+            Some(CharacteristicTriggerSlot::Printed {
+                base_set: object.trigger_base_set_instance,
+                printed_index: 1,
+            })
+        );
+        assert_eq!(bind(&object, None), None);
+        assert_eq!(bind(&object, Some(AbilityProvenance::Granted)), None);
+        object.base_trigger_printed_origins[0] = origins[1].clone();
+        assert_eq!(bind(&object, own), None, "ambiguous printed origin");
+
+        let effect = CopyEffectInstanceRef {
+            continuous_effect_id: 4,
+            modification_index: 0,
+        };
+        object.layer1_copy_effect = Some(effect);
+        let copied = Some(AbilityProvenance::Characteristic(
+            CharacteristicSetRef::Copied(effect),
+        ));
+        let slot = |copied_slot, printed_origin| {
+            TriggerEntry::new(
+                TriggerDefinitionOccurrenceRef::CopiedValue {
+                    copy_effect: effect,
+                    copied_slot,
+                    printed_origin,
+                },
+                TriggerDefinition::new(TriggerMode::ChangesZone),
+            )
+        };
+        object.trigger_definitions.push(slot(0, None));
+        assert_eq!(bind(&object, copied), None, "synthesized copied slot");
+        object.trigger_definitions.push(slot(1, origins[1].clone()));
+        assert_eq!(
+            bind(&object, copied).unwrap().slot,
+            Some(CharacteristicTriggerSlot::CopiedValue { copied_slot: 1 })
+        );
+        assert_eq!(bind(&object, own), None);
+        object.trigger_definitions.push(slot(2, origins[1].clone()));
+        assert_eq!(bind(&object, copied), None, "ambiguous copied origin");
+    }
+
+    #[test]
     fn printed_explicit_and_keyword_companion_map_to_stable_distinct_base_slots() {
         let mut object = trigger_test_object();
         let explicit = TriggerDefinition::new(TriggerMode::Phase);
@@ -5188,6 +6528,196 @@ mod tests {
                 printed_index: 0,
             }
         );
+    }
+
+    fn card_origin(printed_occurrence: usize) -> TriggerPrintedOrigin {
+        TriggerPrintedOrigin {
+            printed_ref: PrintedCardRef {
+                oracle_id: "card".to_string(),
+                face_name: "Card".to_string(),
+            },
+            printed_occurrence,
+        }
+    }
+
+    /// Three base triggers (Phase, Attacks, ChangesZone), live, with `origins`.
+    fn object_with_three_triggers(origins: Vec<Option<TriggerPrintedOrigin>>) -> GameObject {
+        let mut object = trigger_test_object();
+        object
+            .install_copiable_trigger_base_definitions(
+                Arc::new(vec![
+                    TriggerDefinition::new(TriggerMode::Phase),
+                    TriggerDefinition::new(TriggerMode::Attacks),
+                    TriggerDefinition::new(TriggerMode::ChangesZone),
+                ]),
+                Arc::new(origins),
+            )
+            .expect("the origins align");
+        object
+    }
+
+    fn granted_entry() -> TriggerEntry {
+        TriggerEntry::new(
+            TriggerDefinitionOccurrenceRef::Granted {
+                grant_instance: TriggerGrantInstanceRef(7),
+            },
+            TriggerDefinition::new(TriggerMode::Phase),
+        )
+    }
+
+    #[test]
+    fn clearing_base_triggers_empties_all_three_lists_in_the_same_base_set() {
+        let mut object = object_with_three_triggers(vec![Some(card_origin(0)), None, None]);
+        let base_set = object.trigger_base_set_instance;
+        let next = object.next_trigger_base_set_instance;
+
+        object.clear_trigger_base_definitions();
+
+        assert!(object.base_trigger_definitions.is_empty());
+        assert!(object.base_trigger_printed_origins.is_empty());
+        assert!(object.trigger_definitions.is_empty());
+        assert_eq!(object.trigger_base_set_instance, base_set);
+        assert_eq!(object.next_trigger_base_set_instance, next);
+    }
+
+    #[test]
+    fn retained_base_triggers_keep_their_own_origins() {
+        let mut object =
+            object_with_three_triggers(vec![Some(card_origin(0)), Some(card_origin(1)), None]);
+
+        object.retain_trigger_base_definitions(|trigger| trigger.mode != TriggerMode::Phase);
+
+        assert_eq!(
+            object.base_trigger_printed_origins,
+            [Some(card_origin(1)), None]
+        );
+        assert_eq!(object.validate_trigger_definitions(), Ok(()));
+    }
+
+    #[test]
+    fn retaining_base_triggers_does_not_start_an_origin_list() {
+        let mut object = object_with_three_triggers(Vec::new());
+
+        object.retain_trigger_base_definitions(|trigger| trigger.mode != TriggerMode::Attacks);
+
+        assert_eq!(object.base_trigger_definitions.len(), 2);
+        assert!(object.base_trigger_printed_origins.is_empty());
+        assert_eq!(object.validate_trigger_definitions(), Ok(()));
+    }
+
+    #[test]
+    fn retained_base_triggers_renumber_only_their_own_live_slots() {
+        let mut object = object_with_three_triggers(vec![None, None, None]);
+        let base_set = object.trigger_base_set_instance;
+        let next = object.next_trigger_base_set_instance;
+        // A granted trigger with the same definition as the dropped one, between
+        // the printed slots, and a slot of another base set.
+        let other_set = TriggerEntry::new(
+            TriggerDefinitionOccurrenceRef::Printed {
+                base_set: TriggerBaseSetInstanceRef(next),
+                printed_index: 1,
+            },
+            TriggerDefinition::new(TriggerMode::Attacks),
+        );
+        let mut live: Vec<_> = object.trigger_definitions.iter_all().cloned().collect();
+        live.insert(1, granted_entry());
+        live.push(other_set.clone());
+        object.trigger_definitions = live.into();
+
+        object.retain_trigger_base_definitions(|trigger| trigger.mode != TriggerMode::Phase);
+
+        let printed = |printed_index, mode| {
+            TriggerEntry::new(
+                TriggerDefinitionOccurrenceRef::Printed {
+                    base_set,
+                    printed_index,
+                },
+                TriggerDefinition::new(mode),
+            )
+        };
+        assert_eq!(
+            object.trigger_definitions.as_slice(),
+            [
+                granted_entry(),
+                printed(0, TriggerMode::Attacks),
+                printed(1, TriggerMode::ChangesZone),
+                other_set,
+            ]
+        );
+        assert_eq!(object.trigger_base_set_instance, base_set);
+        assert_eq!(object.next_trigger_base_set_instance, next);
+        assert_eq!(
+            object.validate_trigger_definitions(),
+            Err("printed trigger refers to a noncurrent base set"),
+            "the filter does not make a foreign slot look current"
+        );
+    }
+
+    /// The leftover origins of a permanent that was turned face down are
+    /// cleared at load, and only then: the object is built by hand so that each
+    /// condition can fail alone, which no single real board shows.
+    #[test]
+    fn leftover_face_down_origins_are_cleared_only_when_every_condition_holds() {
+        let stuck = || {
+            let mut object = trigger_test_object();
+            object.face_down = true;
+            let origins = vec![Some(card_origin(0)), Some(card_origin(1))];
+            object.base_trigger_printed_origins = origins.clone();
+            object.back_face = Some(BackFaceData {
+                trigger_definitions: vec![
+                    TriggerDefinition::new(TriggerMode::Phase),
+                    TriggerDefinition::new(TriggerMode::Attacks),
+                ]
+                .into(),
+                trigger_printed_origins: origins,
+                ..Default::default()
+            });
+            object
+        };
+
+        let mut cleared = stuck();
+        assert_eq!(cleared.migrate_legacy_trigger_definitions(), Ok(()));
+        assert!(cleared.base_trigger_printed_origins.is_empty());
+        assert_eq!(cleared.back_face, stuck().back_face);
+        assert_eq!(
+            cleared.trigger_base_set_instance,
+            TriggerBaseSetInstanceRef::INITIAL
+        );
+
+        /// Breaks one condition of the repair.
+        type Breaker = fn(&mut GameObject);
+        let breakers: [(&str, Breaker); 8] = [
+            ("not on the battlefield", |object| object.zone = Zone::Exile),
+            ("face up", |object| object.face_down = false),
+            ("merged", |object| {
+                object.merged_components = vec![ObjectId(2)];
+            }),
+            ("its own component is face down in a pile", |object| {
+                object.component_face_down = Some(true);
+            }),
+            ("has a base trigger", |object| {
+                object.base_trigger_definitions =
+                    Arc::new(vec![TriggerDefinition::new(TriggerMode::Phase)]);
+            }),
+            ("no stored face", |object| object.back_face = None),
+            ("stored face with uneven lists", |object| {
+                let face = object.back_face.as_mut().unwrap();
+                face.trigger_definitions = vec![TriggerDefinition::new(TriggerMode::Phase)].into();
+            }),
+            ("stored face with other origins", |object| {
+                let face = object.back_face.as_mut().unwrap();
+                face.trigger_printed_origins.reverse();
+            }),
+        ];
+        for (what, break_condition) in breakers {
+            let mut object = stuck();
+            break_condition(&mut object);
+            assert_eq!(
+                object.migrate_legacy_trigger_definitions(),
+                Err("copiable trigger origins do not align with the active base set"),
+                "{what}"
+            );
+        }
     }
 
     #[test]
@@ -5313,6 +6843,51 @@ mod tests {
 
         let deserialized: GameObject = serde_json::from_value(json).unwrap();
         assert!(deserialized.is_phased_out());
+    }
+
+    /// CR 110.1 + CR 702.26b + CR 702.26d: an object is a phased-in permanent
+    /// exactly when it is on the battlefield and phased in. On the battlefield
+    /// that is the negation of `is_phased_out_permanent`; in every other zone
+    /// neither holds.
+    #[test]
+    fn is_phased_in_permanent_is_a_phased_in_object_on_the_battlefield() {
+        let statuses = [
+            PhaseStatus::PhasedIn,
+            PhaseStatus::PhasedOut {
+                cause: PhaseOutCause::Directly,
+            },
+            PhaseStatus::PhasedOut {
+                cause: PhaseOutCause::Indirectly,
+            },
+        ];
+        let mut permanents = 0;
+        for zone in Zone::ALL {
+            for status in statuses {
+                let mut obj = GameObject::new(
+                    ObjectId(1),
+                    CardId(1),
+                    PlayerId(0),
+                    "Phaser".to_string(),
+                    zone,
+                );
+                obj.phase_status = status;
+                let answer = obj.is_phased_in_permanent();
+                if zone == Zone::Battlefield {
+                    assert_eq!(answer, status == PhaseStatus::PhasedIn, "{status:?}");
+                    assert_eq!(answer, !obj.is_phased_out_permanent(), "{status:?}");
+                } else {
+                    assert!(
+                        !answer && !obj.is_phased_out_permanent(),
+                        "{zone:?} {status:?}"
+                    );
+                }
+                permanents += usize::from(answer);
+            }
+        }
+        assert_eq!(
+            permanents, 1,
+            "reach guard: the phased-in battlefield object is one"
+        );
     }
 
     #[test]
@@ -5804,6 +7379,29 @@ mod tests {
             4,
             "a missing stash falls back to the baseline rather than panicking"
         );
+
+        // CR 712.8a + CR 712.11b: a modal card cast back face up (Valentin, Dean of the Vein
+        // cast as Lisette, Dean of the Root) keeps its front face, stashed, off the battlefield.
+        let mut modal_back = exit_value_fixture(8, 4);
+        modal_back.modal_back_face = true;
+        install_stashed_face(&mut modal_back, 5);
+        assert_eq!(
+            modal_back.mana_value_on_battlefield_exit(),
+            5,
+            "a modal back face up restores its stashed front face"
+        );
+
+        // CR 712.8a + CR 712.8d: the same card transformed back to its front face (Moonmist)
+        // shows its front face, which is the base, even with both flags set.
+        let mut both_flags = exit_value_fixture(9, 1);
+        both_flags.transformed = true;
+        both_flags.modal_back_face = true;
+        install_stashed_face(&mut both_flags, 5);
+        assert_eq!(
+            both_flags.mana_value_on_battlefield_exit(),
+            1,
+            "a front-face-up permanent with both flags uses its base"
+        );
     }
 
     #[test]
@@ -5836,7 +7434,7 @@ mod tests {
             .expiry(crate::types::ability::RestrictionExpiry::EndOfTurn)
     }
 
-    /// CR 611.2a + CR 611.2c: the install authority stamps `Resolution` and leaves
+    /// CR 611.2a + CR 614.3: the install authority stamps `Resolution` and leaves
     /// the base store untouched. The base half is the invariant that makes the
     /// carry-over idempotent — a def in base AND in the carried set applies twice.
     #[test]
@@ -5853,7 +7451,7 @@ mod tests {
         assert!(obj.replacement_definitions[0].is_resolution_installed());
         assert!(
             obj.base_replacement_definitions.is_empty(),
-            "CR 611.2c: a resolution shield is not a printed characteristic"
+            "a resolution-installed shield stays out of the characteristic baseline"
         );
     }
 
@@ -5907,7 +7505,7 @@ mod tests {
     #[test]
     fn reseed_carrying_resolution_effects_is_idempotent_across_baselines() {
         let mut carried = eot_shield();
-        carried.origin = crate::types::ability::ReplacementOrigin::Resolution;
+        carried.origin = crate::types::ability::DefinitionOrigin::Resolution;
         carried.is_consumed = true;
 
         let base_x: Arc<Vec<ReplacementDefinition>> = Arc::new(vec![ReplacementDefinition::new(
@@ -5947,7 +7545,7 @@ mod tests {
         assert_eq!(reseeded.as_slice(), base_y.as_slice());
     }
 
-    /// CR 611.2c: the base back-fill on an uninitialized fixture must never capture
+    /// CR 613.1: the base back-fill on an uninitialized fixture must never capture
     /// a resolution shield — that is what keeps the idempotence invariant ("no
     /// baseline ever contains a `Resolution` member") unconditional.
     #[test]
@@ -6085,7 +7683,7 @@ mod tests {
     /// is classified, so a serde reconstruction cannot drop it silently.
     #[test]
     fn decoder_skipped_object_fields_are_carried_or_derived() {
-        const DERIVED: [&str; 8] = [
+        const DERIVED: [&str; 11] = [
             "unimplemented_mechanics",
             "has_summoning_sickness",
             "devotion",
@@ -6094,6 +7692,12 @@ mod tests {
             "available_mana_pips",
             "blocked_abilities",
             "commander_tax",
+            // CR 702.16 + CR 613.1f: rebuilt by every layer flush.
+            "protection_provenance",
+            // CR 702.16p: rebuilt by every layer flush.
+            "protection_start_grants",
+            // CR 613.7a: rebuilt from live granting effects by every layer flush.
+            "static_grant_timestamps",
         ];
         let source = crate::source_census::code_lines(include_str!("game_object.rs"));
         let body = source
@@ -6102,12 +7706,24 @@ mod tests {
             .map(|(body, _)| body)
             .expect("GameObject definition");
         let mut skipped = std::collections::BTreeSet::new();
+        let mut walked = std::collections::BTreeSet::new();
         let mut attributes = String::new();
         for line in body.lines().map(str::trim) {
-            let Some((field, _)) = line.strip_prefix("pub ").and_then(|f| f.split_once(':')) else {
+            // A field line is `[pub ]name: Type`; private fields count too.
+            let Some((field, _)) = line
+                .strip_prefix("pub ")
+                .unwrap_or(line)
+                .split_once(':')
+                .filter(|(name, rest)| {
+                    !rest.starts_with(':')
+                        && !name.is_empty()
+                        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                })
+            else {
                 attributes.push_str(line);
                 continue;
             };
+            walked.insert(field.to_string());
             if attributes
                 .split(|c: char| !(c.is_alphanumeric() || c == '_'))
                 .any(|token| token == "skip" || token == "skip_deserializing")
@@ -6116,6 +7732,10 @@ mod tests {
             }
             attributes.clear();
         }
+        assert!(
+            walked.contains("damage_marked"),
+            "reach guard: private fields must be walked"
+        );
         let carried = serde_json::to_value(UndecodedObjectRules::default()).unwrap();
         let expected: std::collections::BTreeSet<String> = DERIVED
             .iter()

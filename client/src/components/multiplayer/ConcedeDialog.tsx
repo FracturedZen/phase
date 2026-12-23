@@ -2,6 +2,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { useId, useRef, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 
+import { GAME_Z_LAYER } from "../../constants/ui.ts";
 import { FocusScope } from "../ui/FocusScope";
 
 interface GameConcessionAction {
@@ -32,7 +33,7 @@ export function ConcedeDialog({
   onCancel,
   returnFocusRef,
 }: ConcedeDialogProps) {
-  const { t } = useTranslation("multiplayer");
+  const { t } = useTranslation(["multiplayer", "common"]);
   const titleId = useId();
   const gameMessageId = useId();
   const matchMessageId = useId();
@@ -54,7 +55,7 @@ export function ConcedeDialog({
           {isOpen && (
             <div
               ref={overlayRef}
-              className="fixed inset-0 z-50 flex items-center justify-center"
+              className={`fixed inset-0 ${GAME_Z_LAYER.nestedDialog} flex items-center justify-center`}
               onKeyDown={onKeyDown}
             >
               <motion.button

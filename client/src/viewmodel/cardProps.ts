@@ -1,3 +1,4 @@
+import type { ParseKeys } from "i18next";
 import type { AttachTarget, CardType, GameObject, Keyword, ManaColor, ObjectId } from "../adapter/types";
 import { isChangeling } from "./keywordProps";
 
@@ -11,6 +12,10 @@ export const FACE_DOWN_CARD_NAME = "Face-down card";
  */
 export function shouldRenderCardBack(obj: Pick<GameObject, "face_down" | "display_visible_to_viewer"> | undefined): boolean {
   return obj?.face_down === true && obj.display_visible_to_viewer !== true;
+}
+/** Whether an object shows the card called `name` in the open: a name from the past must not lead to a card that is hidden now. */
+export function isOpenlyNamed(obj: Pick<GameObject, "face_down" | "name" | "back_face">, name: string): boolean {
+  return !obj.face_down && (obj.name === name || obj.back_face?.name === name);
 }
 /** Convert a small integer (1–5) to a Roman numeral string. Values outside the
  *  table fall back to the arabic numeral for a positive integer, or "" for a
@@ -162,24 +167,24 @@ export function counterIconClass(type: string): string | null {
 }
 
 type CounterTooltipTranslator = (
-  key: string,
+  key: ParseKeys<"game">,
   options?: { count?: number; label?: string; description?: string },
 ) => string;
 
-const COUNTER_DESCRIPTION_KEYS: Record<string, string> = {
-  P1P1: "counterTooltip.descriptions.p1p1",
-  M1M1: "counterTooltip.descriptions.m1m1",
-  loyalty: "counterTooltip.descriptions.loyalty",
-  lore: "counterTooltip.descriptions.lore",
-  stun: "counterTooltip.descriptions.stun",
-};
+const COUNTER_DESCRIPTION_KEYS: ReadonlyMap<string, ParseKeys<"game">> = new Map([
+  ["P1P1", "counterTooltip.descriptions.p1p1"],
+  ["M1M1", "counterTooltip.descriptions.m1m1"],
+  ["loyalty", "counterTooltip.descriptions.loyalty"],
+  ["lore", "counterTooltip.descriptions.lore"],
+  ["stun", "counterTooltip.descriptions.stun"],
+]);
 
 export function formatCounterDescription(
   type: string,
   translate: CounterTooltipTranslator,
 ): string {
   const label = formatCounterType(type);
-  const key = COUNTER_DESCRIPTION_KEYS[type];
+  const key = COUNTER_DESCRIPTION_KEYS.get(type);
   return key
     ? translate(key)
     : translate("counterTooltip.descriptions.generic", { label });

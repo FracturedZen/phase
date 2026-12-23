@@ -16,6 +16,7 @@ use crate::game::engine::SimulationProbeGuard;
 use crate::game::{effects, replacement};
 use crate::types::ability::{
     Effect, QuantityExpr, RepeatContinuation, ResolvedAbility, TargetChoiceTiming,
+    TargetSelectionMode,
 };
 use crate::types::game_state::{GameState, WaitingFor};
 use crate::types::proposed_event::ProposedEvent;
@@ -83,15 +84,13 @@ pub(crate) fn probe_resolution(
     a: &ResolvedAbility,
     budget: &mut ProbeBudget,
 ) -> ResolutionProbe {
-    // CR 732.2a: BUDGET-EXCEEDED ⇒ `Prompted`. Cost is a COVERAGE knob, never a
-    // soundness knob — an unaffordable probe degrades to honest-red (no
-    // certificate, no offer), never to a wrong certificate and never to an
-    // unbounded stall. Same shape as the `is_empty ⇒ Prompted` arm below.
+    // CR 732.2a: BUDGET-EXCEEDED ⇒ `Prompted`, the answer a real prompt gets. Same shape as
+    // the `is_empty ⇒ Prompted` arm below.
     if !budget.try_charge_one() {
         return ResolutionProbe::Prompted;
     }
     // The SAME re-entrancy guard `apply_confirmed_shortcut` holds across its own
-    // clone-and-drive. It suppresses ring accumulation and shortcut detection
+    // clone-and-drive. It suppresses play-trace recording and shortcut detection
     // inside the probe, which is exactly the recursion hazard a speculative
     // resolve would otherwise open.
     let _probe = SimulationProbeGuard::enter();
@@ -120,10 +119,6 @@ pub(crate) fn probe_resolution(
     // a non-priority `waiting_for` on entry is itself a reason to refuse rather than a
     // baseline to compare against. The discriminant test is KEPT alongside, so a board
     // that entered at priority and left at a different variant still refuses.
-    //
-    // Strictly stronger than the struck form on every input, so it can only ever cost
-    // COVERAGE (a missed offer), never soundness — the same direction as the
-    // budget-exceeded and empty-derivation arms around it.
     if !matches!(work.waiting_for, WaitingFor::Priority { .. })
         || std::mem::discriminant(&work.waiting_for) != std::mem::discriminant(&state.waiting_for)
     {
@@ -218,7 +213,7 @@ fn quantity_offers_up_to_choice(q: &QuantityExpr) -> bool {
 /// `ResolutionProbe::Prompted`, which OBSERVES the real resolver opening a real
 /// prompt on the real board. The arm only decides which classes are worth paying
 /// a clone for.
-fn effect_offers_choice(e: &Effect) -> bool {
+pub(crate) fn effect_offers_choice(e: &Effect) -> bool {
     match e {
         // Engine-set from the activation-payment snapshot, never a player prompt.
         Effect::NoteManaSpent | Effect::CompletePlayerAction { .. } => false,
@@ -232,7 +227,7 @@ fn effect_offers_choice(e: &Effect) -> bool {
         //      — it is not a compile error to silence. rustc's own diagnostic
         //      prints a `help:` suggesting `..`, which silently disarms the
         //      guard. Classify the new field against the scope filter, then name
-        //      it `_`. The 14-field `Effect::Token` arm is the one that maximally
+        //      it `_`. The `Effect::Token` arm is the one that maximally
         //      invites the `..`.
         //
         //      CR 107.1c + CR 608.2d: THE `UpTo` GUARD IS ON *EVERY*
@@ -258,23 +253,15 @@ fn effect_offers_choice(e: &Effect) -> bool {
             counter_type: _,
             count,
         }
-        | Effect::Token {
-            name: _,
-            power: _,
-            toughness: _,
-            types: _,
-            colors: _,
-            keywords: _,
-            tapped: _,
-            count,
-            owner: _,
-            attach_to: _,
-            enters_attacking: _,
-            supertypes: _,
-            static_abilities: _,
-            enter_with_counters: _,
-        } => {
+        => quantity_offers_up_to_choice(count),
+        Effect::Token { count, additional_members, .. } => {
             quantity_offers_up_to_choice(count)
+                || additional_members.iter().any(|member| {
+                    matches!(
+                        member.effect(),
+                        Effect::Token { count, .. } if quantity_offers_up_to_choice(count)
+                    )
+                })
         }
         // HEAD's own arm shape, kept verbatim (single arm + inner `if`, no match
         // guard). CR 608.2d: an "up to N" draw is a resolution-time COUNT choice.
@@ -300,6 +287,7 @@ fn effect_offers_choice(e: &Effect) -> bool {
         Effect::StartYourEngines { .. }
         | Effect::ChangeSpeed { .. }
         | Effect::ApplyPostReplacementDamage { .. }
+        | Effect::ResumeDamageBatch { .. }
         | Effect::EachDealsDamageEqualToPower { .. }
         | Effect::OpponentGuess { .. }
         | Effect::SwapChosenLabels { .. }
@@ -427,6 +415,7 @@ fn effect_offers_choice(e: &Effect) -> bool {
         | Effect::BecomeUnprepared { .. }
         | Effect::BecomeSaddled { .. }
         | Effect::BecomeBlocked { .. }
+        | Effect::ReselectAttackTarget { .. }
         | Effect::SetClassLevel { .. }
         | Effect::CreateDelayedTrigger { .. }
         // Digital-only Alchemy (no CR entry): installing the boon opens no
@@ -456,8 +445,11 @@ fn effect_offers_choice(e: &Effect) -> bool {
         | Effect::VentureIntoDungeon
         | Effect::VentureInto { .. }
         | Effect::TakeTheInitiative
+        | Effect::ArrangeLibraryTop { .. }
         | Effect::ArrangePlanarDeckTop { .. }
         | Effect::Planeswalk
+        | Effect::AbandonScheme
+        | Effect::SetSchemeInMotion { .. }
         | Effect::OpenAttractions { .. }
         | Effect::RollToVisitAttractions
         | Effect::AssembleContraptions { .. }
@@ -519,6 +511,9 @@ fn effect_offers_choice(e: &Effect) -> bool {
         // Jace tokens) — fail-closed MayPrompt.
         | Effect::EmpowerJace { .. }
         | Effect::Monstrosity { .. }
+        // A revealed spell with targets/choices prompts (fail-closed: the AST
+        // gate cannot see that Boss libraries are all-token).
+        | Effect::HordePlayCard { .. }
         | Effect::Specialize
         | Effect::Renown { .. }
         | Effect::Bolster { .. }
@@ -537,6 +532,7 @@ fn effect_offers_choice(e: &Effect) -> bool {
         | Effect::GiveControl { .. }
         | Effect::RemoveFromCombat { .. }
         | Effect::Conjure { .. }
+        | Effect::CreateCardCopyByName { .. }
         | Effect::ApplyPerpetual { .. }
         | Effect::Intensify { .. }
         | Effect::DraftFromSpellbook { .. }
@@ -547,6 +543,47 @@ fn effect_offers_choice(e: &Effect) -> bool {
         | Effect::ReverseTurnOrder
         | Effect::ChooseOneOf { .. }
         | Effect::Unimplemented { .. } => true,
+    }
+}
+
+/// CR 608.2d + CR 701.9b: whether resolving `e` has a player choose an object it
+/// names. Only the listed arms answer true, so an unlisted choice reads as none.
+pub(crate) fn effect_names_choice(e: &Effect) -> bool {
+    use crate::types::ability::{
+        BounceSelection, CardSelectionMode, CopyRetargetPermission, QuantityRef, SacrificeSelection,
+    };
+    use crate::types::zones::Zone;
+    match e {
+        Effect::Sacrifice { target, count, .. } => {
+            !target.is_context_ref() && !matches!(count, SacrificeSelection::EntireReferent)
+        }
+        Effect::Discard {
+            selection, count, ..
+        } => {
+            matches!(selection, CardSelectionMode::Chosen)
+                && !matches!(
+                    count,
+                    QuantityExpr::Ref {
+                        qty: QuantityRef::HandSize { .. }
+                    }
+                )
+        }
+        Effect::ChangeZone {
+            origin: Some(Zone::Hand | Zone::Library),
+            target,
+            ..
+        } => !target.is_context_ref(),
+        Effect::Bounce {
+            selection: BounceSelection::AtResolution,
+            ..
+        }
+        | Effect::ChooseOneOf { .. }
+        // CR 707.10c: the controller may choose new targets for the copy.
+        | Effect::CopySpell {
+            retarget: CopyRetargetPermission::MayChooseNewTargets,
+            ..
+        } => true,
+        _ => false,
     }
 }
 
@@ -564,12 +601,214 @@ fn effect_offers_choice(e: &Effect) -> bool {
 /// choice-bearing). A FUTURE field fails to compile here until classified for the
 /// choice question.
 pub(crate) fn chain_offers_choice(a: &ResolvedAbility) -> bool {
+    // CR 608.2c: gate-check the whole chain — this node's modifiers and effect,
+    // plus the sub_ability / else_ability branches. Recursion is retained HERE,
+    // where it is a pure AST walk costing nothing, and dropped from the probe below.
+    node_modifiers_offer_choice(a)
+        || effect_offers_choice(&a.effect)
+        || a.coin_branches.is_some()
+        || a.sub_ability.as_deref().is_some_and(chain_offers_choice)
+        || a.else_ability.as_deref().is_some_and(chain_offers_choice)
+}
+
+/// CR 603.5 + CR 608.2d: whether this ability's chain names a game choice: the
+/// exact counterpart of the fail-closed [`chain_offers_choice`].
+pub(crate) fn chain_names_choice(a: &ResolvedAbility) -> bool {
+    node_names_choice(a)
+        || effect_names_choice(&a.effect)
+        || a.sub_ability.as_deref().is_some_and(chain_names_choice)
+        || a.else_ability.as_deref().is_some_and(chain_names_choice)
+}
+
+/// CR 101.4 + CR 616.1f: rank a prevention continuation by its first prompt.
+/// The rider's own choice gates its event, and that event gates the chain.
+/// This reads the current board before dispatch, including live event recipients.
+pub(crate) fn prevention_rider_choice_rank(
+    state: &GameState,
+    rider: &ResolvedAbility,
+    amount: i32,
+    event_source: Option<crate::types::identifiers::ObjectId>,
+    rank: &impl Fn(crate::types::player::PlayerId) -> usize,
+) -> usize {
+    use crate::types::ability::TargetFilter;
+    use crate::types::game_state::PendingCounterAddition;
+    use crate::types::proposed_event::CounterPlacement;
+
+    if rider.optional || rider.optional_for.is_some() {
+        if let Some(player) = effects::optional_rider_chooser(state, rider) {
+            return rank(player);
+        }
+    } else if node_modifiers_offer_choice(rider) || effect_offers_choice(&rider.effect) {
+        return rank(rider.controller);
+    }
+
+    let mut earliest = usize::MAX;
+    let mut consider = |player| earliest = earliest.min(rank(player));
+    let quantity = |expr| {
+        crate::game::quantity::resolve_quantity_with_targets(state, expr, rider).max(0) as u32
+    };
+    // CR 615.5: the aggregate owns both quantities for these fully prevented portions.
+    let scope = crate::types::game_state::ReplacementActionScope {
+        amount: Some(amount),
+        damage_offered: Some(amount),
+    };
+    crate::game::quantity::with_captured_replacement_action(scope, || match &rider.effect {
+        Effect::PutCounter { .. } => {
+            for addition in effects::counters::resolved_counter_additions(state, rider) {
+                let PendingCounterAddition::Object {
+                    actor,
+                    object_id,
+                    counter_type,
+                    count,
+                    cause,
+                    ability_tag,
+                } = addition
+                else {
+                    continue;
+                };
+                if count > 0 {
+                    replacement::visit_proposed_event_choosers(
+                        state,
+                        &ProposedEvent::AddCounter {
+                            placement: CounterPlacement::Object {
+                                actor,
+                                object_id,
+                                counter_type,
+                                cause,
+                                // CR 702.43a: the probe mirrors the resolver's placement, keyword origin included.
+                                ability_tag,
+                            },
+                            count,
+                            applied: Default::default(),
+                        },
+                        &mut consider,
+                    );
+                }
+            }
+        }
+        Effect::Draw { target, count } => {
+            let drawer = if *target == TargetFilter::PostReplacementSourceController {
+                event_source
+                    .and_then(|id| state.objects.get(&id))
+                    .map(|obj| obj.controller)
+            } else {
+                effects::resolve_player_for_context_ref(state, rider, target)
+            };
+            if let Some(player_id) = drawer {
+                let count = quantity(count);
+                if count > 0 {
+                    replacement::visit_draw_event_choosers(state, player_id, count, &mut consider);
+                }
+            }
+        }
+        Effect::GainLife { player, amount } => {
+            if let Some(event) = effects::life::resolve_life_loss_target(state, rider, Some(player))
+                .and_then(|player| {
+                    effects::life::proposed_life_gain(
+                        state,
+                        player,
+                        quantity(amount),
+                        Default::default(),
+                    )
+                })
+            {
+                replacement::visit_proposed_event_choosers(state, &event, &mut consider);
+            }
+        }
+        Effect::LoseLife { target, amount } => {
+            if let Some(event) =
+                effects::life::resolve_life_loss_target(state, rider, target.as_ref()).and_then(
+                    |player| effects::life::proposed_life_loss(state, player, quantity(amount)),
+                )
+            {
+                replacement::visit_proposed_event_choosers(state, &event, &mut consider);
+            }
+        }
+        Effect::Token { .. } => {
+            if let Some((spec, owner, enter_tapped, count)) =
+                effects::token::resolve_token_spec(state, rider)
+                    .filter(|(_, _, _, count)| *count > 0)
+            {
+                replacement::visit_proposed_event_choosers(
+                    state,
+                    &ProposedEvent::CreateToken {
+                        redirected_to: None,
+                        owner,
+                        spec: Box::new(spec),
+                        copy: None,
+                        enter_tapped,
+                        count,
+                        appended: Vec::new(),
+                        applied: Default::default(),
+                    },
+                    &mut consider,
+                );
+            }
+        }
+        Effect::DealDamage {
+            amount,
+            damage_source: None,
+            ..
+        } => {
+            use effects::deal_damage as damage;
+            let ctx = damage::damage_context_from_ability(state, rider);
+            let recipients = rider.distribution.clone().unwrap_or_else(|| {
+                damage::damage_recipients(state, rider)
+                    .into_iter()
+                    .map(|target| (target, quantity(amount)))
+                    .collect()
+            });
+            for (target, amount) in recipients {
+                if let damage::DamageGateOutcome::Proposed(event) =
+                    damage::pre_replacement_damage_gate(state, &ctx, &target, amount, false)
+                {
+                    replacement::visit_proposed_event_choosers(state, &event, &mut consider);
+                }
+            }
+        }
+        _ => {}
+    });
+
+    if earliest != usize::MAX {
+        return earliest;
+    }
+    #[expect(clippy::disallowed_methods, reason = "player order rank")]
+    let earliest_child = rider
+        .child_links()
+        .map(|(_, child)| prevention_rider_choice_rank(state, child, amount, event_source, rank))
+        .min();
+    earliest_child.unwrap_or(usize::MAX)
+}
+
+/// CR 608.2d + CR 118.12: can this one node's executable modifiers (its
+/// optional / unless-pay / chooser / timing / modal / repeat fields) enter a
+/// resolution-time player choice, independent of what its effect does? The
+/// field-level half of [`chain_offers_choice`], shared with the scoped
+/// control-capture admission (`effects::fan_out_head_is_allowlisted`), so both
+/// read one exhaustive classification of every `ResolvedAbility` field.
+pub(crate) fn node_modifiers_offer_choice(a: &ResolvedAbility) -> bool {
+    // CR 608.2d: resolution-timed target selection is a resolution-time choice
+    // even though `targets` is empty on the stack.
+    node_names_choice(a) || matches!(a.target_choice_timing, TargetChoiceTiming::Resolution)
+}
+
+/// CR 603.5 + CR 115.1 + CR 700.2 + CR 608.2d: whether this node's modifiers name
+/// a choice a player makes; a random selection or a context referent is no player's choice.
+///
+/// The `ResolvedAbility` destructure is EXHAUSTIVE with no `..`: a FUTURE field
+/// fails to compile here until classified for the choice question.
+pub(crate) fn node_names_choice(a: &ResolvedAbility) -> bool {
     let ResolvedAbility {
-        // ---- choice-bearing: folded into the verdict below ----
+        // ---- structural: classified by chain_offers_choice; `effect` names the
+        //      resolution-selected object ----
         effect,
-        sub_ability,
-        else_ability,
+        sub_ability: _,
+        else_ability: _,
+        coin_branches: _, // CR 705.1 + CR 601.2c: announced outcome carriers, classified by chain_offers_choice
+        // ---- choice-bearing: folded into the verdict below ----
         optional,
+        printed_clause: _,
+        accepted_counter_placement: _, // records an answered choice
         optional_player: _, // selects the optional actor; `optional` already records the choice
         optional_for,
         optional_targeting,
@@ -589,14 +828,17 @@ pub(crate) fn chain_offers_choice(a: &ResolvedAbility) -> bool {
         multi_target: _, // announce-time variable-count bounds (Resolution case caught by timing)
         target_constraints: _, // announce-time cross-target legality, no resolution prompt
         distribution: _, // CR 601.2d concrete pre-assigned portions (announce-time)
-        distribute: _, // CR 601.2d/603.3d unassigned division is an announce-time choice
+        distribute: _, // CR 601.2d announce-time; CR 608.2d: resolution_time_division
         targets: _,   // concrete announced target refs (already resolved)
         declares_chosen_group: _, // announce-time identity, no resolution prompt
         reads_chosen_group: _, // bound selected targets, no new choice
+        linked_exile_role: _, // the linked operand is deterministic
         declares_return_result: _, // publication itself does not prompt
+        instruction_card_type: _,
         reads_return_result: _, // consumes a settled value without a prompt
-        source_id: _, // object id
-        cast_occurrence: _, // finalized-cast provenance, no resolution-time choice
+        source_id: _,           // object id
+        cast_occurrence: _,     // finalized-cast provenance, no resolution-time choice
+        cycling_occurrence: _,
         source_incarnation: _, // self-transform epoch latch, no resolution-time choice
         announced_source_incarnation: _, // announcement-time source epoch, no resolution-time choice
         noted_mana_payment: _, // concrete activation-payment snapshot, no resolution-time choice
@@ -611,6 +853,7 @@ pub(crate) fn chain_offers_choice(a: &ResolvedAbility) -> bool {
         illegal_target_slots: _, // CR 608.2b resolution legality stamp, no choice
         unjudged_target_slots: _, // CR 608.2b resolution legality stamp, no choice
         illegal_local_target_slots: _, // CR 608.2b node-local legality stamp, no choice
+        declared_player_target_slots: _, // CR 115.1 announce-time role identity, no choice
         controller: _,           // player id
         original_controller: _,  // player id
         scoped_player: _,        // player id (iteration binding)
@@ -638,16 +881,20 @@ pub(crate) fn chain_offers_choice(a: &ResolvedAbility) -> bool {
         amassed_army_object: _, // concrete captured-object snapshot
         ability_index: _, // usize provenance
         may_trigger_origin: _, // provenance tag
-        target_selection_mode: _, // Chosen/Random tag (announce-time)
+        target_selection_mode, // CR 115.1: the controller chooses, or the game at random
         chosen_players: _, // concrete chosen player ids (already selected)
         replacement_applied: _, // replacement provenance set, no prompt
         sub_link: _, // SubAbilityLink kind tag
         target_reads: _, // TargetReadOrigin tag (announce-time), no prompt
         entry_onset: _, // ContinuousEffectOnset tag, no prompt
         sibling_condition: _, // SiblingCondition replication marker, no resolution-time choice
+        instruction_join: _, // CR 608.2c instruction-identity marker, read only by the instruction scope
+        repeat_timing: _,    // CR 608.2 iteration-relation tag; it offers no choice
         parent_target_missing_reason: _, // seam flag
         activation_cost_reduction: _,
         activation_record: _,
+        announced_usage_key: _,
+        control_change_instruction: _,
     } = a;
 
     // CR 603.5 + CR 608.2d: an optional effect / optional targeting /
@@ -663,9 +910,18 @@ pub(crate) fn chain_offers_choice(a: &ResolvedAbility) -> bool {
     if target_chooser.is_some() {
         return true;
     }
-    // CR 608.2d: resolution-timed target selection is a resolution-time choice
-    // even though `targets` is empty on the stack.
-    if matches!(target_choice_timing, TargetChoiceTiming::Resolution) {
+    // CR 608.2d: an untargeted division is chosen while applying the effect.
+    if crate::game::ability_utils::resolution_time_division(a).is_some() {
+        return true;
+    }
+    // CR 115.1 + CR 608.2d: a resolution-timed selection is the controller's choice
+    // only when chosen, not random, and of an object the filter describes.
+    if matches!(target_choice_timing, TargetChoiceTiming::Resolution)
+        && matches!(target_selection_mode, TargetSelectionMode::Chosen)
+        && effect
+            .target_filter()
+            .is_some_and(|filter| !filter.is_context_ref())
+    {
         return true;
     }
     // CR 700.2b + CR 603.3c: a modal header / reflexive per-mode abilities open a
@@ -700,12 +956,7 @@ pub(crate) fn chain_offers_choice(a: &ResolvedAbility) -> bool {
         return true;
     }
 
-    // CR 608.2c: gate-check the whole chain — this node's effect, plus the
-    // sub_ability / else_ability branches. Recursion is retained HERE, where it is a
-    // pure AST walk costing nothing, and dropped from the probe below.
-    effect_offers_choice(effect)
-        || sub_ability.as_deref().is_some_and(chain_offers_choice)
-        || else_ability.as_deref().is_some_and(chain_offers_choice)
+    false
 }
 
 /// CR 608.2d + CR 732.2a: the resolution-choice verdict for a whole ability chain.
@@ -760,15 +1011,17 @@ pub(crate) struct BoardAxes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::object_reads::Reader;
     use crate::game::zones::create_object;
     use crate::types::ability::{
         AbilityCost, AbilityDefinition, AbilityKind, EffectScope, ModalChoice, OpponentMayScope,
         PtValue, QuantityExpr, TapStateChange, TargetFilter, TargetRef, UnlessPayModifier,
     };
     use crate::types::counter::CounterType;
+    use crate::types::game_state::DistributionUnit;
     use crate::types::identifiers::{CardId, ObjectId};
     use crate::types::player::PlayerId;
-    use crate::types::proposed_event::{CounterPlacement, DrawEventStage};
+    use crate::types::proposed_event::{CounterCause, CounterPlacement, DrawEventStage};
     use crate::types::zones::Zone;
     use std::collections::BTreeMap;
 
@@ -812,6 +1065,66 @@ mod tests {
         assert!(!chain_offers_choice(&divided));
     }
 
+    /// V5p: CR 608.2d — a division among a tracked-set population ("any number of
+    /// those Wolves") is chosen while the effect is applied, so the chain offers a
+    /// resolution choice. Announced-target divisions whose recipient is a context
+    /// ref (`ParentTarget` after an "instead" swap; a Stumpsquall-shaped counters
+    /// division) stay announce-time and choice-free (R2-F1).
+    #[test]
+    fn resolution_time_division_is_a_resolution_choice_only_for_tracked_sets() {
+        let damage = |target: TargetFilter| {
+            ResolvedAbility::new(
+                Effect::DealDamage {
+                    amount: fixed(3),
+                    target,
+                    damage_source: None,
+                    excess: None,
+                },
+                Vec::new(),
+                ObjectId(1),
+                PlayerId(0),
+            )
+        };
+        let tracked = TargetFilter::TrackedSetFiltered {
+            id: crate::types::identifiers::TrackedSetId(0),
+            filter: Box::new(TargetFilter::Typed(
+                crate::types::ability::TypedFilter::creature(),
+            )),
+            caused_by: None,
+        };
+        for base in [damage(tracked.clone()), damage(TargetFilter::ParentTarget)] {
+            assert!(
+                !chain_offers_choice(&base),
+                "reach guard: the undivided base must be choice-free"
+            );
+        }
+
+        let mut tracked_division = damage(tracked);
+        tracked_division.distribute = Some(DistributionUnit::Damage);
+        assert!(chain_offers_choice(&tracked_division));
+
+        let mut parent_target_division = damage(TargetFilter::ParentTarget);
+        parent_target_division.distribute = Some(DistributionUnit::Damage);
+        assert!(!chain_offers_choice(&parent_target_division));
+
+        let mut counters = ResolvedAbility::new(
+            Effect::PutCounter {
+                counter_type: crate::types::counter::CounterType::Plus1Plus1,
+                count: fixed(3),
+                target: TargetFilter::ParentTarget,
+            },
+            Vec::new(),
+            ObjectId(1),
+            PlayerId(0),
+        );
+        assert!(
+            !chain_offers_choice(&counters),
+            "reach guard: the undivided counters base must be choice-free"
+        );
+        counters.distribute = Some(DistributionUnit::Counters("P1P1".to_string()));
+        assert!(!chain_offers_choice(&counters));
+    }
+
     /// Snapshot every axis the witness reads.
     fn board_axes(state: &GameState) -> BoardAxes {
         BoardAxes {
@@ -828,7 +1141,12 @@ mod tests {
             counters: state
                 .objects
                 .values()
-                .map(|o| o.counters.values().map(|n| i64::from(*n)).sum::<i64>())
+                .map(|o| {
+                    o.counters(Reader::Outside)
+                        .values()
+                        .map(|n| i64::from(*n))
+                        .sum::<i64>()
+                })
                 .sum(),
             battlefield: state.battlefield.len() as i64,
             cards_drawn: state
@@ -990,6 +1308,7 @@ mod tests {
 
     fn token_effect(count: QuantityExpr) -> Effect {
         Effect::Token {
+            enters_blocking: None,
             name: "Servo".to_string(),
             power: PtValue::Fixed(1),
             toughness: PtValue::Fixed(1),
@@ -1001,9 +1320,11 @@ mod tests {
             owner: TargetFilter::Controller,
             attach_to: None,
             enters_attacking: false,
+            attack_destination: crate::types::ability::TokenAttackDestination::ControllerChooses,
             supertypes: vec![],
             static_abilities: vec![],
             enter_with_counters: vec![],
+            additional_members: Vec::new(),
         }
     }
 
@@ -1483,6 +1804,7 @@ mod tests {
         // being drawn as a candidate under a `> 0` gate.
         assert!(!replacement::event_is_accounted(
             &ProposedEvent::TokenEntry {
+                redirected_to: None,
                 entry_ref: victim,
                 enter_tapped: Default::default(),
                 enter_with_counters: Vec::new(),
@@ -1497,6 +1819,8 @@ mod tests {
                         actor: PlayerId(0),
                         object_id: victim,
                         counter_type: CounterType::Plus1Plus1,
+                        cause: CounterCause::Other,
+                        ability_tag: None,
                     },
                     count,
                     applied: Default::default(),
@@ -1511,6 +1835,8 @@ mod tests {
                     target: TargetRef::Player(PlayerId(1)),
                     amount: count,
                     is_combat: false,
+                    source_name: None,
+                    source_incarnation: None,
                     applied: Default::default(),
                 }),
                 accounted,
@@ -1659,7 +1985,7 @@ mod tests {
             },
             Effect::Sacrifice {
                 target: TargetFilter::Any,
-                count: fixed(1),
+                count: fixed(1).into(),
                 min_count: 0,
             },
             Effect::DiscardCard {
@@ -1880,5 +2206,139 @@ mod tests {
             "ability_scan.rs is a pure AST walk and must hold no board — probing a resolution \
              needs one, which is why that classifier lives here instead"
         );
+    }
+
+    /// The `nth` outcome branch of the first coin flip or die roll on the card `name`, resolved
+    /// for a source P0 controls.
+    fn outcome_branch(name: &str, nth: usize) -> ResolvedAbility {
+        let face = crate::test_support::shared_card_db()
+            .get_face_by_name(name)
+            .unwrap_or_else(|| panic!("{name} is in the fixture"));
+        let branches: Vec<&crate::types::ability::AbilityDefinition> = (face.triggers.iter())
+            .filter_map(|trigger| trigger.execute.as_deref())
+            .chain(face.abilities.iter())
+            .find_map(|def| match &*def.effect {
+                Effect::RollDie { results, .. } => {
+                    Some(results.iter().map(|b| &*b.effect).collect())
+                }
+                Effect::FlipCoins {
+                    win_effect,
+                    lose_effect,
+                    ..
+                } => Some(win_effect.iter().chain(lose_effect).map(|b| &**b).collect()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name} flips a coin or rolls a die"));
+        crate::game::ability_utils::build_resolved_from_def(branches[nth], ObjectId(1), PlayerId(0))
+    }
+
+    /// The execute of the first trigger on `name` that `pick` admits, resolved for P0.
+    fn trigger_execute(
+        name: &str,
+        pick: fn(&crate::types::ability::TriggerDefinition) -> bool,
+    ) -> ResolvedAbility {
+        let face = crate::test_support::shared_card_db()
+            .get_face_by_name(name)
+            .unwrap_or_else(|| panic!("{name} is in the fixture"));
+        let def = (face.triggers.iter())
+            .filter(|trigger| pick(trigger))
+            .find_map(|trigger| trigger.execute.as_deref())
+            .unwrap_or_else(|| panic!("{name} has the trigger"));
+        crate::game::ability_utils::build_resolved_from_def(def, ObjectId(1), PlayerId(0))
+    }
+
+    /// CR 603.5 + CR 608.2d: the chain names a choice for a copy that may take new
+    /// targets, a sacrifice of a creature of the player's choice, and an object the controller
+    /// selects on resolution; it names none for keyword grants, counters, a random selection, a
+    /// whole-hand discard, a life drain, tokens or counters on itself.
+    #[test]
+    fn chain_names_choice_reads_the_choices_cards_name() {
+        use crate::types::ability::{DieResultFilter, TargetSelectionMode, TriggerDefinition};
+        fn faces(def: &TriggerDefinition, face: u8) -> bool {
+            matches!(&def.die_result, Some(DieResultFilter::Exact(f)) if f == &[face])
+        }
+        fn any(_: &TriggerDefinition) -> bool {
+            true
+        }
+        let named = [
+            (
+                "Goblin Blastronauts 6",
+                trigger_execute("Goblin Blastronauts", |d| faces(d, 6)),
+            ),
+            ("Myrkul's Edict 1-9", outcome_branch("Myrkul's Edict", 0)),
+            (
+                "The Deck of Many Things 20",
+                outcome_branch("The Deck of Many Things", 2),
+            ),
+        ];
+        for (case, resolved) in &named {
+            assert!(chain_names_choice(resolved), "{case}: {resolved:?}");
+        }
+        let random = outcome_branch("The Deck of Many Things", 0);
+        assert_eq!(
+            (&random.target_choice_timing, &random.target_selection_mode),
+            (
+                &TargetChoiceTiming::Resolution,
+                &TargetSelectionMode::Random
+            ),
+            "reach: a random selection on resolution"
+        );
+        // The flag is the fail-closed verdict, which a degraded predicate would return.
+        let unnamed = [
+            ("The Deck of Many Things 1-9", random, true),
+            (
+                "Monoxa",
+                trigger_execute("Monoxa, Midway Manager", any),
+                true,
+            ),
+            ("Hammer Jammer", trigger_execute("Hammer Jammer", any), true),
+            ("Chaotic Goo lose", outcome_branch("Chaotic Goo", 1), true),
+            (
+                "Strategy, Schmategy 5",
+                outcome_branch("Strategy, Schmategy", 4),
+                true,
+            ),
+            (
+                "Dee Kay 2",
+                trigger_execute("Dee Kay, Finder of the Lost", |d| faces(d, 2)),
+                false,
+            ),
+            (
+                "Swarming Goblins 1-9",
+                outcome_branch("Swarming Goblins", 0),
+                false,
+            ),
+            (
+                "Crazed Firecat win",
+                outcome_branch("Crazed Firecat", 0),
+                false,
+            ),
+        ];
+        for (case, resolved, fail_closed) in &unnamed {
+            assert!(!chain_names_choice(resolved), "{case}: {resolved:?}");
+            assert_eq!(chain_offers_choice(resolved), *fail_closed, "{case}");
+        }
+        // Each `effect_names_choice` arm answers alone, on the printed effect.
+        fn ability(name: &str, nth: usize) -> &'static Effect {
+            &crate::test_support::shared_card_db()
+                .get_face_by_name(name)
+                .unwrap_or_else(|| panic!("{name} is in the fixture"))
+                .abilities[nth]
+                .effect
+        }
+        for (case, effect, names) in [
+            ("Goblin Blastronauts 6", &named[0].1.effect, true),
+            ("Curfew", ability("Curfew", 0), true),
+            ("Mind Rot", ability("Mind Rot", 0), true),
+            ("Brightling", ability("Brightling", 3), true),
+            ("Budoka Gardener", ability("Budoka Gardener", 0), true),
+            (
+                "Leyline of Sanctity",
+                ability("Leyline of Sanctity", 0),
+                false,
+            ),
+        ] {
+            assert_eq!(effect_names_choice(effect), names, "{case}: {effect:?}");
+        }
     }
 }

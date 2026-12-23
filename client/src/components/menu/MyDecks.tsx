@@ -35,11 +35,15 @@ import {
   useFeedCacheSnapshot,
 } from "../../services/feedPersistence";
 import { FeedManagerModal } from "./FeedManagerModal";
+import { FeedAttribution } from "./FeedAttribution";
+import { FEED_REGISTRY } from "../../data/feedRegistry";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { ManaSymbol } from "../mana/ManaSymbol";
 import { useCardImage } from "../../hooks/useCardImage";
-import type { DeckVisualIdentity } from "../../services/deckParser";
+import { useDeckEntryPrinting } from "../deck-builder/deckGrouping";
+import { commanderNames, isCommanderEntryArray, representativeDeckVisual, type DeckVisualIdentity } from "../../services/deckParser";
 import {
+  describeUnsupportedGaps,
   evaluateDeckCompatibilityBatch,
   type DeckCompatibilityResult,
 } from "../../services/deckCompatibility";
@@ -62,9 +66,15 @@ import {
   type PoolCandidate,
 } from "../../services/randomPoolSelection";
 import { usePoolFolderIndex } from "../../hooks/usePoolFolderIndex";
-import { resolveBracketDrawBase, resolveRandomDrawPool, type BracketTaggedCandidate } from "../../services/aiRandomPool";
+import {
+  candidateMatchesBracketConstraint,
+  resolveBracketDrawBase,
+  resolveRandomDrawPool,
+  type AiRandomPoolOptions,
+  type BracketTaggedCandidate,
+} from "../../services/aiRandomPool";
 import { RandomPoolTree } from "./RandomPoolTree";
-import { ImportDeckModal } from "./ImportDeckModal";
+import { ImportDeckModal, type ImportDeckLaunchRequest } from "./ImportDeckModal";
 import { PreconDeckModal } from "./PreconDeckModal";
 import type { ImportSession } from "./importSession";
 import { savePreconDeck } from "../../services/preconDecks";
@@ -84,7 +94,6 @@ import { BracketEstimateChip, ManualBracketChip } from "../deck-builder/BracketE
 import { MenuSelect } from "../ui/MenuSelect";
 import { TextPromptDialog } from "../ui/TextPromptDialog";
 import { useBracketEstimate } from "../../hooks/useBracketEstimate";
-import { getSharedAdapter } from "../../adapter/wasm-adapter";
 import { isCommanderFamilyFormat, type CommanderBracket } from "../../types/bracket";
 const PRECON_PREFIX = "[Pre-built] ";
 const PRECON_PAGE_SIZE = 12;
@@ -167,7 +176,7 @@ function preconCandidateToDeckEntry(candidate: DeckCatalogCandidate): PreconDeck
     coveragePct: candidate.coveragePct ?? 100,
     mainBoard: candidate.deck.main.map((entry) => ({ name: entry.name, count: entry.count })),
     sideBoard: candidate.deck.sideboard.map((entry) => ({ name: entry.name, count: entry.count })),
-    commander: candidate.deck.commander?.map((name) => ({ name, count: 1 })),
+    commander: candidate.deck.commander && commanderNames(candidate.deck.commander).map((name) => ({ name, count: 1 })),
   };
 }
 
@@ -199,8 +208,11 @@ function savedPreconMatchesSetFilter(deckName: string, setFilter: string): boole
 }
 
 function DeckArtTile({ visual }: { visual: DeckVisualIdentity | null }) {
-  const { src, isLoading, advanceFailedSource } = useCardImage(visual?.name ?? "", {
+  const name = visual?.name ?? "";
+  const { scryfallId } = useDeckEntryPrinting({ name, count: 1, sourcePrinting: visual?.sourcePrinting });
+  const { src, isLoading, advanceFailedSource } = useCardImage(name, {
     size: "art_crop",
+    scryfallId,
     sourcePrinting: visual?.sourcePrinting,
   });
 
@@ -233,9 +245,10 @@ export function StatusBadge({ label, active }: { label: string; active: boolean 
 function EstimatedBracketChipForDeck({ candidate }: { candidate: DeckCatalogCandidate }) {
   const { estimate } = useBracketEstimate({
     deck: candidate.deck,
-    commanders: candidate.deck.commander ?? [],
+    commanders: commanderNames(candidate.deck.commander),
     format: candidate.knownFormat,
-    adapter: getSharedAdapter(),
+    declaredTier: null,
+    comboDeclaration: candidate.comboDeclaration,
   });
   return <BracketEstimateChip tier={estimate?.tier ?? null} />;
 }
@@ -272,7 +285,7 @@ interface DeckTileProps {
 }
 
 const DeckTile = memo(function DeckTile({ deckName, isActive, compatibility, onClick, onEdit, onDelete, onAdopt, hideFeedBadge, feedDeckOverride, preconDeckOverride, catalogCandidate, actionsMenu }: DeckTileProps) {
-  const { t } = useTranslation("menu");
+  const { t } = useTranslation(["menu", "common"]);
   const [coverageHovered, setCoverageHovered] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
 
@@ -292,8 +305,6 @@ const DeckTile = memo(function DeckTile({ deckName, isActive, compatibility, onC
     : preconDeckOverride
       ? preconDeckOverride.mainBoard.reduce((sum, e) => sum + e.count, 0)
     : getDeckCardCount(deckName);
-  const feedCommander = feedDeckOverride?.commander?.[0];
-  const feedMain = feedDeckOverride?.main.find((entry) => !BASIC_LAND_NAMES.has(entry.name));
   const preconName = preconDeckOverride?.commander?.[0]?.name
     ?? preconDeckOverride?.mainBoard.find((entry) => !BASIC_LAND_NAMES.has(entry.name))?.name;
   const representativeVisual: DeckVisualIdentity | null = preconDeckOverride
@@ -301,11 +312,10 @@ const DeckTile = memo(function DeckTile({ deckName, isActive, compatibility, onC
       ? { name: preconName }
       : null
     : feedDeckOverride
-      ? feedCommander
-        ? { name: feedCommander }
-        : feedMain
-          ? { name: feedMain.name }
-          : null
+      ? representativeDeckVisual({
+          ...feedDeckOverride,
+          commander: isCommanderEntryArray(feedDeckOverride.commander) ? feedDeckOverride.commander : undefined,
+        })
       : getRepresentativeDeckVisual(deckName);
   const feedOrigin = getDeckFeedOrigin(deckName);
   const feedForBadge = useCachedFeed(feedOrigin ?? "");
@@ -465,7 +475,7 @@ const DeckTile = memo(function DeckTile({ deckName, isActive, compatibility, onC
                 title={t("deckTile.unsupportedTitle", {
                   unique: unsupported_cards.length,
                   copies: totalCopiesAffected,
-                  cards: unsupported_cards.map((c) => `${(c.copies ?? 1) > 1 ? `${c.copies}x ` : ""}${c.name}: ${c.gaps.join(", ")}`).join("\n"),
+                  cards: unsupported_cards.map((c) => `${(c.copies ?? 1) > 1 ? `${c.copies}x ` : ""}${c.name}: ${describeUnsupportedGaps(c)}`).join("\n"),
                 })}
                 onMouseEnter={() => setCoverageHovered(true)}
                 onMouseLeave={() => setCoverageHovered(false)}
@@ -658,6 +668,14 @@ interface MyDecksProps {
    * selection applies alone there).
    */
   aiCatalog?: AiDeckCatalogResult;
+  /** An import deep link: mounts a second, prefilled Import dialog while set. Each new `id` remounts it. */
+  importLink?: {
+    id: number;
+    text: string;
+    error: string | null;
+    launchRequest: ImportDeckLaunchRequest | null;
+  } | null;
+  onImportLinkClose?: () => void;
 }
 
 type MyDecksTab = "decks" | "subscriptions";
@@ -677,8 +695,10 @@ export function MyDecks({
   bare = false,
   onActiveDeckCompatChange,
   aiCatalog,
+  importLink,
+  onImportLinkClose,
 }: MyDecksProps) {
-  const { t } = useTranslation("menu");
+  const { t } = useTranslation(["menu", "common"]);
   const effectiveOffline = useEffectiveOffline();
   const [activeTab, setActiveTab] = useState<MyDecksTab>("decks");
   const [deckNames, setDeckNames] = useState<string[]>([]);
@@ -785,6 +805,50 @@ export function MyDecks({
   const legalBrackets = useMemo(
     () => new Map((aiCatalog?.candidates ?? []).map((candidate) => [candidate.id, candidate.bracket] as const)),
     [aiCatalog],
+  );
+  const legalBracketTags = useMemo(
+    () =>
+      new Map(
+        (aiCatalog?.candidates ?? []).map(
+          (candidate) =>
+            [
+              candidate.id,
+              {
+                bracket: candidate.bracket,
+                declaredBracket: candidate.declaredBracket,
+              } satisfies BracketTaggedCandidate,
+            ] as const,
+        ),
+      ),
+    [aiCatalog],
+  );
+  // An unsaved precon's estimated bracket lives under its `precon:` id. A
+  // freshly saved copy gets a `saved:` id and has no estimate of its own until
+  // the next catalog scan, so preserve the precon reading by display name.
+  const preconBracketTagsByDeckName = useMemo(() => {
+    const tags = new Map<string, BracketTaggedCandidate>();
+    for (const candidate of aiCatalog?.candidates ?? []) {
+      if (candidate.source.type !== "precon") continue;
+      tags.set(PRECON_PREFIX + candidate.name, {
+        bracket: candidate.bracket,
+        declaredBracket: candidate.declaredBracket,
+      });
+    }
+    return tags;
+  }, [aiCatalog]);
+  // The shared bracket constraint narrows the displayed deck grid in the same
+  // Commander-family single-player setup where it narrows the random pools,
+  // including cEDH precedence over any manual bracket selection.
+  const deckBracketConstraint = useMemo<AiRandomPoolOptions | null>(
+    () =>
+      useLegalPreview && isCommanderFamilyFormat(selectedFormatForCompatibility ?? undefined)
+        ? {
+            bracketFilter: aiBracketFilter,
+            cedhMode: tableCedh,
+            selectedFormat: selectedFormatForCompatibility ?? null,
+          }
+        : null,
+    [useLegalPreview, selectedFormatForCompatibility, aiBracketFilter, tableCedh],
   );
 
   const handleToggleStar = useCallback((name: string) => toggleStar(name), [toggleStar]);
@@ -903,6 +967,36 @@ export function MyDecks({
     for (const candidate of catalogCandidates) decks.set(candidate.name, candidate);
     return decks;
   }, [catalogCandidates]);
+  const deckBracketTagsByName = useMemo(() => {
+    const brackets = new Map<string, BracketTaggedCandidate>();
+    for (const deckName of deckNames) {
+      const candidate = deckCandidatesByName.get(deckName);
+      const id = candidate?.id ?? savedDeckCatalogId(deckName);
+      const catalogTag = legalBracketTags.get(id);
+      const preconTag = deckName.startsWith(PRECON_PREFIX)
+        ? preconBracketTagsByDeckName.get(deckName)
+        : undefined;
+      const catalogHasOwnTag =
+        catalogTag !== undefined &&
+        (catalogTag.bracket !== null || catalogTag.declaredBracket !== null);
+      const preconPreservesDeclaration =
+        preconTag !== undefined &&
+        preconTag.declaredBracket !== null &&
+        (catalogTag === undefined || catalogTag.declaredBracket === null);
+      const usePreconTag =
+        preconTag !== undefined && (!catalogHasOwnTag || preconPreservesDeclaration);
+      brackets.set(
+        deckName,
+        usePreconTag
+          ? preconTag
+          : catalogTag ?? {
+            bracket: candidate?.bracket ?? null,
+            declaredBracket: candidate?.bracket ?? null,
+          },
+      );
+    }
+    return brackets;
+  }, [deckNames, deckCandidatesByName, legalBracketTags, preconBracketTagsByDeckName]);
   const deckNamesKey = deckNames.join("\0");
 
   useEffect(() => {
@@ -1061,8 +1155,12 @@ export function MyDecks({
   ]);
 
   const searchFiltered = useMemo(() => {
-    return filteredDeckNames;
-  }, [filteredDeckNames]);
+    if (deckBracketConstraint === null) return filteredDeckNames;
+    return filteredDeckNames.filter((deckName) => {
+      const tag = deckBracketTagsByName.get(deckName);
+      return tag !== undefined && candidateMatchesBracketConstraint(tag, deckBracketConstraint);
+    });
+  }, [filteredDeckNames, deckBracketTagsByName, deckBracketConstraint]);
 
   const sourceFilteredDeckNames = useMemo(() => {
     if (mode !== "select" || selectSourceFilter === "all") return searchFiltered;
@@ -1093,23 +1191,39 @@ export function MyDecks({
   }, [catalogCandidates, deckNames, searchQuery]);
 
   const legalPreconCandidates = useMemo(() => {
-    return selectedFormatForCompatibility === "Commander" ? filteredPreconCandidates : [];
-  }, [filteredPreconCandidates, selectedFormatForCompatibility]);
+    if (selectedFormatForCompatibility !== "Commander") return [];
+    if (deckBracketConstraint === null) return filteredPreconCandidates;
+    const bracketFilterActive =
+      deckBracketConstraint.cedhMode || deckBracketConstraint.bracketFilter.length > 0;
+    return filteredPreconCandidates.filter((candidate) => {
+      const tag = legalBracketTags.get(candidate.id);
+      if (tag === undefined) return !bracketFilterActive;
+      return candidateMatchesBracketConstraint(tag, deckBracketConstraint);
+    });
+  }, [
+    filteredPreconCandidates,
+    selectedFormatForCompatibility,
+    deckBracketConstraint,
+    legalBracketTags,
+  ]);
 
+  // Sets are listed before the bracket filter narrows the grid, so turning a
+  // bracket on and off keeps the selected set.
   const preconSetMenuItems = useMemo(() => {
+    const offeredPrecons = selectedFormatForCompatibility === "Commander" ? filteredPreconCandidates : [];
     const codes = Array.from(new Set(
       [
-        ...legalPreconCandidates.flatMap((candidate) =>
+        ...offeredPrecons.flatMap((candidate) =>
           candidate.source.type === "precon" ? [candidate.source.code] : [],
         ),
-        ...searchFiltered.flatMap((deckName) => savedPreconSetCode(deckName) ?? []),
+        ...filteredDeckNames.flatMap((deckName) => savedPreconSetCode(deckName) ?? []),
       ],
     )).sort((a, b) => a.localeCompare(b));
     return [
       { value: PRECON_SET_ALL, label: t("myDecks.preconSetFilterAll") },
       ...codes.map((code) => ({ value: code, label: code })),
     ];
-  }, [legalPreconCandidates, searchFiltered, t]);
+  }, [filteredDeckNames, filteredPreconCandidates, selectedFormatForCompatibility, t]);
 
   const preconSetMenuLabel =
     preconSetMenuItems.find((item) => item.value === preconSetFilter)?.label
@@ -1186,6 +1300,15 @@ export function MyDecks({
     };
   }, [sourceFilteredDeckNames, activeSort, sortAsc, compatibilities]);
 
+  // Credit each attributed feed whose decks the grid lists; its tiles are
+  // buttons, so the linked credit sits below the grid rather than on them.
+  const gridAttributions = useMemo(() => {
+    const feedIds = new Set(bundledDecks.map(getDeckFeedOrigin));
+    return FEED_REGISTRY.flatMap((source) =>
+      source.attribution && feedIds.has(source.id) ? [source.attribution] : [],
+    );
+  }, [bundledDecks]);
+
   const randomDeckSelected = activeDeckName === RANDOM_DECK_SELECTION;
   const noDeckSelected = mode === "select"
     ? !activeDeckName || (
@@ -1229,31 +1352,30 @@ export function MyDecks({
   // the shared bracket-then-curation layering applies so your deck lands in
   // the same bracket(s) as the AI seats.
   const randomSelectableCandidates = useMemo(() => {
-    if (!useLegalPreview) {
-      if (isPoolSelectionEmpty(humanPoolSelection)) return randomBaseCandidates;
-      const keep = new Set(
-        applyPoolSelection(
-          withCatalogSavedNames(randomBaseCandidates),
-          humanPoolSelection,
-          poolFolderIndex,
-        ).pool.map((candidate) => candidate.id),
-      );
-      return randomBaseCandidates.filter((candidate) => keep.has(candidate.id));
+    if (useLegalPreview && aiCatalog) {
+      return resolveRandomDrawPool(
+        withCatalogSavedNames(aiCatalog.candidates),
+        {
+          bracketFilter: aiBracketFilter,
+          cedhMode: tableCedh,
+          selectedFormat: selectedFormatForCompatibility ?? null,
+          poolSelection: humanPoolSelection,
+        },
+        poolFolderIndex,
+      ).pool;
     }
-    const resolved = resolveRandomDrawPool(
-      withCatalogSavedNames(randomBaseCandidates),
-      {
-        bracketFilter: aiBracketFilter,
-        cedhMode: tableCedh,
-        selectedFormat: selectedFormatForCompatibility ?? null,
-        poolSelection: humanPoolSelection,
-      },
-      poolFolderIndex,
+    if (isPoolSelectionEmpty(humanPoolSelection)) return randomBaseCandidates;
+    const keep = new Set(
+      applyPoolSelection(
+        withCatalogSavedNames(randomBaseCandidates),
+        humanPoolSelection,
+        poolFolderIndex,
+      ).pool.map((candidate) => candidate.id),
     );
-    const keep = new Set(resolved.pool.map((candidate) => candidate.id));
     return randomBaseCandidates.filter((candidate) => keep.has(candidate.id));
   }, [
     aiBracketFilter,
+    aiCatalog,
     humanPoolSelection,
     poolFolderIndex,
     randomBaseCandidates,
@@ -1756,6 +1878,47 @@ export function MyDecks({
     />
   );
   const deckEntryTiles = <>{importDeckTile}{preconstructedDeckTile}</>;
+  const deckSelectionGrid = (
+    <div className={DECK_GRID_CLASS}>
+      {mode === "select" && (
+        <AddDeckTile
+          label={isPickingRandomDeck ? t("myDecks.randomDeckTileBusy") : t("myDecks.randomDeckTile")}
+          onClick={() => void handleRandomDeckClick()}
+          disabled={randomSelectableCandidates.length === 0 || isPickingRandomDeck}
+          active={randomDeckSelected}
+          icon={
+            <path d="M5.75 3.5a3.25 3.25 0 0 0-3.25 3.25.75.75 0 0 0 1.5 0A1.75 1.75 0 0 1 5.75 5h6.69l-1.22 1.22a.75.75 0 1 0 1.06 1.06l2.5-2.5a.75.75 0 0 0 0-1.06l-2.5-2.5a.75.75 0 1 0-1.06 1.06L12.44 3.5H5.75Zm8.25 9.75A1.75 1.75 0 0 1 12.25 15H5.56l1.22-1.22a.75.75 0 1 0-1.06-1.06l-2.5 2.5a.75.75 0 0 0 0 1.06l2.5 2.5a.75.75 0 0 0 1.06-1.06L5.56 16.5h6.69a3.25 3.25 0 0 0 3.25-3.25.75.75 0 0 0-1.5 0Z" />
+          }
+        />
+      )}
+      {deckEntryTiles}
+    </div>
+  );
+  const randomPoolControls = mode === "select" && (poolTreeItems.length > 0 || humanPoolConflict !== null) ? (
+    <div className="flex flex-col gap-3">
+      {poolTreeItems.length > 0 && (
+        <RandomPoolTree
+          pool="human"
+          items={poolTreeItems}
+          // Toggle membership is the complete raw universe in deferred
+          // mode (as on the AI side): a folder toggle clears overrides
+          // for every true group member, including decks the legal
+          // display universe hides. Display items need the
+          // search-independent display universe for totals instead.
+          allItems={useLegalPreview ? poolToggleItems : poolCompleteItems}
+          baseIds={poolBaseIds}
+          showBracketFilter={
+            useLegalPreview && isCommanderFamilyFormat(selectedFormatForCompatibility ?? undefined)
+          }
+        />
+      )}
+      {humanPoolConflict !== null && (
+        <div role="status" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+          {t("myDecks.poolBracketConflict", { selected: humanPoolConflict.selected, total: humanPoolConflict.baseSize })}
+        </div>
+      )}
+    </div>
+  ) : null;
 
   return (
     <Wrapper className={wrapperClass}>
@@ -2010,11 +2173,42 @@ export function MyDecks({
         </div>
       )}
 
-      {visibleDeckCount === 0 ? (
-        <div className="flex w-full flex-col gap-6">
-          {mode === "manage" && (
-            <div className={DECK_GRID_CLASS}>{deckEntryTiles}</div>
+      <div className="flex w-full flex-col gap-6">
+        {/* Quick actions: import/precon entry points + folder controls. */}
+        <div className="flex flex-col gap-3">
+          {mode === "manage" && visibleDeckCount > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleCreateFolder}
+                className={menuButtonClass({ tone: "neutral", size: "sm" })}
+              >
+                {t("folder.newFolder")}
+              </button>
+              {renderedSectionIds.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setCollapsedFolderIds(renderedSectionIds)}
+                    className="rounded px-2 py-1 text-xs text-slate-400 ring-1 ring-white/10 transition-colors hover:bg-white/5 hover:text-white"
+                  >
+                    {t("myDecks.collapseAll")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCollapsedFolderIds([])}
+                    className="rounded px-2 py-1 text-xs text-slate-400 ring-1 ring-white/10 transition-colors hover:bg-white/5 hover:text-white"
+                  >
+                    {t("myDecks.expandAll")}
+                  </button>
+                </>
+              )}
+            </div>
           )}
+          {deckSelectionGrid}
+          {randomPoolControls}
+        </div>
+        {visibleDeckCount === 0 ? (
           <div className="flex w-full flex-col items-center justify-center gap-4 rounded-[20px] border border-dashed border-white/10 bg-black/12 px-6 py-12 text-center">
             <div className="text-lg font-medium text-white">{t("myDecks.empty.title")}</div>
             <div className="max-w-md text-sm leading-6 text-slate-400">
@@ -2031,77 +2225,8 @@ export function MyDecks({
               </button>
             )}
           </div>
-        </div>
-      ) : (
-        <div className="flex w-full flex-col gap-6">
-          {/* Quick actions: import/precon entry points + folder controls. */}
-          <div className="flex flex-col gap-3">
-            {mode === "manage" && (
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleCreateFolder}
-                  className={menuButtonClass({ tone: "neutral", size: "sm" })}
-                >
-                  {t("folder.newFolder")}
-                </button>
-                {renderedSectionIds.length > 0 && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setCollapsedFolderIds(renderedSectionIds)}
-                      className="rounded px-2 py-1 text-xs text-slate-400 ring-1 ring-white/10 transition-colors hover:bg-white/5 hover:text-white"
-                    >
-                      {t("myDecks.collapseAll")}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCollapsedFolderIds([])}
-                      className="rounded px-2 py-1 text-xs text-slate-400 ring-1 ring-white/10 transition-colors hover:bg-white/5 hover:text-white"
-                    >
-                      {t("myDecks.expandAll")}
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
-            <div className={DECK_GRID_CLASS}>
-              {mode === "select" && (
-                <AddDeckTile
-                  label={isPickingRandomDeck ? t("myDecks.randomDeckTileBusy") : t("myDecks.randomDeckTile")}
-                  onClick={() => void handleRandomDeckClick()}
-                  disabled={randomSelectableCandidates.length === 0 || isPickingRandomDeck}
-                  active={randomDeckSelected}
-                  icon={
-                    <path d="M5.75 3.5a3.25 3.25 0 0 0-3.25 3.25.75.75 0 0 0 1.5 0A1.75 1.75 0 0 1 5.75 5h6.69l-1.22 1.22a.75.75 0 1 0 1.06 1.06l2.5-2.5a.75.75 0 0 0 0-1.06l-2.5-2.5a.75.75 0 1 0-1.06 1.06L12.44 3.5H5.75Zm8.25 9.75A1.75 1.75 0 0 1 12.25 15H5.56l1.22-1.22a.75.75 0 1 0-1.06-1.06l-2.5 2.5a.75.75 0 0 0 0 1.06l2.5 2.5a.75.75 0 0 0 1.06-1.06L5.56 16.5h6.69a3.25 3.25 0 0 0 3.25-3.25.75.75 0 0 0-1.5 0Z" />
-                  }
-                />
-              )}
-              {deckEntryTiles}
-            </div>
-            {mode === "select" && poolTreeItems.length > 0 && (
-              <RandomPoolTree
-                pool="human"
-                items={poolTreeItems}
-                // Toggle membership is the complete raw universe in deferred
-                // mode (as on the AI side): a folder toggle clears overrides
-                // for every true group member, including decks the legal
-                // display universe hides. Display items need the
-                // search-independent display universe for totals instead.
-                allItems={useLegalPreview ? poolToggleItems : poolCompleteItems}
-                baseIds={poolBaseIds}
-                showBracketFilter={
-                  useLegalPreview && isCommanderFamilyFormat(selectedFormatForCompatibility ?? undefined)
-                }
-              />
-            )}
-            {mode === "select" && humanPoolConflict !== null && (
-              <div role="status" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                {t("myDecks.poolBracketConflict", { selected: humanPoolConflict.selected, total: humanPoolConflict.baseSize })}
-              </div>
-            )}
-          </div>
-
+        ) : (
+          <>
           {/* User decks: a flat grid until the user creates a folder or stars a
               deck, then collapsible Starred / folder / Unfiled sections. */}
           {!hasUserOrganization ? (
@@ -2234,8 +2359,12 @@ export function MyDecks({
               )}
             </DeckSection>
           )}
-        </div>
-      )}
+          </>
+        )}
+      </div>
+      {gridAttributions.map((attribution) => (
+        <FeedAttribution key={attribution.url} attribution={attribution} />
+      ))}
       </>)}
 
       {activeTab === "subscriptions" && mode === "manage" && (
@@ -2274,6 +2403,19 @@ export function MyDecks({
         onClose={() => setShowImport(false)}
         onImported={handleImported}
       />
+      {/* A fresh mount seeds the prefill, including a `start=now` fallback that arrives after the first render
+          and a later link that replaces an open one. */}
+      {importLink && (
+        <ImportDeckModal
+          key={importLink.id}
+          open
+          initialText={importLink.text}
+          initialError={importLink.error}
+          launchRequest={importLink.launchRequest ?? undefined}
+          onClose={() => onImportLinkClose?.()}
+          onImported={handleImported}
+        />
+      )}
       <PreconDeckModal
         open={showPrecon}
         onClose={() => setShowPrecon(false)}
@@ -2355,6 +2497,7 @@ function SubscriptionsView({
         const feedDecks = feed?.decks ?? [];
         const deckCount = feedDecks.length;
         const lastRefreshed = new Date(sub.lastRefreshedAt).toLocaleDateString();
+        const attribution = FEED_REGISTRY.find((source) => source.id === sub.sourceId)?.attribution;
 
         return (
           <div key={sub.sourceId}>
@@ -2372,6 +2515,7 @@ function SubscriptionsView({
                   {feed?.description} {t("subscriptions.feedMeta", { count: deckCount, date: lastRefreshed })}
                   {sub.error && <span className="ml-2 text-red-400">{t("subscriptions.error", { error: sub.error })}</span>}
                 </p>
+                {attribution && <FeedAttribution attribution={attribution} />}
               </div>
             </div>
             <div className="grid w-full gap-4 grid-cols-[repeat(auto-fill,minmax(15rem,1fr))]">

@@ -26,7 +26,8 @@
   "home": {
     "resume": {
       "title": "Reprendre la partie",
-      "description": "Continuez le dernier match enregistré à partir de son tour et de son état de plateau actuels."
+      "description": "Continuez le dernier match enregistré à partir de son tour et de son état de plateau actuels.",
+      "viewResult": "Voir le résultat"
     },
     "setup": {
       "title": "Jouer contre l'IA",
@@ -157,6 +158,7 @@
     "subscribe": "S'abonner",
     "unsubscribe": "Se désabonner",
     "lastRefreshed": "Dernière actualisation : {{date}}",
+    "dataProvidedBy": "Données fournies par",
     "addCustomFeed": "Ajouter un flux personnalisé",
     "add": "Ajouter",
     "offlineUnavailable": "Les mises à jour des flux ne sont pas disponibles hors ligne.",
@@ -181,6 +183,11 @@
     "chooseSignatureSpell": "Choisissez un sort signature",
     "confirmOathbreakerImport": "Importer le deck Oathbreaker",
     "backToImport": "Retour à l'import",
+    "importAndPlay": "Importer et jouer",
+    "playWithoutSaving": "Jouer sans enregistrer",
+    "launchSetupTitle": "Jouer contre l'IA",
+    "launchSummary": "{{format}} · {{difficulty}}",
+    "startGame": "Démarrer la partie",
     "errorInvalidUrl": "Saisissez une URL de deck Moxfield ou Archidekt valide.",
     "errorOffline": "Les imports par URL ne sont pas disponibles hors ligne. Utilisez Coller du texte ou Depuis un fichier.",
     "errorNetworkFailure": "Impossible de contacter le service d'import. Vérifiez votre connexion et réessayez.",

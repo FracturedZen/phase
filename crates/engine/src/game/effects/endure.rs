@@ -4,7 +4,7 @@ use crate::game::quantity::resolve_quantity_with_targets;
 use crate::game::targeting::{extract_source_from_event, resolve_effect_player_ref};
 use crate::types::ability::{
     AbilityDefinition, AbilityKind, Effect, EffectError, EffectKind, PtValue, QuantityExpr,
-    ResolvedAbility, TargetFilter,
+    ResolvedAbility, TargetFilter, TokenAttackDestination,
 };
 use crate::types::counter::CounterType;
 use crate::types::events::GameEvent;
@@ -63,9 +63,12 @@ pub fn resolve(
             owner: TargetFilter::Controller,
             attach_to: None,
             enters_attacking: false,
+            attack_destination: TokenAttackDestination::ControllerChooses,
+            enters_blocking: None,
             supertypes: vec![],
             static_abilities: vec![],
             enter_with_counters: vec![],
+            additional_members: Vec::new(),
         },
     );
     token_branch.description = Some(format!("Create a {amount}/{amount} white Spirit token."));
@@ -177,6 +180,7 @@ mod tests {
     use super::*;
     use crate::game::effects;
     use crate::game::engine::apply_as_current;
+    use crate::game::object_reads::Reader;
     use crate::game::zones::create_object;
     use crate::types::actions::GameAction;
     use crate::types::card_type::CoreType;
@@ -273,7 +277,7 @@ mod tests {
         // CR 122.1: 2 +1/+1 counters on the enduring permanent.
         assert_eq!(
             state.objects[&source_id]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied(),
             Some(2)
@@ -305,15 +309,15 @@ mod tests {
         assert_eq!(tokens.len(), 1);
         let token = &state.objects[&tokens[0]];
         assert!(token.is_token);
-        assert_eq!(token.power, Some(2));
-        assert_eq!(token.toughness, Some(2));
+        assert_eq!(token.power(Reader::Outside), Some(2));
+        assert_eq!(token.toughness(Reader::Outside), Some(2));
         assert_eq!(token.color, vec![ManaColor::White]);
         assert_eq!(token.controller, PlayerId(0));
         assert!(token.card_types.core_types.contains(&CoreType::Creature));
         assert!(token.card_types.subtypes.iter().any(|s| s == "Spirit"));
         // No counters were put on the enduring permanent.
         assert!(!state.objects[&source_id]
-            .counters
+            .counters(Reader::Outside)
             .contains_key(&CounterType::Plus1Plus1));
     }
 
@@ -343,7 +347,7 @@ mod tests {
             .objects
             .get_mut(&warden)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Plus1Plus1, 2);
         state.current_trigger_event = Some(GameEvent::ZoneChanged {
             object_id: bear,
@@ -426,7 +430,7 @@ mod tests {
             .objects
             .get_mut(&warden)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Plus1Plus1, 2);
         state.current_trigger_event = Some(GameEvent::ZoneChanged {
             object_id: bear,
@@ -484,7 +488,7 @@ mod tests {
 
         assert_eq!(
             state.objects[&bear]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -507,7 +511,7 @@ mod tests {
         );
         assert!(spirit_tokens(&state).is_empty());
         assert!(!state.objects[&source_id]
-            .counters
+            .counters(Reader::Outside)
             .contains_key(&CounterType::Plus1Plus1));
     }
 }

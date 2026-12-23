@@ -7,13 +7,15 @@ use engine::analysis::decision_template::{
     TargetPin, TargetSchedule,
 };
 use engine::game::engine::apply;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameScenario, P0};
 use engine::types::ability::{
     Comparator, Effect, QuantityExpr, QuantityModification, ReplacementDefinition, TargetFilter,
     TriggerBaseSetInstanceRef, TriggerDefinitionOccurrenceRef, TypedFilter,
 };
 use engine::types::actions::{
-    DebugAction, DebugTokenRequest, ReplacementAutoChoice, MAX_DEBUG_CREATE_COUNT,
+    DebugAction, DebugTokenRequest, ReplacementAutoChoice, MAX_DEBUG_COUNTER_AMOUNT,
+    MAX_DEBUG_CREATE_COUNT, MAX_DEBUG_LIFE_AMOUNT,
 };
 use engine::types::counter::{CounterMatch, CounterType};
 use engine::types::game_state::{
@@ -28,7 +30,7 @@ use engine::types::mana::{
 };
 use engine::types::match_config::DeckCardCount;
 use engine::types::phase::Phase;
-use engine::types::player::PlayerId;
+use engine::types::player::{PlayerCounterKind, PlayerId};
 use engine::types::proposed_event::TokenCharacteristics;
 use engine::types::replacements::ReplacementEvent;
 use engine::types::zones::Zone;
@@ -119,8 +121,11 @@ fn accepts_realistic_tap_land_semantic_selection() {
         ManaType::Green,
     ]))];
 
-    guard_game_action_payload(&GameAction::TapLandForMana { selection })
-        .expect("a realistic semantic mana-source selection stays within every budget");
+    guard_game_action_payload(&GameAction::TapLandForMana {
+        selection,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto,
+    })
+    .expect("a realistic semantic mana-source selection stays within every budget");
 }
 
 #[test]
@@ -138,7 +143,11 @@ fn accepts_scalar_deferred_mana_quantity_without_new_collection_budget() {
 fn rejects_oversized_tap_land_selection_vectors() {
     let mut atomic = mana_source_selection();
     atomic.atomic_combination = Some(vec![ManaType::Green; MAX_ACTION_LIST_LEN + 1]);
-    assert!(guard_game_action_payload(&GameAction::TapLandForMana { selection: atomic }).is_err());
+    assert!(guard_game_action_payload(&GameAction::TapLandForMana {
+        selection: atomic,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto
+    })
+    .is_err());
 
     let mut recursive = mana_source_selection();
     recursive.restrictions = vec![ManaRestriction::OnlyForAny(vec![
@@ -146,7 +155,8 @@ fn rejects_oversized_tap_land_selection_vectors() {
         MAX_ACTION_LIST_LEN + 1
     ])];
     assert!(guard_game_action_payload(&GameAction::TapLandForMana {
-        selection: recursive
+        selection: recursive,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto,
     })
     .is_err());
 
@@ -156,7 +166,8 @@ fn rejects_oversized_tap_land_selection_vectors() {
         criteria: vec![SpellCostCriterion::HasXInCost; MAX_ACTION_LIST_LEN + 1],
     }];
     assert!(guard_game_action_payload(&GameAction::TapLandForMana {
-        selection: criteria
+        selection: criteria,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto,
     })
     .is_err());
 
@@ -165,7 +176,11 @@ fn rejects_oversized_tap_land_selection_vectors() {
         taps_for_mana(ProductionOverride::SingleColor(ManaType::Blue));
         MAX_ACTION_LIST_LEN + 1
     ];
-    assert!(guard_game_action_payload(&GameAction::TapLandForMana { selection: taps }).is_err());
+    assert!(guard_game_action_payload(&GameAction::TapLandForMana {
+        selection: taps,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto
+    })
+    .is_err());
 
     let mut production = mana_source_selection();
     production.taps_for_mana = vec![taps_for_mana(ProductionOverride::Combination(vec![
@@ -173,7 +188,8 @@ fn rejects_oversized_tap_land_selection_vectors() {
         MAX_ACTION_LIST_LEN + 1
     ]))];
     assert!(guard_game_action_payload(&GameAction::TapLandForMana {
-        selection: production
+        selection: production,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto,
     })
     .is_err());
 }
@@ -184,8 +200,11 @@ fn rejects_tap_land_selection_cumulative_entry_and_string_budgets() {
     let mut entries = mana_source_selection();
     entries.atomic_combination = Some(vec![ManaType::Green; first_half]);
     entries.restrictions = vec![ManaRestriction::OnlyForSpell; first_half];
-    let error = guard_game_action_payload(&GameAction::TapLandForMana { selection: entries })
-        .expect_err("individually bounded vectors must still share one cumulative entry budget");
+    let error = guard_game_action_payload(&GameAction::TapLandForMana {
+        selection: entries,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto,
+    })
+    .expect_err("individually bounded vectors must still share one cumulative entry budget");
     assert!(error.contains("cumulative entry count"));
 
     let mut strings = mana_source_selection();
@@ -193,8 +212,11 @@ fn rejects_tap_land_selection_cumulative_entry_and_string_budgets() {
         ManaRestriction::OnlyForSpellType("x".repeat(MAX_CHOICE_LEN));
         MAX_MANA_SELECTION_STRING_BYTES / MAX_CHOICE_LEN + 1
     ];
-    let error = guard_game_action_payload(&GameAction::TapLandForMana { selection: strings })
-        .expect_err("bounded strings must still share one cumulative byte budget");
+    let error = guard_game_action_payload(&GameAction::TapLandForMana {
+        selection: strings,
+        payment_mode: engine::types::game_state::CastPaymentMode::Auto,
+    })
+    .expect_err("bounded strings must still share one cumulative byte budget");
     assert!(error.contains("cumulative string byte count"));
 }
 
@@ -337,6 +359,65 @@ fn rejects_debug_create_count_above_engine_ceiling() {
 }
 
 #[test]
+fn rejects_debug_life_change_amount_above_engine_ceiling() {
+    let gain = |amount| {
+        GameAction::Debug(DebugAction::GainLife {
+            player_id: PlayerId(0),
+            amount,
+        })
+    };
+    let lose = |amount| {
+        GameAction::Debug(DebugAction::LoseLife {
+            player_id: PlayerId(1),
+            amount,
+        })
+    };
+
+    guard_game_action_payload(&gain(MAX_DEBUG_LIFE_AMOUNT))
+        .expect("the engine ceiling itself is an accepted life-gain amount");
+    guard_game_action_payload(&lose(MAX_DEBUG_LIFE_AMOUNT))
+        .expect("the engine ceiling itself is an accepted life-loss amount");
+
+    for action in [
+        gain(MAX_DEBUG_LIFE_AMOUNT + 1),
+        lose(MAX_DEBUG_LIFE_AMOUNT + 1),
+    ] {
+        let err = guard_game_action_payload(&action).unwrap_err();
+        assert!(err.contains("Debug.LifeChange.amount"), "{err}");
+    }
+}
+
+#[test]
+fn rejects_debug_counter_gain_count_above_engine_ceiling() {
+    let give_counters = |count| {
+        GameAction::Debug(DebugAction::GivePlayerCounters {
+            player_id: PlayerId(0),
+            counter_kind: PlayerCounterKind::Poison,
+            count,
+        })
+    };
+    let give_energy = |count| {
+        GameAction::Debug(DebugAction::GiveEnergy {
+            player_id: PlayerId(1),
+            count,
+        })
+    };
+
+    guard_game_action_payload(&give_counters(MAX_DEBUG_COUNTER_AMOUNT))
+        .expect("the engine ceiling itself is an accepted player-counter count");
+    guard_game_action_payload(&give_energy(MAX_DEBUG_COUNTER_AMOUNT))
+        .expect("the engine ceiling itself is an accepted energy count");
+
+    for action in [
+        give_counters(MAX_DEBUG_COUNTER_AMOUNT + 1),
+        give_energy(MAX_DEBUG_COUNTER_AMOUNT + 1),
+    ] {
+        let err = guard_game_action_payload(&action).unwrap_err();
+        assert!(err.contains("Debug.CounterGain.count"), "{err}");
+    }
+}
+
+#[test]
 fn rejects_oversized_debug_token_keyword_ast_payload() {
     let action = GameAction::Debug(DebugAction::CreateToken {
         request: DebugTokenRequest::Custom {
@@ -393,7 +474,7 @@ fn shortcut_template(decision_count: usize) -> DecisionTemplate {
 #[test]
 fn rejects_oversized_declare_shortcut_template() {
     let action = GameAction::DeclareShortcut {
-        count: IterationCount::UntilLethal,
+        count: IterationCount::Fixed(1),
         template: Some(shortcut_template(MAX_ACTION_LIST_LEN + 1)),
     };
     assert!(
@@ -405,7 +486,7 @@ fn rejects_oversized_declare_shortcut_template() {
 #[test]
 fn accepts_within_bound_declare_shortcut_template() {
     let action = GameAction::DeclareShortcut {
-        count: IterationCount::UntilLethal,
+        count: IterationCount::Fixed(1),
         template: Some(shortcut_template(4)),
     };
     assert!(
@@ -414,10 +495,24 @@ fn accepts_within_bound_declare_shortcut_template() {
     );
     // The Phase-3 default (no pinned template) is trivially accepted.
     assert!(guard_game_action_payload(&GameAction::DeclareShortcut {
-        count: IterationCount::UntilLethal,
+        count: IterationCount::Fixed(1),
         template: None,
     })
     .is_ok());
+}
+
+#[test]
+fn accepts_declare_shortcut_without_end() {
+    assert!(guard_game_action_payload(&GameAction::DeclareShortcut {
+        count: IterationCount::WithoutEnd,
+        template: None,
+    })
+    .is_ok());
+    assert!(guard_game_action_payload(&GameAction::DeclareShortcut {
+        count: IterationCount::WithoutEnd,
+        template: Some(shortcut_template(MAX_ACTION_LIST_LEN + 1)),
+    })
+    .is_err());
 }
 
 #[test]
@@ -464,7 +559,7 @@ fn rejects_over_cap_shortcut_schedule() {
         index: 0,
     };
     let action = GameAction::DeclareShortcut {
-        count: IterationCount::UntilLethal,
+        count: IterationCount::Fixed(1),
         template: Some(DecisionTemplate {
             owner: PlayerId(0),
             decisions: vec![PinnedDecision::Targets {
@@ -528,7 +623,7 @@ fn rejects_over_cap_shortcut_ranking_on_every_scheduled_arm() {
         Ranking::new(subjects).expect("distinct subjects are a legal ranking")
     };
     let declare = |targets: Vec<TargetPin>| GameAction::DeclareShortcut {
-        count: IterationCount::UntilLethal,
+        count: IterationCount::Fixed(1),
         template: Some(DecisionTemplate {
             owner: PlayerId(0),
             decisions: vec![PinnedDecision::Targets {
@@ -697,7 +792,9 @@ fn compact_selector_removes_a_real_saved_key_larger_than_the_ast_wire_budget() {
     assert_eq!(record.id.0.len(), 65);
     // CR 616.1f: subtracting the initial counter reduces the count to zero,
     // leaving no other applicable replacements when the event is rescanned.
-    assert!(runner.state().objects[&target].counters.is_empty());
+    assert!(runner.state().objects[&target]
+        .counters(Reader::Outside)
+        .is_empty());
     assert!(matches!(
         runner.state().waiting_for,
         WaitingFor::Priority { .. }
@@ -721,6 +818,8 @@ fn compact_selector_removes_a_real_saved_key_larger_than_the_ast_wire_budget() {
     assert!(runner.state().replacement_auto_choices.is_empty());
     assert_eq!(runner.state().waiting_for, waiting_for);
     assert!(result.events.is_empty());
-    assert!(runner.state().objects[&target].counters.is_empty());
+    assert!(runner.state().objects[&target]
+        .counters(Reader::Outside)
+        .is_empty());
     assert!(runner.state().replacement_auto_choice_tail.is_none());
 }

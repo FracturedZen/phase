@@ -1,3 +1,4 @@
+use crate::game::object_reads::Reader;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -17,9 +18,10 @@ use crate::types::card_type::{CoreType, Supertype};
 use crate::types::counter::CounterType;
 use crate::types::events::{GameEvent, PlayerActionKind};
 use crate::types::format::FormatConfig;
+use crate::types::game_state::PostReplacementDrainStack;
 use crate::types::game_state::{
     ActionResult, CastPaymentMode, CastingVariant, PendingCast, ProductionOverride,
-    TargetSelectionProgress, WaitingFor,
+    TapsForManaOccurrence, TargetSelectionProgress, WaitingFor,
 };
 use crate::types::identifiers::{CardId, ObjectId, TriggerFiring};
 use crate::types::log::{GameLogEntry, LogCategory, LogSegment};
@@ -35,7 +37,7 @@ fn tap_land_action(state: &GameState, object_id: ObjectId) -> GameAction {
     super::mana_sources::activatable_mana_actions_for_player(state, player)
         .into_iter()
         .find(|action| {
-            matches!(action, GameAction::TapLandForMana { selection }
+            matches!(action, GameAction::TapLandForMana { selection, .. }
                 if selection.source.object_id == object_id)
         })
         .expect("land must expose a semantic mana action")
@@ -83,6 +85,7 @@ fn no_op_stack_entry(id: u64, controller: PlayerId) -> StackEntry {
 fn restored_automation_log_entry(seq: u32) -> GameLogEntry {
     GameLogEntry {
         seq,
+        game_number: 1,
         turn: 1,
         phase: Phase::PreCombatMain,
         category: LogCategory::Stack,
@@ -104,6 +107,7 @@ fn restored_stack_automation_presentation_bounds_transport_but_retains_full_engi
     let mut events: Vec<_> = (0..event_count - 1)
         .map(|id| GameEvent::StackResolved {
             object_id: ObjectId(id),
+            outcome: crate::types::events::StackResolutionOutcome::Resolved,
         })
         .collect();
     events.push(GameEvent::GameOver { winner: Some(P0) });
@@ -183,6 +187,7 @@ fn restored_stack_automation_presentation_distinguishes_noop_progress_and_repair
                 GameEvent::PriorityPassed { player_id: P0 },
                 GameEvent::StackResolved {
                     object_id: ObjectId(1),
+                    outcome: crate::types::events::StackResolutionOutcome::Resolved,
                 },
             ],
             vec![restored_automation_log_entry(1)],
@@ -237,6 +242,7 @@ fn cards_revealed_events_are_remembered_publicly() {
         player: PlayerId(1),
         card_ids: vec![card_id],
         card_names: vec!["Known Card".to_string()],
+        occurrences: state.disclosed_occurrences(&[card_id]),
     }];
     let pre_state = state.clone();
 
@@ -278,6 +284,7 @@ fn assist_cancellation_rejects_committed_activation_held_by_waiting_for() {
             current_slot: 0,
             selected_slots: vec![],
             current_legal_targets: vec![],
+            repair: None,
         },
     };
 
@@ -345,6 +352,7 @@ fn pending_trigger_with_no_legal_target_at_choose_time_drops_not_errors() {
         description: None,
         may_trigger_origin: None,
         subject_match_count: None,
+        damage_total: None,
         die_result: None,
         provenance: None,
     };
@@ -362,6 +370,7 @@ fn pending_trigger_with_no_legal_target_at_choose_time_drops_not_errors() {
             description: None,
             source_name: "Pinger".to_string(),
             subject_match_count: None,
+            damage_total: None,
             die_result: None,
             provenance: None,
         },
@@ -374,7 +383,8 @@ fn pending_trigger_with_no_legal_target_at_choose_time_drops_not_errors() {
     state.pending_trigger_firing = Some(TriggerFiring::Ordinary);
     let stack_len_before = state.stack.len();
 
-    let result = begin_pending_trigger_target_selection(&mut state);
+    let mut selection_events = Vec::new();
+    let result = begin_pending_trigger_target_selection(&mut state, &mut selection_events);
 
     assert!(
         matches!(result, Ok(None)),
@@ -431,6 +441,7 @@ fn choose_new_targets_all_allows_unchanged_illegal_target() {
         keep_is_distinct: Vec::new(),
         player: PlayerId(0),
         stack_entry_index: 0,
+        stack_entry_id: None,
         scope: RetargetScope::All,
         current_targets: vec![unchanged.clone()],
         slots: vec![],
@@ -509,6 +520,9 @@ fn terminal_reconcile_does_not_run_sbas_for_cant_lose_player() {
         up_to: false,
         unless_filter: None,
         discard_frame: None,
+        occurrence_owner: Some(crate::types::game_state::DiscardOccurrenceOwner::EnclosingAction),
+        min_count: 0,
+        noun: Some(crate::types::game_state::DiscardNoun::Unrestricted),
     };
     let original_waiting_for = state.waiting_for.clone();
     let mut result = ActionResult::applied(Vec::new(), original_waiting_for.clone());
@@ -534,6 +548,9 @@ fn terminal_reconcile_runs_player_loss_sba_for_unprotected_player() {
         up_to: false,
         unless_filter: None,
         discard_frame: None,
+        occurrence_owner: Some(crate::types::game_state::DiscardOccurrenceOwner::EnclosingAction),
+        min_count: 0,
+        noun: Some(crate::types::game_state::DiscardNoun::Unrestricted),
     };
     let mut result = ActionResult::applied(Vec::new(), state.waiting_for.clone());
 
@@ -957,7 +974,7 @@ fn chalice_of_the_void_enters_with_x_and_counters_matching_spell() {
     assert_eq!(state.objects[&chalice].zone, Zone::Battlefield);
     assert_eq!(
         state.objects[&chalice]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Generic("charge".to_string()))
             .copied()
             .unwrap_or_default(),
@@ -1045,8 +1062,8 @@ fn walking_ballista_enters_with_x_counters_and_survives_zero_zero_sba() {
         obj.card_types.core_types.push(CoreType::Artifact);
         obj.card_types.core_types.push(CoreType::Creature);
         obj.card_types.subtypes.push("Construct".to_string());
-        obj.power = Some(0);
-        obj.toughness = Some(0);
+        obj.set_power(Some(0));
+        obj.set_toughness(Some(0));
         obj.mana_cost = ManaCost::Cost {
             shards: vec![ManaCostShard::X, ManaCostShard::X],
             generic: 0,
@@ -1097,11 +1114,11 @@ fn walking_ballista_enters_with_x_counters_and_survives_zero_zero_sba() {
              Got zone {:?}, cost_x_paid={:?}, counters={:?}",
             state.objects[&ballista].zone,
             state.objects[&ballista].cost_x_paid,
-            state.objects[&ballista].counters,
+            state.objects[&ballista].counters(Reader::Outside),
         );
     assert_eq!(
         state.objects[&ballista]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or_default(),
@@ -1173,7 +1190,7 @@ fn walking_ballista_db_load_path_enters_with_x_counters() {
         "DB-loaded Walking Ballista with X=4 must survive 0/0 SBA. \
              cost_x_paid={:?}, counters={:?}, replacements={:?}",
         state.objects[&ballista].cost_x_paid,
-        state.objects[&ballista].counters,
+        state.objects[&ballista].counters(Reader::Outside),
         state.objects[&ballista]
             .replacement_definitions
             .0
@@ -1183,7 +1200,7 @@ fn walking_ballista_db_load_path_enters_with_x_counters() {
     );
     assert_eq!(
         state.objects[&ballista]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or_default(),
@@ -1263,8 +1280,8 @@ fn walking_ballista_enters_with_counters_survives_with_two_material_replacements
         obj.card_types.core_types.push(CoreType::Artifact);
         obj.card_types.core_types.push(CoreType::Creature);
         obj.card_types.subtypes.push("Construct".to_string());
-        obj.power = Some(0);
-        obj.toughness = Some(0);
+        obj.set_power(Some(0));
+        obj.set_toughness(Some(0));
         obj.mana_cost = ManaCost::Cost {
             shards: vec![ManaCostShard::X, ManaCostShard::X],
             generic: 0,
@@ -1344,10 +1361,10 @@ fn walking_ballista_enters_with_counters_survives_with_two_material_replacements
         Zone::Battlefield,
         "Walking Ballista must survive once its entering counters are placed. \
          counters={:?}",
-        state.objects[&ballista].counters,
+        state.objects[&ballista].counters(Reader::Outside),
     );
     let counters = state.objects[&ballista]
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Plus1Plus1)
         .copied()
         .unwrap_or_default();
@@ -1402,6 +1419,7 @@ fn dragonstorm_globe_counters_created_dragon_token() {
         Arc::make_mut(&mut obj.abilities).push(AbilityDefinition::new(
             AbilityKind::Spell,
             Effect::Token {
+                enters_blocking: None,
                 name: "Dragon".to_string(),
                 power: crate::types::ability::PtValue::Fixed(4),
                 toughness: crate::types::ability::PtValue::Fixed(4),
@@ -1413,9 +1431,12 @@ fn dragonstorm_globe_counters_created_dragon_token() {
                 owner: TargetFilter::Controller,
                 attach_to: None,
                 enters_attacking: false,
+                attack_destination:
+                    crate::types::ability::TokenAttackDestination::ControllerChooses,
                 supertypes: vec![],
                 static_abilities: vec![],
                 enter_with_counters: vec![],
+                additional_members: Vec::new(),
             },
         ));
     }
@@ -1449,7 +1470,7 @@ fn dragonstorm_globe_counters_created_dragon_token() {
         .expect("Dragon token should be on the battlefield");
     assert_eq!(
         dragon
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or_default(),
@@ -1503,8 +1524,8 @@ fn cathars_crusade_puts_one_counter_on_each_creature_you_control_on_etb() {
     for id in [existing_a, existing_b] {
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
     }
     // Cast a vanilla 2/2 from hand. Cathars' Crusade's trigger should
     // fire on its ETB and place one counter on all three creatures.
@@ -1518,8 +1539,8 @@ fn cathars_crusade_puts_one_counter_on_each_creature_you_control_on_etb() {
     {
         let obj = state.objects.get_mut(&entering).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
         obj.mana_cost = ManaCost::Cost {
             shards: vec![],
             generic: 2,
@@ -1561,7 +1582,7 @@ fn cathars_crusade_puts_one_counter_on_each_creature_you_control_on_etb() {
         (existing_b, "existing creature B"),
     ] {
         let n = state.objects[&id]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or_default();
@@ -1618,8 +1639,8 @@ fn cathars_crusade_db_load_path_puts_counter_on_each_creature_you_control() {
     for id in [existing_a, existing_b] {
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
     }
     let entering = create_object(
         &mut state,
@@ -1631,8 +1652,8 @@ fn cathars_crusade_db_load_path_puts_counter_on_each_creature_you_control() {
     {
         let obj = state.objects.get_mut(&entering).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
         obj.mana_cost = ManaCost::Cost {
             shards: vec![],
             generic: 2,
@@ -1674,7 +1695,7 @@ fn cathars_crusade_db_load_path_puts_counter_on_each_creature_you_control() {
         (existing_b, "existing creature B"),
     ] {
         let n = state.objects[&id]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or_default();
@@ -1704,8 +1725,8 @@ fn broadside_bombardiers_boast_activates_after_attacking_and_requires_sacrifice(
         obj.card_types.core_types.push(CoreType::Creature);
         obj.card_types.subtypes.push("Goblin".to_string());
         obj.card_types.subtypes.push("Pirate".to_string());
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
         obj.summoning_sick = false;
     }
     apply_oracle_to_object(
@@ -1724,8 +1745,8 @@ fn broadside_bombardiers_boast_activates_after_attacking_and_requires_sacrifice(
     {
         let obj = state.objects.get_mut(&sacrifice).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(1);
-        obj.toughness = Some(1);
+        obj.set_power(Some(1));
+        obj.set_toughness(Some(1));
     }
     state.waiting_for = WaitingFor::DeclareAttackers {
         player: PlayerId(0),
@@ -3000,8 +3021,12 @@ fn a_room_cast_from_the_graveyard_offers_the_face_choice_per_cast() {
                 graveyard_destination_replacement: None,
                 extra_cost: None,
                 enters_with_counter: None,
+                enter_tapped: crate::types::zones::EtbTapState::Unspecified,
                 required_cast_keyword: None,
                 pool: crate::types::statics::GraveyardPermissionPool::OwnGraveyard,
+                cast_limit: crate::types::statics::PermissionCastLimit::Unlimited,
+                mana_spend_permission: None,
+                enters_modifications: Default::default(),
             })
             .affected(TargetFilter::Any),
         );
@@ -3075,6 +3100,7 @@ fn a_room_cast_from_exile_offers_the_face_choice_per_cast() {
         exiled_id: room,
         source_id: permission_source,
         kind: ExileLinkKind::TrackedBySource,
+        supplier: None,
     });
 
     cast_room_choosing_front(&mut state, room, CardId(908), "exile");
@@ -3092,6 +3118,7 @@ fn a_room_cast_from_exile_offers_the_face_choice_per_cast() {
         exiled_id: room,
         source_id: permission_source,
         kind: ExileLinkKind::TrackedBySource,
+        supplier: None,
     });
     let second = apply_as_current(
         &mut state,
@@ -3117,8 +3144,8 @@ fn a_room_cast_from_exile_offers_the_face_choice_per_cast() {
 /// IS eligible. Before this fix the unlock cost paid via
 /// `PaymentContext::Effect`, which rejects every restriction — the restricted
 /// {R} could not pay and the unlock failed. Reverting the
-/// `pay_special_action_mana_cost` wiring flips this assertion (the unlock
-/// would error "Cannot pay mana cost").
+/// `pay_special_action_mana_cost_with_resume` wiring flips this assertion (the
+/// unlock would error "Cannot pay mana cost").
 #[test]
 fn unlock_door_restricted_mana_pays_room_unlock_cost() {
     use crate::types::mana::{ManaRestriction, ManaType, ManaUnit, SpecialAction};
@@ -3213,9 +3240,9 @@ fn setup_face_down_morph(state: &mut GameState, player: PlayerId) -> ObjectId {
             core_types: vec![CoreType::Creature],
             subtypes: vec!["Beast".to_string()],
         };
-        obj.power = Some(4);
-        obj.toughness = Some(5);
-        obj.keywords = vec![crate::types::keywords::Keyword::Morph(ManaCost::Cost {
+        obj.set_power(Some(4));
+        obj.set_toughness(Some(5));
+        obj.keywords = vec![crate::types::keywords::Keyword::morph(ManaCost::Cost {
             generic: 3,
             shards: vec![],
         })];
@@ -3255,7 +3282,8 @@ fn fund_restricted_pool(
 /// is paid through `PaymentContext::SpecialAction(TurnFaceUp)`, the permanent
 /// flips face up, a `TurnedFaceUp` event fires, and the pool empties. This is the
 /// positive reach-guard proving the payment routes through the real
-/// `pay_special_action_mana_cost` site, so R2/R3's negatives aren't vacuous.
+/// `pay_special_action_mana_cost_with_resume` site, so R2/R3's negatives aren't
+/// vacuous.
 #[test]
 fn turn_face_up_restricted_mana_funds_special_action() {
     use crate::types::mana::{ManaRestriction, SpecialAction};
@@ -3272,7 +3300,7 @@ fn turn_face_up_restricted_mana_funds_special_action() {
         &mut state,
         GameAction::TurnFaceUp {
             object_id: morph,
-            x: 0,
+            x: Some(0),
         },
     )
     .expect("turn-face-up-restricted mana must fund the morph turn-up special action");
@@ -3284,7 +3312,7 @@ fn turn_face_up_restricted_mana_funds_special_action() {
     assert!(
         result.events.iter().any(|e| matches!(
             e,
-            GameEvent::TurnedFaceUp { object_id } if *object_id == morph
+            GameEvent::TurnedFaceUp { object_id, .. } if *object_id == morph
         )),
         "a TurnedFaceUp event must fire"
     );
@@ -3318,7 +3346,7 @@ fn turn_face_up_empty_pool_cannot_pay_and_stays_face_down() {
         &mut state,
         GameAction::TurnFaceUp {
             object_id: morph,
-            x: 0,
+            x: Some(0),
         },
     );
     assert!(
@@ -3357,7 +3385,7 @@ fn turn_face_up_rejects_unlock_door_restricted_mana() {
         &mut state,
         GameAction::TurnFaceUp {
             object_id: morph,
-            x: 0,
+            x: Some(0),
         },
     );
     assert!(
@@ -3517,6 +3545,7 @@ fn unlock_door_restricted_mana_rejected_for_effect_and_spell_payments() {
         source_types: &["Artifact".to_string()],
         source_subtypes: &["Equipment".to_string()],
         ability_tag: None,
+        granted_mana_spending: None,
         mana_color_constraint: crate::types::mana::ActivationManaColorConstraint::Unrestricted,
     }));
     let _ = ManaType::Red;
@@ -3614,6 +3643,7 @@ fn set_priority_passing_mode_is_actor_scoped_sparse_and_any_state() {
         PlayerId(0),
         GameAction::SetPriorityPassingMode {
             mode: PriorityPassingMode::SkipLowUseWindows,
+            boundary: None,
         },
     )
     .expect("non-priority actor may set their own mode");
@@ -3636,6 +3666,7 @@ fn set_priority_passing_mode_is_actor_scoped_sparse_and_any_state() {
         PlayerId(0),
         GameAction::SetPriorityPassingMode {
             mode: PriorityPassingMode::Standard,
+            boundary: None,
         },
     )
     .expect("Standard removes the sparse preference entry");
@@ -3696,7 +3727,7 @@ fn cancelling_a_session_representative_restores_the_pre_overlay_preferences() {
         entries: vec![StackResolutionEntryFence::capture(&entry)],
         cursor: 0,
         representatives: [PlayerId(0)].into_iter().collect(),
-        verified_pass_representatives: BTreeSet::new(),
+        verified_pass_owners: BTreeSet::new(),
         budget: StackResolutionBudget::Unlimited,
         policy: StackResolutionPolicy::Committed,
         auto_pass_overlay: StackResolutionAutoPassOverlay {
@@ -3741,7 +3772,7 @@ fn representative_replacement_recaptures_the_restored_baseline() {
         entries: vec![StackResolutionEntryFence::capture(&entry)],
         cursor: 0,
         representatives: [PlayerId(0)].into_iter().collect(),
-        verified_pass_representatives: BTreeSet::new(),
+        verified_pass_owners: BTreeSet::new(),
         budget: StackResolutionBudget::Unlimited,
         policy: StackResolutionPolicy::Committed,
         auto_pass_overlay: StackResolutionAutoPassOverlay {
@@ -3831,7 +3862,7 @@ fn elimination_restores_session_baseline_before_departing_preferences_are_cleane
         entries: vec![StackResolutionEntryFence::capture(&entry)],
         cursor: 0,
         representatives: [PlayerId(0)].into_iter().collect(),
-        verified_pass_representatives: BTreeSet::new(),
+        verified_pass_owners: BTreeSet::new(),
         budget: StackResolutionBudget::Unlimited,
         policy: StackResolutionPolicy::Committed,
         auto_pass_overlay: StackResolutionAutoPassOverlay {
@@ -3840,7 +3871,12 @@ fn elimination_restores_session_baseline_before_departing_preferences_are_cleane
     });
 
     let mut events = Vec::new();
-    crate::game::elimination::eliminate_player(&mut state, PlayerId(0), &mut events);
+    crate::game::elimination::eliminate_player(
+        &mut state,
+        PlayerId(0),
+        crate::types::events::LossReason::Conceded,
+        &mut events,
+    );
 
     assert!(state.stack_resolution_session.is_none());
     assert!(
@@ -3870,6 +3906,7 @@ fn actor_scoped_preferences_do_not_advance_active_auto_pass() {
         },
         GameAction::SetPriorityPassingMode {
             mode: crate::types::game_state::PriorityPassingMode::SkipLowUseWindows,
+            boundary: None,
         },
         GameAction::SetPriorityYield {
             op: PriorityYieldOp::ClearAll,
@@ -3954,7 +3991,7 @@ fn actor_scoped_preferences_do_not_advance_active_auto_pass() {
                 Some(&stops),
                 "SetPhaseStops must persist the actor's stops"
             ),
-            GameAction::SetPriorityPassingMode { mode } => assert_eq!(
+            GameAction::SetPriorityPassingMode { mode, .. } => assert_eq!(
                 state.priority_passing_modes.get(&PlayerId(1)),
                 Some(&mode),
                 "SetPriorityPassingMode must persist the actor's mode"
@@ -4023,6 +4060,7 @@ fn push_token_trigger(
             description: None,
             source_name: "Token".to_string(),
             subject_match_count: None,
+            damage_total: None,
             die_result: None,
             provenance: None,
         },
@@ -4928,7 +4966,9 @@ fn played_land_receives_enters_with_additional_counters_static() {
     let obj = &state.objects[&land];
     assert_eq!(obj.zone, Zone::Battlefield, "land entered the battlefield");
     assert_eq!(
-        *obj.counters.get(&CounterType::Plus1Plus1).unwrap_or(&0),
+        *obj.counters(Reader::Outside)
+            .get(&CounterType::Plus1Plus1)
+            .unwrap_or(&0),
         1,
         "played land must receive the EntersWithAdditionalCounters static \
              (CR 614.1c) — the divergent land-play Execute arm dropped the \
@@ -5557,29 +5597,51 @@ fn start_game_counts_the_starting_players_first_turn() {
     assert_eq!(state.players[0].turns_taken, 1);
 }
 
+/// CR 103.1: `start_game` ends at the choice; the chooser's answer starts
+/// the game.
 #[test]
-fn start_game_emits_game_started_event() {
+fn start_game_ends_at_the_choice_and_the_answer_starts_the_game() {
     let mut state = new_game(42);
     let result = start_game(&mut state);
 
-    assert!(result
+    assert!(!result
+        .events
+        .iter()
+        .any(|e| matches!(e, GameEvent::GameStarted)));
+    let WaitingFor::ChooseStartingPlayer {
+        player: chooser, ..
+    } = state.waiting_for
+    else {
+        panic!("the start rests at the CR 103.1 choice");
+    };
+
+    let answer = apply(
+        &mut state,
+        chooser,
+        GameAction::ChooseStartingPlayer { player: chooser },
+    )
+    .expect("the chooser elects to play first");
+    assert!(answer
         .events
         .iter()
         .any(|e| matches!(e, GameEvent::GameStarted)));
 }
 
-// CR 103.1: Regression — `start_game` must randomize the starting player for
-// all match types, not just Bo3. Previously gated on `match_type == Bo3`, which
+// CR 103.1: Regression — `start_game` must randomize the chooser for all
+// match types, not just Bo3. Previously gated on `match_type == Bo3`, which
 // caused every Bo1 (default) game to begin with PlayerId(0).
 #[test]
-fn start_game_randomizes_starting_player_for_default_match_type() {
+fn start_game_randomizes_the_chooser_for_default_match_type() {
     let mut saw_p0 = false;
     let mut saw_p1 = false;
 
     for seed in 0..64u64 {
         let mut state = new_game(seed);
         let _ = start_game(&mut state);
-        match state.current_starting_player {
+        let WaitingFor::ChooseStartingPlayer { player, .. } = state.waiting_for else {
+            panic!("the start rests at the CR 103.1 choice");
+        };
+        match player {
             PlayerId(0) => saw_p0 = true,
             PlayerId(1) => saw_p1 = true,
             _ => unreachable!("two-player game can only produce PlayerId(0) or PlayerId(1)"),
@@ -5906,24 +5968,39 @@ fn two_hg_empty_stack_two_team_passes_advance_and_return_priority() {
     };
     state.priority_passes.clear();
 
+    // CR 805.5b: P0 passes alone - the active team retains priority, and
+    // the window moves to the teammate, who still owes a decision.
     let first = apply(&mut state, PlayerId(0), GameAction::PassPriority)
         .expect("active team representative should pass priority");
     assert_eq!(
         first.waiting_for,
         WaitingFor::Priority {
-            player: PlayerId(2)
+            player: PlayerId(1)
         }
     );
     assert!(state.priority_passes.contains(&PlayerId(0)));
     assert!(!state.priority_passes.contains(&PlayerId(1)));
 
-    let second = apply(&mut state, PlayerId(2), GameAction::PassPriority)
+    // P1 (teammate) passes - now the team passes to the opposing team.
+    let second = apply(&mut state, PlayerId(1), GameAction::PassPriority)
+        .expect("active team teammate should pass priority");
+    assert_eq!(
+        second.waiting_for,
+        WaitingFor::Priority {
+            player: PlayerId(2)
+        }
+    );
+
+    // Opposing team passes unanimously - the empty stack advances the phase.
+    apply(&mut state, PlayerId(2), GameAction::PassPriority)
         .expect("opposing team representative should pass priority");
+    let last = apply(&mut state, PlayerId(3), GameAction::PassPriority)
+        .expect("opposing team teammate should pass priority");
 
     assert_ne!(state.phase, Phase::PreCombatMain);
     assert!(state.priority_passes.is_empty());
     assert_eq!(
-        second.waiting_for,
+        last.waiting_for,
         WaitingFor::Priority {
             player: PlayerId(0)
         }
@@ -5943,8 +6020,10 @@ fn two_hg_non_empty_stack_two_team_passes_resolve_top_object() {
     state.stack.push_back(no_op_stack_entry(1, PlayerId(0)));
     state.priority_passes.clear();
 
-    let first = apply(&mut state, PlayerId(0), GameAction::PassPriority)
+    apply(&mut state, PlayerId(0), GameAction::PassPriority)
         .expect("active team representative should pass priority");
+    let first = apply(&mut state, PlayerId(1), GameAction::PassPriority)
+        .expect("active team teammate should pass priority");
     assert_eq!(
         first.waiting_for,
         WaitingFor::Priority {
@@ -5952,8 +6031,10 @@ fn two_hg_non_empty_stack_two_team_passes_resolve_top_object() {
         }
     );
 
-    let second = apply(&mut state, PlayerId(2), GameAction::PassPriority)
+    apply(&mut state, PlayerId(2), GameAction::PassPriority)
         .expect("opposing team representative should pass priority");
+    let second = apply(&mut state, PlayerId(3), GameAction::PassPriority)
+        .expect("opposing team teammate should pass priority");
 
     assert!(state.stack.is_empty());
     assert!(second
@@ -6768,32 +6849,8 @@ fn inline_taps_for_mana_overrides_bind_each_live_trigger_occurrence() {
     let events_before = events.len();
     casting_costs::auto_tap_mana_sources(&mut state, PlayerId(0), &cost, &mut events, None);
 
-    assert_eq!(
-        state.pending_taps_for_mana_overrides.len(),
-        3,
-        "the plan must retain one override per qualifying live occurrence"
-    );
-    let planned_colors = state
-        .pending_taps_for_mana_overrides
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
-    assert!(planned_colors.contains(&ProductionOverride::SingleColor(ManaType::Green)));
-    assert!(planned_colors.contains(&ProductionOverride::SingleColor(ManaType::Blue)));
-    assert!(planned_colors.contains(&ProductionOverride::SingleColor(ManaType::Black)));
-    assert!(
-        state
-            .pending_taps_for_mana_overrides
-            .keys()
-            .filter(|definition_ref| definition_ref.source.object_id == duplicate_source)
-            .count()
-            == 2,
-        "the two byte-identical duplicate-source occurrences must retain separate overrides"
-    );
-
+    assert!(state.pending_taps_for_mana_overrides.is_empty());
     let stack_before = state.stack.len();
-    super::triggers::resolve_tap_mana_triggers_inline(&mut state, &mut events, events_before);
-
     assert_eq!(state.players[0].mana_pool.total(), 4);
     assert_eq!(
         state.players[0].mana_pool.count_color(ManaType::Green),
@@ -6816,10 +6873,45 @@ fn inline_taps_for_mana_overrides_bind_each_live_trigger_occurrence() {
         state.pending_taps_for_mana_overrides.is_empty(),
         "the synchronous inline-resolution tail must clear transient overrides"
     );
+    for (source, color, count) in [
+        (forest, ManaType::Green, 1),
+        (second_source, ManaType::Green, 1),
+        (duplicate_source, ManaType::Blue, 1),
+        (duplicate_source, ManaType::Black, 1),
+    ] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event,
+            GameEvent::ManaAdded { source_id, mana_type, .. }
+                if *source_id == source && *mana_type == color))
+                .count(),
+            count
+        );
+    }
+    assert_eq!(events.iter().filter(|event| matches!(event,
+        GameEvent::TappedForMana { source_id, tap_state: crate::types::events::ManaTapState::FromTapTriggersResolved, .. }
+            if *source_id == forest)).count(), 1);
+    assert_eq!(events.iter().filter(|event| matches!(event,
+        GameEvent::ManaAbilityProduced { source_id, trigger_state: crate::types::events::ManaAbilityTriggerState::InlineResolved, .. }
+            if *source_id == forest)).count(), 1);
+    let pool_before = state.players[0].mana_pool.clone();
+    let events_completed = events.clone();
+    for _ in 0..2 {
+        super::triggers::resolve_tap_mana_triggers_inline(&mut state, &mut events, events_before);
+        assert_eq!(state.players[0].mana_pool, pool_before);
+        assert_eq!(events, events_completed);
+        assert_eq!(state.stack.len(), stack_before);
+        assert!(state.pending_taps_for_mana_overrides.is_empty());
+    }
 }
 
+/// CR 605.4a + CR 608.2d: a stored tap selection belongs to one occurrence,
+/// keyed by the trigger definition and the tapped source. The inline pass
+/// over an unrelated tap leaves every entry, and releasing one tap's event
+/// range removes only that tap's selection.
 #[test]
-fn inline_taps_for_mana_overrides_clear_when_no_trigger_matches() {
+fn tap_selections_are_released_only_with_their_own_tap() {
     let mut state = setup_game_at_main_phase();
     let source = create_object(
         &mut state,
@@ -6843,10 +6935,17 @@ fn inline_taps_for_mana_overrides_clear_when_no_trigger_matches() {
     .next()
     .expect("the test trigger is active")
     .definition_ref;
-    state.pending_taps_for_mana_overrides.insert(
-        definition_ref,
-        ProductionOverride::SingleColor(ManaType::Blue),
-    );
+    let first_land = ObjectId(90_001);
+    let second_land = ObjectId(90_002);
+    for (tapped_source, color) in [(first_land, ManaType::Blue), (second_land, ManaType::Red)] {
+        state.pending_taps_for_mana_overrides.insert(
+            TapsForManaOccurrence {
+                definition: definition_ref.clone(),
+                tapped_source,
+            },
+            ProductionOverride::SingleColor(color),
+        );
+    }
     let serialized_with_override =
         serde_json::to_value(&state).expect("game state with a transient override serializes");
     let mut without_override = state.clone();
@@ -6864,18 +6963,33 @@ fn inline_taps_for_mana_overrides_clear_when_no_trigger_matches() {
         "a restored game state must not retain transient overrides"
     );
 
-    let mut events = vec![GameEvent::TappedForMana {
+    let tap = |source_id| GameEvent::TappedForMana {
         player_id: PlayerId(0),
-        source_id: ObjectId(99_999),
+        source_id,
         produced: vec![ManaType::Green],
         tap_state: ManaTapState::FromTap,
-    }];
+    };
+    let mut events = vec![tap(ObjectId(99_999))];
     super::triggers::resolve_tap_mana_triggers_inline(&mut state, &mut events, 0);
-
-    assert!(
-        state.pending_taps_for_mana_overrides.is_empty(),
-        "the transient override map must clear even when the event has zero matches"
+    assert_eq!(
+        state.pending_taps_for_mana_overrides.len(),
+        2,
+        "an unrelated tap neither consumes nor clears another tap's selection"
     );
+
+    super::triggers::release_tap_selections(&mut state, &[tap(first_land)]);
+    assert_eq!(
+        state
+            .pending_taps_for_mana_overrides
+            .keys()
+            .map(|occurrence| occurrence.tapped_source)
+            .collect::<Vec<_>>(),
+        vec![second_land],
+        "releasing the first land's tap keeps the second land's selection"
+    );
+
+    super::triggers::release_tap_selections(&mut state, &[tap(second_land)]);
+    assert!(state.pending_taps_for_mana_overrides.is_empty());
 }
 
 #[test]
@@ -7127,7 +7241,7 @@ fn multi_mana_land_exposes_one_semantic_action_per_option() {
         super::mana_sources::activatable_mana_actions_for_player(&state, PlayerId(0))
             .into_iter()
             .filter(|action| {
-                matches!(action, GameAction::TapLandForMana { selection }
+                matches!(action, GameAction::TapLandForMana { selection, .. }
         if selection.source.object_id == dual_id)
             })
             .collect();
@@ -7806,6 +7920,7 @@ fn brainstorm_resolves_draw_then_put_two_cards_on_top() {
             ),
             count: QuantityExpr::Fixed { value: 2 },
             position: LibraryPosition::Top,
+            arranger: None,
         },
     )));
     {
@@ -7975,10 +8090,10 @@ fn disciple_of_bolas_uses_sacrificed_creature_power_for_life_and_draw() {
         let obj = state.objects.get_mut(&disciple).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(2);
-        obj.toughness = Some(1);
-        obj.base_power = Some(2);
-        obj.base_toughness = Some(1);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(1));
+        obj.set_copiable_base_power(Some(2));
+        obj.set_copiable_base_toughness(Some(1));
         obj.mana_cost = ManaCost::Cost {
             shards: vec![ManaCostShard::Black],
             generic: 3,
@@ -8002,10 +8117,10 @@ fn disciple_of_bolas_uses_sacrificed_creature_power_for_life_and_draw() {
         let obj = state.objects.get_mut(&hill_giant).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(3);
-        obj.toughness = Some(3);
-        obj.base_power = Some(3);
-        obj.base_toughness = Some(3);
+        obj.set_power(Some(3));
+        obj.set_toughness(Some(3));
+        obj.set_copiable_base_power(Some(3));
+        obj.set_copiable_base_toughness(Some(3));
     }
     let library_cards: Vec<_> = (0..3)
         .map(|i| {
@@ -8074,8 +8189,8 @@ fn disciple_of_bolas_uses_sacrificed_creature_power_for_life_and_draw() {
 ///
 /// CR 701.21a: sacrifice moves the chosen permanent to its owner's graveyard.
 /// The `another` qualifier parses to `FilterProp::Another`; the effect resolver
-/// builds its eligible pool via `FilterContext::from_ability` (source excluded
-/// at `filter.rs` `FilterProp::Another => object_id != source.id`).
+/// builds its eligible pool via `FilterContext::from_ability` (no recipient
+/// bound, so `FilterProp::Another` excludes the source).
 ///
 /// COST/EFFECT CLASS REDUNDANCY (fix-constraint #2): the sibling cost path
 /// (`find_eligible_sacrifice_targets` → `FilterContext::from_source`) sets
@@ -8175,10 +8290,10 @@ fn add_squadron_hawk_to_library(state: &mut GameState, card_id: u64) -> ObjectId
         let obj = state.objects.get_mut(&hawk).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(1);
-        obj.toughness = Some(1);
-        obj.base_power = Some(1);
-        obj.base_toughness = Some(1);
+        obj.set_power(Some(1));
+        obj.set_toughness(Some(1));
+        obj.set_copiable_base_power(Some(1));
+        obj.set_copiable_base_toughness(Some(1));
     }
     hawk
 }
@@ -8196,10 +8311,10 @@ fn resolve_squadron_hawk_etb_to_search_choice() -> (GameState, [ObjectId; 3], Ob
         let obj = state.objects.get_mut(&entering_hawk).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(1);
-        obj.toughness = Some(1);
-        obj.base_power = Some(1);
-        obj.base_toughness = Some(1);
+        obj.set_power(Some(1));
+        obj.set_toughness(Some(1));
+        obj.set_copiable_base_power(Some(1));
+        obj.set_copiable_base_toughness(Some(1));
     }
     apply_oracle_to_object(
         &mut state,
@@ -8417,10 +8532,10 @@ fn add_tempest_hawk_to_library(state: &mut GameState, card_id: u64) -> ObjectId 
         let obj = state.objects.get_mut(&hawk).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(2);
-        obj.toughness = Some(2);
-        obj.base_power = Some(2);
-        obj.base_toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
+        obj.set_copiable_base_power(Some(2));
+        obj.set_copiable_base_toughness(Some(2));
     }
     hawk
 }
@@ -8447,10 +8562,10 @@ fn setup_tempest_hawk_attack(library_hawk_ids: &[u64]) -> (GameState, ObjectId, 
         let obj = state.objects.get_mut(&attacker).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(2);
-        obj.toughness = Some(2);
-        obj.base_power = Some(2);
-        obj.base_toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
+        obj.set_copiable_base_power(Some(2));
+        obj.set_copiable_base_toughness(Some(2));
         obj.color = vec![ManaColor::White];
         obj.base_color = vec![ManaColor::White];
         obj.entered_battlefield_turn = Some(4);
@@ -8701,8 +8816,8 @@ fn fizzle_target_removed_before_resolution() {
     {
         let obj = state.objects.get_mut(&creature_id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
     }
 
     // Create Lightning Bolt targeting the creature
@@ -8815,8 +8930,8 @@ fn lightning_bolt_deals_3_damage_to_creature() {
     {
         let obj = state.objects.get_mut(&creature_id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(2);
-        obj.toughness = Some(3);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(3));
     }
 
     // Create Lightning Bolt in P0's hand
@@ -9068,8 +9183,8 @@ fn giant_growth_gives_plus_3_3() {
     {
         let obj = state.objects.get_mut(&creature_id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
     }
 
     // Create Giant Growth in P0's hand
@@ -9120,8 +9235,11 @@ fn giant_growth_gives_plus_3_3() {
     apply_as_current(&mut state, GameAction::PassPriority).unwrap();
 
     assert!(state.stack.is_empty());
-    assert_eq!(state.objects[&creature_id].power, Some(5));
-    assert_eq!(state.objects[&creature_id].toughness, Some(5));
+    assert_eq!(state.objects[&creature_id].power(Reader::Outside), Some(5));
+    assert_eq!(
+        state.objects[&creature_id].toughness(Reader::Outside),
+        Some(5)
+    );
     assert!(state.players[0].graveyard.contains(&growth_id));
 }
 
@@ -9140,8 +9258,8 @@ fn fizzle_bolt_target_removed() {
     {
         let obj = state.objects.get_mut(&creature_id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
     }
 
     // Create Lightning Bolt
@@ -9281,6 +9399,8 @@ fn test_mana_ability_during_mana_payment_stays_in_mana_payment() {
     // `derived` requires the two storage sites to agree. Reproduce that
     // precondition here so the synthetic state matches engine reality.
     state.pending_cast = Some(Box::new(crate::types::game_state::PendingCast {
+        linked_exile: Vec::new(),
+        alternative_cost_keyword: None,
         object_id: ObjectId(0),
         card_id: CardId(0),
         ability: Box::new(crate::types::ability::ResolvedAbility::new(
@@ -9300,7 +9420,10 @@ fn test_mana_ability_during_mana_payment_stays_in_mana_payment() {
         cost_reduction_election: None,
         activation_cost_snapshot: None,
         activation_cost: None,
-        deferred_random_discard_cost: None,
+        activation_cost_paused_on_draw: false,
+        deferred_hand_discard_cost: None,
+        prepaid_finalization: None,
+        deferred_life_gain_cost: None,
         activation_ability_index: None,
         pending_loyalty_activation_player: None,
         target_constraints: vec![],
@@ -9313,6 +9436,10 @@ fn test_mana_ability_during_mana_payment_stays_in_mana_payment() {
         additional_cost_flow: None,
         deferred_required_additional_cost: None,
         additional_cost_queue: Vec::new(),
+        additional_cost_prompt: None,
+        paying_additional_cost: None,
+        object_cost_origin: Default::default(),
+        deferred_discard_origin: Default::default(),
         additional_cost_source: crate::types::game_state::SpellCostSource::Other,
         additional_cost_payment_mode: None,
         deferred_modal_choice: None,
@@ -9327,6 +9454,8 @@ fn test_mana_ability_during_mana_payment_stays_in_mana_payment() {
         convoked_creatures: Vec::new(),
         delved_cards: Vec::new(),
         deferred_sacrificed_permanents: Vec::new(),
+        deferred_tapped_permanents: Vec::new(),
+        unpaid_replicate_energy: 0,
         pinned_pool_units: Vec::new(),
         cancel_restore_prepared_source: None,
         payment_mode: crate::types::game_state::CastPaymentMode::Auto,
@@ -9334,9 +9463,11 @@ fn test_mana_ability_during_mana_payment_stays_in_mana_payment() {
         activation_residual: crate::types::game_state::ActivationResidual::None,
         activation_target_selection: crate::types::game_state::ActivationTargetSelection::Pending,
         activation_cost_committed: false,
+        blight_in_flight: None,
         alt_cost_grant_source: None,
         activation_trigger_collection: None,
         activation_phyrexian_intent: None,
+        restore_face_down_in_origin_zone: None,
     }));
     state.waiting_for = WaitingFor::ManaPayment {
         player: PlayerId(0),
@@ -9481,6 +9612,7 @@ fn springleaf_drum_prompts_for_creature_then_adds_mana() {
                         filter: crate::types::ability::TypedFilter::creature()
                             .controller(crate::types::ability::ControllerRef::You)
                             .into(),
+                        direction: crate::types::ability::TapStateChange::Tap,
                     },
                 ],
             }),
@@ -9730,6 +9862,8 @@ fn taps_for_mana_multiplier_fires_once_on_color_choice_mana_payment_resume() {
     // Mirror the production precondition: ManaPayment is only entered with
     // `pending_cast` populated (see the drift invariant in `derived`).
     state.pending_cast = Some(Box::new(crate::types::game_state::PendingCast {
+        linked_exile: Vec::new(),
+        alternative_cost_keyword: None,
         object_id: ObjectId(0),
         card_id: CardId(0),
         ability: Box::new(crate::types::ability::ResolvedAbility::new(
@@ -9749,7 +9883,10 @@ fn taps_for_mana_multiplier_fires_once_on_color_choice_mana_payment_resume() {
         cost_reduction_election: None,
         activation_cost_snapshot: None,
         activation_cost: None,
-        deferred_random_discard_cost: None,
+        activation_cost_paused_on_draw: false,
+        deferred_hand_discard_cost: None,
+        prepaid_finalization: None,
+        deferred_life_gain_cost: None,
         activation_ability_index: None,
         pending_loyalty_activation_player: None,
         target_constraints: vec![],
@@ -9762,6 +9899,10 @@ fn taps_for_mana_multiplier_fires_once_on_color_choice_mana_payment_resume() {
         additional_cost_flow: None,
         deferred_required_additional_cost: None,
         additional_cost_queue: Vec::new(),
+        additional_cost_prompt: None,
+        paying_additional_cost: None,
+        object_cost_origin: Default::default(),
+        deferred_discard_origin: Default::default(),
         additional_cost_source: crate::types::game_state::SpellCostSource::Other,
         additional_cost_payment_mode: None,
         deferred_modal_choice: None,
@@ -9776,6 +9917,8 @@ fn taps_for_mana_multiplier_fires_once_on_color_choice_mana_payment_resume() {
         convoked_creatures: Vec::new(),
         delved_cards: Vec::new(),
         deferred_sacrificed_permanents: Vec::new(),
+        deferred_tapped_permanents: Vec::new(),
+        unpaid_replicate_energy: 0,
         pinned_pool_units: Vec::new(),
         cancel_restore_prepared_source: None,
         payment_mode: crate::types::game_state::CastPaymentMode::Auto,
@@ -9783,9 +9926,11 @@ fn taps_for_mana_multiplier_fires_once_on_color_choice_mana_payment_resume() {
         activation_residual: crate::types::game_state::ActivationResidual::None,
         activation_target_selection: crate::types::game_state::ActivationTargetSelection::Pending,
         activation_cost_committed: false,
+        blight_in_flight: None,
         alt_cost_grant_source: None,
         activation_trigger_collection: None,
         activation_phyrexian_intent: None,
+        restore_face_down_in_origin_zone: None,
     }));
     state.waiting_for = WaitingFor::ManaPayment {
         player: PlayerId(0),
@@ -9976,6 +10121,7 @@ fn holdout_settlement_second_mana_ability_prompts_for_creature_then_adds_mana() 
                         filter: TypedFilter::creature()
                             .controller(ControllerRef::You)
                             .into(),
+                        direction: crate::types::ability::TapStateChange::Tap,
                     },
                 ],
             }),
@@ -10003,7 +10149,7 @@ fn holdout_settlement_second_mana_ability_prompts_for_creature_then_adds_mana() 
         .expect("Holdout Settlement should expose legal mana actions");
     assert!(holdout_actions.iter().any(|action| matches!(
         action,
-        GameAction::TapLandForMana { selection }
+        GameAction::TapLandForMana { selection, .. }
             if selection.source.object_id == holdout && selection.ability_index == Some(0)
     )));
     let green_action = holdout_actions
@@ -10011,7 +10157,7 @@ fn holdout_settlement_second_mana_ability_prompts_for_creature_then_adds_mana() 
         .find(|action| {
             matches!(
                 action,
-                GameAction::TapLandForMana { selection }
+                GameAction::TapLandForMana { selection, .. }
                     if selection.source.object_id == holdout
                         && selection.ability_index == Some(1)
                         && selection.mana_type == ManaType::Green
@@ -10090,6 +10236,7 @@ fn non_mana_activation_tap_creatures_cost_prompts_then_pays() {
                             .with_type(TypeFilter::Subtype("Elf".to_string()))
                             .controller(ControllerRef::You)
                             .into(),
+                        direction: crate::types::ability::TapStateChange::Tap,
                     },
                 ],
             }),
@@ -10198,6 +10345,7 @@ fn non_mana_activation_tap_creatures_cost_rejects_tapped_source_before_prompt() 
                             .with_type(TypeFilter::Subtype("Elf".to_string()))
                             .controller(ControllerRef::You)
                             .into(),
+                        direction: crate::types::ability::TapStateChange::Tap,
                     },
                 ],
             }),
@@ -10274,8 +10422,8 @@ mod equip_tests {
         obj.card_types
             .core_types
             .push(crate::types::card_type::CoreType::Creature);
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
         obj.controller = player;
         id
     }
@@ -11154,9 +11302,12 @@ fn once_per_turn_library_land_play_consumes_slot_and_blocks_second_play() {
     );
     {
         let def = StaticDefinition::new(StaticMode::TopOfLibraryCastPermission {
+            library: crate::types::ability::ControllerRef::You,
+            mana_spend_permission: None,
             play_mode: crate::types::ability::CardPlayMode::Play,
             frequency: CastFrequency::OncePerTurn,
             alt_cost: None,
+            enters_modifications: Default::default(),
         })
         .affected(TargetFilter::Any);
         let obj = state.objects.get_mut(&perm_src).unwrap();
@@ -11267,10 +11418,10 @@ fn add_face_down_castable_to_hand(
     // would be wiped before the face-down offer block runs.
     obj.card_types = card_types.clone();
     obj.base_card_types = card_types;
-    obj.power = Some(4);
-    obj.toughness = Some(5);
-    obj.base_power = Some(4);
-    obj.base_toughness = Some(5);
+    obj.set_power(Some(4));
+    obj.set_toughness(Some(5));
+    obj.set_copiable_base_power(Some(4));
+    obj.set_copiable_base_toughness(Some(5));
     obj.mana_cost = real_cost.clone();
     obj.base_mana_cost = real_cost;
     obj.keywords = vec![keyword.clone()];
@@ -11287,7 +11438,7 @@ fn morph_creature_offers_face_down_alternative_cast() {
     let morph = add_face_down_castable_to_hand(
         &mut state,
         PlayerId(0),
-        crate::types::keywords::Keyword::Morph(ManaCost::generic(4)),
+        crate::types::keywords::Keyword::morph(ManaCost::generic(4)),
         ManaCost::generic(5),
     );
     add_mana(&mut state, PlayerId(0), ManaType::Colorless, 5);
@@ -11334,8 +11485,8 @@ fn non_morph_creature_offers_no_face_down_cast() {
             core_types: vec![CoreType::Creature],
             subtypes: vec!["Beast".to_string()],
         };
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
         obj.mana_cost = ManaCost::generic(2);
     }
     add_mana(&mut state, PlayerId(0), ManaType::Colorless, 5);
@@ -11373,7 +11524,7 @@ fn face_down_cast_puts_blank_2_2_on_stack() {
     let morph = add_face_down_castable_to_hand(
         &mut state,
         PlayerId(0),
-        crate::types::keywords::Keyword::Morph(ManaCost::generic(4)),
+        crate::types::keywords::Keyword::morph(ManaCost::generic(4)),
         ManaCost::generic(5),
     );
     add_mana(&mut state, PlayerId(0), ManaType::Colorless, 5);
@@ -11411,9 +11562,13 @@ fn face_down_cast_puts_blank_2_2_on_stack() {
         obj.back_face.is_some(),
         "the real card must be stashed in back_face (redaction + turn-up depend on it)"
     );
-    assert_eq!(obj.power, Some(2), "CR 708.2: a face-down spell is a 2/2");
     assert_eq!(
-        obj.toughness,
+        obj.power(Reader::Outside),
+        Some(2),
+        "CR 708.2: a face-down spell is a 2/2"
+    );
+    assert_eq!(
+        obj.toughness(Reader::Outside),
         Some(2),
         "CR 708.2: a face-down spell is a 2/2"
     );
@@ -11444,7 +11599,7 @@ fn face_down_cast_resolves_to_face_down_permanent() {
     let morph = add_face_down_castable_to_hand(
         &mut state,
         PlayerId(0),
-        crate::types::keywords::Keyword::Morph(ManaCost::generic(4)),
+        crate::types::keywords::Keyword::morph(ManaCost::generic(4)),
         ManaCost::generic(5),
     );
     add_mana(&mut state, PlayerId(0), ManaType::Colorless, 5);
@@ -11485,7 +11640,11 @@ fn face_down_cast_resolves_to_face_down_permanent() {
         obj.back_face.is_some(),
         "the real card must still be stashed for the eventual turn-up"
     );
-    assert_eq!(obj.power, Some(2), "the face-down permanent is a 2/2");
+    assert_eq!(
+        obj.power(Reader::Outside),
+        Some(2),
+        "the face-down permanent is a 2/2"
+    );
 }
 
 /// D10 CLOSURE (constraint 1) — CR 106.6 + CR 708.4: Tin Street Gossip's mana,
@@ -11506,7 +11665,7 @@ fn tin_street_gossip_restricted_mana_funds_face_down_cast() {
     let morph = add_face_down_castable_to_hand(
         &mut state,
         PlayerId(0),
-        crate::types::keywords::Keyword::Morph(ManaCost::generic(4)),
+        crate::types::keywords::Keyword::morph(ManaCost::generic(4)),
         ManaCost::generic(5),
     );
     fund_restricted_pool(
@@ -11590,7 +11749,7 @@ fn disguise_face_down_has_ward_morph_does_not() {
         "CR 702.168a: a disguise face-down 2/2 must have ward {{2}}"
     );
     assert!(
-        !cast_face_down(crate::types::keywords::Keyword::Morph(ManaCost::generic(4))),
+        !cast_face_down(crate::types::keywords::Keyword::morph(ManaCost::generic(4))),
         "a morph face-down 2/2 must NOT have ward"
     );
 }
@@ -11605,7 +11764,7 @@ fn countered_face_down_spell_is_revealed_in_graveyard() {
     let morph = add_face_down_castable_to_hand(
         &mut state,
         PlayerId(0),
-        crate::types::keywords::Keyword::Morph(ManaCost::generic(4)),
+        crate::types::keywords::Keyword::morph(ManaCost::generic(4)),
         ManaCost::generic(5),
     );
     add_mana(&mut state, PlayerId(0), ManaType::Colorless, 5);
@@ -11664,7 +11823,7 @@ fn face_down_spell_on_stack_is_redacted_to_opponents() {
     let morph = add_face_down_castable_to_hand(
         &mut state,
         PlayerId(0),
-        crate::types::keywords::Keyword::Morph(ManaCost::generic(4)),
+        crate::types::keywords::Keyword::morph(ManaCost::generic(4)),
         ManaCost::generic(5),
     );
     add_mana(&mut state, PlayerId(0), ManaType::Colorless, 5);
@@ -11740,8 +11899,12 @@ fn grant_graveyard_creature_cast_and_bury(
                 graveyard_destination_replacement: None,
                 extra_cost: None,
                 enters_with_counter: None,
+                enter_tapped: crate::types::zones::EtbTapState::Unspecified,
                 required_cast_keyword: None,
                 pool: crate::types::statics::GraveyardPermissionPool::OwnGraveyard,
+                cast_limit: crate::types::statics::PermissionCastLimit::Unlimited,
+                mana_spend_permission: None,
+                enters_modifications: Default::default(),
             })
             .affected(TargetFilter::Typed(
                 TypedFilter::creature().controller(ControllerRef::You),
@@ -11768,7 +11931,7 @@ fn morph_creature_in_graveyard_offers_and_casts_face_down() {
     let morph = add_face_down_castable_to_hand(
         &mut state,
         PlayerId(0),
-        crate::types::keywords::Keyword::Morph(ManaCost::generic(4)),
+        crate::types::keywords::Keyword::morph(ManaCost::generic(4)),
         ManaCost::generic(5),
     );
     grant_graveyard_creature_cast_and_bury(&mut state, PlayerId(0), morph);
@@ -11821,7 +11984,11 @@ fn morph_creature_in_graveyard_offers_and_casts_face_down() {
         obj.zone,
         obj.face_down
     );
-    assert_eq!(obj.power, Some(2), "CR 708.2: a face-down spell is a 2/2");
+    assert_eq!(
+        obj.power(Reader::Outside),
+        Some(2),
+        "CR 708.2: a face-down spell is a 2/2"
+    );
     assert!(
         obj.name.is_empty(),
         "CR 708.2: a face-down spell has no name"
@@ -11852,10 +12019,10 @@ fn non_morph_creature_in_graveyard_offers_no_face_down_cast() {
         };
         obj.card_types = card_types.clone();
         obj.base_card_types = card_types;
-        obj.power = Some(2);
-        obj.toughness = Some(2);
-        obj.base_power = Some(2);
-        obj.base_toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
+        obj.set_copiable_base_power(Some(2));
+        obj.set_copiable_base_toughness(Some(2));
         obj.mana_cost = ManaCost::generic(3);
         obj.base_mana_cost = ManaCost::generic(3);
     }
@@ -11891,7 +12058,7 @@ fn non_morph_creature_in_graveyard_offers_no_face_down_cast() {
     );
 }
 
-/// CR 601.2i + CR 708.4: canceling a face-down cast during mana payment must roll
+/// CR 601.2 + CR 733.1 + CR 708.4: canceling a face-down cast during mana payment must roll
 /// the object back to its REAL face in its origin zone — not leave it blanked /
 /// nameless / no-cost. `continue_cast_face_down` blanks the object before payment,
 /// so a `CancelCast` from `WaitingFor::ManaPayment` has to reveal the stashed real
@@ -11908,7 +12075,7 @@ fn face_down_cast_cancel_at_mana_payment_restores_real_card() {
     let morph = add_face_down_castable_to_hand(
         &mut state,
         PlayerId(0),
-        crate::types::keywords::Keyword::Morph(ManaCost::generic(4)),
+        crate::types::keywords::Keyword::morph(ManaCost::generic(4)),
         ManaCost::generic(5),
     );
     add_mana(&mut state, PlayerId(0), ManaType::Colorless, 5);
@@ -11944,13 +12111,13 @@ fn face_down_cast_cancel_at_mana_payment_restores_real_card() {
         "precondition: the object must be blanked face down with the real card stashed"
     );
 
-    // Back out of the cast during mana payment (CR 601.2i).
+    // Back out of the cast during mana payment (CR 601.2 + CR 733.1).
     apply_as_current(&mut state, GameAction::CancelCast).expect("cancel must be accepted");
 
     let obj = &state.objects[&morph];
     assert!(
         !obj.face_down,
-        "CR 601.2i: canceling the face-down cast must clear the face-down blank"
+        "CR 601.2 + CR 733.1: canceling the face-down cast must clear the face-down blank"
     );
     assert_eq!(
         obj.name, "Secret Beast",
@@ -11973,7 +12140,7 @@ fn face_down_cast_cancel_at_mana_payment_restores_real_card() {
     assert_eq!(
         obj.zone,
         Zone::Hand,
-        "CR 601.2i: the object returns to its origin zone (hand), not stranded on the stack"
+        "CR 601.2 + CR 733.1: the object returns to its origin zone (hand), not stranded on the stack"
     );
 }
 
@@ -11997,7 +12164,7 @@ fn morph_free_normal_cast_not_robbed_by_face_down_autoroute() {
     let morph = add_face_down_castable_to_hand(
         &mut state,
         PlayerId(0),
-        crate::types::keywords::Keyword::Morph(ManaCost::generic(4)),
+        crate::types::keywords::Keyword::morph(ManaCost::generic(4)),
         ManaCost::generic(5),
     );
     add_mana(&mut state, PlayerId(0), ManaType::Colorless, 3);
@@ -12093,7 +12260,7 @@ fn nocost_morph_auto_casts_face_down_for_three() {
     let morph = add_face_down_castable_to_hand(
         &mut state,
         PlayerId(0),
-        crate::types::keywords::Keyword::Morph(ManaCost::generic(4)),
+        crate::types::keywords::Keyword::morph(ManaCost::generic(4)),
         ManaCost::NoCost,
     );
     add_mana(&mut state, PlayerId(0), ManaType::Colorless, 3);
@@ -12117,9 +12284,13 @@ fn nocost_morph_auto_casts_face_down_for_three() {
         "the NoCost morph must auto-route onto the stack face down (no free face-up offer)"
     );
     assert!(obj.face_down, "CR 708.4: the spell must be face down");
-    assert_eq!(obj.power, Some(2), "CR 708.2: a face-down spell is a 2/2");
     assert_eq!(
-        obj.toughness,
+        obj.power(Reader::Outside),
+        Some(2),
+        "CR 708.2: a face-down spell is a 2/2"
+    );
+    assert_eq!(
+        obj.toughness(Reader::Outside),
         Some(2),
         "CR 708.2: a face-down spell is a 2/2"
     );
@@ -12153,8 +12324,8 @@ fn nocost_non_morph_creature_rejected_from_hand() {
         let obj = state.objects.get_mut(&vanilla).unwrap();
         obj.card_types = card_types.clone();
         obj.base_card_types = card_types;
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
         obj.mana_cost = ManaCost::NoCost;
         obj.base_mana_cost = ManaCost::NoCost;
     }
@@ -12186,7 +12357,7 @@ fn nocost_morph_without_three_mana_rejected() {
     let morph = add_face_down_castable_to_hand(
         &mut state,
         PlayerId(0),
-        crate::types::keywords::Keyword::Morph(ManaCost::generic(4)),
+        crate::types::keywords::Keyword::morph(ManaCost::generic(4)),
         ManaCost::NoCost,
     );
     add_mana(&mut state, PlayerId(0), ManaType::Colorless, 2);
@@ -12222,7 +12393,7 @@ fn nocost_morph_offered_as_legal_action() {
     let morph = add_face_down_castable_to_hand(
         &mut state,
         PlayerId(0),
-        crate::types::keywords::Keyword::Morph(ManaCost::generic(4)),
+        crate::types::keywords::Keyword::morph(ManaCost::generic(4)),
         ManaCost::NoCost,
     );
     add_mana(&mut state, PlayerId(0), ManaType::Colorless, 3);
@@ -12296,7 +12467,7 @@ fn prohibited_morph_fixture(axis: ProhibitionAxis, mana: usize) -> (GameState, O
     let morph = add_face_down_castable_to_hand(
         &mut state,
         PlayerId(0),
-        crate::types::keywords::Keyword::Morph(ManaCost::generic(4)),
+        crate::types::keywords::Keyword::morph(ManaCost::generic(4)),
         ManaCost::generic(5),
     );
     add_mana(&mut state, PlayerId(0), ManaType::Colorless, mana);
@@ -12387,7 +12558,11 @@ fn assert_prohibited_morph_still_casts_face_down(axis: ProhibitionAxis) {
         obj.face_down,
         "CR 708.4: the spell is on the stack face down"
     );
-    assert_eq!(obj.power, Some(2), "CR 708.2a: a face-down spell is a 2/2");
+    assert_eq!(
+        obj.power(Reader::Outside),
+        Some(2),
+        "CR 708.2a: a face-down spell is a 2/2"
+    );
     assert!(
         obj.name.is_empty(),
         "CR 708.2a: a face-down spell has no name"
@@ -12448,8 +12623,8 @@ fn non_morph_under_name_prohibition_not_castable() {
             core_types: vec![CoreType::Creature],
             subtypes: vec!["Beast".to_string()],
         };
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
         obj.mana_cost = ManaCost::generic(2);
         id
     };
@@ -12493,7 +12668,7 @@ fn morph_casts_face_down_under_multiple_name_prohibitions() {
         let morph = add_face_down_castable_to_hand(
             &mut state,
             PlayerId(0),
-            crate::types::keywords::Keyword::Morph(ManaCost::generic(4)),
+            crate::types::keywords::Keyword::morph(ManaCost::generic(4)),
             ManaCost::generic(5),
         );
         add_mana(&mut state, PlayerId(0), ManaType::Colorless, 5);
@@ -12562,7 +12737,11 @@ fn morph_casts_face_down_under_multiple_name_prohibitions() {
         obj.face_down,
         "CR 708.4: the spell is face down on the stack"
     );
-    assert_eq!(obj.power, Some(2), "CR 708.2a: a face-down spell is a 2/2");
+    assert_eq!(
+        obj.power(Reader::Outside),
+        Some(2),
+        "CR 708.2a: a face-down spell is a 2/2"
+    );
     assert!(
         obj.name.is_empty(),
         "CR 708.2a: a face-down spell has no name"
@@ -12608,30 +12787,79 @@ fn fodder_multiset_frames(
     (before, after)
 }
 
-/// CR 732.2a / CR 111.3 / CR 707.2: `derived_fodder_class` is the ONE-CLASS gate that gives the
-/// boundary `Tokens` mint its per-cycle fodder count k. It returns `Some((class, k))` for a period
-/// whose new battlefield objects are all one homogeneous class, and `None` otherwise (a
-/// heterogeneous multi-fodder shape ⇒ no `Tokens` stash ⇒ no mint from an unrepresentative profile).
+/// The per-class member counts `derived_fodder_classes` reports for a pair.
+fn class_counts(before: &GameState, after: &GameState) -> Option<Vec<u32>> {
+    derived_fodder_classes(before, after)
+        .map(|classes| classes.into_iter().map(|(_, k)| k).collect())
+}
+
+/// One token copy of `profile` for `owner`, through the production copy-token batch.
+fn mint_copy(
+    state: &mut GameState,
+    owner: PlayerId,
+    profile: &crate::types::ability::CopiableValues,
+) {
+    let batch = crate::types::game_state::PendingCopyTokenBatch {
+        owner,
+        count: 1,
+        copy: Box::new(crate::types::proposed_event::CopyTokenSpec {
+            blocking_attacker: None,
+            blocking_choice: Default::default(),
+            values: Box::new(profile.clone()),
+            display: crate::game::game_object::DisplayIdentity {
+                display_source: crate::game::game_object::DisplaySource::Token,
+                ..Default::default()
+            },
+            extra_keywords: vec![],
+            additional_modifications: vec![],
+            tapped: false,
+            enters_attacking: false,
+            attack_request: crate::types::proposed_event::TokenAttackRequest::Unspecified,
+            sacrifice_at: None,
+            source_id: ObjectId(0),
+            controller: owner,
+            donor: None,
+            double_faced: None,
+        }),
+    };
+    let mut events = Vec::new();
+    crate::game::effects::token_copy::drive_copy_token_batches(
+        state,
+        std::collections::VecDeque::from([batch]),
+        crate::types::ability::EffectKind::CopyTokenOf,
+        ObjectId(0),
+        &mut events,
+    );
+}
+
+/// CR 732.2a / CR 111.3 / CR 707.2: `derived_fodder_classes` groups a period's new battlefield
+/// objects into homogeneous classes, each with its member count k.
 ///
 /// HOMOGENEITY IS A CONJUNCTION and each conjunct has its own row: `fodder_content_eq` (A-2) and
 /// `intrinsic_copiable_values` (A-2b). A-1 is the positive; A-2c is the fail-closed reconciliation.
 ///
-/// REVERT-FAILING assertions: **A-1** restore `if new_ids.next().is_some() { return None }` ⇒ k=2
-/// returns `None`; **A-2** delete the `fodder_content_eq` conjunct ⇒ the counter-differing pair
-/// returns `Some((class, 2))` (`CopiableValues` carries no counters field, so the other conjunct
-/// cannot red it); **A-2b** delete the `intrinsic_copiable_values` conjunct ⇒ the
-/// `base_card_types`-differing pair returns `Some((class, 2))`; **A-2c** delete the `.then_some`
-/// reconciliation ⇒ the torn frame returns `Some((class, 1))`. Each ⇒ FAILS.
+/// REVERT-FAILING assertions: **A-2** delete the `fodder_content_eq` conjunct ⇒ the
+/// counter-differing pair is one class of 2 (`CopiableValues` carries no counters field, so the
+/// other conjunct cannot red it); **A-2b** delete the `intrinsic_copiable_values` conjunct ⇒ the
+/// `base_card_types`-differing pair is one class of 2; **A-2c** skip a torn id ⇒ the torn frame
+/// reports one class of 1. Each ⇒ FAILS.
+///
+/// The double-faced conjunct's rows: A-1b here, and A-2d / A-2e / A-2f in the sibling tests
+/// below. **A-2d/A-2e/A-2f** delete the double-faced conjunct ⇒ `Some((class, 2))`; **A-2f**
+/// checking only the representative ⇒ the second-member order returns `Some`; **A-1b** a raw
+/// `back_face.is_some()` conjunct ⇒ `None`.
 #[test]
-fn derived_fodder_class_is_one_class_multiset_gate() {
+fn derived_fodder_classes_group_a_multiset_by_class() {
     // A-1 (positive) — a homogeneous k=2 period classifies AND reports k.
     let (before, after) = fodder_multiset_frames(|_, _, _| {});
-    let derived = derived_fodder_class(&before, &after);
+    let derived = derived_fodder_classes(&before, &after);
     assert!(
-        derived.is_some(),
-        "A-1: a homogeneous two-object period is a certifiable fodder multiset; got {derived:?}"
+        derived.as_ref().is_some_and(|classes| classes.len() == 1),
+        "A-1: a homogeneous two-object period is one fodder class; got {derived:?}"
     );
-    let (class, k) = derived.expect("asserted Some above");
+    let (class, k) = derived
+        .and_then(|classes| classes.into_iter().next())
+        .expect("asserted one class above");
     assert_eq!(
         k, 2,
         "A-1: the reported per-cycle count IS the member count"
@@ -12652,8 +12880,8 @@ fn derived_fodder_class_is_one_class_multiset_gate() {
         Zone::Battlefield,
     );
     assert!(
-        derived_fodder_class(&single_before, &single_after)
-            .is_some_and(|(o, k)| o.id == lone && k == 1),
+        derived_fodder_classes(&single_before, &single_after)
+            .is_some_and(|classes| matches!(classes.as_slice(), [(o, 1)] if o.id == lone)),
         "A-1 reach-guard: one new battlefield object ⇒ that class with k == 1"
     );
 
@@ -12669,13 +12897,14 @@ fn derived_fodder_class_is_one_class_multiset_gate() {
             .objects
             .get_mut(&b)
             .expect("fixture object b exists")
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Stun, 1);
     });
-    assert!(
-        derived_fodder_class(&before, &after).is_none(),
-        "A-2: a counter-differing pair is NOT one fodder class (delete the `fodder_content_eq` \
-         conjunct and this flips to Some)"
+    assert_eq!(
+        class_counts(&before, &after),
+        Some(vec![1, 1]),
+        "A-2: a counter-differing pair is two fodder classes (delete the `fodder_content_eq` \
+         conjunct and this is one class of 2)"
     );
 
     // A-2b (matched negative, COPIABLE axis) — the pair the OLD, content-only predicate would
@@ -12710,10 +12939,11 @@ fn derived_fodder_class_is_one_class_multiset_gate() {
              so only the `CopiableValues` conjunct can refuse them"
         );
     }
-    assert!(
-        derived_fodder_class(&before, &after).is_none(),
-        "A-2b: members differing on what the MINT copies are not one class (delete the \
-         `intrinsic_copiable_values` conjunct and this flips to Some)"
+    assert_eq!(
+        class_counts(&before, &after),
+        Some(vec![1, 1]),
+        "A-2b: members differing in copiable values are two classes (delete the \
+         `intrinsic_copiable_values` conjunct and this is one class of 2)"
     );
 
     // A-2c (fail-closed reconciliation) — a torn frame: a battlefield id with no `objects` entry
@@ -12733,9 +12963,391 @@ fn derived_fodder_class_is_one_class_multiset_gate() {
         "A-2c reach-guard: the torn id must genuinely have no `objects` entry"
     );
     assert!(
-        derived_fodder_class(&torn_before, &torn_after).is_none(),
-        "A-2c: a torn frame is refused, not under-counted (delete the `.then_some` \
-         reconciliation and this returns Some((class, 1)))"
+        derived_fodder_classes(&torn_before, &torn_after).is_none(),
+        "A-2c: a torn frame is refused, not under-counted"
+    );
+
+    // A-1b (positive, stored-face axis) — token copies of a Room and of a preparation creature
+    // carry their stored face as a copiable value (CR 709.5b, CR 722.2b), and the mint writes it
+    // into every token it makes, so the class is admitted although every member has a
+    // `back_face`. Sources: Bottomless Pool // Locker Room ("Enchantment — Room") and Adventurous
+    // Eater // Have a Bite (a Human Warlock 3/2 whose prepare spell is a sorcery). Each source is
+    // in `before`; `after` mints two copies of one source through the production fodder mint.
+    let mut stored_face_before = GameState::new_two_player(7);
+    let room = create_object(
+        &mut stored_face_before,
+        CardId(5),
+        PlayerId(0),
+        "Bottomless Pool".to_string(),
+        Zone::Battlefield,
+    );
+    {
+        let obj = stored_face_before
+            .objects
+            .get_mut(&room)
+            .expect("the Room source exists");
+        obj.card_types = CardType {
+            supertypes: vec![],
+            core_types: vec![CoreType::Enchantment],
+            subtypes: vec!["Room".to_string()],
+        };
+        obj.base_card_types = obj.card_types.clone();
+        obj.back_face = Some(BackFaceData {
+            name: "Locker Room".to_string(),
+            card_types: obj.card_types.clone(),
+            layout_kind: Some(crate::types::card::LayoutKind::Split),
+            ..Default::default()
+        });
+    }
+    let prepare = create_object(
+        &mut stored_face_before,
+        CardId(6),
+        PlayerId(0),
+        "Adventurous Eater".to_string(),
+        Zone::Battlefield,
+    );
+    {
+        let obj = stored_face_before
+            .objects
+            .get_mut(&prepare)
+            .expect("the preparation source exists");
+        obj.card_types = CardType {
+            supertypes: vec![],
+            core_types: vec![CoreType::Creature],
+            subtypes: vec!["Human".to_string(), "Warlock".to_string()],
+        };
+        obj.base_card_types = obj.card_types.clone();
+        obj.set_power(Some(3));
+        obj.set_toughness(Some(2));
+        obj.set_copiable_base_power(Some(3));
+        obj.set_copiable_base_toughness(Some(2));
+        obj.back_face = Some(BackFaceData {
+            name: "Have a Bite".to_string(),
+            card_types: CardType {
+                supertypes: vec![],
+                core_types: vec![CoreType::Sorcery],
+                subtypes: vec![],
+            },
+            layout_kind: Some(crate::types::card::LayoutKind::Prepare),
+            ..Default::default()
+        });
+    }
+    let copies_of = |source: ObjectId| {
+        let mut after = stored_face_before.clone();
+        let profile =
+            crate::game::printed_cards::intrinsic_copiable_values(&after.objects[&source]);
+        for _ in 0..2 {
+            mint_copy(&mut after, PlayerId(0), &profile);
+        }
+        let minted = minted_battlefield_ids(&stored_face_before, &after);
+        assert_eq!(
+            minted.len(),
+            2,
+            "A-1b reach-guard: the mint made two copies"
+        );
+        for id in &minted {
+            let member = &after.objects[id];
+            assert!(
+                member.back_face.is_some(),
+                "A-1b reach-guard: the copy carries the stored face, so a raw \
+                 `back_face.is_some()` conjunct would refuse the class"
+            );
+            assert!(
+                crate::game::transform::stored_double_face(member).is_none(),
+                "A-1b reach-guard: the stored face is not an other face"
+            );
+        }
+        class_counts(&stored_face_before, &after)
+    };
+    let (room_class, prepare_class) = (copies_of(room), copies_of(prepare));
+    assert!(
+        room_class == Some(vec![2]) && prepare_class == Some(vec![2]),
+        "A-1b: Room-copy and prepare-copy classes are admitted with k == 2 (a raw \
+         `back_face.is_some()` conjunct refuses both; dropping the Room gate refuses the Room \
+         class); got Room {room_class:?}, prepare {prepare_class:?}"
+    );
+}
+
+/// One Incubator token from the production `incubate::resolve` (`Effect::Incubate`, the effect
+/// Blighted Burgeoning's "incubate 2" resolves to), then `turn` on it, then a full layer flush.
+/// Returns the new Incubator's id.
+fn add_incubator(
+    state: &mut GameState,
+    count: i32,
+    turn: &impl Fn(&mut GameState, ObjectId),
+) -> ObjectId {
+    let earlier: Vec<ObjectId> = state.battlefield.iter().copied().collect();
+    let mut events = Vec::new();
+    crate::game::effects::incubate::resolve(
+        state,
+        &ResolvedAbility::new(
+            Effect::Incubate {
+                count: QuantityExpr::Fixed { value: count },
+            },
+            vec![],
+            ObjectId(99),
+            PlayerId(0),
+        ),
+        &mut events,
+    )
+    .expect("incubate resolves");
+    crate::game::layers::mark_layers_full(state);
+    crate::game::layers::flush_layers(state);
+    let incubator = *state
+        .battlefield
+        .iter()
+        .find(|id| !earlier.contains(id))
+        .expect("incubate created an Incubator token");
+    turn(state, incubator);
+    crate::game::layers::mark_layers_full(state);
+    crate::game::layers::flush_layers(state);
+    incubator
+}
+
+/// The `turn` that transforms an Incubator token, as its "{2}: Transform this token." does.
+fn transform_incubator(state: &mut GameState, incubator: ObjectId) {
+    let mut events = Vec::new();
+    crate::game::transform::transform_permanent(state, incubator, &mut events)
+        .expect("CR 111.10i: an Incubator token is a double-faced token and can transform");
+}
+
+/// Two Incubator tokens, each made by [`add_incubator`] with `count` +1/+1 counters and then
+/// `turn`, plus the `before` frame they are diffed against. The Incubator counterpart of
+/// [`fodder_multiset_frames`], with the same reach guard.
+fn incubator_fodder_frames(
+    count: i32,
+    turn: impl Fn(&mut GameState, ObjectId),
+) -> (GameState, GameState) {
+    let before = GameState::new_two_player(7);
+    let mut after = before.clone();
+    add_incubator(&mut after, count, &turn);
+    add_incubator(&mut after, count, &turn);
+    assert_eq!(
+        minted_battlefield_ids(&before, &after).len(),
+        2,
+        "reach-guard: the fixture must mint exactly two Incubator tokens"
+    );
+    (before, after)
+}
+
+/// Non-vacuity guard shared by the Incubator rows: the two minted members are equal under both
+/// pre-existing conjuncts, so only the double-faced conjunct can refuse them.
+fn assert_only_the_double_faced_conjunct_can_refuse(
+    row: &str,
+    before: &GameState,
+    after: &GameState,
+) {
+    let minted = minted_battlefield_ids(before, after);
+    let (a, b) = (&after.objects[&minted[0]], &after.objects[&minted[1]]);
+    assert!(
+        crate::analysis::resource::fodder_content_eq(a, b)
+            && crate::game::printed_cards::intrinsic_copiable_values(a)
+                == crate::game::printed_cards::intrinsic_copiable_values(b),
+        "{row} non-vacuity: the members are equal under `fodder_content_eq` and \
+         `intrinsic_copiable_values`"
+    );
+}
+
+/// A-2d, CR 732.2a + CR 111.10i + CR 712.8e: a class of transformed Incubator tokens is refused.
+/// Each member shows its Phyrexian face and stores its Incubator face in `back_face`; the mint
+/// copies only the Phyrexian face's values, so a minted token would be a single-faced 0/0 with
+/// no Incubator face, which is not what performing the loop yields. Nearest printed board:
+/// Blighted Burgeoning's "incubate 2", each token transformed by its own "{2}: Transform this
+/// token."
+///
+/// Revert-failing: delete the double-faced conjunct ⇒ `Some((class, 2))`.
+#[test]
+fn derived_fodder_classes_refuse_transformed_incubator_tokens() {
+    let (before, after) = incubator_fodder_frames(2, transform_incubator);
+    for id in minted_battlefield_ids(&before, &after) {
+        let member = &after.objects[&id];
+        assert!(
+            member.transformed,
+            "A-2d reach-guard: the member transformed"
+        );
+        assert_eq!(
+            member.back_face.as_ref().map(|face| face.name.as_str()),
+            Some("Incubator"),
+            "A-2d reach-guard: the stored face is the Incubator face"
+        );
+        assert!(
+            crate::game::transform::stored_double_face(member).is_some(),
+            "A-2d reach-guard: the member is double-faced"
+        );
+    }
+    assert_only_the_double_faced_conjunct_can_refuse("A-2d", &before, &after);
+    let derived = class_counts(&before, &after);
+    assert!(
+        derived.is_none(),
+        "A-2d: transformed Incubator tokens are not a fodder class the mint can reproduce; got \
+         {derived:?}"
+    );
+}
+
+/// A-2e, the deliberate over-refusal recorded in `derived_fodder_classes`'s doc: a class of
+/// front-face-up Incubator tokens is refused too, although the predefined-token payload gives
+/// each minted Incubator the same Phyrexian back face. The gate does not ask which mint source
+/// supplies a face; refusing only leaves the loop to be played out (CR 732.2a). Nearest printed
+/// board: Blighted Burgeoning's "incubate 2".
+///
+/// Revert-failing: delete the double-faced conjunct ⇒ `Some((class, 2))`.
+#[test]
+fn derived_fodder_classes_refuse_front_face_up_incubator_tokens() {
+    let (before, after) = incubator_fodder_frames(2, |_, _| {});
+    for id in minted_battlefield_ids(&before, &after) {
+        let member = &after.objects[&id];
+        assert!(
+            !member.transformed,
+            "A-2e reach-guard: the member is front face up"
+        );
+        assert_eq!(
+            member.back_face.as_ref().map(|face| face.name.as_str()),
+            Some("Phyrexian Token"),
+            "A-2e reach-guard: the stored face is the Phyrexian face"
+        );
+        assert!(
+            crate::game::transform::stored_double_face(member).is_some(),
+            "A-2e reach-guard: the member is double-faced"
+        );
+    }
+    assert_only_the_double_faced_conjunct_can_refuse("A-2e", &before, &after);
+    let derived = class_counts(&before, &after);
+    assert!(
+        derived.is_none(),
+        "A-2e: a front-face-up Incubator class is refused (the documented fail-closed choice); \
+         got {derived:?}"
+    );
+}
+
+/// A-2f, the "any member" quantifier: `object_content_eq` does not compare `back_face`, so a
+/// pair that differs only in one member's stored other face passes both pre-existing
+/// conjuncts. The face is placed once on the representative and once on the second member.
+/// Synthetic shape: no board at this base gives two members that differ only in `back_face`;
+/// the nearest printed shape is a double-faced token copy of Kessig Prowler // Sinuous Predator
+/// beside a single-faced token with the same front face.
+///
+/// Revert-failing: check only the representative ⇒ the second-member order returns
+/// `Some((class, 2))`; delete the double-faced conjunct ⇒ both orders return `Some`.
+#[test]
+fn derived_fodder_classes_refuse_a_double_faced_member_in_either_position() {
+    let verdict_with_face_on = |on_representative: bool| {
+        let (before, after) = fodder_multiset_frames(|state, a, b| {
+            let target = if on_representative { a } else { b };
+            state
+                .objects
+                .get_mut(&target)
+                .expect("fixture member exists")
+                .back_face = Some(BackFaceData {
+                name: "Sinuous Predator".to_string(),
+                layout_kind: Some(crate::types::card::LayoutKind::Transform),
+                ..Default::default()
+            });
+        });
+        let row = if on_representative {
+            "A-2f (representative)"
+        } else {
+            "A-2f (second member)"
+        };
+        let minted = minted_battlefield_ids(&before, &after);
+        let faced = minted
+            .iter()
+            .filter(|id| crate::game::transform::stored_double_face(&after.objects[id]).is_some())
+            .count();
+        assert_eq!(
+            faced, 1,
+            "{row} reach-guard: exactly one member is double-faced"
+        );
+        assert_eq!(
+            after.objects[&minted[0]].back_face.is_some(),
+            on_representative,
+            "{row} reach-guard: the face is on the intended member"
+        );
+        assert_only_the_double_faced_conjunct_can_refuse(row, &before, &after);
+        class_counts(&before, &after)
+    };
+    let (on_representative, on_second) = (verdict_with_face_on(true), verdict_with_face_on(false));
+    assert!(
+        on_representative.is_none() && on_second.is_none(),
+        "A-2f: a double-faced member refuses the class in either position; got representative \
+         {on_representative:?}, second member {on_second:?}"
+    );
+}
+
+/// V2, CR 732.2a at the offer: a period that mints one counterless transformed Incubator token
+/// no longer certifies through the fodder-growth cover, which the base admitted. Each member has
+/// no counters and no abilities, so the cover's inertness check passes it, and only the
+/// double-faced conjunct routes the period to the no-mint cover. The frames are composed without
+/// a state-based-action check; in play the 0/0 members need an anthem such as Sculpted
+/// Perfection ("Phyrexians you control get +1/+1."), and the nearest printed producer is Chrome
+/// Host Seedshark ("Whenever you cast a noncreature spell, incubate X, where X is that spell's
+/// mana value.") with a mana-value-0 noncreature spell such as Lotus Petal.
+///
+/// Positive control in the same test: the same three frames over Saproling tokens certify.
+///
+/// Revert-failing: delete the double-faced conjunct ⇒ the Incubator frames certify
+/// (`FodderGrowth`).
+#[test]
+fn object_growth_offer_refuses_counterless_transformed_incubator_tokens() {
+    fn frames(add: impl Fn(&mut GameState)) -> [GameState; 3] {
+        let s0 = GameState::new_two_player(7);
+        let mut s1 = s0.clone();
+        add(&mut s1);
+        let mut s2 = s1.clone();
+        add(&mut s2);
+        [s0, s1, s2]
+    }
+
+    let [s0, s1, s2] = frames(|state| {
+        let id = create_object(
+            state,
+            CardId(0),
+            PlayerId(0),
+            "Saproling".to_string(),
+            Zone::Battlefield,
+        );
+        let obj = state.objects.get_mut(&id).expect("the Saproling exists");
+        obj.is_token = true;
+        obj.card_types = CardType {
+            supertypes: vec![],
+            core_types: vec![CoreType::Creature],
+            subtypes: vec!["Saproling".to_string()],
+        };
+        obj.base_card_types = obj.card_types.clone();
+        obj.set_power(Some(1));
+        obj.set_toughness(Some(1));
+        obj.set_copiable_base_power(Some(1));
+        obj.set_copiable_base_toughness(Some(1));
+    });
+    let saprolings = certify_object_growth_frames_for_tests([&s0, &s1, &s2], &[], PlayerId(0));
+    assert!(
+        saprolings.certifies(),
+        "positive control: a Saproling period certifies; got {saprolings:?}"
+    );
+
+    let [s0, s1, s2] = frames(|state| {
+        add_incubator(state, 0, &transform_incubator);
+    });
+    let minted = minted_battlefield_ids(&s0, &s1);
+    assert_eq!(minted.len(), 1, "reach-guard: the period mints one token");
+    let member = &s1.objects[&minted[0]];
+    assert!(
+        member.transformed
+            && member.counters(Reader::Outside).is_empty()
+            && crate::game::transform::stored_double_face(member).is_some(),
+        "reach-guard: the member is a counterless transformed Incubator token"
+    );
+    let incubators = certify_object_growth_frames_for_tests([&s0, &s1, &s2], &[], PlayerId(0));
+    assert!(
+        !incubators.certifies(),
+        "V2: a counterless transformed Incubator period is not offered as a shortcut; got \
+         {incubators:?}"
+    );
+    // V5: the one-member (k == 1) class is refused, which is what routes the period away from
+    // the fodder-growth cover.
+    let one_member = class_counts(&s0, &s1);
+    assert!(
+        one_member.is_none(),
+        "V5: a lone transformed Incubator token is not a fodder class; got {one_member:?}"
     );
 }
 
@@ -12906,6 +13518,191 @@ fn academy_loremaster_may_slot_is_withheld_when_the_announcer_is_not_the_propose
     }
 }
 
+/// CR 732.2a + CR 608.2h: the pending entry publishes a may gate only when its
+/// linked pool on the probed board holds an eligible creature.
+#[test]
+fn lazav_clue_pending_entry_reads_later_link() {
+    use crate::analysis::decision_template::{ChoicePoint, DecisionSlot};
+    use crate::game::scenario::{GameRunner, P1};
+    use crate::game::scenario_db::GameScenarioDbExt;
+    use crate::types::keywords::Keyword;
+
+    fn clues(state: &GameState) -> Vec<ObjectId> {
+        state
+            .battlefield
+            .iter()
+            .copied()
+            .filter(|id| {
+                let obj = &state.objects[id];
+                obj.controller == P0 && obj.is_token && obj.name == "Clue"
+            })
+            .collect()
+    }
+
+    #[track_caller]
+    fn priority(state: &GameState, depth: usize) {
+        assert!(
+            matches!(state.waiting_for, WaitingFor::Priority { player: P0 }),
+            "{:?}",
+            state.waiting_for
+        );
+        assert_eq!(state.stack.len(), depth);
+    }
+
+    #[track_caller]
+    fn pins(state: &GameState, trigger: &StackEntry) -> Option<EntryPinSlots> {
+        if let Some(active) = &state.resolving_stack_entry {
+            panic!(
+                "probing {:?} while {:?} from {:?} is resolving",
+                trigger.id, active.id, active.source_id
+            );
+        }
+        entry_publishes_pin_slots(state, trigger, P0)
+    }
+
+    // CR 117.4: resolve exactly one entry. Inspector and Resonator
+    // can each leave a new entry at the same stack depth.
+    #[track_caller]
+    fn pass_round(r: &mut GameRunner) {
+        for player in [P0, P1] {
+            assert_eq!(r.state().waiting_for, WaitingFor::Priority { player });
+            r.act(GameAction::PassPriority).unwrap();
+        }
+    }
+
+    let db = crate::test_support::shared_card_db();
+    let mut game = GameScenario::new();
+    game.at_phase(Phase::PreCombatMain)
+        .with_library_top(P0, &["Plains", "Plains"])
+        .with_cards_in_hand(P0, &["Island", "Island"]);
+    for _ in 0..5 {
+        game.add_basic_land(P0, ManaColor::White);
+    }
+    let lazav = game.add_real_card(P0, "Lazav, Wearer of Faces", Zone::Battlefield, db);
+    let resonator = game.add_real_card(P0, "Strionic Resonator", Zone::Battlefield, db);
+    let inspector = game.add_real_card(P0, "Thraben Inspector", Zone::Hand, db);
+    let land = game.add_real_card(P1, "Plains", Zone::Graveyard, db);
+    let riddler = game.add_real_card(P1, "Quantum Riddler", Zone::Graveyard, db);
+    let mut r = game.build();
+    r.cast(inspector).commit();
+    pass_round(&mut r);
+    priority(r.state(), 1);
+    assert_eq!(r.state().stack[0].source_id, inspector);
+    pass_round(&mut r);
+    priority(r.state(), 0);
+    let [clue] = clues(r.state())[..] else {
+        panic!("expected the Inspector's Clue")
+    };
+
+    r.advance_to_combat();
+    r.declare_attackers(&[(lazav, AttackTarget::Player(P1))])
+        .unwrap();
+    assert!(matches!(
+        r.state().waiting_for,
+        WaitingFor::TriggerTargetSelection { player: P0, .. }
+    ));
+    r.act(GameAction::SelectTargets {
+        targets: vec![TargetRef::Object(land)],
+    })
+    .unwrap();
+    priority(r.state(), 1);
+    let attack = r.state().stack[0].id;
+
+    let activate = |source_id| GameAction::ActivateAbility {
+        source_id,
+        ability_index: 0,
+        payment_mode: CastPaymentMode::Auto,
+    };
+    r.act(activate(clue)).unwrap();
+    priority(r.state(), 3);
+    assert!(!r.state().battlefield.contains(&clue));
+    assert_eq!(r.state().stack[1].source_id, clue);
+    let trigger = &r.state().stack[2];
+    assert_eq!(trigger.source_id, lazav);
+    assert!(matches!(
+        trigger.kind,
+        StackEntryKind::TriggeredAbility { .. }
+    ));
+    let sacrifice = trigger.id;
+    assert!(pins(r.state(), trigger).is_none());
+
+    let finish = |r: &mut GameRunner, total_clues| {
+        priority(r.state(), 2);
+        assert_eq!(r.state().stack[1].source_id, clue);
+        assert_eq!(r.state().players[0].hand.len(), 2);
+        pass_round(r);
+        priority(r.state(), 1);
+        assert_eq!(r.state().players[0].hand.len(), 3);
+        assert_eq!(r.state().stack[0].id, attack);
+        pass_round(r);
+        priority(r.state(), 0);
+        assert_eq!(r.state().objects[&land].zone, Zone::Exile);
+        assert_eq!(clues(r.state()).len(), total_clues);
+    };
+    let mut early = GameRunner::from_state(r.state().clone());
+    pass_round(&mut early);
+    finish(&mut early, 1);
+
+    // CR 707.10b + CR 707.10c: the copy targets Riddler and has the
+    // same source as the still-pending attack trigger.
+    r.act(activate(resonator)).unwrap();
+    assert!(matches!(
+        r.state().waiting_for,
+        WaitingFor::TargetSelection { player: P0, .. }
+    ));
+    r.act(GameAction::ChooseTarget {
+        target: Some(TargetRef::Object(attack)),
+    })
+    .unwrap();
+    priority(r.state(), 4);
+    assert!(r.state().objects[&resonator].tapped);
+    assert_eq!(
+        r.state().stack[3].ability().unwrap().targets,
+        [TargetRef::Object(attack)]
+    );
+    pass_round(&mut r);
+    assert!(
+        matches!(
+            r.state().waiting_for,
+            WaitingFor::CopyRetarget { player: P0, .. }
+        ),
+        "{:?}",
+        r.state().waiting_for
+    );
+    r.act(GameAction::ChooseTarget {
+        target: Some(TargetRef::Object(riddler)),
+    })
+    .unwrap();
+    priority(r.state(), 4);
+    pass_round(&mut r);
+    priority(r.state(), 3);
+    assert_eq!(r.state().objects[&riddler].zone, Zone::Exile);
+    assert_eq!(clues(r.state()).len(), 1);
+    let trigger = &r.state().stack[2];
+    assert_eq!(trigger.id, sacrifice);
+    let slots = pins(r.state(), trigger).expect("late link enables the copy");
+    let source = object_decision_source(r.state(), lazav).unwrap();
+    assert_eq!(
+        slots.may,
+        Some(DecisionSlot::first(source, ChoicePoint::MayGate))
+    );
+    assert!(slots.target.is_none());
+    assert!(slots.legal_targets.is_empty());
+
+    pass_round(&mut r);
+    assert!(
+        matches!(r.state().waiting_for, WaitingFor::OptionalEffectChoice { player: P0, source_id, .. } if source_id == lazav)
+    );
+    r.act(GameAction::DecideOptionalEffect { accept: true })
+        .unwrap();
+    let copy = &r.state().objects[&lazav];
+    assert_eq!(copy.name, "Quantum Riddler");
+    assert_eq!(copy.power(Reader::Outside), Some(4));
+    assert_eq!(copy.toughness(Reader::Outside), Some(6));
+    assert!(copy.has_keyword(&Keyword::Flying));
+    finish(&mut r, 2);
+}
+
 /// CR 602.2b + CR 601.2h: a reversed activation commits none of its attempt's
 /// lifecycle facts. An ordinary (`Applied`) outermost boundary hands its frame to
 /// the prospective consumer — `Some`, even when empty — while a reversal
@@ -13015,4 +13812,871 @@ fn a_reversed_activation_discards_its_lifecycle_frame() {
         !reversed.has_outer_lifecycle_facts(),
         "a reversal must discard its lifecycle frame"
     );
+}
+
+// ---------------------------------------------------------------------------
+// CR 701.18b + CR 305.2a: playing a land during resolution
+// (`resolution_land_play_is_legal` / `play_land_during_resolution`)
+// ---------------------------------------------------------------------------
+
+/// P0's main phase with a NON-empty stack (the resolving ability's stand-in) and
+/// an exiled land owned by P0. The special action would refuse here (CR 305.1:
+/// empty stack); a play during resolution has no such gate.
+fn resolution_land_play_board() -> (GameState, ObjectId) {
+    let mut state = setup_game_at_main_phase();
+    state.stack.push_back(no_op_stack_entry(7_901, PlayerId(0)));
+    let land = create_object(
+        &mut state,
+        CardId(7_902),
+        PlayerId(0),
+        "Exiled Land".to_string(),
+        Zone::Exile,
+    );
+    let obj = state.objects.get_mut(&land).unwrap();
+    obj.card_types.core_types.push(CoreType::Land);
+    obj.base_card_types = obj.card_types.clone();
+    (state, land)
+}
+
+/// A1 — CR 305.2a + CR 116.2a + CR 110.2a: a land played during resolution enters
+/// from the zone it was in, under the player's control, and counts as the turn's
+/// land play.
+#[test]
+fn play_land_during_resolution_enters_from_exile_and_counts_the_play() {
+    let (mut state, land) = resolution_land_play_board();
+    assert!(
+        !state.stack.is_empty(),
+        "reach-guard: the stack is not empty"
+    );
+    assert!(resolution_land_play_is_legal(&state, PlayerId(0), land));
+    let mut events = Vec::new();
+    let commit = play_land_during_resolution(&mut state, PlayerId(0), land, &mut events);
+    assert_eq!(commit, Some(LandPlayCommit::Entered));
+    let obj = &state.objects[&land];
+    assert_eq!(obj.zone, Zone::Battlefield);
+    assert!(!obj.face_down);
+    assert_eq!(obj.controller, PlayerId(0));
+    assert_eq!(state.lands_played_this_turn, 1);
+    assert_eq!(state.players[0].lands_played_this_turn, 1);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        GameEvent::LandPlayed {
+            object_id,
+            player_id: PlayerId(0),
+            from_zone: Zone::Exile,
+            ..
+        } if *object_id == land
+    )));
+}
+
+/// A2 — CR 305.2b: at the allowance the instruction is ignored; an additional
+/// land drop (CR 305.2) restores it.
+#[test]
+fn play_land_during_resolution_is_ignored_at_the_allowance() {
+    let (mut state, land) = resolution_land_play_board();
+    state.lands_played_this_turn = 1;
+    state.players[0].lands_played_this_turn = 1;
+    assert!(!resolution_land_play_is_legal(&state, PlayerId(0), land));
+    let mut events = Vec::new();
+    assert_eq!(
+        play_land_during_resolution(&mut state, PlayerId(0), land, &mut events),
+        None
+    );
+    assert_eq!(state.objects[&land].zone, Zone::Exile);
+    assert_eq!(state.lands_played_this_turn, 1);
+    assert!(events.is_empty());
+
+    // Hostile sibling: one additional land drop makes the same play legal.
+    let source = create_object(
+        &mut state,
+        CardId(7_903),
+        PlayerId(0),
+        "Extra Drop".to_string(),
+        Zone::Battlefield,
+    );
+    state
+        .objects
+        .get_mut(&source)
+        .unwrap()
+        .static_definitions
+        .push(StaticDefinition::new(StaticMode::AdditionalLandDrop {
+            count: 1,
+        }));
+    assert_eq!(
+        play_land_during_resolution(&mut state, PlayerId(0), land, &mut events),
+        Some(LandPlayCommit::Entered)
+    );
+    assert_eq!(state.objects[&land].zone, Zone::Battlefield);
+    assert_eq!(state.lands_played_this_turn, 2);
+}
+
+/// A3 — CR 305.3: a player can't play a land if it isn't their turn; CR 805.4c:
+/// a teammate may during the team's turn.
+#[test]
+fn play_land_during_resolution_requires_the_players_turn() {
+    let (mut state, land) = resolution_land_play_board();
+    state.active_player = PlayerId(1);
+    assert!(!resolution_land_play_is_legal(&state, PlayerId(0), land));
+    let mut events = Vec::new();
+    assert_eq!(
+        play_land_during_resolution(&mut state, PlayerId(0), land, &mut events),
+        None
+    );
+    assert_eq!(state.objects[&land].zone, Zone::Exile);
+    assert_eq!(state.lands_played_this_turn, 0);
+
+    // CR 805.4c: under shared team turns, with P0's teammate active, P0 may
+    // still play a land during the team's turn.
+    let mut team = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+    team.turn_number = 2;
+    team.phase = Phase::PreCombatMain;
+    let teammate = crate::game::topology::team_members(&team, PlayerId(0))
+        .into_iter()
+        .find(|member| *member != PlayerId(0))
+        .expect("P0 has a teammate under Two-Headed Giant");
+    team.active_player = teammate;
+    let team_land = create_object(
+        &mut team,
+        CardId(7_904),
+        PlayerId(0),
+        "Team Land".to_string(),
+        Zone::Exile,
+    );
+    team.objects
+        .get_mut(&team_land)
+        .unwrap()
+        .card_types
+        .core_types
+        .push(CoreType::Land);
+    assert!(resolution_land_play_is_legal(&team, PlayerId(0), team_land));
+}
+
+/// A4 — CR 305.2: a "can't play lands" static refuses the play during resolution.
+#[test]
+fn play_land_during_resolution_respects_cant_play_land() {
+    let (mut state, land) = resolution_land_play_board();
+    assert!(
+        resolution_land_play_is_legal(&state, PlayerId(0), land),
+        "reach-guard: legal before the static exists"
+    );
+    let source = create_object(
+        &mut state,
+        CardId(7_905),
+        PlayerId(0),
+        "Static Source".to_string(),
+        Zone::Battlefield,
+    );
+    state
+        .objects
+        .get_mut(&source)
+        .unwrap()
+        .static_definitions
+        .push(
+            StaticDefinition::new(StaticMode::Other("CantPlayLand".to_string())).affected(
+                TargetFilter::Typed(TypedFilter::default().controller(ControllerRef::You)),
+            ),
+        );
+    assert!(!resolution_land_play_is_legal(&state, PlayerId(0), land));
+    let mut events = Vec::new();
+    assert_eq!(
+        play_land_during_resolution(&mut state, PlayerId(0), land, &mut events),
+        None
+    );
+    assert_eq!(state.objects[&land].zone, Zone::Exile);
+}
+
+/// A5 — CR 712.12: only a modal DFC whose back face is a land offers a land-face
+/// election; a transform DFC with a land back face does not (CR 712.8a).
+#[test]
+fn modal_land_face_election_requires_a_modal_land_back_face() {
+    use crate::types::card::LayoutKind;
+    let mut state = setup_game_at_main_phase();
+    let mut make = |front: CoreType, back: Option<(CoreType, LayoutKind)>| {
+        let id = create_object(
+            &mut state,
+            CardId(7_910),
+            PlayerId(0),
+            "Double Face".to_string(),
+            Zone::Exile,
+        );
+        let obj = state.objects.get_mut(&id).unwrap();
+        obj.card_types.core_types.push(front);
+        obj.back_face = back.map(|(core, layout)| {
+            let mut card_types = CardType::default();
+            card_types.core_types.push(core);
+            BackFaceData {
+                name: "Back Face".to_string(),
+                card_types,
+                layout_kind: Some(layout),
+                ..Default::default()
+            }
+        });
+        obj.clone()
+    };
+    let spell_land = make(CoreType::Instant, Some((CoreType::Land, LayoutKind::Modal)));
+    let land_land = make(CoreType::Land, Some((CoreType::Land, LayoutKind::Modal)));
+    let transform_land = make(
+        CoreType::Enchantment,
+        Some((CoreType::Land, LayoutKind::Transform)),
+    );
+    let spell_spell = make(
+        CoreType::Sorcery,
+        Some((CoreType::Instant, LayoutKind::Modal)),
+    );
+    let single_land = make(CoreType::Land, None);
+    assert!(modal_land_face_election_available(&spell_land));
+    assert!(modal_land_face_election_available(&land_land));
+    assert!(!modal_land_face_election_available(&transform_land));
+    assert!(!modal_land_face_election_available(&spell_spell));
+    assert!(!modal_land_face_election_available(&single_land));
+}
+
+/// CR 732.1b + CR 704.5a + CR 800.4a: a take's record keeps its first and last repetition and every
+/// seat that lost and left in between, modelled on Phyrexian Altar recurring Gravecrawler beside
+/// Zulaport Cutthroat, where P1 and P2 leave in repetition 5 of six.
+#[test]
+fn elide_middle_repetitions_keeps_the_ends_and_each_departure_between() {
+    let marker = |repetition| GameEvent::ShortcutRepetition {
+        controller: P0,
+        repetition,
+    };
+    let step = |count| GameEvent::CardsDrawn {
+        player_id: P0,
+        count,
+        hand_slot: None,
+    };
+    let lost = |seat| GameEvent::PlayerLost {
+        player_id: PlayerId(seat),
+        reasons: std::collections::BTreeSet::from([crate::types::events::LossReason::LifeTotal]),
+    };
+    let left = |seat| GameEvent::PlayerEliminated {
+        player_id: PlayerId(seat),
+    };
+    for unchanged in [
+        vec![step(0), lost(1)],
+        vec![step(0), marker(1), step(1)],
+        vec![step(0), marker(1), step(1), lost(1), marker(2), step(2)],
+    ] {
+        let mut events = unchanged.clone();
+        elide_middle_repetitions(&mut events);
+        assert_eq!(events, unchanged);
+    }
+
+    let mut events = vec![step(0)];
+    for repetition in 1..=6 {
+        events.extend([marker(repetition), step(repetition)]);
+        if repetition == 5 {
+            events.extend([lost(1), lost(2), step(50), left(1), left(2)]);
+        }
+    }
+    events.push(step(7));
+    elide_middle_repetitions(&mut events);
+    assert_eq!(
+        events,
+        [
+            step(0),
+            marker(1),
+            step(1),
+            lost(1),
+            lost(2),
+            left(1),
+            left(2),
+            marker(6),
+            step(6),
+            step(7),
+        ]
+    );
+}
+
+/// The resolution land-play board with a spell (sorcery) // land card in exile
+/// instead of a plain land. `back_layout` selects a modal or transform back.
+fn resolution_spell_land_board(
+    back_layout: crate::types::card::LayoutKind,
+) -> (GameState, ObjectId) {
+    let mut state = setup_game_at_main_phase();
+    state.stack.push_back(no_op_stack_entry(7_920, PlayerId(0)));
+    let card = create_object(
+        &mut state,
+        CardId(7_921),
+        PlayerId(0),
+        "Spell Front".to_string(),
+        Zone::Exile,
+    );
+    let obj = state.objects.get_mut(&card).unwrap();
+    obj.card_types.core_types.push(CoreType::Sorcery);
+    obj.base_card_types = obj.card_types.clone();
+    let mut card_types = CardType::default();
+    card_types.core_types.push(CoreType::Land);
+    obj.back_face = Some(BackFaceData {
+        name: "Land Back".to_string(),
+        card_types,
+        layout_kind: Some(back_layout),
+        ..Default::default()
+    });
+    (state, card)
+}
+
+/// Put a P0 permanent carrying a "can't play lands" static (CR 101.2) onto
+/// the battlefield.
+fn add_cant_play_land_static(state: &mut GameState, card_id: u64) {
+    let source = create_object(
+        state,
+        CardId(card_id),
+        PlayerId(0),
+        "Static Source".to_string(),
+        Zone::Battlefield,
+    );
+    state
+        .objects
+        .get_mut(&source)
+        .unwrap()
+        .static_definitions
+        .push(
+            StaticDefinition::new(StaticMode::Other("CantPlayLand".to_string())).affected(
+                TargetFilter::Typed(TypedFilter::default().controller(ControllerRef::You)),
+            ),
+        );
+}
+
+/// B6a — CR 712.12 + CR 305.2a + CR 116.2a: the land back face of a
+/// spell//land modal card is played during resolution by that face, from the
+/// zone it was in, and counts as the turn's land play.
+#[test]
+fn play_land_face_during_resolution_enters_by_its_back_face() {
+    let (mut state, card) = resolution_spell_land_board(crate::types::card::LayoutKind::Modal);
+    let mut events = Vec::new();
+    let commit = play_land_face_during_resolution(&mut state, PlayerId(0), card, &mut events);
+    assert_eq!(commit, Some(LandPlayCommit::Entered));
+    let obj = &state.objects[&card];
+    assert_eq!(obj.zone, Zone::Battlefield);
+    assert_eq!(obj.name, "Land Back");
+    assert!(obj.modal_back_face);
+    assert_eq!(state.lands_played_this_turn, 1);
+    assert_eq!(state.players[0].lands_played_this_turn, 1);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        GameEvent::LandPlayed {
+            object_id,
+            player_id: PlayerId(0),
+            from_zone: Zone::Exile,
+            ..
+        } if *object_id == card
+    )));
+}
+
+/// B6b — CR 712.12 + CR 101.2 + CR 305.2b + CR 305.3: the land face of a
+/// spell//land card may be played during resolution only for a modal land back
+/// face, on the player's turn, with no "can't play lands" prohibition, and
+/// below the allowance.
+#[test]
+fn resolution_back_land_face_play_is_legal_requires_a_modal_land_back_turn_and_allowance() {
+    use crate::types::card::LayoutKind;
+    let (state, card) = resolution_spell_land_board(LayoutKind::Modal);
+    assert!(
+        resolution_back_land_face_play_is_legal(&state, PlayerId(0), card),
+        "positive baseline: a modal land back face on P0's turn below the allowance"
+    );
+    assert!(
+        !resolution_land_play_is_legal(&state, PlayerId(0), card),
+        "the front face itself is not a land (CR 712.8a)"
+    );
+    assert!(
+        !state.objects[&card].modal_back_face,
+        "the probe does not mutate the real object"
+    );
+
+    let (transform, transform_card) = resolution_spell_land_board(LayoutKind::Transform);
+    assert!(
+        !resolution_back_land_face_play_is_legal(&transform, PlayerId(0), transform_card),
+        "a transform land back face is not a modal land face"
+    );
+
+    let mut single = state.clone();
+    single.objects.get_mut(&card).unwrap().back_face = None;
+    assert!(
+        !resolution_back_land_face_play_is_legal(&single, PlayerId(0), card),
+        "a single-faced card has no land face"
+    );
+
+    let mut at_allowance = state.clone();
+    at_allowance.lands_played_this_turn = 1;
+    at_allowance.players[0].lands_played_this_turn = 1;
+    assert!(!resolution_back_land_face_play_is_legal(
+        &at_allowance,
+        PlayerId(0),
+        card
+    ));
+
+    let mut opponents_turn = state.clone();
+    opponents_turn.active_player = PlayerId(1);
+    assert!(!resolution_back_land_face_play_is_legal(
+        &opponents_turn,
+        PlayerId(0),
+        card
+    ));
+
+    let mut prohibited = state.clone();
+    add_cant_play_land_static(&mut prohibited, 7_922);
+    assert!(
+        crate::game::static_abilities::player_has_static_other(
+            &prohibited,
+            PlayerId(0),
+            "CantPlayLand"
+        ),
+        "reach-guard: the prohibition is in force"
+    );
+    assert!(
+        !resolution_back_land_face_play_is_legal(&prohibited, PlayerId(0), card),
+        "CR 101.2: a \"can't play lands\" static refuses the land face"
+    );
+}
+
+/// CR 104.1 + CR 118.12: a finished game retires the staged payment before the
+/// match transition moves to sideboarding.
+#[test]
+fn a_finished_match_retires_the_payment_before_the_transition() {
+    use crate::types::game_state::{GameEnd, ResolutionPaymentTransaction};
+    use crate::types::match_config::MatchType;
+
+    let mut state = GameState::new_two_player(7);
+    state.match_config.match_type = MatchType::Bo3;
+    state.waiting_for = WaitingFor::GameOver { winner: Some(P0) };
+    state.game_end = Some(GameEnd { winner: Some(P0) });
+    state.payment_transaction = Some(Box::new(ResolutionPaymentTransaction {
+        wire_version: 1,
+        owner: P0,
+        root: crate::types::game_state::PaymentTransactionRoot::Resolution(Box::new(
+            ResolvedAbility::new(Effect::NoOp, vec![], ObjectId(1), P0),
+        )),
+        transcript: Vec::new(),
+        base_waiting_for: WaitingFor::Priority { player: P0 },
+        resolving_trigger_context: None,
+        recovered: None,
+    }));
+    let mut result = ActionResult::applied(vec![], state.waiting_for.clone());
+    super::settle_finished_game(&mut state, &mut result);
+    assert!(
+        state.payment_transaction.is_none(),
+        "the terminal transition sees no live payment descriptor"
+    );
+}
+
+/// Park a copy owner for `source` that already lists `created` and has no
+/// batch left to create.
+fn park_completed_copy_owner(state: &mut GameState, source: ObjectId, created: ObjectId) {
+    state
+        .resolution_stack
+        .push_copy_token(crate::types::game_state::PendingCopyTokenResolution {
+            created_ids: vec![created],
+            remaining: std::collections::VecDeque::new(),
+            effect_kind: EffectKind::CopyTokenOf,
+            source_id: source,
+            referent_set: None,
+            offered_batch: crate::types::game_state::OfferedBatchCustody::Settled,
+        });
+}
+
+fn resolution_frame_kinds(state: &GameState) -> Vec<crate::types::resolution::FrameKind> {
+    state
+        .resolution_stack
+        .iter()
+        .map(ResolutionFrame::kind)
+        .collect()
+}
+
+/// The sources of every `EffectResolved{CopyTokenOf}`, in event order.
+fn copy_token_terminals(events: &[GameEvent]) -> Vec<ObjectId> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            GameEvent::EffectResolved {
+                kind: EffectKind::CopyTokenOf,
+                source_id,
+                ..
+            } => Some(*source_id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn battlefield_object(state: &mut GameState, name: &str) -> ObjectId {
+    create_object(
+        state,
+        CardId(1),
+        PlayerId(0),
+        name.to_string(),
+        Zone::Battlefield,
+    )
+}
+
+/// U-R1 (CR 117.2e + CR 614.6): a retired post-replacement drain exposes the
+/// copy owner whose creation it replaced. That ability is still resolving, so
+/// the common priority boundary completes the owner in the same call.
+#[test]
+fn priority_boundary_completes_a_copy_owner_a_retired_drain_exposes() {
+    use crate::types::resolution::FrameKind;
+
+    let mut state = GameState::new_two_player(42);
+    let src = battlefield_object(&mut state, "Producer");
+    let a = battlefield_object(&mut state, "Token A");
+    park_completed_copy_owner(&mut state, src, a);
+    state
+        .resolution_stack
+        .push_post_replacement(PostReplacementDrainStack::default());
+    state.waiting_for = WaitingFor::Priority {
+        player: PlayerId(0),
+    };
+    assert_eq!(
+        resolution_frame_kinds(&state),
+        vec![FrameKind::CopyToken, FrameKind::PostReplacement],
+        "REACH-GUARD: an exhausted drain over the parked copy owner"
+    );
+
+    let mut events = Vec::new();
+    resume_pending_continuation_if_priority(&mut state, &mut events)
+        .expect("the priority boundary resumes");
+
+    assert!(
+        state.resolution_stack.is_empty(),
+        "the exposed owner completes before priority, frames {:?}",
+        resolution_frame_kinds(&state)
+    );
+    assert_eq!(state.last_created_token_ids, vec![a]);
+    assert_eq!(copy_token_terminals(&events), vec![src]);
+}
+
+/// U-R2 (CR 117.2e + CR 614.6): a copy owner over an exhausted drain over the
+/// outer copy owner unwinds in one boundary call, inner owner first.
+#[test]
+fn priority_boundary_unwinds_a_nested_copy_owner_chain() {
+    use crate::types::resolution::FrameKind;
+
+    let mut state = GameState::new_two_player(42);
+    let src_a = battlefield_object(&mut state, "Outer producer");
+    let a = battlefield_object(&mut state, "Token A");
+    let src_b = battlefield_object(&mut state, "Inner producer");
+    let b = battlefield_object(&mut state, "Token B");
+    park_completed_copy_owner(&mut state, src_a, a);
+    state
+        .resolution_stack
+        .push_post_replacement(PostReplacementDrainStack::default());
+    park_completed_copy_owner(&mut state, src_b, b);
+    state.waiting_for = WaitingFor::Priority {
+        player: PlayerId(0),
+    };
+    assert_eq!(
+        resolution_frame_kinds(&state),
+        vec![
+            FrameKind::CopyToken,
+            FrameKind::PostReplacement,
+            FrameKind::CopyToken
+        ],
+        "REACH-GUARD: inner owner, exhausted drain, outer owner"
+    );
+
+    let mut events = Vec::new();
+    resume_pending_continuation_if_priority(&mut state, &mut events)
+        .expect("the priority boundary resumes");
+
+    assert!(
+        state.resolution_stack.is_empty(),
+        "the whole chain completes before priority, frames {:?}",
+        resolution_frame_kinds(&state)
+    );
+    assert_eq!(
+        copy_token_terminals(&events),
+        vec![src_b, src_a],
+        "the inner owner completes before the outer one"
+    );
+    assert_eq!(state.last_created_token_ids, vec![a]);
+}
+
+/// CR 608.2c + CR 616.1: a list slot never continues a sibling that closed in
+/// an EARLIER action. Unexpected Fangs on an own creature under Hardened
+/// Scales and Branching Evolution pauses at its head's replacement-order
+/// choice; the lifelink slot then runs in the answering action, whose event
+/// buffer starts at 0 again. A sibling left over from the pausing action could
+/// match the slot's depth, verb and buffer length by chance, so the per-action
+/// reset (`clear_player_action_transients`) clears it: for EVERY planted
+/// stale sibling the slot fails closed and its placement carries no lead.
+#[test]
+fn stale_list_slot_sibling_from_an_earlier_action_is_not_continued() {
+    use crate::types::ability::EffectKind;
+    use crate::types::game_state::{ClosedInstruction, InstructionWatch};
+    use crate::types::keywords::KeywordKind;
+
+    const HARDENED_SCALES: &str = "If one or more +1/+1 counters would be put on a creature you control, that many plus one +1/+1 counters are put on it instead.";
+    const BRANCHING_EVOLUTION: &str = "If one or more +1/+1 counters would be put on a creature you control, twice that many +1/+1 counters are put on that creature instead.";
+    const ALL_WILL_BE_ONE: &str = "Whenever you put one or more counters on a permanent or player, this enchantment deals that much damage to target opponent, creature an opponent controls, or planeswalker an opponent controls.";
+    const UNEXPECTED_FANGS: &str = "Put a +1/+1 counter and a lifelink counter on target creature.";
+
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_enchantment_from_oracle(P0, "Hardened Scales", HARDENED_SCALES);
+    scenario.add_enchantment_from_oracle(P0, "Branching Evolution", BRANCHING_EVOLUTION);
+    scenario.add_enchantment_from_oracle(P0, "All Will Be One", ALL_WILL_BE_ONE);
+    let bear = scenario.add_creature(P0, "Grizzly Bears", 2, 2).id();
+    let fangs = scenario
+        .add_spell_to_hand_from_oracle(P0, "Unexpected Fangs", true, UNEXPECTED_FANGS)
+        .with_mana_cost(ManaCost::generic(0))
+        .id();
+    let mut runner = scenario.build();
+    runner.cast(fangs).target_object(bear).commit();
+    for _ in 0..8 {
+        if matches!(
+            runner.state().waiting_for,
+            WaitingFor::ReplacementChoice { .. }
+        ) {
+            break;
+        }
+        runner
+            .pass_holding_team()
+            .expect("passing priority resolves Unexpected Fangs");
+    }
+    assert!(
+        matches!(
+            runner.state().waiting_for,
+            WaitingFor::ReplacementChoice { .. }
+        ),
+        "reach 1: the head paused on the replacement-order choice, got {:?}",
+        runner.state().waiting_for
+    );
+    let paused = runner.state().clone();
+    let lifelink = CounterType::Keyword(KeywordKind::Lifelink);
+
+    let plant = |kind: EffectKind, watch: InstructionWatch| {
+        let mut hits = Vec::new();
+        for depth in 0..=3 {
+            for end in 0..=64 {
+                let mut state = paused.clone();
+                state.last_closed_instruction = Some(ClosedInstruction {
+                    depth,
+                    kind,
+                    start: 0,
+                    watch,
+                    end,
+                });
+                let result =
+                    apply_as_current(&mut state, GameAction::ChooseReplacement { index: 0 })
+                        .expect("the replacement-order choice is accepted");
+                let leads: Vec<_> = result
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        GameEvent::CounterAdded {
+                            object_id,
+                            counter_type,
+                            instruction_lead,
+                            ..
+                        } if *object_id == bear => Some((counter_type.clone(), *instruction_lead)),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    leads
+                        .iter()
+                        .any(|(counter_type, _)| *counter_type == lifelink),
+                    "reach 2: the lifelink slot ran in the answering action \
+                     (depth {depth}, end {end}): {leads:?}"
+                );
+                if leads.iter().any(|(_, lead)| lead.is_some()) {
+                    hits.push((depth, end));
+                }
+            }
+        }
+        hits
+    };
+
+    assert_eq!(
+        plant(EffectKind::PutCounter, InstructionWatch::Watched),
+        Vec::<(usize, usize)>::new(),
+        "a stale sibling from the pausing action was continued at these (depth, end) pairs"
+    );
+    // Counterparts, green in every build: another verb never matches, and an
+    // `Unwatched` sibling proves nothing.
+    assert_eq!(
+        plant(EffectKind::Tap, InstructionWatch::Watched),
+        Vec::<(usize, usize)>::new()
+    );
+    assert_eq!(
+        plant(EffectKind::PutCounter, InstructionWatch::Unwatched),
+        Vec::<(usize, usize)>::new()
+    );
+}
+
+#[test]
+fn instruction_only_pass_completion_selects_the_after_final_part_pipeline() {
+    use crate::game::scenario::P1;
+    use crate::game::scenario_db::GameScenarioDbExt;
+    use crate::types::events::StackResolutionOutcome;
+    use crate::types::game_state::{PendingDiscardBatchCompletion, StackReportDebt};
+    let db = crate::database::card_db::CardDatabase::from_integration_fixture().unwrap();
+    let mut s = GameScenario::new();
+    s.at_phase(Phase::PreCombatMain);
+    let looter = s.add_real_card(P0, "Merfolk Looter", Zone::Battlefield, &db);
+    let crawler = s.add_real_card(P0, "Psychosis Crawler", Zone::Battlefield, &db);
+    let lower = s.add_real_card(P0, "Reach Through Mists", Zone::Hand, &db);
+    let discard = s.add_real_card(P0, "Plains", Zone::Hand, &db);
+    s.add_real_card(P0, "Forest", Zone::Hand, &db);
+    let drawn = s.add_real_card(P0, "Island", Zone::Library, &db);
+    s.add_real_card(P0, "Forest", Zone::Library, &db);
+    s.with_mana_pool(
+        P0,
+        vec![ManaUnit::new(ManaType::Blue, ObjectId(0), false, vec![])],
+    );
+    let mut r = s.build();
+    r.cast(lower).commit();
+    r.act(GameAction::ActivateAbility {
+        source_id: looter,
+        ability_index: 0,
+        payment_mode: CastPaymentMode::Auto,
+    })
+    .unwrap();
+    let entry = r.state().stack.back().unwrap().id;
+    r.act(GameAction::PassPriority).unwrap();
+    let prompt = r.act(GameAction::PassPriority).unwrap();
+    let WaitingFor::DiscardChoice {
+        source_id,
+        discard_frame,
+        ..
+    } = prompt.waiting_for
+    else {
+        panic!("Looter must draw then ask to discard");
+    };
+    assert_eq!(r.state().objects[&drawn].zone, Zone::Hand);
+    assert_eq!(
+        r.state().resolving_stack_outcome,
+        Some(StackReportDebt::Instructions { entry })
+    );
+    assert!(r
+        .state()
+        .deferred_triggers
+        .iter()
+        .any(|ctx| ctx.pending.source_id == crawler));
+    let selected =
+        crate::types::identifiers::ObjectIncarnationRef::from_object(&r.state().objects[&discard]);
+    let mut events = Vec::new();
+    assert!(matches!(
+        crate::game::effects::discard::discard_caused_by_effect_with_source_and_frame(
+            r.state_mut(),
+            discard,
+            P0,
+            Some(source_id),
+            discard_frame,
+            &mut events,
+        ),
+        crate::game::effects::discard::DiscardOutcome::Complete
+    ));
+    crate::game::effects::finalize_discard_choice_completion(
+        r.state_mut(),
+        &PendingDiscardBatchCompletion::DiscardChoice {
+            chosen: vec![selected],
+        },
+        Some(&crate::types::game_state::DiscardNoun::Unrestricted),
+        source_id,
+        discard_frame,
+        &events,
+    );
+    r.state_mut().waiting_for = WaitingFor::Priority { player: P0 };
+    r.state_mut().priority_player = P0;
+    assert!(resolution_instructions_are_done(r.state()));
+    assert!(r.state().resolving_spell_final_part.is_none());
+    assert!(crate::game::stack::resolving_spell_owes_completion(
+        r.state()
+    ));
+    r.state_mut().priority_passes.insert(P1);
+    let _ = completion_pipeline_probe::take();
+    pass_priority_once_with_pipeline_for(r.state_mut(), P0, &mut events, None).unwrap();
+    assert!(
+        completion_pipeline_probe::take(),
+        "instruction-only completion must select the completion pipeline"
+    );
+    assert_eq!(events.iter().filter(|event| matches!(event,
+        GameEvent::StackResolved { object_id, outcome: StackResolutionOutcome::Resolved } if *object_id == entry)).count(), 1);
+    assert!(r.state().resolving_stack_entry.is_none());
+    assert_eq!(r.state().stack.front().unwrap().id, lower);
+    assert_eq!(r.state().stack.back().unwrap().source_id, crawler);
+    assert!(!events.iter().any(
+        |event| matches!(event, GameEvent::StackResolved { object_id, .. } if *object_id == lower)
+    ));
+}
+
+#[test]
+fn completion_pipeline_keeps_final_part_and_ordinary_pass_controls() {
+    use crate::game::scenario_db::GameScenarioDbExt;
+    use crate::types::events::StackResolutionOutcome;
+    use crate::types::game_state::OwedSpellFinalPart;
+    let db = crate::database::card_db::CardDatabase::from_integration_fixture().unwrap();
+    for final_part_boundary in [false, true] {
+        let mut s = GameScenario::new();
+        s.at_phase(Phase::PreCombatMain);
+        let spell = s.add_real_card(P0, "Reach Through Mists", Zone::Hand, &db);
+        let drawn = s.add_real_card(P0, "Island", Zone::Library, &db);
+        s.with_mana_pool(
+            P0,
+            vec![ManaUnit::new(ManaType::Blue, ObjectId(0), false, vec![])],
+        );
+        let mut r = s.build();
+        r.cast(spell).commit();
+        if final_part_boundary {
+            // Supplemental completed-instruction boundary, not a prompt producer.
+            let entry = r.state_mut().stack.pop_back().unwrap();
+            let pin = crate::types::identifiers::ObjectIncarnationRef::from_object(
+                &r.state().objects[&spell],
+            );
+            r.state_mut().resolving_stack_entry = Some(entry);
+            r.state_mut().resolving_stack_object = Some(pin);
+            r.state_mut().resolving_spell_final_part = Some(OwedSpellFinalPart { spell });
+            assert!(resolution_instructions_are_done(r.state()));
+        } else {
+            assert!(!crate::game::stack::resolving_spell_owes_completion(
+                r.state()
+            ));
+        }
+        r.state_mut()
+            .priority_passes
+            .insert(crate::game::scenario::P1);
+        let _ = completion_pipeline_probe::take();
+        let mut events = Vec::new();
+        pass_priority_once_with_pipeline_for(r.state_mut(), P0, &mut events, None).unwrap();
+        assert_eq!(completion_pipeline_probe::take(), final_part_boundary);
+        assert_eq!(events.iter().filter(|event| matches!(event,
+            GameEvent::StackResolved { object_id, outcome: StackResolutionOutcome::Resolved } if *object_id == spell)).count(), 1);
+        assert_eq!(r.state().objects[&spell].zone, Zone::Graveyard);
+        assert!(r.state().resolving_stack_entry.is_none());
+        if !final_part_boundary {
+            assert_eq!(r.state().objects[&drawn].zone, Zone::Hand);
+        }
+    }
+}
+
+/// CR 117.3c + CR 608.2g: the pre-action wait is classified from a borrow into
+/// a `Copy` window, never a clone of the prompt.
+#[test]
+fn pre_action_play_window_classifies_without_the_prompt() {
+    let priority = PreActionPlayWindow::classify(&WaitingFor::Priority {
+        player: PlayerId(1),
+    });
+    assert_eq!(priority.priority_holder, Some(PlayerId(1)));
+    assert!(priority.holds_priority());
+    assert!(!priority.continues_settlement);
+
+    let settlement = PreActionPlayWindow::classify(&WaitingFor::CommanderZoneChoice {
+        player: PlayerId(1),
+        commander_id: ObjectId(1),
+        current_zone: Zone::Graveyard,
+    });
+    assert!(settlement.continues_settlement);
+    assert!(!settlement.holds_priority());
+
+    let variant = PreActionPlayWindow::classify(&WaitingFor::CastingVariantChoice {
+        player: PlayerId(1),
+        object_id: ObjectId(1),
+        card_id: CardId(1),
+        payment_mode: CastPaymentMode::Auto,
+        options: Vec::new(),
+    });
+    assert!(variant.chooses_play_before_announcement);
+    assert!(!variant.holds_priority());
+    assert!(!variant.continues_settlement);
 }

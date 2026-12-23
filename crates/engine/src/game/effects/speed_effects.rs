@@ -1,7 +1,8 @@
 use crate::game::quantity::resolve_quantity_with_targets;
 use crate::game::speed::{decrease_speed, increase_speed, set_speed};
+use crate::types::ability::AttackRelationReading;
 use crate::types::ability::{
-    Effect, EffectError, PlayerFilter, ResolvedAbility, SpeedDelta, TargetFilter, TargetRef,
+    Effect, EffectError, PlayerFilter, PlayerRelation, ResolvedAbility, SpeedDelta, TargetFilter,
 };
 use crate::types::events::GameEvent;
 use crate::types::game_state::GameState;
@@ -25,7 +26,9 @@ pub(crate) fn players_for_filter(
         PlayerFilter::DefendingPlayer => {
             crate::game::targeting::resolve_event_context_target_for_event_or_state(
                 state,
-                &crate::types::ability::TargetFilter::DefendingPlayer,
+                &crate::types::ability::TargetFilter::DefendingPlayer {
+                    reading: AttackRelationReading::Current,
+                },
                 source_id,
                 state.current_trigger_event.as_ref(),
             )
@@ -57,25 +60,15 @@ pub(crate) fn players_for_filter(
         // no live speed-effect recipient meaning.
         PlayerFilter::OpponentOfTriggeringPlayerNotAttacked => Vec::new(),
         // CR 120.1 + CR 510.1 + CR 120.9 + CR 608.2i + CR 120.2a/120.2b: Each
-        // opponent who was dealt damage of the given kind this turn, optionally
-        // restricted to a matching source.
-        PlayerFilter::OpponentDealtDamage {
-            kind,
-            source,
-            min_sources,
-        } => state
+        // player in `relation` who was dealt damage of the given kind this
+        // turn, optionally restricted to a matching source.
+        PlayerFilter::OpponentDealtDamage { .. } => state
             .players
             .iter()
             .filter(|player| !player.is_eliminated)
             .filter(|player| {
                 crate::game::quantity::opponent_dealt_damage_matches(
-                    state,
-                    player.id,
-                    controller,
-                    *kind,
-                    source,
-                    *min_sources,
-                    source_id,
+                    state, player.id, controller, filter, source_id,
                 )
             })
             .map(|player| player.id)
@@ -112,36 +105,37 @@ pub(crate) fn players_for_filter(
             .filter(|player| !player.is_eliminated)
             .map(|player| player.id)
             .collect(),
-        // CR 608.2c + CR 109.4 + CR 608.2h: every non-eliminated player except
-        // the anchor's set. The ability-aware path: the `exclude` anchor is
-        // resolved recursively through this same function so an
-        // ability-target-dependent anchor (ParentObjectTargetController) reads
-        // `ability.targets` / last-known info, which the generic
-        // `matches_player_scope` predicate cannot. This is the authoritative
-        // resolver for `AllExcept` effect-iteration (see the player_scope driver
-        // routing in `effects::mod.rs`).
-        PlayerFilter::AllExcept { exclude }
+        // CR 608.2c + CR 109.4 + CR 608.2h: every non-eliminated player
+        // matching the base `relation` except the anchor's set. The
+        // ability-aware path: the `exclude` anchor is resolved recursively
+        // through this same function so an ability-target-dependent anchor
+        // (ParentObjectTargetController) reads `ability.targets` /
+        // last-known info, which the generic `matches_player_scope`
+        // predicate cannot. This is the authoritative resolver for
+        // `AllExcept` effect-iteration (see the player_scope driver routing
+        // in `effects::mod.rs`).
+        PlayerFilter::AllExcept { exclude, relation }
             if matches!(exclude.as_ref(), PlayerFilter::ParentObjectTargetOwner) =>
         {
-            players_except_required_owner_anchor(state, ability)
+            players_except_required_owner_anchor(state, ability, relation)
         }
-        PlayerFilter::AllExcept { exclude } => {
+        PlayerFilter::AllExcept { exclude, relation } => {
             let excluded = players_for_filter(state, exclude, ability);
             state
                 .players
                 .iter()
-                .filter(|player| !player.is_eliminated && !excluded.contains(&player.id))
+                .filter(|player| {
+                    !player.is_eliminated
+                        && crate::game::players::matches_relation(
+                            state, player.id, controller, *relation,
+                        )
+                        && !excluded.contains(&player.id)
+                })
                 .map(|player| player.id)
                 .collect()
         }
         PlayerFilter::HighestSpeed => {
-            let highest_speed = state
-                .players
-                .iter()
-                .filter(|player| !player.is_eliminated)
-                .map(|player| crate::game::speed::effective_speed(state, player.id))
-                .max()
-                .unwrap_or(0);
+            let highest_speed = crate::game::speed::highest_speed(state);
             state
                 .players
                 .iter()
@@ -190,6 +184,19 @@ pub(crate) fn players_for_filter(
             .as_ref()
             .and_then(|e| crate::game::targeting::extract_player_from_event(e, state))
             .into_iter()
+            .collect(),
+        // CR 608.2k + CR 608.2h + CR 109.4: the trigger event object's controller.
+        // Delegates to the single scope authority (`matches_player_scope`).
+        PlayerFilter::TriggeringSourceController => state
+            .players
+            .iter()
+            .filter(|player| !player.is_eliminated)
+            .filter(|player| {
+                crate::game::effects::matches_player_scope(
+                    state, player.id, filter, controller, source_id,
+                )
+            })
+            .map(|player| player.id)
             .collect(),
         // CR 120.3 + CR 603.2c: Each opponent other than the triggering opponent.
         // Falls back to plain Opponent semantics when no trigger event is in scope.
@@ -286,6 +293,15 @@ pub(crate) fn players_for_filter(
             crate::game::filter::target_player_from_ability_or_root(state, Some(ability))
                 .and_then(|player| live_player(state, player))
                 .into_iter()
+                .collect()
+        }
+        // CR 101.4: order the declared recipients' simultaneous choices in APNAP order.
+        PlayerFilter::DeclaredPlayers { group } => {
+            let players =
+                crate::game::targeting::live_declared_group_players(state, ability, *group);
+            crate::game::players::apnap_order(state)
+                .into_iter()
+                .filter(|player| players.contains(player))
                 .collect()
         }
         // CR 608.2c + CR 109.4: the resolution-scoped chosen player at `index`.
@@ -412,22 +428,17 @@ fn parent_object_target_owner_anchor(
     state: &GameState,
     ability: &ResolvedAbility,
 ) -> Option<PlayerId> {
-    crate::game::ability_utils::parent_target_owner(ability, state).or_else(|| {
-        crate::game::targeting::resolve_event_context_target(
-            state,
-            &TargetFilter::ParentTargetOwner,
-            ability.source_id,
-        )
-        .and_then(|target| match target {
-            TargetRef::Player(player) => Some(player),
-            TargetRef::Object(object_id) => state.objects.get(&object_id).map(|obj| obj.owner),
-        })
-    })
+    crate::game::targeting::resolve_effect_player_ref(
+        state,
+        ability,
+        &TargetFilter::ParentTargetOwner,
+    )
 }
 
 fn players_except_required_owner_anchor(
     state: &GameState,
     ability: &ResolvedAbility,
+    relation: &PlayerRelation,
 ) -> Vec<PlayerId> {
     // CR 108.3 + CR 800.4a: "each other player" excludes the object's owner
     // even if that owner has left the game before this still-controlled trigger
@@ -438,7 +449,16 @@ fn players_except_required_owner_anchor(
     state
         .players
         .iter()
-        .filter(|player| !player.is_eliminated && player.id != owner)
+        .filter(|player| {
+            !player.is_eliminated
+                && player.id != owner
+                && crate::game::players::matches_relation(
+                    state,
+                    player.id,
+                    ability.controller,
+                    *relation,
+                )
+        })
         .map(|player| player.id)
         .collect()
 }
@@ -509,13 +529,29 @@ pub fn resolve_change_speed(
 mod tests {
     use super::*;
     use crate::types::ability::{
-        Comparator, PlayerRelation, PlayerScope, QuantityExpr, QuantityRef, RoundingMode, TargetRef,
+        Comparator, PlayerRelation, PlayerScope, QuantityExpr, QuantityRef, RoundingMode,
+        TargetRef, TurnWindow,
     };
     use crate::types::events::GameEvent;
     use crate::types::format::FormatConfig;
     use crate::types::game_state::ZoneChangeRecord;
     use crate::types::identifiers::ObjectId;
     use crate::types::zones::Zone;
+
+    #[test]
+    fn declared_players_filter_round_trips() {
+        use crate::types::ability::ChosenGroupId;
+
+        let json = serde_json::json!({"type": "DeclaredPlayers", "group": 0});
+        let filter: PlayerFilter = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(
+            filter,
+            PlayerFilter::DeclaredPlayers {
+                group: ChosenGroupId(0)
+            }
+        );
+        assert_eq!(serde_json::to_value(filter).unwrap(), json);
+    }
 
     #[test]
     fn player_attribute_starting_life_threshold_binds_each_speed_recipient() {
@@ -608,6 +644,56 @@ mod tests {
         assert!(players_for_filter(&state, &filter_high, &ability).is_empty());
     }
 
+    /// CR 102.3: `players_for_filter` with the composed "each other player
+    /// who lost 3 or more life" chooser (`AllExcept` over `AnyOf[Controller,
+    /// PlayerAttribute(LifeLost LT 3)]`) names every non-eliminated player
+    /// except the controller whose per-candidate life-lost this turn meets
+    /// the threshold — teammates included, controller excluded. In a 2HG
+    /// game with controller P0, P0 and teammate P1 both lost 3 life; P2 lost
+    /// none. The result is {P1}: P0 (controller) is absent even though P0 met
+    /// the threshold, and P1 (teammate) is present.
+    #[test]
+    fn player_attribute_life_lost_all_except_anyof_excludes_controller_includes_teammate() {
+        let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 0);
+        state.players[0].life_lost_this_turn = 3; // controller — must be excluded
+        state.players[1].life_lost_this_turn = 3; // teammate — must be included
+        state.players[2].life_lost_this_turn = 0; // opponent, below threshold
+
+        let filter = PlayerFilter::AllExcept {
+            exclude: Box::new(PlayerFilter::AnyOf {
+                filters: vec![
+                    PlayerFilter::Controller,
+                    PlayerFilter::PlayerAttribute {
+                        relation: PlayerRelation::All,
+                        attr: Box::new(QuantityRef::LifeLost {
+                            player: PlayerScope::ScopedPlayer,
+                            window: TurnWindow::ThisTurn,
+                        }),
+                        comparator: Comparator::LT,
+                        value: Box::new(QuantityExpr::Fixed { value: 3 }),
+                    },
+                ],
+            }),
+            relation: PlayerRelation::All,
+        };
+        let ability = ResolvedAbility::new(
+            Effect::StartYourEngines {
+                player_scope: PlayerFilter::Controller,
+            },
+            Vec::<TargetRef>::new(),
+            ObjectId(0),
+            PlayerId(0),
+        );
+
+        let mut selected = players_for_filter(&state, &filter, &ability);
+        selected.sort_by_key(|p| p.0);
+        assert_eq!(
+            selected,
+            vec![PlayerId(1)],
+            "teammate P1 included, controller P0 excluded despite meeting the threshold"
+        );
+    }
+
     /// CR 608.2c + CR 109.4 + CR 608.2h: `players_for_filter` with
     /// `AllExcept { ParentObjectTargetController }` returns every non-eliminated
     /// player EXCEPT the controller of the ability's first object target. With a
@@ -632,6 +718,7 @@ mod tests {
 
         let filter = PlayerFilter::AllExcept {
             exclude: Box::new(PlayerFilter::ParentObjectTargetController),
+            relation: PlayerRelation::All,
         };
         let ability = ResolvedAbility::new(
             Effect::StartYourEngines {
@@ -648,6 +735,49 @@ mod tests {
             selected,
             vec![PlayerId(0), PlayerId(2)],
             "AllExcept excludes the parent target's controller (P1)"
+        );
+    }
+
+    /// CR 102.2 + CR 102.3 + CR 115.1 + CR 608.2c: `AllExcept` with an
+    /// `Opponent` base and a `TargetPlayer` anchor (the "each of your other
+    /// opponents" shape) names the controller's opponents minus the declared
+    /// player target. With a 3-player free-for-all, controller P0, and player
+    /// target P1, the result is {P2}; the same anchor under the `All` base
+    /// keeps the controller ({P0, P2}).
+    #[test]
+    fn all_except_opponent_base_excludes_declared_player_target() {
+        let state = GameState::new(FormatConfig::standard(), 3, 0);
+        let ability = ResolvedAbility::new(
+            Effect::StartYourEngines {
+                player_scope: PlayerFilter::Controller,
+            },
+            vec![TargetRef::Player(PlayerId(1))],
+            ObjectId(0),
+            PlayerId(0),
+        );
+
+        let opponents = PlayerFilter::AllExcept {
+            exclude: Box::new(PlayerFilter::TargetPlayer),
+            relation: PlayerRelation::Opponent,
+        };
+        let mut selected = players_for_filter(&state, &opponents, &ability);
+        selected.sort_by_key(|p| p.0);
+        assert_eq!(
+            selected,
+            vec![PlayerId(2)],
+            "opponents {{P1, P2}} minus declared target P1"
+        );
+
+        let everyone = PlayerFilter::AllExcept {
+            exclude: Box::new(PlayerFilter::TargetPlayer),
+            relation: PlayerRelation::All,
+        };
+        let mut selected = players_for_filter(&state, &everyone, &ability);
+        selected.sort_by_key(|p| p.0);
+        assert_eq!(
+            selected,
+            vec![PlayerId(0), PlayerId(2)],
+            "all players {{P0, P1, P2}} minus declared target P1"
         );
     }
 
@@ -776,6 +906,7 @@ mod tests {
             from: Some(Zone::Battlefield),
             to: Zone::Graveyard,
             record: Box::new(ZoneChangeRecord {
+                departed_face_down: None,
                 owner: PlayerId(0),
                 arrival: crate::types::game_state::ArrivalIdentity {
                     owner: PlayerId(0),
@@ -788,8 +919,9 @@ mod tests {
 
         let filter = PlayerFilter::AllExcept {
             exclude: Box::new(PlayerFilter::ParentObjectTargetOwner),
+            relation: PlayerRelation::All,
         };
-        let ability = ResolvedAbility::new(
+        let mut ability = ResolvedAbility::new(
             Effect::StartYourEngines {
                 player_scope: PlayerFilter::Controller,
             },
@@ -805,6 +937,18 @@ mod tests {
             vec![PlayerId(1), PlayerId(2)],
             "owner P0 is excluded; controller P1 and third player P2 remain"
         );
+        for origin in [
+            crate::types::ability::TargetReadOrigin::OwnAnnouncement,
+            crate::types::ability::TargetReadOrigin::ParentAnnouncement,
+        ] {
+            ability.parent_target_missing_reason = Some(
+                crate::types::ability::ParentTargetMissingReason::IllegalAnnouncement { origin },
+            );
+            assert!(
+                players_for_filter(&state, &filter, &ability).is_empty(),
+                "an unavailable owner anchor cannot be replaced by the zone-change event"
+            );
+        }
     }
 
     /// CR 108.3 + CR 608.2c: `AllExcept { ParentObjectTargetOwner }` is an
@@ -815,6 +959,7 @@ mod tests {
         let state = GameState::new(FormatConfig::standard(), 3, 0);
         let filter = PlayerFilter::AllExcept {
             exclude: Box::new(PlayerFilter::ParentObjectTargetOwner),
+            relation: PlayerRelation::All,
         };
         let ability = ResolvedAbility::new(
             Effect::StartYourEngines {
@@ -828,6 +973,122 @@ mod tests {
         assert!(
             players_for_filter(&state, &filter, &ability).is_empty(),
             "missing owner anchor must not leak to every player"
+        );
+    }
+
+    /// CR 102.2 + CR 108.3: the owner-anchor arm must honor the base
+    /// `relation`, not just liveness and not-owner. Same departed-owner
+    /// fixture as above (owner P0, controller P1) with `Opponent`: only P2
+    /// is both an opponent of P1 and not the owner. Dropping `relation`
+    /// returns P1 and P2 and wrongly includes the caster.
+    #[test]
+    fn all_except_owner_anchor_opponent_relation_excludes_caster() {
+        let mut state = GameState::new(FormatConfig::standard(), 3, 0);
+        let moved = ObjectId(7);
+        state.current_trigger_event = Some(GameEvent::ZoneChanged {
+            object_id: moved,
+            from: Some(Zone::Battlefield),
+            to: Zone::Graveyard,
+            record: Box::new(ZoneChangeRecord {
+                departed_face_down: None,
+                owner: PlayerId(0),
+                arrival: crate::types::game_state::ArrivalIdentity {
+                    owner: PlayerId(0),
+                    controller: PlayerId(1),
+                },
+                controller: PlayerId(1),
+                ..ZoneChangeRecord::test_minimal(moved, Some(Zone::Battlefield), Zone::Graveyard)
+            }),
+        });
+
+        let filter = PlayerFilter::AllExcept {
+            exclude: Box::new(PlayerFilter::ParentObjectTargetOwner),
+            relation: PlayerRelation::Opponent,
+        };
+        let ability = ResolvedAbility::new(
+            Effect::StartYourEngines {
+                player_scope: PlayerFilter::Controller,
+            },
+            Vec::<TargetRef>::new(),
+            ObjectId(900),
+            PlayerId(1),
+        );
+
+        let mut selected = players_for_filter(&state, &filter, &ability);
+        selected.sort_by_key(|p| p.0);
+        assert_eq!(
+            selected,
+            vec![PlayerId(2)],
+            "only P2 is an opponent of P1 and not the departed owner P0"
+        );
+    }
+
+    /// CR 102.3: team membership flows through the same relation leg. 2HG
+    /// teams are {P0, P1} vs {P2, P3}; controller P1 with owner anchor P2
+    /// and `Opponent` selects only P3 — never the controller or teammate.
+    #[test]
+    fn all_except_owner_anchor_opponent_relation_respects_teams() {
+        let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 0);
+        let moved = ObjectId(7);
+        state.current_trigger_event = Some(GameEvent::ZoneChanged {
+            object_id: moved,
+            from: Some(Zone::Battlefield),
+            to: Zone::Graveyard,
+            record: Box::new(ZoneChangeRecord {
+                departed_face_down: None,
+                owner: PlayerId(2),
+                arrival: crate::types::game_state::ArrivalIdentity {
+                    owner: PlayerId(2),
+                    controller: PlayerId(1),
+                },
+                controller: PlayerId(1),
+                ..ZoneChangeRecord::test_minimal(moved, Some(Zone::Battlefield), Zone::Graveyard)
+            }),
+        });
+
+        let filter = PlayerFilter::AllExcept {
+            exclude: Box::new(PlayerFilter::ParentObjectTargetOwner),
+            relation: PlayerRelation::Opponent,
+        };
+        let ability = ResolvedAbility::new(
+            Effect::StartYourEngines {
+                player_scope: PlayerFilter::Controller,
+            },
+            Vec::<TargetRef>::new(),
+            ObjectId(900),
+            PlayerId(1),
+        );
+
+        let mut selected = players_for_filter(&state, &filter, &ability);
+        selected.sort_by_key(|p| p.0);
+        assert_eq!(
+            selected,
+            vec![PlayerId(3)],
+            "P3 is the only opponent of P1 outside the owner anchor P2"
+        );
+    }
+
+    /// The missing-anchor fail-closed behavior holds under every relation:
+    /// no anchor plus `Opponent` still selects nobody.
+    #[test]
+    fn all_except_owner_anchor_missing_anchor_empty_under_opponent() {
+        let state = GameState::new(FormatConfig::standard(), 3, 0);
+        let filter = PlayerFilter::AllExcept {
+            exclude: Box::new(PlayerFilter::ParentObjectTargetOwner),
+            relation: PlayerRelation::Opponent,
+        };
+        let ability = ResolvedAbility::new(
+            Effect::StartYourEngines {
+                player_scope: PlayerFilter::Controller,
+            },
+            Vec::<TargetRef>::new(),
+            ObjectId(900),
+            PlayerId(1),
+        );
+
+        assert!(
+            players_for_filter(&state, &filter, &ability).is_empty(),
+            "missing owner anchor must not leak to opponents either"
         );
     }
 

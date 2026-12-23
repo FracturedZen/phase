@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitForElementToBeRemoved, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -27,7 +27,7 @@ const captured = vi.hoisted(() => ({
   builderLayout: null as ResponsiveDraftLayout | null,
   builderShowSuggestions: null as boolean | null,
   previews: [] as Array<{ mode?: string; hoverDelayMs?: number }>,
-  menuShell: null as { layout?: string; contentWidthClass?: string; compactTopPadding?: boolean; fillEmbeddedHeight?: boolean } | null,
+  menuShell: null as { layout?: string; contentWidthClass?: string; compactTopPadding?: boolean; fillEmbeddedHeight?: boolean; embeddedOverflow?: string } | null,
   presentation: null as PackDisplayPresentation | null,
   packLayout: null as ResponsiveDraftLayout | null,
   phoneToolbarPinned: null as boolean | null,
@@ -85,6 +85,7 @@ const store = vi.hoisted(() => {
     draft_set_codes: ["TST"],
     timer_remaining_ms: null, standings: [], current_round: 0,
     tournament_format: "Swiss", pod_policy: "Casual", pairings: [], match_config: { match_type: "Bo1" },
+    post_draft_play: "TournamentPairings" as string | undefined,
   };
   const state = {
     role: "host",
@@ -108,6 +109,7 @@ const store = vi.hoisted(() => {
     playDrawPrompt: null,
     sideboardSubmitted: false,
     intergameWorkspaceState: null,
+    submittedCompanion: null as string | null,
     standings: [],
     pairings: [],
     error: null,
@@ -121,7 +123,7 @@ const store = vi.hoisted(() => {
     addBasicLand: vi.fn(),
     removeBasicLand: vi.fn(),
     autoSuggestLands: vi.fn(),
-    submitDeck: vi.fn(),
+    submitDeck: vi.fn(async (_commanders?: string[], _companion?: string | null) => {}),
     leave: vi.fn(),
     resumeDraft: vi.fn(async () => "absent" as const),
   };
@@ -153,7 +155,8 @@ vi.mock("../../stores/multiplayerDraftStore", async (importOriginal) => {
   };
 });
 
-vi.mock("../../stores/draftPodStore", () => ({
+vi.mock("../../stores/draftPodStore", async (importOriginal) => ({
+  isHostedPodRecoveryFailureCurrent: (await importOriginal<typeof import("../../stores/draftPodStore")>()).isHostedPodRecoveryFailureCurrent,
   useDraftPodStore: (selector: (state: { config: { podSize: number }; reset: () => void; resumeHostedPod: () => void; enterKind: () => void }) => unknown) => selector({
     config: { podSize: 8 }, ...podStore,
   }),
@@ -173,11 +176,13 @@ vi.mock("../../components/chrome/ShellContext", async (importOriginal) => ({
     captured.topActions = topActions ?? [];
   },
 }));
-vi.mock("../../components/menu/MenuShell", () => ({ MenuShell: (props: { children: ReactNode; layout?: string; contentWidthClass?: string; compactTopPadding?: boolean; fillEmbeddedHeight?: boolean }) => {
+vi.mock("../../components/menu/MenuShell", () => ({ MenuShell: (props: { children: ReactNode; layout?: string; contentWidthClass?: string; compactTopPadding?: boolean; fillEmbeddedHeight?: boolean; embeddedOverflow?: string }) => {
   captured.menuShell = props;
   return <>{props.children}</>;
 } }));
 vi.mock("../../components/draft/HostControls", () => ({
+  // These pods are P2P: the native host's strip renders nothing for them.
+  NativeHostStrip: () => null,
   HostControls: ({
     draftTopActions,
     endDraftAction,
@@ -223,14 +228,6 @@ vi.mock("../../components/draft/HostControls", () => ({
 vi.mock("../../components/draft/SeatStatusRing", () => ({ SeatStatusRing: () => <div data-testid="seat-status-ring" /> }));
 vi.mock("../../components/draft/PickTimer", () => ({ PickTimer: () => null }));
 vi.mock("../../components/draft/DraftProgress", () => ({ DraftProgress: () => null }));
-vi.mock("../../components/modal/DialogShell", () => ({
-  DialogShell: ({ title, children, onClose }: { title: ReactNode; children: ReactNode; onClose(): void }) => (
-    <div role="dialog" aria-label={String(title)}>
-      {children}
-      <button type="button" onClick={onClose}>Close pod status</button>
-    </div>
-  ),
-}));
 vi.mock("../../components/card/HoverCardPreview", () => ({
   HoverCardPreview: (props: { mode?: string; hoverDelayMs?: number }) => {
     captured.previews.push(props);
@@ -253,7 +250,7 @@ vi.mock("../../components/draft/PackDisplay", () => ({
 vi.mock("../../components/draft/workspace/DraftWorkspace", () => ({
   DraftWorkspace: (props: DraftWorkspaceProps) => {
     captured.workspace = props;
-    return <div data-testid="workspace" />;
+    return <div data-testid="workspace">{props.deckSummary}</div>;
   },
 }));
 vi.mock("../../services/deckCompatibility", () => ({
@@ -267,7 +264,7 @@ vi.mock("../../components/draft/LimitedDeckBuilder", async (importOriginal) => {
   return {
     ...actual,
     LimitedDeckBuilder: (props: {
-      local?: WorkspaceDeckBuilderController;
+      local: WorkspaceDeckBuilderController;
       responsiveLayout?: ResponsiveDraftLayout;
       showSuggestions?: boolean;
     }) => {
@@ -284,6 +281,7 @@ vi.mock("../../components/draft/LimitedDeckBuilder", async (importOriginal) => {
 describe("DraftPodPage workspace", () => {
   beforeEach(() => {
     captured.pack = null;
+    store.state.submittedCompanion = null;
     captured.workspace = null;
     captured.deckbuilder = null;
     captured.builderLayout = null;
@@ -309,6 +307,8 @@ describe("DraftPodPage workspace", () => {
     store.state.role = "host";
     store.state.view.kind = "Premier";
     store.state.view.commanders_required = 0;
+    store.state.view.pod_policy = "Casual";
+    store.state.view.post_draft_play = "TournamentPairings";
     Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 1440 });
     Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 900 });
     usePreferencesStore.setState({ draftCardPreviewMode: "none", draftDoubleClickConfirmPick: true });
@@ -352,8 +352,8 @@ describe("DraftPodPage workspace", () => {
     expect(store.state.submitPick).toHaveBeenCalledWith("copy-a", "sideboard", { column: 4 });
     await captured.pack.autoPickCard();
     expect(store.state.autoPickCard).toHaveBeenCalledWith({
-      "copy-z": { column: 1 },
-      "copy-a": { column: 1 },
+      "copy-z": { column: 5 },
+      "copy-a": { column: 5 },
     });
 
     act(() => { store.state.phase = "deckbuilding"; });
@@ -370,8 +370,160 @@ describe("DraftPodPage workspace", () => {
     expect(deckbuilder.onAutoSuggestLands).toBe(store.state.autoSuggestLands);
     await deckbuilder.onAutoSuggestLands?.();
     expect(store.state.autoSuggestLands).toHaveBeenCalledOnce();
-    await deckbuilder.onSubmitDeck([]);
+    let submission: Promise<void> | void = undefined;
+    act(() => {
+      submission = deckbuilder.onSubmitDeck([]);
+    });
+    expect(store.state.submitDeck).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm Submission" }));
+    await submission;
     expect(store.state.submitDeck).toHaveBeenCalledWith([]);
+  });
+
+  it("confirms a Competitive pod submission with the final-deck warning before submitting once", async () => {
+    store.state.phase = "deckbuilding";
+    store.state.view.pod_policy = "Competitive";
+    render(<MemoryRouter><DraftPodPage /></MemoryRouter>);
+    const deckbuilder = captured.deckbuilder;
+    if (!isEditableDeckBuilderController(deckbuilder)) {
+      throw new Error("editable deck builder controller not installed");
+    }
+
+    let submission: Promise<void> | void = undefined;
+    act(() => {
+      submission = deckbuilder.onSubmitDeck(["Commander A"]);
+    });
+    const dialog = await screen.findByRole("alertdialog", { name: "Submit this deck?" });
+    expect(dialog).toHaveAccessibleDescription(
+      "This is a Competitive pod: your submitted deck is final for every round. You can still sideboard between games of a best-of-three match.",
+    );
+    expect(store.state.submitDeck).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Submission" }));
+    await submission;
+    expect(store.state.submitDeck).toHaveBeenCalledOnce();
+    expect(store.state.submitDeck).toHaveBeenCalledWith(["Commander A"]);
+    await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+  });
+
+  it("starts the reopened builder from the submitted companion", async () => {
+    store.state.phase = "deckbuilding";
+    store.state.submittedCompanion = "Lurrus of the Dream-Den";
+    render(<MemoryRouter><DraftPodPage /></MemoryRouter>);
+    const deckbuilder = captured.deckbuilder;
+    if (!isEditableDeckBuilderController(deckbuilder)) {
+      throw new Error("editable deck builder controller not installed");
+    }
+    expect(deckbuilder.initialCompanion).toBe("Lurrus of the Dream-Den");
+  });
+
+  it("submits the selected companion after confirmation", async () => {
+    store.state.phase = "deckbuilding";
+    render(<MemoryRouter><DraftPodPage /></MemoryRouter>);
+    const deckbuilder = captured.deckbuilder;
+    if (!isEditableDeckBuilderController(deckbuilder)) {
+      throw new Error("editable deck builder controller not installed");
+    }
+
+    let submission: Promise<void> | void = undefined;
+    act(() => {
+      submission = deckbuilder.onSubmitDeck([], "Lurrus of the Dream-Den");
+    });
+    expect(store.state.submitDeck).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm Submission" }));
+    await submission;
+    expect(store.state.submitDeck).toHaveBeenCalledWith([], "Lurrus of the Dream-Den");
+  });
+
+  it("cancels a Casual pod submission without submitting", async () => {
+    store.state.phase = "deckbuilding";
+    render(<MemoryRouter><DraftPodPage /></MemoryRouter>);
+    const deckbuilder = captured.deckbuilder;
+    if (!isEditableDeckBuilderController(deckbuilder)) {
+      throw new Error("editable deck builder controller not installed");
+    }
+
+    let submission: Promise<void> | void = undefined;
+    act(() => {
+      submission = deckbuilder.onSubmitDeck([]);
+    });
+    const dialog = await screen.findByRole("alertdialog", { name: "Submit this deck?" });
+    expect(dialog).toHaveAccessibleDescription("You can still change your deck between rounds.");
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await submission;
+    await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(store.state.submitDeck).not.toHaveBeenCalled();
+    expect(screen.getByTestId("deckbuilder")).toBeInTheDocument();
+  });
+
+  /**
+   * A pod that plays no in-session rounds (`CompleteImmediately`, Commander
+   * Draft) — or an older host that omits the procedure fact — is told its deck
+   * is final, even under the Casual policy whose wording would promise
+   * between-round changes.
+   */
+  it.each([
+    ["CompleteImmediately", "CompleteImmediately"],
+    ["absent (older host)", undefined],
+  ])("words a %s pod's submission as final under the Casual policy", async (_label, postDraftPlay) => {
+    store.state.phase = "deckbuilding";
+    store.state.view.post_draft_play = postDraftPlay;
+    render(<MemoryRouter><DraftPodPage /></MemoryRouter>);
+    const deckbuilder = captured.deckbuilder;
+    if (!isEditableDeckBuilderController(deckbuilder)) {
+      throw new Error("editable deck builder controller not installed");
+    }
+
+    act(() => {
+      void deckbuilder.onSubmitDeck([]);
+    });
+    const dialog = await screen.findByRole("alertdialog", { name: "Submit this deck?" });
+    expect(dialog).toHaveAccessibleDescription("Your submitted deck is final.");
+  });
+
+  /**
+   * `ConfirmDialog` exits through `AnimatePresence`, which keeps the exiting
+   * buttons mounted with their previous handlers. A second Confirm click in
+   * that window must not submit the deck again.
+   */
+  it("submits once when Confirm is clicked twice before the dialog leaves", async () => {
+    store.state.phase = "deckbuilding";
+    render(<MemoryRouter><DraftPodPage /></MemoryRouter>);
+    const deckbuilder = captured.deckbuilder;
+    if (!isEditableDeckBuilderController(deckbuilder)) {
+      throw new Error("editable deck builder controller not installed");
+    }
+
+    let submission: Promise<void> | void = undefined;
+    act(() => {
+      submission = deckbuilder.onSubmitDeck([]);
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm Submission" }));
+    // Reach guard: the exiting dialog's button is still in the DOM.
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Submission" }));
+    await submission;
+
+    expect(store.state.submitDeck).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+  });
+
+  it("rejects the deck builder's submission with the store's refusal after confirming", async () => {
+    store.state.phase = "deckbuilding";
+    store.state.submitDeck.mockRejectedValueOnce(new Error("Deck refused by host"));
+    render(<MemoryRouter><DraftPodPage /></MemoryRouter>);
+    const deckbuilder = captured.deckbuilder;
+    if (!isEditableDeckBuilderController(deckbuilder)) {
+      throw new Error("editable deck builder controller not installed");
+    }
+
+    let submission: Promise<void> | void = undefined;
+    act(() => {
+      submission = deckbuilder.onSubmitDeck([]);
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm Submission" }));
+    await expect(submission).rejects.toThrow("Deck refused by host");
+    expect(store.state.submitDeck).toHaveBeenCalledOnce();
   });
 
   it("clicks Submit in the real Set-backed guest builder and forwards no commanders", async () => {
@@ -422,6 +574,7 @@ describe("DraftPodPage workspace", () => {
     const submit = screen.getByRole("button", { name: "Submit Deck" });
     expect(submit).toBeEnabled();
     fireEvent.click(submit);
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm Submission" }));
     await vi.waitFor(() => expect(store.state.submitDeck).toHaveBeenCalledWith([]));
   });
 
@@ -489,13 +642,40 @@ describe("DraftPodPage workspace", () => {
       </ShellProvider>,
     );
 
-    expect(captured.menuShell).toMatchObject({ fillEmbeddedHeight: true });
+    expect(captured.menuShell).toMatchObject({ fillEmbeddedHeight: true, embeddedOverflow: "contain" });
   });
+
+  it("keeps the pod status dialog mounted through its exit animation after closing", async () => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 430 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 932 });
+
+    render(<MemoryRouter><DraftPodPage /></MemoryRouter>);
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    act(() => captured.phoneAction?.onClick());
+    const dialog = screen.getByRole("dialog", { name: "Pod Draft in Progress" });
+    expect(dialog).toBeInTheDocument();
+
+    const closeButton = within(dialog).getByRole("button", { name: "Close" });
+    fireEvent.click(closeButton);
+
+    // Still in the DOM while it fades (role query would miss it: aria-hidden
+    // retires it from the accessibility tree the instant the exit starts).
+    expect(dialog).toBeInTheDocument();
+    const overlay = dialog.closest('[aria-hidden="true"]');
+    expect(overlay).toHaveAttribute("inert");
+    expect(overlay).toHaveClass("pointer-events-none");
+    await waitForElementToBeRemoved(dialog);
+  });
+
+  // Escape-during-exit is covered component-level, with a real onClose
+  // call-count assertion, in DialogShell.escape.test.tsx (PR #12123 F4) —
+  // listener add/remove counts here couldn't tell a correct cleanup from a
+  // wrong one.
 
   it.each([
     ["phone-portrait", 430, 932, "h-[calc(100dvh_-_11rem)]"],
     ["phone-landscape", 924, 412, "h-[calc(100dvh_-_4rem)]"],
-  ] as const)("uses_quick_draft_phone_contracts_on_%s", (responsiveLayout, width, height, heightClass) => {
+  ] as const)("uses_quick_draft_phone_contracts_on_%s", async (responsiveLayout, width, height, heightClass) => {
     Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: width });
     Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: height });
 
@@ -524,10 +704,10 @@ describe("DraftPodPage workspace", () => {
     expect(screen.queryByTestId("host-controls-floating")).not.toBeInTheDocument();
 
     act(() => captured.phoneAction?.onClick());
-    expect(screen.getByRole("dialog", { name: "Pod Draft in Progress" })).toBeInTheDocument();
-    expect(screen.getByTestId("seat-status-ring")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Close pod status" }));
-    expect(screen.queryByRole("dialog", { name: "Pod Draft in Progress" })).not.toBeInTheDocument();
+    const dialog = screen.getByRole("dialog", { name: "Pod Draft in Progress" });
+    expect(within(dialog).getByTestId("seat-status-ring")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitForElementToBeRemoved(dialog);
 
     act(() => captured.workspace?.onMobileWorkspaceOpenChange?.(true));
     expect(captured.phoneToolbarPinned).toBe(false);
@@ -549,7 +729,7 @@ describe("DraftPodPage workspace", () => {
   it.each([
     ["tablet-portrait", 768, 1024, true],
     ["tablet-landscape", 1024, 768, true],
-  ] as const)("uses_the_correct_host_controls_presentation_on_%s", (responsiveLayout, width, height, useCompactHostControls) => {
+  ] as const)("uses_the_correct_host_controls_presentation_on_%s", async (responsiveLayout, width, height, useCompactHostControls) => {
     Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: width });
     Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: height });
 
@@ -578,9 +758,10 @@ describe("DraftPodPage workspace", () => {
     }
 
     act(() => captured.phoneAction?.onClick());
-    expect(screen.getByRole("dialog", { name: "Pod Draft in Progress" })).toBeInTheDocument();
-    expect(screen.getByTestId("seat-status-ring")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Close pod status" }));
+    const dialog = screen.getByRole("dialog", { name: "Pod Draft in Progress" });
+    expect(within(dialog).getByTestId("seat-status-ring")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitForElementToBeRemoved(dialog);
 
     act(() => { store.state.role = "guest"; });
     rendered.rerender(<MemoryRouter><DraftPodPage /></MemoryRouter>);
@@ -638,6 +819,26 @@ describe("DraftPodPage workspace", () => {
     expect(captured.floatingActions.map(({ id }) => id)).toEqual(["end-draft"]);
     expect(captured.floatingEndAction).toBe(captured.hostEndActions[captured.hostEndActions.length - 1]);
     expect(screen.getByTestId("host-controls-floating")).toBeInTheDocument();
+  });
+
+  it("moves the host action into shell chrome during embedded desktop deckbuilding", () => {
+    store.state.phase = "deckbuilding";
+    const { container } = render(
+      <ShellProvider value>
+        <MemoryRouter><DraftPodPage /></MemoryRouter>
+      </ShellProvider>,
+    );
+
+    expect(captured.shellMode).toBe("desktop-deckbuilding");
+    expect(captured.menuShell).toMatchObject({ fillEmbeddedHeight: true, embeddedOverflow: "grow" });
+    expect(container.querySelector(".menu-scene")).toHaveClass("overflow-y-auto");
+    // The scrolling scene's column grows with the builder instead of holding the scene's height.
+    const column = container.querySelector(".menu-scene > .flex.w-full.flex-col")!;
+    expect(column).toHaveClass("flex-1");
+    expect(column).not.toHaveClass("h-full");
+    expect(column).not.toHaveClass("min-h-0");
+    expect(captured.topActions.map(({ id }) => id)).toEqual(["end-draft"]);
+    expect(screen.queryByTestId("host-controls-floating")).not.toBeInTheDocument();
   });
 
   it("latches two compact end actions from one act before React rerenders", async () => {

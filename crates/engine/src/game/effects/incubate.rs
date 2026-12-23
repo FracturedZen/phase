@@ -11,6 +11,7 @@ use crate::types::counter::CounterType;
 use crate::types::events::GameEvent;
 use crate::types::game_state::{GameState, PendingCounterPostAction};
 use crate::types::identifiers::CardId;
+use crate::types::proposed_event::CounterCause;
 use crate::types::zones::Zone;
 
 /// CR 701.53a: Incubate N — create an Incubator token that enters the
@@ -80,6 +81,8 @@ pub fn resolve(
             obj_id,
             CounterType::Plus1Plus1,
             n,
+            // CR 614.16: incubate's counters are placed by a resolving ability.
+            CounterCause::ResolvingEffect,
             events,
         )
     {
@@ -141,6 +144,7 @@ pub fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::object_reads::Reader;
     use crate::types::ability::{
         Effect, QuantityExpr, QuantityRef, TargetFilter, ThisWayCause, TypeFilter, TypedFilter,
     };
@@ -202,6 +206,7 @@ mod tests {
                             TypeFilter::Creature,
                         ))),
                         caused_by: Some(ThisWayCause::Exiled),
+                        destination: None,
                     },
                 },
             },
@@ -211,6 +216,7 @@ mod tests {
         );
         let sunfall = ResolvedAbility::new(
             Effect::ChangeZoneAll {
+                actor: crate::types::ability::LibraryInstructionActor::Controller,
                 origin: Some(Zone::Battlefield),
                 destination: Zone::Exile,
                 target: TargetFilter::Typed(TypedFilter::new(TypeFilter::Creature)),
@@ -218,10 +224,12 @@ mod tests {
                 enter_tapped: crate::types::zones::EtbTapState::Unspecified,
                 enters_attacking: false,
                 enter_with_counters: vec![],
+                conditional_enter_with_counters: vec![],
                 face_down_profile: None,
                 library_position: None,
                 library_shuffle: Default::default(),
                 random_order: false,
+                host_restriction: None,
             },
             vec![],
             ObjectId(100),
@@ -243,7 +251,10 @@ mod tests {
             .find(|object| object.name == "Incubator")
             .expect("Sunfall creates an Incubator");
         assert_eq!(
-            incubator.counters.get(&CounterType::Plus1Plus1).copied(),
+            incubator
+                .counters(Reader::Outside)
+                .get(&CounterType::Plus1Plus1)
+                .copied(),
             Some(4),
             "the Incubator must get one counter for each creature exiled"
         );
@@ -347,6 +358,7 @@ mod tests {
                     actor,
                     object_id,
                     counter_type,
+                    ..
                 },
             count,
             ..
@@ -383,7 +395,10 @@ mod tests {
         // (post-replacement) counter count, not a pre-resolution state.
         let incubator = state.objects.get(&zone_change.0).unwrap();
         assert_eq!(
-            incubator.counters.get(&CounterType::Plus1Plus1).copied(),
+            incubator
+                .counters(Reader::Outside)
+                .get(&CounterType::Plus1Plus1)
+                .copied(),
             Some(count)
         );
     }
@@ -458,7 +473,12 @@ mod tests {
         assert!(inc.color.is_empty()); // colorless
         assert_eq!(inc.name, "Incubator");
         // 3 +1/+1 counters
-        assert_eq!(inc.counters.get(&CounterType::Plus1Plus1).copied(), Some(3));
+        assert_eq!(
+            inc.counters(Reader::Outside)
+                .get(&CounterType::Plus1Plus1)
+                .copied(),
+            Some(3)
+        );
         assert_eq!(inc.abilities.len(), 1);
         assert!(matches!(*inc.abilities[0].effect, Effect::Transform { .. }));
         assert!(inc.back_face.is_some());
@@ -481,7 +501,7 @@ mod tests {
         assert_eq!(incubators.len(), 1);
         assert_eq!(
             incubators[0]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied(),
             None

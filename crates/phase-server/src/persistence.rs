@@ -15,7 +15,7 @@ use tracing::{error, info};
 /// How the game-session store bounds retention of `game_sessions` rows.
 ///
 /// This is a property of the deployment, not of any individual save call, so it
-/// lives on the store and `save_session` is its single enforcement point.
+/// lives on the store and governs both save-time pruning and stale cleanup.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SessionRetention {
     /// Online server: every `game_code` persists independently. Many games run
@@ -25,10 +25,14 @@ pub enum SessionRetention {
     /// The client tracks a single active-game pointer, so starting a new game
     /// orphans the previous session server-side. Saving a new `game_code`
     /// prunes every other game session, keeping the store bounded to one row
-    /// without relying on the stale-age purge (which single-user disables so a
-    /// suspended game never expires).
+    /// without relying on stale-age pruning of gameplay sessions (which
+    /// single-user disables so a suspended game never expires). Terminal
+    /// delivery payloads still expire after the shared retention window.
     SingleUser,
 }
+
+/// Gameplay session and terminal delivery payload retention window.
+pub const PERSISTED_SESSION_MAX_AGE_SECS: u64 = 24 * 60 * 60;
 
 /// SQLite-backed persistence for active game sessions.
 ///
@@ -43,6 +47,15 @@ pub struct GameDb {
     full_save_hook: Mutex<Option<FullSaveHook>>,
     #[cfg(test)]
     full_save_io_hook: Mutex<Option<FullSaveIoHook>>,
+    #[cfg(test)]
+    terminal_prepare_hook: Mutex<Option<TerminalPrepareHook>>,
+    /// How many of the next terminal delivery reads fail, as transient I/O
+    /// errors.
+    #[cfg(test)]
+    failing_delivery_reads: Mutex<usize>,
+    /// How many of the next active-session loads fail.
+    #[cfg(test)]
+    failing_active_loads: Mutex<usize>,
     #[cfg(test)]
     full_currency_entry: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
 }
@@ -62,6 +75,10 @@ type FullSaveHook = std::sync::Arc<dyn Fn(&FullPersistSnapshot) + Send + Sync>;
 #[cfg(test)]
 type FullSaveIoHook = std::sync::Arc<dyn Fn(&FullSessionKey, u64) + Send + Sync>;
 
+/// Runs as a terminal commit begins, before it takes the connection.
+#[cfg(test)]
+type TerminalPrepareHook = std::sync::Arc<dyn Fn(&FullSessionKey) + Send + Sync>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RatingDelta {
     pub player_key: String,
@@ -71,6 +88,22 @@ pub struct RatingDelta {
     pub rating_before: i32,
     pub rating_after: i32,
     pub rating_delta: i32,
+}
+
+/// The tournament pairing a hosted table's Full generation was created for,
+/// written with its key: see [`GameDb::create_hosted_full_session_key`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedTableOrigin {
+    pub tournament_code: String,
+    pub pairing_id: lobby_broker::tournament::PairingId,
+}
+
+/// One active Full session as startup reads it: the snapshot, and the hosted
+/// table origin read in the same statement.
+#[derive(Debug)]
+pub struct RestorableFullSession {
+    pub snapshot: FullPersistSnapshot,
+    pub hosted: Option<HostedTableOrigin>,
 }
 
 /// Server-private terminal artifact supplied by the future Full finalizer.
@@ -88,6 +121,7 @@ pub struct FullTerminalArtifact {
 pub struct TerminalRecipient {
     pub player_id: PlayerId,
     pub pre_terminal_player_token: String,
+    pub final_view_json: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +189,12 @@ impl GameDb {
             #[cfg(test)]
             full_save_io_hook: Mutex::new(None),
             #[cfg(test)]
+            terminal_prepare_hook: Mutex::new(None),
+            #[cfg(test)]
+            failing_delivery_reads: Mutex::new(0),
+            #[cfg(test)]
+            failing_active_loads: Mutex::new(0),
+            #[cfg(test)]
             full_currency_entry: Mutex::new(None),
         })
     }
@@ -167,6 +207,24 @@ impl GameDb {
     #[cfg(test)]
     pub(crate) fn set_full_save_io_hook(&self, hook: FullSaveIoHook) {
         *self.full_save_io_hook.lock().unwrap() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_terminal_prepare_hook(&self, hook: TerminalPrepareHook) {
+        *self.terminal_prepare_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// Test fault: the next `count` active-session loads fail.
+    #[cfg(test)]
+    pub(crate) fn fail_next_active_loads(&self, count: usize) {
+        *self.failing_active_loads.lock().unwrap() = count;
+    }
+
+    /// Test fault: the next `count` recipient delivery reads fail. Zero
+    /// clears the fault.
+    #[cfg(test)]
+    pub(crate) fn fail_next_delivery_reads(&self, count: usize) {
+        *self.failing_delivery_reads.lock().unwrap() = count;
     }
 
     #[cfg(test)]
@@ -275,28 +333,92 @@ impl GameDb {
         Ok(())
     }
 
-    /// Delete persisted sessions older than `max_age_secs` seconds across every
-    /// session table — `game_sessions`, `draft_sessions`, and
-    /// `p2p_draft_backups` — and return the total number of rows removed.
-    ///
-    /// Previously only `game_sessions` was pruned, so stale `draft_sessions`
-    /// and `p2p_draft_backups` rows (abandoned drafts, hosts that never cleanly
-    /// tore down a P2P pod) accumulated indefinitely and leaked database
-    /// storage on long-running servers.
-    pub fn delete_stale(&self, max_age_secs: u64) -> rusqlite::Result<usize> {
-        let cutoff = now_epoch().saturating_sub(max_age_secs);
+    /// Restart the retention window of live sessions that may have gone a long
+    /// time without a save. A retired or replaced lifetime is left alone.
+    pub fn renew_full_sessions<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a FullSessionKey>,
+    ) -> rusqlite::Result<()> {
+        let now = now_epoch();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let mut deleted = tx.execute(
-            "DELETE FROM game_sessions WHERE retired = 0 AND updated_at < ?1",
-            params![cutoff],
-        )?;
-        deleted += tx.execute(
-            "DELETE FROM draft_sessions WHERE updated_at < ?1",
-            params![cutoff],
-        )?;
-        deleted += tx.execute(
-            "DELETE FROM p2p_draft_backups WHERE updated_at < ?1",
+        for key in keys {
+            tx.execute(
+                "UPDATE game_sessions SET updated_at = ?1
+                 WHERE game_code = ?2 AND generation = ?3 AND retired = 0",
+                params![now, key.game_code, key.generation],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Delete Multiplayer session rows older than `max_age_secs` seconds and
+    /// expire recipient final-view payloads for older terminal results in both
+    /// retention modes. SingleUser gameplay sessions remain resumable.
+    ///
+    /// The returned count includes only deleted session rows, not expired
+    /// terminal payloads. Terminal result metadata, credentials, delivery IDs,
+    /// and acknowledgement state are retained.
+    ///
+    /// A draft row named in `spared_drafts` is kept however old it is: its
+    /// pod's refresh or restore is still being retried, so the row is its
+    /// only durable copy.
+    pub fn delete_stale(
+        &self,
+        max_age_secs: u64,
+        spared_drafts: &[&str],
+    ) -> rusqlite::Result<usize> {
+        self.delete_stale_at(now_epoch(), max_age_secs, spared_drafts)
+    }
+
+    fn delete_stale_at(
+        &self,
+        now: u64,
+        max_age_secs: u64,
+        spared_drafts: &[&str],
+    ) -> rusqlite::Result<usize> {
+        let spared = serde_json::to_string(spared_drafts)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let cutoff = now.saturating_sub(max_age_secs);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut deleted = 0;
+        if self.retention == SessionRetention::Multiplayer {
+            deleted += tx.execute(
+                "DELETE FROM game_sessions WHERE retired = 0 AND updated_at < ?1",
+                params![cutoff],
+            )?;
+            // A hosted table's origin goes with its generation.
+            tx.execute(
+                "DELETE FROM hosted_tables WHERE NOT EXISTS (
+                     SELECT 1 FROM game_sessions
+                     WHERE game_sessions.game_code = hosted_tables.game_code
+                       AND game_sessions.generation = hosted_tables.generation
+                       AND game_sessions.retired = 0
+                 )",
+                [],
+            )?;
+            deleted += tx.execute(
+                "DELETE FROM draft_sessions
+                 WHERE updated_at < ?1
+                   AND draft_code NOT IN (SELECT value FROM json_each(?2))",
+                params![cutoff, spared],
+            )?;
+            deleted += tx.execute(
+                "DELETE FROM p2p_draft_backups WHERE updated_at < ?1",
+                params![cutoff],
+            )?;
+        }
+        tx.execute(
+            "UPDATE terminal_match_delivery
+             SET final_view_json = NULL
+             WHERE final_view_json IS NOT NULL
+               AND EXISTS (
+                   SELECT 1 FROM terminal_match_results AS result
+                   WHERE result.game_code = terminal_match_delivery.game_code
+                     AND result.generation = terminal_match_delivery.generation
+                     AND result.created_at < ?1
+               )",
             params![cutoff],
         )?;
         tx.commit()?;
@@ -308,55 +430,79 @@ impl GameDb {
     /// intentionally snapshot-less; the first mutation save supplies its
     /// authoritative state and revision.
     pub fn create_full_session_key(&self, game_code: &str) -> rusqlite::Result<FullSessionKey> {
-        let now = now_epoch();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let existing_active = tx
-            .query_row(
-                "SELECT retired FROM game_sessions WHERE game_code = ?1",
-                params![game_code],
-                |row| row.get::<_, bool>(0),
-            )
-            .optional()?;
-        if existing_active == Some(false) {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        let previous = tx
-            .query_row(
-                "SELECT generation FROM full_generation_high_water WHERE game_code = ?1",
-                params![game_code],
-                |row| row.get::<_, u64>(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        let generation = previous.saturating_add(1);
+        let key = allocate_full_session_key(&tx, game_code)?;
+        tx.commit()?;
+        Ok(key)
+    }
+
+    /// [`Self::create_full_session_key`] for a hosted tournament table: the
+    /// table's origin is written in the same transaction, so every active
+    /// generation created for a tournament says so for as long as it is
+    /// active. Tournaments live in memory, so after a restart this is what
+    /// tells startup the generation must end with no result. The terminal
+    /// commit removes it.
+    pub fn create_hosted_full_session_key(
+        &self,
+        game_code: &str,
+        origin: &HostedTableOrigin,
+    ) -> rusqlite::Result<FullSessionKey> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let key = allocate_full_session_key(&tx, game_code)?;
         tx.execute(
-            "INSERT INTO full_generation_high_water (game_code, generation)
-             VALUES (?1, ?2)
-             ON CONFLICT(game_code) DO UPDATE SET generation = excluded.generation",
-            params![game_code, generation],
-        )?;
-        tx.execute(
-            &format!(
-                "INSERT INTO game_sessions
-                    (game_code, generation, mutation_revision, activation_epoch, retired, updated_at)
-                 VALUES (?1, ?2, 0, NULL, 0, ?3)
-                 ON CONFLICT(game_code) DO UPDATE SET
-                    generation = excluded.generation,
-                    mutation_revision = 0,
-                    activation_epoch = NULL,
-                    retired = 0,
-                    {CLEAR_PAYLOAD_COLUMNS},
-                    updated_at = excluded.updated_at
-                 WHERE game_sessions.retired = 1"
-            ),
-            params![game_code, generation, now],
+            "INSERT OR REPLACE INTO hosted_tables
+                (game_code, generation, tournament_code, pairing_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                key.game_code,
+                key.generation,
+                origin.tournament_code,
+                origin.pairing_id,
+                now_epoch()
+            ],
         )?;
         tx.commit()?;
-        Ok(FullSessionKey {
-            game_code: game_code.to_string(),
-            generation,
-        })
+        Ok(key)
+    }
+
+    /// The durable terminal result of one Full lifetime of `game_code`: the
+    /// lifetime `generation` names, or the code's latest terminal when it
+    /// names none. Reads no recipient credential: the result's display is the
+    /// same for every recipient.
+    pub fn full_terminal_display(
+        &self,
+        game_code: &str,
+        generation: Option<u64>,
+    ) -> rusqlite::Result<Option<(FullSessionKey, TerminalMatchDisplay)>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT generation, display_json FROM terminal_match_results
+                 WHERE game_code = ?1 AND (?2 IS NULL OR generation = ?2)
+                 ORDER BY generation DESC LIMIT 1",
+                params![game_code, generation],
+                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((generation, display_json)) = row else {
+            return Ok(None);
+        };
+        let display = serde_json::from_str(&display_json).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+        Ok(Some((
+            FullSessionKey {
+                game_code: game_code.to_string(),
+                generation,
+            },
+            display,
+        )))
     }
 
     /// Returns the exact live key for a game code, never reconstructing a
@@ -751,9 +897,30 @@ impl GameDb {
         Ok(FullPersistDisposition::Applied)
     }
 
-    /// Loads only non-retired Full session rows. Terminal tombstones remain in
-    /// SQLite to fence stale writers but are never reconstructed at startup.
+    /// The snapshots of [`Self::load_restorable_full_sessions`].
+    #[cfg(test)]
     pub fn load_active_full_sessions(&self) -> rusqlite::Result<Vec<FullPersistSnapshot>> {
+        Ok(self
+            .load_restorable_full_sessions()?
+            .into_iter()
+            .map(|row| row.snapshot)
+            .collect())
+    }
+
+    /// Loads only non-retired Full session rows, each with the hosted table
+    /// origin of its exact generation, read in the same statement: a snapshot
+    /// is never returned without knowing whether it is a hosted table.
+    /// Terminal tombstones remain in SQLite to fence stale writers but are
+    /// never reconstructed at startup.
+    pub fn load_restorable_full_sessions(&self) -> rusqlite::Result<Vec<RestorableFullSession>> {
+        #[cfg(test)]
+        {
+            let mut remaining = self.failing_active_loads.lock().unwrap();
+            if let Some(left) = remaining.checked_sub(1) {
+                *remaining = left;
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
         let conn = self.conn.lock().unwrap();
         // One read shape. The `WHERE` drops the rows an earlier build wrote
         // before they are decoded; `count_legacy_full_sessions` reports how
@@ -763,9 +930,13 @@ impl GameDb {
         // no production producer; it is read as absent and skipped per row,
         // like the decode failure below, rather than failing the whole restore.
         let mut stmt = conn.prepare(
-            "SELECT game_code, generation, mutation_revision, activation_epoch,
-                    session_state_json, deck_pools_json
-             FROM game_sessions WHERE retired = 0 AND session_state_json IS NOT NULL",
+            "SELECT s.game_code, s.generation, s.mutation_revision, s.activation_epoch,
+                    s.session_state_json, s.deck_pools_json,
+                    h.tournament_code, h.pairing_id
+             FROM game_sessions s
+             LEFT JOIN hosted_tables h
+                ON h.game_code = s.game_code AND h.generation = s.generation
+             WHERE s.retired = 0 AND s.session_state_json IS NOT NULL",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -775,11 +946,28 @@ impl GameDb {
                 row.get::<_, Option<u64>>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<lobby_broker::tournament::PairingId>>(7)?,
             ))
         })?;
         let mut snapshots = Vec::new();
         for row in rows {
-            let (game_code, generation, mutation_revision, activation_epoch, json, pools) = row?;
+            let (
+                game_code,
+                generation,
+                mutation_revision,
+                activation_epoch,
+                json,
+                pools,
+                tournament_code,
+                pairing_id,
+            ) = row?;
+            let hosted = tournament_code
+                .zip(pairing_id)
+                .map(|(tournament_code, pairing_id)| HostedTableOrigin {
+                    tournament_code,
+                    pairing_id,
+                });
             let Some(pools) = pools else {
                 error!("Skipped Full session row {game_code}: deck_pools_json is NULL");
                 continue;
@@ -787,19 +975,22 @@ impl GameDb {
             // The pools column passes the engine's onset admission inside
             // `decode_row`; a refused row is skipped like any decode failure.
             match PersistedSession::decode_row(&json, &pools) {
-                Ok(persisted) => snapshots.push(FullPersistSnapshot {
-                    key: FullSessionKey {
-                        game_code,
-                        generation,
+                Ok(persisted) => snapshots.push(RestorableFullSession {
+                    hosted,
+                    snapshot: FullPersistSnapshot {
+                        key: FullSessionKey {
+                            game_code,
+                            generation,
+                        },
+                        mutation_revision,
+                        activation_epoch,
+                        persisted,
+                        // The column's own string, carried so the restore owner can
+                        // seed the rebuilt session's encoding cache with it
+                        // (`GameSession::seed_deck_pools_encoding`) instead of
+                        // re-serializing pools it just decoded.
+                        deck_pools_json: pools.into(),
                     },
-                    mutation_revision,
-                    activation_epoch,
-                    persisted,
-                    // The column's own string, carried so the restore owner can
-                    // seed the rebuilt session's encoding cache with it
-                    // (`GameSession::seed_deck_pools_encoding`) instead of
-                    // re-serializing pools it just decoded.
-                    deck_pools_json: pools.into(),
                 }),
                 Err(error) => error!("Failed to deserialize Full session row {game_code}: {error}"),
             }
@@ -832,7 +1023,21 @@ impl GameDb {
     ) -> rusqlite::Result<PrepareFullTerminalDisposition> {
         let display_json = serde_json::to_string(&artifact.display)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        for recipient in &artifact.recipients {
+            if !recipient.final_view_json.trim_start().starts_with('{') {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            serde_json::value::RawValue::from_string(recipient.final_view_json.clone())
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        }
         let digest = terminal_artifact_digest(artifact, &display_json);
+        #[cfg(test)]
+        {
+            let hook = self.terminal_prepare_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(&artifact.key);
+            }
+        }
         let now = now_epoch();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -897,8 +1102,9 @@ impl GameDb {
             tx.execute(
                 "INSERT INTO terminal_match_delivery
                     (game_code, generation, player_id, terminal_revision, delivery_id,
-                     pre_terminal_token_verifier, credential_verifier, acknowledged_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+                     pre_terminal_token_verifier, credential_verifier, acknowledged_at,
+                     final_view_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
                 params![
                     artifact.key.game_code,
                     artifact.key.generation,
@@ -912,6 +1118,7 @@ impl GameDb {
                     .0,
                     verifier(&recipient.pre_terminal_player_token),
                     verifier(&credential.0),
+                    recipient.final_view_json,
                 ],
             )?;
         }
@@ -925,6 +1132,11 @@ impl GameDb {
         )?;
         tx.execute(
             "DELETE FROM full_active_session WHERE game_code = ?1 AND generation = ?2",
+            params![artifact.key.game_code, artifact.key.generation],
+        )?;
+        // A hosted table's origin lasts exactly as long as its generation.
+        tx.execute(
+            "DELETE FROM hosted_tables WHERE game_code = ?1 AND generation = ?2",
             params![artifact.key.game_code, artifact.key.generation],
         )?;
         tx.commit()?;
@@ -941,6 +1153,14 @@ impl GameDb {
         player_id: PlayerId,
         pre_terminal_player_token: &str,
     ) -> rusqlite::Result<Option<CurrentTerminalDelivery>> {
+        #[cfg(test)]
+        {
+            let mut remaining = self.failing_delivery_reads.lock().unwrap();
+            if let Some(left) = remaining.checked_sub(1) {
+                *remaining = left;
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
         let conn = self.conn.lock().unwrap();
         current_terminal_delivery(&conn, key, player_id, pre_terminal_player_token)
     }
@@ -1034,7 +1254,8 @@ impl GameDb {
     ) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute(
-            "UPDATE terminal_match_delivery SET acknowledged_at = COALESCE(acknowledged_at, ?1)
+            "UPDATE terminal_match_delivery
+             SET acknowledged_at = COALESCE(acknowledged_at, ?1), final_view_json = NULL
              WHERE delivery_id = ?2 AND credential_verifier = ?3",
             params![now_epoch(), delivery_id.0, verifier(&credential.0)],
         )?;
@@ -1323,6 +1544,7 @@ fn create_full_game_session_schema(conn: &Connection) -> rusqlite::Result<()> {
              pre_terminal_token_verifier TEXT NOT NULL,
              credential_verifier TEXT NOT NULL,
              acknowledged_at INTEGER,
+             final_view_json TEXT,
              PRIMARY KEY (game_code, generation, player_id)
          );
          CREATE TABLE IF NOT EXISTS terminal_bootstrap_requests (
@@ -1331,6 +1553,14 @@ fn create_full_game_session_schema(conn: &Connection) -> rusqlite::Result<()> {
              generation INTEGER NOT NULL,
              player_id INTEGER NOT NULL,
              created_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS hosted_tables (
+             game_code TEXT NOT NULL,
+             generation INTEGER NOT NULL,
+             tournament_code TEXT NOT NULL,
+             pairing_id INTEGER NOT NULL,
+             created_at INTEGER NOT NULL,
+             PRIMARY KEY (game_code, generation)
          );",
     )?;
     // Every `migrate_game_sessions` exit converges here, so a fresh database
@@ -1349,6 +1579,17 @@ fn create_full_game_session_schema(conn: &Connection) -> rusqlite::Result<()> {
             ))?;
         }
     }
+    let mut statement = conn.prepare("PRAGMA table_info(terminal_match_delivery)")?;
+    let terminal_columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    if !terminal_columns
+        .iter()
+        .any(|existing| existing == "final_view_json")
+    {
+        conn.execute_batch("ALTER TABLE terminal_match_delivery ADD COLUMN final_view_json TEXT;")?;
+    }
     Ok(())
 }
 
@@ -1360,7 +1601,7 @@ fn current_terminal_delivery(
 ) -> rusqlite::Result<Option<CurrentTerminalDelivery>> {
     let row = conn
         .query_row(
-            "SELECT d.terminal_revision, d.delivery_id, r.display_json
+            "SELECT d.terminal_revision, d.delivery_id, r.display_json, d.final_view_json
              FROM terminal_match_delivery d
              JOIN terminal_match_results r
                ON r.game_code = d.game_code AND r.generation = d.generation
@@ -1377,11 +1618,12 @@ fn current_terminal_delivery(
                     row.get::<_, u64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             },
         )
         .optional()?;
-    let Some((terminal_revision, delivery_id, display_json)) = row else {
+    let Some((terminal_revision, delivery_id, display_json, final_view_json)) = row else {
         return Ok(None);
     };
     let display = serde_json::from_str(&display_json).map_err(|error| {
@@ -1398,6 +1640,7 @@ fn current_terminal_delivery(
             pre_terminal_player_token,
         ),
         display,
+        final_view: terminal_final_view(final_view_json)?,
     }))
 }
 
@@ -1408,7 +1651,7 @@ fn terminal_delivery_by_credential(
     let row = conn
         .query_row(
             "SELECT d.game_code, d.generation, d.player_id, d.terminal_revision,
-                    d.delivery_id, r.display_json
+                    d.delivery_id, r.display_json, d.final_view_json
              FROM terminal_match_delivery d
              JOIN terminal_match_results r
                ON r.game_code = d.game_code AND r.generation = d.generation
@@ -1422,12 +1665,20 @@ fn terminal_delivery_by_credential(
                     row.get::<_, u64>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((game_code, generation, _player_id, terminal_revision, delivery_id, display_json)) =
-        row
+    let Some((
+        game_code,
+        generation,
+        _player_id,
+        terminal_revision,
+        delivery_id,
+        display_json,
+        final_view_json,
+    )) = row
     else {
         return Ok(None);
     };
@@ -1443,7 +1694,23 @@ fn terminal_delivery_by_credential(
         delivery_id: TerminalDeliveryId(delivery_id),
         credential: credential.clone(),
         display,
+        final_view: terminal_final_view(final_view_json)?,
     }))
+}
+
+fn terminal_final_view(
+    final_view_json: Option<String>,
+) -> rusqlite::Result<Option<Box<serde_json::value::RawValue>>> {
+    final_view_json
+        .map(serde_json::value::RawValue::from_string)
+        .transpose()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
 }
 
 fn terminal_artifact_digest(artifact: &FullTerminalArtifact, display_json: &str) -> String {
@@ -1458,12 +1725,16 @@ fn terminal_artifact_digest(artifact: &FullTerminalArtifact, display_json: &str)
             (
                 recipient.player_id.0,
                 verifier(&recipient.pre_terminal_player_token),
+                recipient.final_view_json.as_str(),
             )
         })
         .collect::<Vec<_>>();
     recipients.sort_unstable();
-    for (player_id, token_verifier) in recipients {
-        material.push_str(&format!(":{player_id}:{token_verifier}"));
+    for (player_id, token_verifier, final_view_json) in recipients {
+        material.push_str(&format!(
+            ":{player_id}:{token_verifier}:{}:{final_view_json}",
+            final_view_json.len()
+        ));
     }
     verifier(&material)
 }
@@ -1503,6 +1774,60 @@ fn now_epoch() -> u64 {
         .as_secs()
 }
 
+/// Allocate the next Full generation for `game_code` inside `tx`: refused
+/// while the code has an active generation.
+fn allocate_full_session_key(
+    tx: &rusqlite::Transaction<'_>,
+    game_code: &str,
+) -> rusqlite::Result<FullSessionKey> {
+    let now = now_epoch();
+    let existing_active = tx
+        .query_row(
+            "SELECT retired FROM game_sessions WHERE game_code = ?1",
+            params![game_code],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?;
+    if existing_active == Some(false) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let previous = tx
+        .query_row(
+            "SELECT generation FROM full_generation_high_water WHERE game_code = ?1",
+            params![game_code],
+            |row| row.get::<_, u64>(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let generation = previous.saturating_add(1);
+    tx.execute(
+        "INSERT INTO full_generation_high_water (game_code, generation)
+         VALUES (?1, ?2)
+         ON CONFLICT(game_code) DO UPDATE SET generation = excluded.generation",
+        params![game_code, generation],
+    )?;
+    tx.execute(
+        &format!(
+            "INSERT INTO game_sessions
+                (game_code, generation, mutation_revision, activation_epoch, retired, updated_at)
+             VALUES (?1, ?2, 0, NULL, 0, ?3)
+             ON CONFLICT(game_code) DO UPDATE SET
+                generation = excluded.generation,
+                mutation_revision = 0,
+                activation_epoch = NULL,
+                retired = 0,
+                {CLEAR_PAYLOAD_COLUMNS},
+                updated_at = excluded.updated_at
+             WHERE game_sessions.retired = 1"
+        ),
+        params![game_code, generation, now],
+    )?;
+    Ok(FullSessionKey {
+        game_code: game_code.to_string(),
+        generation,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1512,6 +1837,79 @@ mod tests {
     fn test_db() -> GameDb {
         let file = NamedTempFile::new().unwrap();
         GameDb::open(file.path(), SessionRetention::Multiplayer).unwrap()
+    }
+
+    fn insert_terminal_fixture(
+        db: &GameDb,
+        game_code: &str,
+        generation: u64,
+        created_at: u64,
+        deliveries: &[(u8, Option<&str>, Option<u64>)],
+    ) {
+        let display_json = serde_json::to_string(&TerminalMatchDisplay {
+            winner: None,
+            reason: "retained metadata".to_string(),
+            ranked_result: None,
+        })
+        .unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO terminal_match_results
+             (game_code, generation, terminal_revision, artifact_digest, display_json, created_at)
+             VALUES (?1, ?2, 9, ?3, ?4, ?5)",
+            params![
+                game_code,
+                generation,
+                format!("digest-{game_code}-{generation}"),
+                display_json,
+                created_at
+            ],
+        )
+        .unwrap();
+        for (player_id, final_view_json, acknowledged_at) in deliveries {
+            let delivery_id = format!("delivery-{game_code}-{generation}-{player_id}");
+            let pre_terminal_verifier = format!("pre-{game_code}-{generation}-{player_id}");
+            let credential_verifier = format!("credential-{game_code}-{generation}-{player_id}");
+            conn.execute(
+                "INSERT INTO terminal_match_delivery
+                 (game_code, generation, player_id, terminal_revision, delivery_id,
+                  pre_terminal_token_verifier, credential_verifier, acknowledged_at, final_view_json)
+                 VALUES (?1, ?2, ?3, 9, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    game_code,
+                    generation,
+                    *player_id,
+                    delivery_id,
+                    pre_terminal_verifier,
+                    credential_verifier,
+                    *acknowledged_at,
+                    final_view_json
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    fn test_final_view_json(player_id: u8) -> String {
+        serde_json::json!({
+            "turn_number": 7,
+            "players": [{
+                "player_id": player_id,
+                "private_hand": [format!("seat-{player_id}")],
+            }],
+            "objects": {
+                "3": { "owner_id": player_id, "counters": { "charge": 2 } },
+                "18": { "owner_id": 1 },
+            },
+            "derived": {
+                "unique_authorized_submitter": player_id,
+                "battlefield_keyword_badges": {
+                    "3": ["Flying"],
+                    "18": ["Ward"],
+                },
+            },
+        })
+        .to_string()
     }
 
     fn full_snapshot(
@@ -1795,6 +2193,134 @@ mod tests {
         code
     }
 
+    #[test]
+    fn legacy_sefris_limit_in_a_detached_sideboard_is_refused_and_retained() {
+        use engine::types::ability::TriggerConstraint;
+
+        assert_legacy_sideboard_limit_refused(
+            "Sefris of the Hidden Ways",
+            0,
+            "Creature",
+            None,
+            Some(TriggerConstraint::MaxTimesPerTurn { max: 1 }),
+        );
+    }
+
+    #[test]
+    fn legacy_sensation_limit_in_a_detached_sideboard_is_refused_and_retained() {
+        use engine::types::ability::ZoneChangeOccurrence;
+
+        assert_legacy_sideboard_limit_refused(
+            "Crawling Sensation",
+            1,
+            "Land",
+            Some(ZoneChangeOccurrence::FirstEachTurn),
+            None,
+        );
+    }
+
+    fn assert_legacy_sideboard_limit_refused(
+        name: &str,
+        slot: usize,
+        noun: &str,
+        occurrence: Option<engine::types::ability::ZoneChangeOccurrence>,
+        constraint: Option<engine::types::ability::TriggerConstraint>,
+    ) {
+        use engine::game::deck_loading::DeckEntry;
+        use std::sync::Arc;
+
+        let db = test_db();
+        let cards = Arc::new(engine::database::CardDatabase::from_integration_fixture().unwrap());
+        let face = cards.get_face_by_name(name).unwrap();
+        let trigger = &face.triggers[slot];
+        assert_eq!(trigger.zone_change_occurrence, occurrence);
+        assert_eq!(trigger.constraint, constraint);
+        let mut pool = pool_named("Forest");
+        pool.current_sideboard = Arc::new(vec![DeckEntry::from_resolved_face(&cards, face, 1)]);
+        pool.registered_sideboard = Arc::clone(&pool.current_sideboard);
+        let save_current =
+            || save_row_with_pools(&db, vec![pool.clone()], AbilityOnsetRecord::Recorded);
+        let current = save_current();
+        let mut rejected = Vec::new();
+        for section in ["current_sideboard", "registered_sideboard"] {
+            for (explicit, without_card) in [(false, false), (true, false), (false, true)] {
+                let code = save_current();
+                let payload = column::<String>(&db, "session_state_json", &code);
+                assert!(!payload.contains(&face.name));
+                let envelope: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                assert_eq!(
+                    envelope["state"]["state"]["deck_pools"],
+                    serde_json::json!([])
+                );
+                let mut pools: serde_json::Value =
+                    serde_json::from_str(&column::<String>(&db, "deck_pools_json", &code)).unwrap();
+                let definition = &mut pools[0][section][0]["card"]["triggers"][slot];
+                assert_eq!(*definition, serde_json::to_value(trigger).unwrap());
+                assert_eq!(
+                    definition["valid_card"]["type_filters"],
+                    serde_json::json!([noun, "Card"])
+                );
+                let removed = definition
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("zone_change_occurrence");
+                assert_eq!(
+                    removed,
+                    occurrence.map(|value| serde_json::to_value(value).unwrap())
+                );
+                definition["constraint"] = serde_json::json!({"type":"OncePerTurn"});
+                if explicit {
+                    definition["constraint"]["spent_by"] = serde_json::json!("Triggering");
+                }
+                if without_card {
+                    definition["valid_card"]["type_filters"] = serde_json::json!([noun]);
+                }
+                let detached = serde_json::to_string(&pools).unwrap();
+                assert_eq!(
+                    db.conn
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "UPDATE game_sessions SET deck_pools_json = ?1 WHERE game_code = ?2",
+                            params![detached, code],
+                        )
+                        .unwrap(),
+                    1
+                );
+                rejected.push((code, payload, detached));
+            }
+        }
+        let loaded = db.load_active_full_sessions().unwrap();
+        let snapshot = loaded
+            .iter()
+            .find(|row| row.key.game_code == current)
+            .unwrap();
+        let restored = server_core::session::GameSession::from_persisted(
+            snapshot.persisted.clone(),
+            &cards,
+            &engine::database::ComboTable::default(),
+        )
+        .unwrap();
+        let pool = &restored.state.deck_pools[0];
+        for section in [&pool.current_sideboard, &pool.registered_sideboard] {
+            assert_eq!(section.len(), 1);
+            assert_eq!(&section[0].card.triggers[slot], trigger);
+            assert_eq!(&section[0].card, face);
+        }
+        for (code, payload, detached) in rejected {
+            assert!(
+                !loaded.iter().any(|row| row.key.game_code == code),
+                "admitted obsolete {name} from the detached column"
+            );
+            assert_eq!(
+                PersistedSession::decode_row(&payload, &detached).unwrap_err(),
+                "incompatible graveyard trigger limit: legacy once-per-turn firing ledger"
+            );
+            assert_eq!(column::<String>(&db, "session_state_json", &code), payload);
+            assert_eq!(column::<String>(&db, "deck_pools_json", &code), detached);
+        }
+    }
+
     /// CR 611.2e: the detached `deck_pools_json` column passes the same onset
     /// admission as the payload it was lifted from. An unrecorded row whose
     /// only onset-admitting node sits in a sideboard face is refused; a
@@ -1844,9 +2370,12 @@ mod tests {
 
         let db_cards = std::sync::Arc::new(engine::database::CardDatabase::default());
         let recorded = find(&recorded).expect("a recorded row with the same pools restores");
-        let restored =
-            server_core::session::GameSession::from_persisted(recorded.persisted, &db_cards)
-                .expect("the recorded row restores");
+        let restored = server_core::session::GameSession::from_persisted(
+            recorded.persisted,
+            &db_cards,
+            &engine::database::ComboTable::default(),
+        )
+        .expect("the recorded row restores");
         let face = &restored.state.deck_pools[0].current_sideboard[0].card;
         assert!(
             matches!(
@@ -1858,14 +2387,87 @@ mod tests {
 
         let onset_free =
             find(&onset_free).expect("an unrecorded row with onset-free pools restores");
-        let restored =
-            server_core::session::GameSession::from_persisted(onset_free.persisted, &db_cards)
-                .expect("the onset-free unrecorded row restores");
+        let restored = server_core::session::GameSession::from_persisted(
+            onset_free.persisted,
+            &db_cards,
+            &engine::database::ComboTable::default(),
+        )
+        .expect("the onset-free unrecorded row restores");
         assert_eq!(
             restored.state.ability_onset_record,
             AbilityOnsetRecord::Recorded,
             "the admitted unrecorded payload is recorded"
         );
+    }
+
+    /// Saves a Full session, then rewrites its stored game state to a save the
+    /// released v0.143.0 engine wrote (`v0_143_0.provenance`).
+    fn save_row_with_v143_state(db: &GameDb, fixture: &[u8]) -> String {
+        use std::io::Read;
+
+        let (mgr, code) = seeded_full_session(db);
+        assert_eq!(save(db, &mgr, &code), FullPersistDisposition::Applied);
+        let mut json = String::new();
+        flate2::read::GzDecoder::new(fixture)
+            .read_to_string(&mut json)
+            .expect("the fixture inflates");
+        let mut payload: serde_json::Value =
+            serde_json::from_str(&column::<String>(db, "session_state_json", &code))
+                .expect("the stored payload decodes");
+        payload["state"] = serde_json::from_str(&json).expect("the fixture is JSON");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE game_sessions SET session_state_json = ?1 WHERE game_code = ?2",
+                params![serde_json::to_string(&payload).unwrap(), code],
+            )
+            .expect("rewrite the payload");
+        code
+    }
+
+    /// CR 732.2c: a row whose save still owes an accepted shortcut's
+    /// repetitions is refused at boot; the same game saved after they were
+    /// performed restores.
+    #[test]
+    fn a_row_owing_an_accepted_shortcut_take_is_refused() {
+        let db = test_db();
+        let refused = save_row_with_v143_state(
+            &db,
+            include_bytes!(
+                "../../engine/tests/fixtures/legacy_saves/v0_143_0/sprout_swarm_take_pending.json.gz"
+            ),
+        );
+        let restored = save_row_with_v143_state(
+            &db,
+            include_bytes!(
+                "../../engine/tests/fixtures/legacy_saves/v0_143_0/sprout_swarm_after_collapse.json.gz"
+            ),
+        );
+
+        let loaded = db.load_active_full_sessions().expect("read back");
+        let found = |code: &str| loaded.iter().any(|snapshot| snapshot.key.game_code == code);
+        assert!(!found(&refused), "the row owing the take is not restored");
+        assert!(found(&restored), "the row after the collapse restores");
+
+        let refusal = PersistedSession::decode_row(
+            &column::<String>(&db, "session_state_json", &refused),
+            &column::<String>(&db, "deck_pools_json", &refused),
+        )
+        .expect_err("the row decoder refuses the row owing the take");
+        assert!(
+            refusal.starts_with("RESTORE_INCOMPATIBLE_PENDING_SHORTCUT_TAKE:"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains(engine::types::game_state::LEGACY_PENDING_SHORTCUT_TAKE_RESTORE_ERROR),
+            "{refusal}"
+        );
+        PersistedSession::decode_row(
+            &column::<String>(&db, "session_state_json", &restored),
+            &column::<String>(&db, "deck_pools_json", &restored),
+        )
+        .expect("the row decoder admits the row after the collapse");
     }
 
     /// A row whose pools column is NULL is skipped like a payload that fails
@@ -2276,6 +2878,7 @@ mod tests {
             seat_state,
             &SeatDelta::empty(),
             &engine::database::CardDatabase::default(),
+            &engine::database::ComboTable::default(),
         );
 
         assert_eq!(save(&db, &mgr, &code), FullPersistDisposition::Applied);
@@ -2477,10 +3080,12 @@ mod tests {
                 TerminalRecipient {
                     player_id: PlayerId(0),
                     pre_terminal_player_token: "player-0".to_string(),
+                    final_view_json: test_final_view_json(0),
                 },
                 TerminalRecipient {
                     player_id: PlayerId(1),
                     pre_terminal_player_token: "player-1".to_string(),
+                    final_view_json: test_final_view_json(1),
                 },
             ],
         };
@@ -2500,13 +3105,72 @@ mod tests {
         };
         let first = db.bootstrap_terminal_delivery(&request).unwrap().unwrap();
         let retry = db.bootstrap_terminal_delivery(&request).unwrap().unwrap();
+        assert_eq!(first.key, snapshot.key);
+        assert_eq!(first.terminal_revision, 2);
         assert_eq!(first.delivery_id, retry.delivery_id);
         assert_eq!(first.credential, retry.credential);
         assert_eq!(first.display.reason, "Match conceded");
+        assert_eq!(first.terminal_revision, retry.terminal_revision);
+        assert_eq!(
+            first.final_view.as_ref().unwrap().get(),
+            test_final_view_json(0)
+        );
+        assert!(first.final_view.as_ref().unwrap().get().contains("seat-0"));
+        assert!(!first.final_view.as_ref().unwrap().get().contains("seat-1"));
+        assert_eq!(
+            first.final_view.as_ref().unwrap().get(),
+            retry.final_view.as_ref().unwrap().get()
+        );
         assert!(db.load_active_full_sessions().unwrap().is_empty());
+
+        let second = db
+            .bootstrap_terminal_delivery(&TerminalBootstrapRequest {
+                key: snapshot.key.clone(),
+                player_token: "player-1".to_string(),
+                request_id: "seat-1".to_string(),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            second.final_view.as_ref().unwrap().get(),
+            test_final_view_json(1)
+        );
+        assert!(second.final_view.as_ref().unwrap().get().contains("seat-1"));
+        assert!(!second.final_view.as_ref().unwrap().get().contains("seat-0"));
 
         let read = db.read_terminal_result(&first.credential).unwrap().unwrap();
         assert_eq!(read.delivery_id, first.delivery_id);
+        assert_eq!(
+            read.final_view.as_ref().unwrap().get(),
+            test_final_view_json(0)
+        );
+        let wrong_generation = db
+            .bootstrap_terminal_delivery(&TerminalBootstrapRequest {
+                key: FullSessionKey {
+                    game_code: snapshot.key.game_code.clone(),
+                    generation: snapshot.key.generation + 1,
+                },
+                player_token: "player-0".to_string(),
+                request_id: "wrong-generation".to_string(),
+            })
+            .unwrap();
+        assert!(wrong_generation.is_none());
+        assert!(db
+            .read_terminal_result(&TerminalCredential("wrong-credential".to_string()))
+            .unwrap()
+            .is_none());
+        assert!(!db
+            .ack_terminal_delivery(
+                &TerminalDeliveryId("wrong-delivery".to_string()),
+                &first.credential
+            )
+            .unwrap());
+        assert!(db
+            .read_terminal_result(&first.credential)
+            .unwrap()
+            .unwrap()
+            .final_view
+            .is_some());
         assert!(db
             .ack_terminal_delivery(&first.delivery_id, &first.credential)
             .unwrap());
@@ -2514,6 +3178,122 @@ mod tests {
         assert!(db
             .ack_terminal_delivery(&first.delivery_id, &first.credential)
             .unwrap());
+        let after_ack = db.read_terminal_result(&first.credential).unwrap().unwrap();
+        assert_eq!(after_ack.delivery_id, first.delivery_id);
+        assert_eq!(after_ack.display.reason, "Match conceded");
+        assert!(after_ack.final_view.is_none());
+        assert!(db.load_active_full_sessions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recipient_final_view_survives_database_reopen_exactly() {
+        let file = NamedTempFile::new().unwrap();
+        let snapshot = full_snapshot("TERM03", 1, 1, None, true);
+        let db = GameDb::open(file.path(), SessionRetention::Multiplayer).unwrap();
+        db.save_full_session(&snapshot).unwrap();
+        let artifact = FullTerminalArtifact {
+            key: snapshot.key.clone(),
+            terminal_revision: 2,
+            display: TerminalMatchDisplay {
+                winner: Some(PlayerId(1)),
+                reason: "Match conceded".to_string(),
+                ranked_result: None,
+            },
+            recipients: vec![TerminalRecipient {
+                player_id: PlayerId(0),
+                pre_terminal_player_token: "player-0".to_string(),
+                final_view_json: test_final_view_json(0),
+            }],
+        };
+        db.prepare_full_terminal(&artifact).unwrap();
+        assert_eq!(
+            db.delete_stale(PERSISTED_SESSION_MAX_AGE_SECS, &[])
+                .unwrap(),
+            0
+        );
+        let original = db
+            .current_terminal_delivery_for_recipient(&snapshot.key, PlayerId(0), "player-0")
+            .unwrap()
+            .unwrap();
+        let original_view = original.final_view.unwrap();
+        let expected_json = original_view.get().to_string();
+        let credential = original.credential;
+        drop(db);
+
+        let reopened = GameDb::open(file.path(), SessionRetention::Multiplayer).unwrap();
+        let recovered = reopened.read_terminal_result(&credential).unwrap().unwrap();
+        assert_eq!(recovered.final_view.as_ref().unwrap().get(), expected_json);
+        assert_eq!(
+            recovered.final_view.as_ref().unwrap().get(),
+            test_final_view_json(0)
+        );
+    }
+
+    #[test]
+    fn legacy_terminal_rows_gain_no_fabricated_final_view() {
+        let file = NamedTempFile::new().unwrap();
+        let key = FullSessionKey {
+            game_code: "TERM04".to_string(),
+            generation: 2,
+        };
+        let token = "player-0";
+        let credential = terminal_credential(&key, 5, PlayerId(0), token);
+        let display_json = serde_json::to_string(&TerminalMatchDisplay {
+            winner: Some(PlayerId(1)),
+            reason: "Legacy terminal result".to_string(),
+            ranked_result: None,
+        })
+        .unwrap();
+        let conn = Connection::open(file.path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE terminal_match_results (
+                 game_code TEXT NOT NULL,
+                 generation INTEGER NOT NULL,
+                 terminal_revision INTEGER NOT NULL,
+                 artifact_digest TEXT NOT NULL,
+                 display_json TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (game_code, generation)
+             );
+             CREATE TABLE terminal_match_delivery (
+                 game_code TEXT NOT NULL,
+                 generation INTEGER NOT NULL,
+                 player_id INTEGER NOT NULL,
+                 terminal_revision INTEGER NOT NULL,
+                 delivery_id TEXT NOT NULL UNIQUE,
+                 pre_terminal_token_verifier TEXT NOT NULL,
+                 credential_verifier TEXT NOT NULL,
+                 acknowledged_at INTEGER,
+                 PRIMARY KEY (game_code, generation, player_id)
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO terminal_match_results
+                (game_code, generation, terminal_revision, artifact_digest, display_json, created_at)
+             VALUES (?1, ?2, ?3, 'legacy', ?4, 1)",
+            rusqlite::params![key.game_code, key.generation, 5, display_json],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO terminal_match_delivery
+                (game_code, generation, player_id, terminal_revision, delivery_id,
+                 pre_terminal_token_verifier, credential_verifier, acknowledged_at)
+             VALUES (?1, ?2, 0, 5, 'legacy-delivery', ?3, ?4, NULL)",
+            rusqlite::params![
+                key.game_code,
+                key.generation,
+                verifier(token),
+                verifier(&credential.0)
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = GameDb::open(file.path(), SessionRetention::Multiplayer).unwrap();
+        let migrated = db.read_terminal_result(&credential).unwrap().unwrap();
+        assert_eq!(migrated.display.reason, "Legacy terminal result");
+        assert!(migrated.final_view.is_none());
     }
 
     #[test]
@@ -2532,6 +3312,7 @@ mod tests {
             recipients: vec![TerminalRecipient {
                 player_id: PlayerId(0),
                 pre_terminal_player_token: "player-0".to_string(),
+                final_view_json: test_final_view_json(0),
             }],
         };
         db.prepare_full_terminal(&artifact).unwrap();
@@ -2548,6 +3329,12 @@ mod tests {
         changed.display.reason = "Changed replay".to_string();
         assert!(matches!(
             db.prepare_full_terminal(&changed),
+            Err(rusqlite::Error::InvalidQuery)
+        ));
+        let mut changed_view = artifact.clone();
+        changed_view.recipients[0].final_view_json.push(' ');
+        assert!(matches!(
+            db.prepare_full_terminal(&changed_view),
             Err(rusqlite::Error::InvalidQuery)
         ));
     }
@@ -2767,12 +3554,46 @@ mod tests {
             .unwrap();
         db.save_session("NEW001", "new").unwrap();
 
-        let deleted = db.delete_stale(86400).unwrap();
+        let deleted = db.delete_stale(86400, &[]).unwrap();
         assert_eq!(deleted, 1);
 
         let all = db.load_all().unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].0, "NEW001");
+    }
+
+    /// Renewal keeps exactly the named live lifetime past the next cleanup.
+    #[test]
+    fn renewed_sessions_survive_stale_cleanup() {
+        let db = test_db();
+        for (code, generation, retired) in [("KEEP01", 3, 0), ("OTHER1", 1, 0), ("REPL01", 2, 0)] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO game_sessions (game_code, generation, retired, updated_at)
+                     VALUES (?1, ?2, ?3, 1000)",
+                    params![code, generation, retired],
+                )
+                .unwrap();
+        }
+        let key = |game_code: &str, generation: u64| FullSessionKey {
+            game_code: game_code.to_string(),
+            generation,
+        };
+        db.renew_full_sessions([&key("KEEP01", 3), &key("REPL01", 1)])
+            .unwrap();
+
+        assert_eq!(
+            db.delete_stale(PERSISTED_SESSION_MAX_AGE_SECS, &[])
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.load_active_full_key("KEEP01").unwrap(),
+            Some(key("KEEP01", 3))
+        );
+        assert_eq!(db.load_active_full_key("REPL01").unwrap(), None);
     }
 
     #[test]
@@ -2788,12 +3609,131 @@ mod tests {
             .unwrap();
         db.save_draft_session("NEWDRAFT", "new").unwrap();
 
-        let deleted = db.delete_stale(86400).unwrap();
+        let deleted = db.delete_stale(86400, &[]).unwrap();
         assert_eq!(deleted, 1);
 
         let all = db.load_all_drafts().unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].0, "NEWDRAFT");
+    }
+
+    #[test]
+    fn stale_cleanup_spares_retried_draft_rows_and_cleans_everything_else() {
+        let aged = |db: &GameDb| {
+            let conn = db.conn.lock().unwrap();
+            for code in ["A", "B"] {
+                conn.execute(
+                    "INSERT INTO draft_sessions (draft_code, session_json, updated_at) VALUES (?1, 'old', 1000)",
+                    params![code],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO game_sessions (game_code, session_json, updated_at) VALUES ('G', 'old', 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO p2p_draft_backups (draft_code, host_peer_id, snapshot_json, updated_at) \
+                 VALUES ('P', 'peer', 'old', 1000)",
+                [],
+            )
+            .unwrap();
+        };
+        let drafts = |db: &GameDb| -> Vec<String> {
+            let mut codes: Vec<String> = db
+                .load_all_drafts()
+                .unwrap()
+                .into_iter()
+                .map(|(code, _)| code)
+                .collect();
+            codes.sort();
+            codes
+        };
+
+        // Sparing B keeps exactly B; every other aged row goes as before.
+        let db = test_db();
+        aged(&db);
+        assert_eq!(db.delete_stale(86400, &["B"]).unwrap(), 3);
+        assert_eq!(drafts(&db), vec!["B".to_string()]);
+        assert!(db.load_all().unwrap().is_empty());
+        assert!(db.load_p2p_backup("P").unwrap().is_none());
+        // The spared row is still aged: a later cleanup sparing nothing deletes it.
+        assert_eq!(db.delete_stale(86400, &[]).unwrap(), 1);
+        assert!(drafts(&db).is_empty());
+
+        // Sparing nothing deletes both.
+        let db = test_db();
+        aged(&db);
+        assert_eq!(db.delete_stale(86400, &[]).unwrap(), 4);
+        assert!(drafts(&db).is_empty());
+    }
+
+    #[test]
+    fn a_lifetimes_terminal_display_is_read_by_its_own_generation() {
+        let db = test_db();
+        let terminal =
+            |key: &FullSessionKey, winner: Option<PlayerId>, reason: &str| FullTerminalArtifact {
+                key: key.clone(),
+                terminal_revision: 2,
+                display: TerminalMatchDisplay {
+                    winner,
+                    reason: reason.to_string(),
+                    ranked_result: None,
+                },
+                recipients: vec![TerminalRecipient {
+                    player_id: PlayerId(0),
+                    pre_terminal_player_token: "player-0".to_string(),
+                    final_view_json: test_final_view_json(0),
+                }],
+            };
+        let first = db.create_full_session_key("TWOGEN").unwrap();
+        assert_eq!(first.generation, 1);
+        db.save_full_session(&full_snapshot("TWOGEN", 1, 1, None, true))
+            .unwrap();
+        assert!(db
+            .full_terminal_display("TWOGEN", Some(1))
+            .unwrap()
+            .is_none());
+        assert!(db.full_terminal_display("TWOGEN", None).unwrap().is_none());
+        db.prepare_full_terminal(&terminal(&first, Some(PlayerId(1)), "Match conceded"))
+            .unwrap();
+
+        let second = db.create_full_session_key("TWOGEN").unwrap();
+        assert_eq!(second.generation, 2);
+        db.save_full_session(&full_snapshot("TWOGEN", 2, 1, None, true))
+            .unwrap();
+        // The second lifetime is active and has no terminal; the first's is
+        // read by its own generation, and is the code's latest terminal.
+        assert!(db
+            .full_terminal_display("TWOGEN", Some(2))
+            .unwrap()
+            .is_none());
+        let (key, display) = db
+            .full_terminal_display("TWOGEN", Some(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(key, first);
+        assert_eq!(display.winner, Some(PlayerId(1)));
+        assert_eq!(
+            db.full_terminal_display("TWOGEN", None).unwrap().unwrap().0,
+            first
+        );
+
+        db.prepare_full_terminal(&terminal(&second, None, "Game abandoned"))
+            .unwrap();
+        let (key, display) = db.full_terminal_display("TWOGEN", None).unwrap().unwrap();
+        assert_eq!(key, second);
+        assert_eq!(display.winner, None);
+        assert_eq!(
+            db.full_terminal_display("TWOGEN", Some(1))
+                .unwrap()
+                .unwrap()
+                .1
+                .winner,
+            Some(PlayerId(1))
+        );
+        assert!(db.full_terminal_display("OTHER", None).unwrap().is_none());
     }
 
     #[test]
@@ -2810,7 +3750,7 @@ mod tests {
             .unwrap();
         db.save_p2p_backup("NEWBACK", "peer", "new").unwrap();
 
-        let deleted = db.delete_stale(86400).unwrap();
+        let deleted = db.delete_stale(86400, &[]).unwrap();
         assert_eq!(deleted, 1);
 
         assert!(db.load_p2p_backup("OLDBACK").unwrap().is_none());
@@ -2845,12 +3785,518 @@ mod tests {
         db.save_draft_session("DNEW", "new").unwrap();
         db.save_p2p_backup("BNEW", "peer", "new").unwrap();
 
-        let deleted = db.delete_stale(86400).unwrap();
+        let deleted = db.delete_stale(86400, &[]).unwrap();
         assert_eq!(deleted, 3);
 
         assert_eq!(db.load_all().unwrap().len(), 1);
         assert_eq!(db.load_all_drafts().unwrap().len(), 1);
         assert!(db.load_p2p_backup("B").unwrap().is_none());
         assert!(db.load_p2p_backup("BNEW").unwrap().is_some());
+    }
+
+    #[test]
+    fn stale_cutoff_is_strict_and_terminal_expiry_matches_code_and_generation() {
+        let db = test_db();
+        {
+            let conn = db.conn.lock().unwrap();
+            for updated_at in [89u64, 90, 91] {
+                let suffix = updated_at.to_string();
+                conn.execute(
+                    "INSERT INTO game_sessions (game_code, session_json, updated_at) VALUES (?1, 'game', ?2)",
+                    params![format!("G{suffix}"), updated_at],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO draft_sessions (draft_code, session_json, updated_at) VALUES (?1, 'draft', ?2)",
+                    params![format!("D{suffix}"), updated_at],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO p2p_draft_backups (draft_code, host_peer_id, snapshot_json, updated_at)
+                     VALUES (?1, 'peer', 'backup', ?2)",
+                    params![format!("B{suffix}"), updated_at],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO game_sessions (game_code, session_json, updated_at) VALUES ('STALE-RECENT-TERM', 'game', 89)",
+                [],
+            )
+            .unwrap();
+        }
+
+        insert_terminal_fixture(
+            &db,
+            "MATCH",
+            1,
+            89,
+            &[
+                (0, Some("{\"seat\":0}"), None),
+                (1, Some("{\"seat\":1}"), None),
+            ],
+        );
+        insert_terminal_fixture(
+            &db,
+            "MATCH",
+            2,
+            91,
+            &[
+                (0, Some("{\"seat\":0}"), None),
+                (1, Some("{\"seat\":1}"), None),
+            ],
+        );
+        insert_terminal_fixture(&db, "MATCH", 3, 90, &[(0, Some("{\"seat\":0}"), None)]);
+        insert_terminal_fixture(&db, "OTHER", 1, 91, &[(0, Some("{\"seat\":0}"), None)]);
+        insert_terminal_fixture(
+            &db,
+            "STALE-RECENT-TERM",
+            1,
+            91,
+            &[(0, Some("{\"seat\":0}"), None)],
+        );
+
+        // With now=100 and max_age=10, 89 is stale, equality at 90 survives,
+        // and 91 is fresh. The session's updated_at does not age its separate
+        // recent terminal artifact.
+        assert_eq!(db.delete_stale_at(100, 10, &[]).unwrap(), 4);
+        assert!(db.load_p2p_backup("B89").unwrap().is_none());
+        assert!(db.load_p2p_backup("B90").unwrap().is_some());
+        assert!(db.load_p2p_backup("B91").unwrap().is_some());
+        assert!(db.load_all().unwrap().iter().all(|(code, _)| code != "G89"));
+        assert!(db.load_all().unwrap().iter().any(|(code, _)| code == "G90"));
+        assert!(db.load_all().unwrap().iter().any(|(code, _)| code == "G91"));
+        assert!(db
+            .load_all()
+            .unwrap()
+            .iter()
+            .all(|(code, _)| code != "STALE-RECENT-TERM"));
+
+        let conn = db.conn.lock().unwrap();
+        let payloads_for = |code: &str, generation: u64| {
+            let mut statement = conn
+                .prepare(
+                    "SELECT final_view_json FROM terminal_match_delivery
+                     WHERE game_code = ?1 AND generation = ?2 ORDER BY player_id",
+                )
+                .unwrap();
+            statement
+                .query_map(params![code, generation], |row| {
+                    row.get::<_, Option<String>>(0)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(payloads_for("MATCH", 1), vec![None, None]);
+        assert_eq!(
+            payloads_for("MATCH", 2),
+            vec![
+                Some("{\"seat\":0}".to_string()),
+                Some("{\"seat\":1}".to_string())
+            ]
+        );
+        assert_eq!(
+            payloads_for("MATCH", 3),
+            vec![Some("{\"seat\":0}".to_string())]
+        );
+        assert_eq!(
+            payloads_for("OTHER", 1),
+            vec![Some("{\"seat\":0}".to_string())]
+        );
+        assert_eq!(
+            payloads_for("STALE-RECENT-TERM", 1),
+            vec![Some("{\"seat\":0}".to_string())]
+        );
+    }
+
+    #[test]
+    fn stale_cutoff_saturates_at_zero_and_keeps_timestamp_zero_rows() {
+        let db = test_db();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO game_sessions (game_code, session_json, updated_at) VALUES ('ZERO', 'game', 0)",
+                [],
+            )
+            .unwrap();
+        insert_terminal_fixture(
+            &db,
+            "ZERO-TERM",
+            1,
+            0,
+            &[(0, Some("{\"zero\":true}"), None)],
+        );
+
+        // now=5 - max_age=10 saturates to zero; the SQL's strict less-than
+        // cutoff keeps a row at the floor.
+        assert_eq!(db.delete_stale_at(5, 10, &[]).unwrap(), 0);
+        assert_eq!(db.load_all().unwrap().len(), 1);
+        let payload: Option<String> = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT final_view_json FROM terminal_match_delivery
+                 WHERE game_code = 'ZERO-TERM' AND generation = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(payload.as_deref(), Some("{\"zero\":true}"));
+    }
+
+    #[test]
+    fn stale_cleanup_honors_retention_counts_only_sessions_and_is_idempotent() {
+        for retention in [SessionRetention::Multiplayer, SessionRetention::SingleUser] {
+            let file = NamedTempFile::new().unwrap();
+            let db = GameDb::open(file.path(), retention).unwrap();
+            {
+                let conn = db.conn.lock().unwrap();
+                conn.execute(
+                    "INSERT INTO game_sessions (game_code, session_json, updated_at) VALUES ('OLDGAME', 'game', 1)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO draft_sessions (draft_code, session_json, updated_at) VALUES ('OLDDRAFT', 'draft', 1)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO p2p_draft_backups (draft_code, host_peer_id, snapshot_json, updated_at)
+                     VALUES ('OLDBACK', 'peer', 'backup', 1)",
+                    [],
+                )
+                .unwrap();
+            }
+            insert_terminal_fixture(
+                &db,
+                "OLDTERM",
+                1,
+                1,
+                &[
+                    (0, Some("{\"seat\":0}"), None),
+                    (1, None, None),
+                    (2, None, Some(77)),
+                ],
+            );
+
+            let expected_deleted = if retention == SessionRetention::Multiplayer {
+                3
+            } else {
+                0
+            };
+            assert_eq!(
+                db.delete_stale_at(100_000, 86_400, &[]).unwrap(),
+                expected_deleted
+            );
+            assert_eq!(db.delete_stale_at(100_000, 86_400, &[]).unwrap(), 0);
+
+            let session_rows: (usize, usize, usize) = {
+                let conn = db.conn.lock().unwrap();
+                (
+                    conn.query_row("SELECT COUNT(*) FROM game_sessions", [], |row| row.get(0))
+                        .unwrap(),
+                    conn.query_row("SELECT COUNT(*) FROM draft_sessions", [], |row| row.get(0))
+                        .unwrap(),
+                    conn.query_row("SELECT COUNT(*) FROM p2p_draft_backups", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap(),
+                )
+            };
+            if retention == SessionRetention::Multiplayer {
+                assert_eq!(session_rows, (0, 0, 0));
+            } else {
+                assert_eq!(session_rows, (1, 1, 1));
+            }
+
+            let conn = db.conn.lock().unwrap();
+            let deliveries = {
+                let mut statement = conn
+                    .prepare(
+                        "SELECT player_id, acknowledged_at, final_view_json
+                         FROM terminal_match_delivery WHERE game_code = 'OLDTERM' ORDER BY player_id",
+                    )
+                    .unwrap();
+                statement
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, u8>(0)?,
+                            row.get::<_, Option<u64>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            };
+            assert_eq!(
+                deliveries,
+                vec![(0, None, None), (1, None, None), (2, Some(77), None)]
+            );
+        }
+    }
+
+    #[test]
+    fn failed_terminal_expiry_rolls_back_session_deletes_and_retry_succeeds() {
+        let db = test_db();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO game_sessions (game_code, session_json, updated_at) VALUES ('ROLLBACK', 'game', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_terminal_expiry
+                 BEFORE UPDATE OF final_view_json ON terminal_match_delivery
+                 BEGIN SELECT RAISE(ABORT, 'injected terminal expiry failure'); END;",
+            )
+            .unwrap();
+        }
+        insert_terminal_fixture(
+            &db,
+            "ROLLBACK-TERM",
+            1,
+            1,
+            &[(0, Some("{\"rollback\":true}"), None)],
+        );
+
+        assert!(db.delete_stale_at(100_000, 86_400, &[]).is_err());
+        assert_eq!(
+            db.load_all().unwrap().len(),
+            1,
+            "the preceding DELETE rolled back"
+        );
+        let payload_after_failure: Option<String> = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT final_view_json FROM terminal_match_delivery WHERE game_code = 'ROLLBACK-TERM'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            payload_after_failure.as_deref(),
+            Some("{\"rollback\":true}")
+        );
+
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_terminal_expiry;")
+            .unwrap();
+        assert_eq!(db.delete_stale_at(100_000, 86_400, &[]).unwrap(), 1);
+        assert!(db.load_all().unwrap().is_empty());
+        let payload_after_retry: Option<String> = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT final_view_json FROM terminal_match_delivery WHERE game_code = 'ROLLBACK-TERM'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(payload_after_retry, None);
+    }
+
+    #[test]
+    fn prepared_terminal_payload_expires_but_authenticated_metadata_survives_reopen() {
+        let file = NamedTempFile::new().unwrap();
+        let snapshot = full_snapshot("EXPIRE1", 1, 1, None, true);
+        let db = GameDb::open(file.path(), SessionRetention::Multiplayer).unwrap();
+        db.save_full_session(&snapshot).unwrap();
+        let artifact = FullTerminalArtifact {
+            key: snapshot.key.clone(),
+            terminal_revision: 2,
+            display: TerminalMatchDisplay {
+                winner: Some(PlayerId(1)),
+                reason: "Match ended".to_string(),
+                ranked_result: None,
+            },
+            recipients: vec![
+                TerminalRecipient {
+                    player_id: PlayerId(0),
+                    pre_terminal_player_token: "expiry-player-0".to_string(),
+                    final_view_json: test_final_view_json(0),
+                },
+                TerminalRecipient {
+                    player_id: PlayerId(1),
+                    pre_terminal_player_token: "expiry-player-1".to_string(),
+                    final_view_json: test_final_view_json(1),
+                },
+            ],
+        };
+        assert_eq!(
+            db.prepare_full_terminal(&artifact).unwrap(),
+            PrepareFullTerminalDisposition::Prepared
+        );
+        let request = TerminalBootstrapRequest {
+            key: snapshot.key.clone(),
+            player_token: "expiry-player-0".to_string(),
+            request_id: "expiry-bootstrap".to_string(),
+        };
+        let prepared = db.bootstrap_terminal_delivery(&request).unwrap().unwrap();
+        assert_eq!(
+            prepared.final_view.as_ref().unwrap().get(),
+            test_final_view_json(0)
+        );
+        let credential = prepared.credential.clone();
+        let delivery_id = prepared.delivery_id.clone();
+
+        let original_metadata = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT terminal_revision, artifact_digest, display_json, created_at
+                 FROM terminal_match_results WHERE game_code = ?1 AND generation = ?2",
+                params![snapshot.key.game_code, snapshot.key.generation],
+                |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, u64>(3)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE terminal_match_results SET created_at = 1 WHERE game_code = ?1 AND generation = ?2",
+                params![snapshot.key.game_code, snapshot.key.generation],
+            )
+            .unwrap();
+        assert_eq!(
+            db.delete_stale(PERSISTED_SESSION_MAX_AGE_SECS, &[])
+                .unwrap(),
+            0
+        );
+
+        let expired = db.read_terminal_result(&credential).unwrap().unwrap();
+        assert_eq!(expired.delivery_id, delivery_id);
+        assert_eq!(expired.display.reason, "Match ended");
+        assert!(expired.final_view.is_none());
+        assert!(db
+            .bootstrap_terminal_delivery(&TerminalBootstrapRequest {
+                player_token: "wrong-token".to_string(),
+                request_id: "wrong-expired-token".to_string(),
+                ..request.clone()
+            })
+            .unwrap()
+            .is_none());
+        assert!(db
+            .read_terminal_result(&TerminalCredential("wrong-credential".to_string()))
+            .unwrap()
+            .is_none());
+        drop(db);
+
+        let reopened = GameDb::open(file.path(), SessionRetention::Multiplayer).unwrap();
+        let recovered = reopened.read_terminal_result(&credential).unwrap().unwrap();
+        assert_eq!(recovered.key, snapshot.key);
+        assert_eq!(recovered.terminal_revision, artifact.terminal_revision);
+        assert_eq!(recovered.delivery_id, delivery_id);
+        assert_eq!(recovered.credential, credential);
+        assert_eq!(recovered.display.reason, "Match ended");
+        assert!(recovered.final_view.is_none());
+        let late_bootstrap = reopened
+            .bootstrap_terminal_delivery(&request)
+            .unwrap()
+            .unwrap();
+        assert_eq!(late_bootstrap.delivery_id, delivery_id);
+        assert!(late_bootstrap.final_view.is_none());
+        assert!(matches!(
+            reopened.bootstrap_terminal_delivery(&TerminalBootstrapRequest {
+                key: snapshot.key.clone(),
+                player_token: "expiry-player-1".to_string(),
+                request_id: "expiry-bootstrap".to_string(),
+            }),
+            Err(rusqlite::Error::InvalidQuery)
+        ));
+
+        assert_eq!(
+            reopened.prepare_full_terminal(&artifact).unwrap(),
+            PrepareFullTerminalDisposition::AlreadyPrepared
+        );
+        assert!(reopened
+            .read_terminal_result(&credential)
+            .unwrap()
+            .unwrap()
+            .final_view
+            .is_none());
+        assert!(reopened
+            .ack_terminal_delivery(&delivery_id, &credential)
+            .unwrap());
+        assert!(reopened
+            .ack_terminal_delivery(&delivery_id, &credential)
+            .unwrap());
+
+        let conn = reopened.conn.lock().unwrap();
+        let final_metadata = conn
+            .query_row(
+                "SELECT terminal_revision, artifact_digest, display_json, created_at
+                 FROM terminal_match_results WHERE game_code = ?1 AND generation = ?2",
+                params![snapshot.key.game_code, snapshot.key.generation],
+                |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, u64>(3)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(final_metadata.0, original_metadata.0);
+        assert_eq!(final_metadata.1, original_metadata.1);
+        assert_eq!(final_metadata.2, original_metadata.2);
+        assert_eq!(
+            final_metadata.3, 1,
+            "replay did not refresh the expiry clock"
+        );
+        let delivery_metadata = conn
+            .query_row(
+                "SELECT delivery_id, pre_terminal_token_verifier, credential_verifier,
+                        acknowledged_at, final_view_json
+                 FROM terminal_match_delivery WHERE game_code = ?1 AND generation = ?2 AND player_id = 0",
+                params![snapshot.key.game_code, snapshot.key.generation],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<u64>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(delivery_metadata.0, delivery_id.0);
+        assert_eq!(delivery_metadata.1, verifier("expiry-player-0"));
+        assert_eq!(delivery_metadata.2, verifier(&credential.0));
+        assert!(
+            delivery_metadata.3.is_some(),
+            "expiry itself did not acknowledge"
+        );
+        assert_eq!(delivery_metadata.4, None);
+        let bootstrap_count: u64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM terminal_bootstrap_requests
+                 WHERE request_id = 'expiry-bootstrap' AND game_code = ?1 AND generation = ?2 AND player_id = 0",
+                params![snapshot.key.game_code, snapshot.key.generation],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            bootstrap_count, 1,
+            "the original bootstrap binding survived"
+        );
     }
 }

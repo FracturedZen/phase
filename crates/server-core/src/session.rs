@@ -1,18 +1,21 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use engine::ai_support::{auto_pass_recommended, legal_actions_full as engine_legal_actions_full};
 use engine::database::legality::{validate_cedh_bracket, CedhBracketError};
-use engine::database::CardDatabase;
+use engine::database::{CardDatabase, ComboTable};
 use engine::game::deck_loading::{DeckPayload, PlayerDeckPayload};
+use engine::game::deck_validation::{
+    supplementary_deck_violations, validate_supplied_horde_seat_supplementary_decks,
+};
 use engine::game::engine::{
     apply_with_rejection,
     resume_restored_stack_automation as resume_engine_restored_stack_automation, start_game,
-    RestoredStackAutomationOutcome, RestoredStackAutomationPresentation,
+    EngineError, RestoredStackAutomationOutcome, RestoredStackAutomationPresentation,
 };
 use engine::game::interaction::{bind_interaction_authority, submit_interaction_with_rejection};
-use engine::game::match_flow::apply_trusted_match_forfeit;
+use engine::game::match_flow::{apply_trusted_match_forfeit, apply_trusted_match_settlement};
 use engine::game::public_state::{
     bump_state_revision, finalize_public_state, mark_public_state_all_dirty,
 };
@@ -24,8 +27,8 @@ use engine::game::{
 use engine::types::action_rejection::ActionRejection;
 use engine::types::actions::{DebugAction, GameAction};
 use engine::types::events::GameEvent;
-use engine::types::format::{validate_starting_life_bounds, FormatConfig};
-use engine::types::game_state::{GameState, PersistedGameState, PlayerDeckPool};
+use engine::types::format::{validate_starting_life_bounds, FormatConfig, GameFormat};
+use engine::types::game_state::{GameState, PersistedGameState, PlayerDeckPool, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::interaction::{
     InteractionPreview, InteractionPreviewRequest, InteractionSessionId, InteractionSubmission,
@@ -34,6 +37,7 @@ use engine::types::log::GameLogEntry;
 use engine::types::mana::ManaCost;
 use engine::types::match_config::MatchConfig;
 use engine::types::match_config::MatchForfeitCause;
+use engine::types::match_config::MatchPhase;
 use engine::types::player::PlayerId;
 use lobby_broker::protocol::code_in_use_message;
 use phase_ai::config::{AiConfig, AiDifficulty, Platform};
@@ -49,7 +53,7 @@ use crate::game_log::GameFileCache;
 use crate::persist::{PersistedLobbyMeta, PersistedSession};
 use crate::protocol::{PlayerSlotInfo, ServerErrorCode, ServerMessage};
 use crate::reconnect::ReconnectManager;
-use crate::takeback::PendingTakeback;
+use crate::takeback::{takeback_ledger_for, TakebackLedger, TakebackResolution};
 
 mod ai_run;
 pub use ai_run::AiRunCursor;
@@ -135,6 +139,14 @@ pub type ActionResult = (
 /// pairing intact when it fans a snapshot out to multiple viewers.
 pub type RevisionedActionResult = (u64, ActionResult);
 
+/// One applied human action, and how it ended an open takeback vote if it did.
+#[derive(Debug)]
+pub struct HandledAction {
+    pub result: ActionResult,
+    pub takeback: Option<TakebackResolution>,
+    pub action: GameAction,
+}
+
 /// The atomic decision fields derived from one authoritative state.
 #[derive(Debug, Clone)]
 pub struct DecisionSnapshot {
@@ -170,6 +182,32 @@ pub struct AiTransition {
 }
 
 impl AiTransition {
+    /// A transition carrying one handled result, with its decision, for a
+    /// publisher of transitions.
+    pub fn from_action_result(state_revision: u64, result: ActionResult) -> Self {
+        let (
+            state,
+            events,
+            legal_actions,
+            log_entries,
+            auto_pass_recommended,
+            spell_costs,
+            by_object,
+        ) = result;
+        Self {
+            state_revision,
+            state,
+            events,
+            log_entries,
+            decision: Some(DecisionSnapshot {
+                legal_actions,
+                auto_pass_recommended,
+                spell_costs,
+                legal_actions_by_object: by_object,
+            }),
+        }
+    }
+
     /// Extract a decision-bearing transition for a single-snapshot recipient.
     pub fn into_action_result(self) -> Option<RevisionedActionResult> {
         let decision = self.decision?;
@@ -465,6 +503,10 @@ pub struct AiSeatSetup {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StartGameError {
     Bracket(CedhBracketError),
+    InvalidSupplementaryDeck {
+        seat_index: u8,
+        reasons: Vec<String>,
+    },
     /// A seat reached the start with no deck — a restored seat whose choice
     /// could not be re-resolved, or an AI seat whose deck failed resolution.
     /// Dealing it an empty library would eliminate that player on their first
@@ -478,6 +520,15 @@ pub enum StartGameError {
     SeatDeckMissing {
         seat_index: u8,
     },
+    /// Horde Magic: the whole Horde roster (primary + co-Horde seats) must
+    /// land on one contiguous run of AI seats — a human seat given the
+    /// challenge library would be unplayable, and silently reassigning one
+    /// is worse than refusing to start. The host must rearrange the seats
+    /// (or add AI seats) so such a run exists.
+    HordeSeatsNotAi {
+        horde_seat_count: u8,
+        player_count: u8,
+    },
 }
 
 impl From<CedhBracketError> for StartGameError {
@@ -489,16 +540,59 @@ impl From<CedhBracketError> for StartGameError {
 impl std::fmt::Display for StartGameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            StartGameError::InvalidSupplementaryDeck {
+                seat_index,
+                reasons,
+            } => write!(f, "Seat {seat_index} deck: {}", reasons.join("; ")),
             StartGameError::Bracket(inner) => write!(f, "Cannot start cEDH game: {inner}"),
             StartGameError::SeatDeckMissing { seat_index } => write!(
                 f,
                 "Seat {seat_index} has no deck; the game cannot start until it does"
             ),
+            StartGameError::HordeSeatsNotAi {
+                horde_seat_count,
+                player_count,
+            } => {
+                // Actionable: a full-human room cannot be repaired in place
+                // (seats can only be removed, never added), so the message
+                // names both outs — convert seats or re-host.
+                let seats = if *horde_seat_count == 1 {
+                    "seat"
+                } else {
+                    "seats"
+                };
+                write!(
+                    f,
+                    "Horde needs {horde_seat_count} contiguous AI {seats} and this {player_count}-player table has no such run; \
+                     the Horde roster cannot take a human seat. Switch {horde_seat_count} {seats} to AI, \
+                     or re-host with an extra seat kept as AI",
+                )
+            }
         }
     }
 }
 
 impl std::error::Error for StartGameError {}
+
+/// A match end an organized event settled, staged on a copy of a session's
+/// match by [`GameSession::stage_settlement`] and not yet applied to it.
+pub struct StagedSettlement {
+    state: GameState,
+    events: Vec<GameEvent>,
+    revision: u64,
+}
+
+impl StagedSettlement {
+    /// The match as it stands once the settlement is applied.
+    pub fn state(&self) -> &GameState {
+        &self.state
+    }
+
+    /// The session revision the settlement will be applied at.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
 
 pub struct GameSession {
     pub game_code: String,
@@ -525,6 +619,10 @@ pub struct GameSession {
     /// Player tokens indexed by seat (0..player_count). Empty string = seat not yet claimed.
     pub player_tokens: Vec<String>,
     pub connected: Vec<bool>,
+    /// Absent seats a takeback put back into the game, which the table has yet
+    /// to be told it is waiting for ([`Self::take_revived_seats`]). A seat's
+    /// next connection or disconnection clears it.
+    revived_absent_seats: BTreeSet<PlayerId>,
     /// Private so every write is confined to this module. Production writes
     /// both arrays in lockstep: the initializer that creates them empty, the
     /// two per-seat writers, the seat renumbering that replaces both in one
@@ -555,28 +653,27 @@ pub struct GameSession {
     /// server — `GameSession::revoke_unentitled_debug_capability`, called
     /// immediately after the stamp, is what does that.
     ///
-    /// **Read fence.** This field has exactly three readers:
+    /// **Read fence.** Private, so its readers are this module's and the
+    /// [`GameSession::hosting`] accessor's:
     ///
-    /// 1. `seed_debug_capability`, reachable only via `rebuild_pregame_state`,
-    ///    which is called only from `start_game` and from `apply_seat_delta`.
-    /// 2. `takeback::record_turn_rewind_point`, via
-    ///    [`GameSession::observe_transition`] — reached only from the
-    ///    authoritative transition handlers, all of which require a started
-    ///    game. Deliberately not a count: the tally here has been wrong before,
-    ///    and the property that matters is "every caller is post-start", which
-    ///    no number states. `resume_restored_stack_automation` reaches this
-    ///    reader only after `SessionManager::restore_session` has re-stamped
-    ///    this field for the current process.
-    /// 3. `takeback::offers_turn_rewind`, via `GameSession::rewind_options`
-    ///    and `GameSession::request_takeback` — likewise post-start.
+    /// - `seed_debug_capability`, reachable only via `rebuild_pregame_state`,
+    ///   which is called only from `start_game` and from `apply_seat_delta`.
+    /// - `revoke_unentitled_debug_capability`, right after the restore stamp.
+    /// - `takeback::takeback_ledger_for`, at creation and in
+    ///   [`GameSession::set_hosting`], so the ledger's turn ring always matches
+    ///   this field.
+    /// - phase-server's authoritative-state export, through
+    ///   [`GameSession::hosting`], reached only through a registered session,
+    ///   which `restore_session` has already stamped.
     ///
     /// None of them runs during the lobby re-registration window in which a
     /// restored session still holds the `from_persisted` placeholder
     /// (`HostingMode::Shared`), and that placeholder can only *under*-grant:
-    /// readers 2 and 3 would decline to capture or publish, never over-offer.
+    /// a ledger built under it has no turn ring, so it declines to capture or
+    /// publish, never over-offers.
     /// **Any new read must either sit behind `rebuild_pregame_state` or be
     /// reachable only after the restore stamp.**
-    pub hosting: HostingMode,
+    hosting: HostingMode,
     /// Number of human player seats in this game.
     pub player_count: u8,
     /// Seats controlled by AI (not occupied by a human player).
@@ -607,27 +704,11 @@ pub struct GameSession {
     /// late joiners and reconnects do not re-receive the contest. Empty when the
     /// game has not started or the events have already been broadcast.
     pub start_events: Vec<GameEvent>,
-    /// A "request takeback" awaiting unanimous human approval, if any. See
-    /// `crate::takeback` for the GH #1507 multiplayer-safe undo flow.
-    pub pending_takeback: Option<PendingTakeback>,
-    /// Rolling buffer of (actor, state) pairs — the authoritative state
-    /// immediately preceding each state-mutating action, tagged with which
-    /// player took that action. Tagged by actor so a takeback request can
-    /// find the requester's *own* last action even when other players have
-    /// acted since (see `crate::takeback::GameSession::request_takeback`).
-    pub takeback_history: VecDeque<(PlayerId, GameState)>,
-    /// Rolling buffer of authoritative states, each one the post-state of a
-    /// transition that came to rest at the start of the turn it announced.
-    /// Strictly increasing in `turn_number` **within a game**, capped at
-    /// `MAX_TURN_REWIND_HISTORY`, and only ever populated on a
-    /// `HostingMode::SingleUser` sidecar (`takeback::offers_turn_rewind`).
-    /// Deliberately not persisted, matching `takeback_history`.
-    pub turn_rewind_history: VecDeque<GameState>,
-    /// The `game_number` the rewind rings above were last observed at. A Bo3
-    /// match assigns `turn_number = 1` again at each game's start, so both
-    /// rings are retired when this stops matching the post-state's own
-    /// `game_number` — see `crate::takeback::GameSession::observe_transition`.
-    pub rewind_game_number: u8,
+    /// The GH #1507 takeback authority: rollback history and the open vote.
+    /// Deliberately not persisted: a rollback offer is a live-session
+    /// affordance, not durable state. Built by `takeback::takeback_ledger_for`
+    /// from `hosting`.
+    pub takeback: TakebackLedger,
     /// The pools this session last serialized, paired with their encoding.
     ///
     /// Holding the pools keeps every field `Arc` inside them shared, so an
@@ -642,11 +723,61 @@ pub struct GameSession {
     /// Runtime state for the online sustained-clicking contests (Eye to Eye,
     /// Mouth to Mouth). Never persisted; see `crate::contest`.
     pub contest: crate::contest::ContestRuntime,
+    /// Active expiry claim identity for spoken payments, if one is running.
+    pub active_say_expiry_claim: Option<ActiveSayPhraseExpiryClaim>,
+    /// Monotonic claim allocator for spoken-payment expiry owners.
+    pub next_say_expiry_claim_id: u64,
+}
+
+/// Active expiry claim identity for a live spoken-payment background expiry task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSayPhraseExpiryClaim {
+    pub payment_id: u64,
+    pub claim_id: u64,
 }
 
 impl GameSession {
+    /// Try to claim the background expiry task for a spoken payment. Returns `Some(claim_id)`
+    /// if this caller claimed it (no task was running for this payment), or `None`
+    /// if a task for this payment ID is already live.
+    pub fn claim_say_phrase_expiry(&mut self, payment_id: u64) -> Option<u64> {
+        if self.active_say_expiry_claim.as_ref().map(|c| c.payment_id) == Some(payment_id) {
+            None
+        } else {
+            self.next_say_expiry_claim_id += 1;
+            let claim_id = self.next_say_expiry_claim_id;
+            self.active_say_expiry_claim = Some(ActiveSayPhraseExpiryClaim {
+                payment_id,
+                claim_id,
+            });
+            Some(claim_id)
+        }
+    }
+
+    /// Releases the active background expiry task claim if it matches `(payment_id, claim_id)`.
+    pub fn release_say_phrase_expiry(&mut self, payment_id: u64, claim_id: u64) {
+        if self.active_say_expiry_claim
+            == Some(ActiveSayPhraseExpiryClaim {
+                payment_id,
+                claim_id,
+            })
+        {
+            self.active_say_expiry_claim = None;
+        }
+    }
     pub fn ai_driver_fault(&self) -> Option<&AiDriverFault> {
         self.ai_driver_fault.as_ref()
+    }
+
+    pub fn hosting(&self) -> HostingMode {
+        self.hosting
+    }
+
+    /// The only writer of `hosting` after construction. Rebuilds the takeback
+    /// ledger so its turn ring matches the hosting mode.
+    pub fn set_hosting(&mut self, hosting: HostingMode) {
+        self.hosting = hosting;
+        self.takeback = takeback_ledger_for(hosting, self.takeback.game_number());
     }
 
     /// A pregame room issues no seat while seat 0 is away.
@@ -967,8 +1098,59 @@ impl GameSession {
         }
     }
 
+    /// Horde Magic: the lowest seat anchoring one contiguous run of AI
+    /// seats covering the whole Horde roster — `None` when the layout has
+    /// no such run. `GameState::new` designates seats
+    /// `archenemy..archenemy+N` as the Horde (N = the number of Horde
+    /// libraries; 1 for a single-Horde deck, 2 for the LOTR "Two Towers"
+    /// pairing), and those seats must ALL be AI: the survivors are the
+    /// humans. There is deliberately no lowest-AI-seat fallback — anchoring
+    /// a partial run would load the challenge library onto a human seat.
+    /// Delegates to the engine (`FormatConfig::horde_anchor`), the single
+    /// authority the P2P host and the lobby display also resolve through;
+    /// every path rejects the layout instead of reassigning a human seat.
+    fn horde_anchor(&self, player_count: u8) -> Option<PlayerId> {
+        self.state
+            .format_config
+            .horde_anchor(&self.ai_seat_layout(player_count))
+    }
+
+    /// Seat `i` is AI-piloted iff entry `i` is true — the layout shape the
+    /// engine's Horde seating rule (`FormatConfig::horde_anchor` /
+    /// `horde_seating`) consumes.
+    fn ai_seat_layout(&self, player_count: u8) -> Vec<bool> {
+        (0..player_count)
+            .map(|s| self.ai_seats.contains(&PlayerId(s)))
+            .collect()
+    }
+
+    fn seated_format_config(&self, player_count: u8) -> FormatConfig {
+        let mut format_config = self.state.format_config.clone();
+        // Horde Magic: the Horde is the self-piloting deck, which is played by an
+        // AI seat — not the host (seat 0), who is a survivor. The default
+        // `FormatConfig::horde()` points `archenemy_player` at seat 0; remap it to
+        // the anchor of the lowest contiguous AI run covering the roster so the
+        // engine designates those seats as the Horde — loading the challenge-deck
+        // libraries there, seating the humans as the survivor team, and giving
+        // the survivors the first turn.
+        if format_config.format == GameFormat::Horde {
+            match self.horde_anchor(player_count) {
+                Some(anchor) => {
+                    format_config.archenemy_player = Some(anchor);
+                }
+                // No AI run covers the roster: clear the default anchor so the
+                // pregame state designates nothing, and let `start_game` reject
+                // the layout — never silently take a human seat.
+                None => {
+                    format_config.archenemy_player = None;
+                }
+            }
+        }
+        format_config
+    }
+
     fn rebuild_pregame_state(&mut self, player_count: u8) {
-        let format_config = self.state.format_config.clone();
+        let format_config = self.seated_format_config(player_count);
         let match_config = self.state.match_config;
         self.state = GameState::new(format_config, player_count, rand::rng().random());
         // CR 732.2a: re-read the immutable match config (incl. the combo-detector
@@ -1088,7 +1270,13 @@ impl GameSession {
         self.state.debug_permitted.clear();
     }
 
-    pub fn apply_seat_delta(&mut self, new_state: SeatState, delta: &SeatDelta, db: &CardDatabase) {
+    pub fn apply_seat_delta(
+        &mut self,
+        new_state: SeatState,
+        delta: &SeatDelta,
+        db: &CardDatabase,
+        combos: &ComboTable,
+    ) {
         if self.ai_driver_fault.is_some() {
             return;
         }
@@ -1184,21 +1372,11 @@ impl GameSession {
         // server-core's `self.decks` stores the fully-resolved `PlayerDeckPayload`
         // because `start_game` and the broadcast paths consume that shape.
         // Resolve at the boundary using the live `CardDatabase`. `resolve_deck`
-        // takes a `DeckData` which has the same shape as `PlayerDeckList`.
+        // takes a `DeckData` which has the same shape as `PlayerDeckList`; the
+        // engine's conversion carries every field (sticker sheets, bracket tier
+        // and the printings sidecar included).
         for (seat_idx, _, ref deck) in &delta.new_ai {
-            let deck_data = crate::starter_decks::DeckData {
-                main_deck: deck.main_deck.clone(),
-                sideboard: deck.sideboard.clone(),
-                commander: deck.commander.clone(),
-                companion: deck.companion.clone(),
-                planar_deck: deck.planar_deck.clone(),
-                scheme_deck: deck.scheme_deck.clone(),
-                attraction_deck: deck.attraction_deck.clone(),
-                contraption_deck: deck.contraption_deck.clone(),
-                sticker_sheets: deck.sticker_sheets.clone(),
-                signature_spell: deck.signature_spell.clone(),
-                bracket_tier: deck.bracket_tier,
-            };
+            let deck_data = crate::starter_decks::DeckData::from(deck.clone());
             // The resolver (`ServerDeckResolver::resolve` in phase-server)
             // has already validated these names against the same `db`, so
             // this should never error in practice. The `Err` arm exists as
@@ -1213,7 +1391,7 @@ impl GameSession {
                 Some(SeatKind::Ai { deck, .. }) => deck.clone(),
                 _ => DeckChoice::Random,
             };
-            match crate::resolve_deck(db, &deck_data) {
+            match crate::resolve_deck(db, combos, &deck_data) {
                 Ok(payload) => self.set_seat_deck(*seat_idx as usize, payload, Some(choice)),
                 Err(err) => {
                     warn!(
@@ -1305,6 +1483,62 @@ impl GameSession {
                 .collect::<Vec<_>>();
             validate_cedh_bracket(&deck_refs)?;
         }
+        // Horde Magic: every designated Horde seat must be an AI seat. A
+        // layout with no contiguous AI run covering the roster (e.g. Two
+        // Towers at [human, AI, human]) is rejected here, before the rebuild
+        // — designating it would load the challenge library onto a human
+        // seat. Same rule as the P2P path's client-side start.
+        if let Some(seating) = self
+            .state
+            .format_config
+            .horde_seating(&self.ai_seat_layout(self.player_count))
+            .filter(|seating| seating.anchor.is_none())
+        {
+            return Err(StartGameError::HordeSeatsNotAi {
+                horde_seat_count: seating.roster_size,
+                player_count: self.player_count,
+            });
+        }
+
+        let horde_seats = if self.state.format_config.format == GameFormat::Horde {
+            self.seated_format_config(self.player_count)
+                .horde_designated_seats()
+        } else {
+            Vec::new()
+        };
+        for (seat_index, deck) in self.decks.iter().enumerate() {
+            let Some(deck) = deck else { continue };
+            let reasons = if horde_seats.contains(&PlayerId(seat_index as u8)) {
+                validate_supplied_horde_seat_supplementary_decks(
+                    &deck.attraction_deck,
+                    &deck.contraption_deck,
+                    &deck.sticker_sheets,
+                )
+                .err()
+                .unwrap_or_default()
+            } else {
+                if deck.attraction_deck.is_empty()
+                    && deck.contraption_deck.is_empty()
+                    && deck.sticker_sheets.is_empty()
+                {
+                    continue;
+                }
+                let names = crate::deck_resolve::deck_data_from_payload(db, deck);
+                supplementary_deck_violations(
+                    db,
+                    &self.state.format_config,
+                    &names.attraction_deck,
+                    &names.contraption_deck,
+                    &names.sticker_sheets,
+                )
+            };
+            if !reasons.is_empty() {
+                return Err(StartGameError::InvalidSupplementaryDeck {
+                    seat_index: seat_index as u8,
+                    reasons,
+                });
+            }
+        }
 
         let player_deck = self.decks[0].clone().unwrap_or_default();
         let opponent_deck = self.decks[1].clone().unwrap_or_default();
@@ -1346,7 +1580,8 @@ impl GameSession {
         // joiners/reconnects do not re-see the dice.
         let result = start_game(&mut self.state);
         // `start_game` advances `waiting_for` from the pregame Priority state
-        // to the first real interaction (normally the two-seat mulligan).
+        // to the first real interaction (the CR 103.1 choice, or the mulligan
+        // for a fixed-starter format).
         // Rebind the same trusted session after that transition so the
         // authority slots match the newly active semantic owners before the
         // first public projection.
@@ -1356,10 +1591,10 @@ impl GameSession {
         self.game_log
             .write_game_log_entries(&self.game_code, &result.log_entries);
         // Deliberately NOT a turn-rewind capture site, unlike the four
-        // transition handlers. These events never reach a transition handler,
-        // and turn 1's opening state sits adjacent to the mulligan flow —
-        // rewinding to it would land a player somewhere the rollback machine
-        // was never designed to resume from. An exclusion, not an omission.
+        // transition handlers. The batch is the CR 103.1 contest alone and
+        // announces no turn: turn 1 begins in the chooser's answer, which runs
+        // through `handle_action` and is captured there, as game two's
+        // `ChoosePlayDraw` is.
         self.start_events = result.events;
         self.game_started = true;
         self.advance_state_revision();
@@ -1430,6 +1665,13 @@ impl GameSession {
         // persist rewrites. `from_persisted` puts them back.
         let mut captured = self.state.clone();
         let deck_pools = std::mem::take(&mut captured.deck_pools);
+        if !self.game_started {
+            // Persist the resolved seat's display choice even when its provenance names
+            // a starter deck. The live player receives the choice when the game starts.
+            for (player, deck) in captured.players.iter_mut().zip(&self.decks) {
+                player.set_setup_sleeve(deck.as_ref().and_then(|deck| deck.sleeve));
+            }
+        }
 
         PersistedSession {
             game_code: self.game_code.clone(),
@@ -1470,12 +1712,14 @@ impl GameSession {
     /// - `all_card_names` from the card database
     /// - card characteristics from the card database
     /// - `log_player_names` from the persisted display names
-    /// - `rng` re-seeded with fresh randomness
     ///
-    /// The fresh seed also resets `rng_word_pos` — a `#[serde(default)]` field, not a skipped
-    /// one. It is the saved high-water of the stream the old seed generated, and has no
-    /// meaning against the new one.
-    pub fn from_persisted(ps: PersistedSession, db: &Arc<CardDatabase>) -> Result<Self, String> {
+    /// It re-seeds `rng` with fresh randomness, which drops the saved high-water: that indexes
+    /// the stream the old seed generated and has no meaning against the new one.
+    pub fn from_persisted(
+        ps: PersistedSession,
+        db: &Arc<CardDatabase>,
+        combos: &ComboTable,
+    ) -> Result<Self, String> {
         let mut state = ps
             .state
             .prepare_for_restore(
@@ -1499,7 +1743,7 @@ impl GameSession {
 
                 // Restore #[serde(skip)] fields before the engine computes the
                 // first externally visible state from this snapshot.
-                state.all_card_names = db.card_names().into();
+                state.all_card_names = db.card_names();
                 state.log_player_names = ps.display_names.clone();
                 rehydrate_game_from_card_db_with_finalization(
                     state,
@@ -1515,9 +1759,6 @@ impl GameSession {
                 let fresh_seed: u64 = rand::rng().random();
                 state.rng_seed = fresh_seed;
                 state.rng = engine::types::game_state::GameRng::seed_from_u64(fresh_seed);
-                // A fresh stream starts at word 0, so the saved high-water — which indexes into the
-                // OLD keystream and is meaningless against this one — has to go with the old seed.
-                state.rng_word_pos = 0;
                 Ok(())
             })
             .map_err(|error| error.to_string())?;
@@ -1580,7 +1821,10 @@ impl GameSession {
                         // a seat with nothing tying it to the vanished name.
                         DeckChoice::Named(name) => {
                             match crate::starter_decks::find_starter_deck(name) {
-                                Some(data) => data,
+                                Some(mut data) => {
+                                    data.sleeve = state.players.get(seat).and_then(|player| *player.sleeve.get());
+                                    data
+                                }
                                 None => {
                                     warn!(
                                         seat,
@@ -1595,7 +1839,7 @@ impl GameSession {
                         // seat stays empty and `start_game` refuses the table.
                         DeckChoice::Random => return None,
                     };
-                    match crate::resolve_deck(db, &data) {
+                    match crate::resolve_deck(db, combos, &data) {
                         Ok(payload) => Some(payload),
                         Err(error) => {
                             warn!(
@@ -1615,9 +1859,11 @@ impl GameSession {
             None
         };
 
-        let rewind_game_number = state.game_number;
+        // Built under the placeholder `hosting` below; `set_hosting` rebuilds it.
+        let takeback = takeback_ledger_for(HostingMode::Shared, state.game_number);
 
         Ok(GameSession {
+            revived_absent_seats: BTreeSet::new(),
             game_code: ps.game_code,
             full_runtime: None,
             state_revision: ps.state_revision,
@@ -1652,14 +1898,11 @@ impl GameSession {
             ranked: ps.ranked,
             booster_pack_pool: ps.booster_pack_pool,
             start_events: Vec::new(),
-            pending_takeback: None,
-            // Neither ring is persisted: a rollback offer is a live-session
-            // affordance, not durable state.
-            takeback_history: VecDeque::new(),
-            turn_rewind_history: VecDeque::new(),
+            takeback,
             deck_pools_cache: None,
-            rewind_game_number,
             contest: Default::default(),
+            active_say_expiry_claim: None,
+            next_say_expiry_claim_id: 0,
         })
     }
 
@@ -1670,15 +1913,17 @@ impl GameSession {
     /// decode is not an implicit priority pass. The restore owner invokes this
     /// once after it has supplied process-owned hosting policy, then broadcasts
     /// the returned bounded presentation with the recomputed snapshot.
-    pub fn resume_restored_stack_automation(&mut self) -> RestoredStackAutomationResume {
-        let resumed = resume_engine_restored_stack_automation(&mut self.state);
+    pub fn resume_restored_stack_automation(
+        &mut self,
+    ) -> Result<RestoredStackAutomationResume, EngineError> {
+        let resumed = resume_engine_restored_stack_automation(&mut self.state)?;
         let presentation = resumed.presentation.clone();
         if presentation.outcome == RestoredStackAutomationOutcome::Noop {
-            return RestoredStackAutomationResume {
+            return Ok(RestoredStackAutomationResume {
                 state_revision: None,
                 presentation,
                 broadcast: None,
-            };
+            });
         }
 
         // The engine's complete event batch stays server-internal. In
@@ -1696,11 +1941,11 @@ impl GameSession {
         let (legal_actions, spell_costs, by_object) = engine_legal_actions_full(&self.state);
         let auto_pass = auto_pass_recommended(&self.state, &legal_actions);
 
-        RestoredStackAutomationResume {
+        Ok(RestoredStackAutomationResume {
             state_revision: Some(revision),
             presentation,
             broadcast: Some((post_state, legal_actions, auto_pass, spell_costs, by_object)),
-        }
+        })
     }
 
     // ---- Relocated from `impl SessionManager` -------------------------------
@@ -1768,11 +2013,9 @@ impl GameSession {
         // no such interlock — a divergence from the traced sibling, taken
         // because a preview answered mid-vote describes a board the vote is
         // about to discard.
-        if self.pending_takeback.is_some() {
-            return Err(PreviewRefusal::Rejected(ActionRejection::new(
-                engine::types::action_rejection::ActionRejectionCode::ActionNotAllowed,
-            )));
-        }
+        self.takeback
+            .refuse_while_pending()
+            .map_err(PreviewRefusal::Rejected)?;
 
         Ok(engine::game::interaction::preview_interaction(
             &self.state,
@@ -1803,6 +2046,7 @@ impl GameSession {
         card_db: Option<&CardDatabase>,
     ) -> Result<ActionResult, String> {
         self.handle_action_with_card_db_outcome(player_token, action, card_db)
+            .map(|handled| handled.result)
             .map_err(SessionActionError::into_legacy_reason)
     }
 
@@ -1815,23 +2059,55 @@ impl GameSession {
         player_token: &str,
         action: GameAction,
         card_db: Option<&CardDatabase>,
-    ) -> Result<ActionResult, SessionActionError> {
+    ) -> Result<HandledAction, SessionActionError> {
+        self.handle_action_with_card_db_outcome_at(player_token, action, card_db, now_ms())
+    }
+
+    /// [`Self::handle_action_with_card_db_outcome`] with the host's ingress
+    /// instant supplied by the transport.
+    ///
+    /// Un-card (no CR entry): a spoken-payment observation is judged by the
+    /// instant the HOST received it, not by the time its queued handler finally
+    /// runs. The WebSocket ingress captures that instant before the application
+    /// queue, and passes it here so an earlier action's publication, broadcast
+    /// and AI work cannot make a timely saying look late.
+    pub fn handle_action_with_card_db_outcome_at(
+        &mut self,
+        player_token: &str,
+        action: GameAction,
+        card_db: Option<&CardDatabase>,
+        host_received_at_ms: u64,
+    ) -> Result<HandledAction, SessionActionError> {
         self.reject_if_ai_driver_faulted()?;
 
         let player = self
             .player_for_token(player_token)
             .ok_or_else(|| "Invalid player token".to_string())?;
 
+        // Un-card (no CR entry): the instant of a spoken-payment observation is
+        // evidence the engine judges, so the server never trusts the one a
+        // client claims — it stamps the observation at its own receipt, in the
+        // epoch-millisecond domain every host uses (`GameAction::stamped_by_host`).
+        // In SingleUser hosting mode (e.g. desktop sidecar acting as a local engine
+        // for a P2P host), the browser host already stamped the trusted WebRTC
+        // ingress time before forwarding over the loopback socket. Preserve that
+        // non-zero stamp rather than overwriting it with the later loopback receipt.
+        let action = if self.hosting == HostingMode::SingleUser {
+            match action {
+                GameAction::SayPhrase { at_ms, .. } if at_ms != 0 => action,
+                _ => action.stamped_by_host(host_received_at_ms),
+            }
+        } else {
+            action.stamped_by_host(host_received_at_ms)
+        };
+
         // GH #1507: while a takeback request is awaiting approval, the
         // authoritative state must not move out from under it — a new
         // action here would either invalidate the snapshot the table is
         // voting on or silently discard the action once the rollback lands.
-        // Require the table to resolve (approve/decline/cancel) first.
-        if self.pending_takeback.is_some() {
-            return Err(SessionActionError::Rejected(ActionRejection::new(
-                engine::types::action_rejection::ActionRejectionCode::ActionNotAllowed,
-            )));
-        }
+        self.takeback
+            .admit_action(&action)
+            .map_err(SessionActionError::Rejected)?;
 
         // Debug capability gate. `debug_permitted` is the single authority:
         // a `Debug(_)` is accepted iff the submitting player is in the set.
@@ -1886,15 +2162,19 @@ impl GameSession {
         {
             let (legal_actions, spell_costs, by_object) = engine_legal_actions_full(&self.state);
             let auto_pass = auto_pass_recommended(&self.state, &legal_actions);
-            return Ok((
-                self.state.clone(),
-                Vec::new(),
-                legal_actions,
-                Vec::new(),
-                auto_pass,
-                spell_costs,
-                by_object,
-            ));
+            return Ok(HandledAction {
+                result: (
+                    self.state.clone(),
+                    Vec::new(),
+                    legal_actions,
+                    Vec::new(),
+                    auto_pass,
+                    spell_costs,
+                    by_object,
+                ),
+                takeback: None,
+                action,
+            });
         }
         let debug_card_source = match &action {
             GameAction::Debug(DebugAction::CreateCard { card_name, .. }) => {
@@ -1910,8 +2190,7 @@ impl GameSession {
             _ => None,
         };
 
-        let records_takeback = !action.is_actor_scoped_preference();
-        let pre_action_state = records_takeback.then(|| self.state.clone());
+        let capture = TakebackLedger::capture(&self.state, Some(&action));
 
         // Set player names for log resolution.
         self.state.log_player_names = self.display_names.clone();
@@ -1922,7 +2201,7 @@ impl GameSession {
         // `player == authorized_submitter(state)`, so a spoofed action at the
         // wire is rejected inside the engine as well as here.
         let action_type = action.variant_name();
-        let result = match action {
+        let mut result = match &action {
             GameAction::Debug(DebugAction::CreateCard {
                 owner,
                 zone,
@@ -1939,13 +2218,13 @@ impl GameSession {
                         actor: player,
                         source: debug_card_source
                             .expect("nonzero debug CreateCard source was bound before mutation"),
-                        owner,
-                        zone,
-                        count,
-                        attach_to,
-                        run_etb,
-                        nonlegendary,
-                        creation_kind,
+                        owner: *owner,
+                        zone: *zone,
+                        count: *count,
+                        attach_to: *attach_to,
+                        run_etb: *run_etb,
+                        nonlegendary: *nonlegendary,
+                        creation_kind: *creation_kind,
                     },
                 )
                 .map_err(SessionActionError::Rejected)?;
@@ -1954,16 +2233,9 @@ impl GameSession {
                 finalize_public_state(&mut self.state);
                 result
             }
-            action => apply_with_rejection(&mut self.state, player, action)
+            _ => apply_with_rejection(&mut self.state, player, action.clone())
                 .map_err(SessionActionError::Rejected)?,
         };
-        if let Some(snapshot) = pre_action_state {
-            // A reversed activation (CR 602.2b + CR 601.2h) restored the state
-            // from before the action: it is not a takeback point.
-            if result.disposition.is_applied() {
-                self.push_takeback_state(player, snapshot);
-            }
-        }
 
         info!(
             game = %self.game_code,
@@ -1973,18 +2245,29 @@ impl GameSession {
             "action applied"
         );
 
+        let ai_seats = self.ai_seat_list();
+        let eliminated_before = self.state.eliminated_players.clone();
+        let takeback = self.takeback.record_human_action(
+            &mut self.state,
+            player,
+            capture,
+            &action,
+            &result,
+            &ai_seats,
+        );
+        if takeback == Some(TakebackResolution::Approved) {
+            self.after_takeback_approved();
+            self.note_revived_seats(&eliminated_before);
+            // The batches describe the discarded branch, not the restored state.
+            result.events.clear();
+            result.log_entries.clear();
+        }
+
+        // Computed after the takeback bookkeeping: an approved rollback
+        // returns the restored state with its own decision inputs.
         let (new_legal_actions, spell_costs, by_object) = engine_legal_actions_full(&self.state);
         let auto_pass = auto_pass_recommended(&self.state, &new_legal_actions);
-
-        // Turn-rewind bookkeeping, deliberately OUTSIDE the `pre_action_state`
-        // block above: an `is_actor_scoped_preference` action records no
-        // takeback snapshot but still goes through `apply` and can auto-advance
-        // into a new turn. The two rings are independent; coupling them would
-        // lose exactly those boundaries. The post-state clone the broadcast
-        // already needs is hoisted here so capture reads a local and cannot be
-        // reordered into a use-after-move.
         let post_state = self.state.clone();
-        self.observe_transition(&result.events, &post_state);
 
         // Per-game JSON debug log (issue #7978): written here, at the point
         // the engine's `GameLogEntry` rows are minted, not by each transport
@@ -1995,15 +2278,19 @@ impl GameSession {
         self.game_log
             .write_game_log_entries(&self.game_code, &result.log_entries);
 
-        Ok((
-            post_state,
-            result.events,
-            new_legal_actions,
-            result.log_entries,
-            auto_pass,
-            spell_costs,
-            by_object,
-        ))
+        Ok(HandledAction {
+            result: (
+                post_state,
+                result.events,
+                new_legal_actions,
+                result.log_entries,
+                auto_pass,
+                spell_costs,
+                by_object,
+            ),
+            takeback,
+            action,
+        })
     }
 
     /// Apply one engine-authored interaction submission from a player.
@@ -2038,16 +2325,37 @@ impl GameSession {
         submission: InteractionSubmission,
     ) -> Result<ActionResult, String> {
         self.handle_interaction_with_rejection(player_token, submission)
+            .map(|handled| handled.result)
             .map_err(SessionActionError::into_legacy_reason)
     }
 
-    /// Rich interaction form for the authenticated Full transport.
+    /// Rich interaction form for the authenticated Full transport, stamped at
+    /// the moment this call runs. A transport that captured an earlier ingress
+    /// instant uses [`Self::handle_interaction_with_rejection_at`].
     #[allow(clippy::type_complexity)]
     pub fn handle_interaction_with_rejection(
         &mut self,
         player_token: &str,
         submission: InteractionSubmission,
-    ) -> Result<ActionResult, SessionActionError> {
+    ) -> Result<HandledAction, SessionActionError> {
+        self.handle_interaction_with_rejection_at(player_token, submission, now_ms())
+    }
+
+    /// [`Self::handle_interaction_with_rejection`] with the host's ingress
+    /// instant supplied by the transport.
+    ///
+    /// Un-card (no CR entry): a spoken saying chosen through the generic
+    /// interaction projection carries no instant of its own, so — exactly as
+    /// [`Self::handle_action_with_card_db_outcome_at`] does for a direct
+    /// `SayPhrase` — the server stamps it with the instant the socket read the
+    /// submission, never one a client claims.
+    #[allow(clippy::type_complexity)]
+    pub fn handle_interaction_with_rejection_at(
+        &mut self,
+        player_token: &str,
+        submission: InteractionSubmission,
+        host_received_at_ms: u64,
+    ) -> Result<HandledAction, SessionActionError> {
         self.reject_if_ai_driver_faulted()?;
 
         let player = self
@@ -2056,37 +2364,27 @@ impl GameSession {
 
         // GH #1507: the authoritative state must not move while the table is
         // voting on a rollback. Same interlock, same reason, as `handle_action`.
-        if self.pending_takeback.is_some() {
-            return Err(SessionActionError::Rejected(ActionRejection::new(
-                engine::types::action_rejection::ActionRejectionCode::ActionNotAllowed,
-            )));
-        }
+        self.takeback
+            .refuse_while_pending()
+            .map_err(SessionActionError::Rejected)?;
 
-        // Snapshot BEFORE `log_player_names` is written, matching
+        // Captured BEFORE `log_player_names` is written, matching
         // `handle_action`'s order exactly. The two handlers are siblings; the
-        // ordering is part of that.
-        //
-        // The clone is unconditional here where `handle_action`'s is
-        // conditional on `!action.is_actor_scoped_preference()`, because the
-        // action is not known until `submit_interaction` returns. That is
-        // equivalent, not a regression: the seven actions that predicate
-        // matches are UI preferences that no candidate enumerator or
-        // `materialize_*` function ever produces, so the predicate is always
-        // false on this path. The guard below is kept anyway so the two
-        // handlers stay structurally identical if that ever changes.
-        let pre_action_state = self.state.clone();
+        // ordering is part of that. The action is not known until
+        // `submit_interaction` returns, so the capture always snapshots and
+        // the ledger applies the preference rule afterwards.
+        let capture = TakebackLedger::capture(&self.state, None);
 
         // Set player names for log resolution.
         self.state.log_player_names = self.display_names.clone();
 
-        let applied = submit_interaction_with_rejection(&mut self.state, player, submission)
-            .map_err(SessionActionError::Rejected)?;
-
-        // A reversed activation (CR 602.2b + CR 601.2h) restored the state from
-        // before the action: it is not a takeback point.
-        if !applied.action.is_actor_scoped_preference() && applied.result.disposition.is_applied() {
-            self.push_takeback_state(player, pre_action_state);
-        }
+        let applied = submit_interaction_with_rejection(
+            &mut self.state,
+            player,
+            submission,
+            host_received_at_ms,
+        )
+        .map_err(SessionActionError::Rejected)?;
 
         info!(
             game = %self.game_code,
@@ -2096,27 +2394,39 @@ impl GameSession {
             "interaction applied"
         );
 
+        let ai_seats = self.ai_seat_list();
+        // No vote is open here (refused above), so no resolution can result.
+        let _ = self.takeback.record_human_action(
+            &mut self.state,
+            player,
+            capture,
+            &applied.action,
+            &applied.result,
+            &ai_seats,
+        );
+
         let (new_legal_actions, spell_costs, by_object) = engine_legal_actions_full(&self.state);
         let auto_pass = auto_pass_recommended(&self.state, &new_legal_actions);
-
-        // Same capture, same placement rationale, as `handle_action`.
         let post_state = self.state.clone();
-        self.observe_transition(&applied.result.events, &post_state);
 
         // Per-game JSON debug log (issue #7978) — see `handle_action`'s
         // sibling comment above; this is the interaction-path mint point.
         self.game_log
             .write_game_log_entries(&self.game_code, &applied.result.log_entries);
 
-        Ok((
-            post_state,
-            applied.result.events,
-            new_legal_actions,
-            applied.result.log_entries,
-            auto_pass,
-            spell_costs,
-            by_object,
-        ))
+        Ok(HandledAction {
+            result: (
+                post_state,
+                applied.result.events,
+                new_legal_actions,
+                applied.result.log_entries,
+                auto_pass,
+                spell_costs,
+                by_object,
+            ),
+            takeback: None,
+            action: applied.action,
+        })
     }
 
     /// Applies the payload-free match-concede intent after binding its
@@ -2127,6 +2437,7 @@ impl GameSession {
         player_token: &str,
     ) -> Result<RevisionedActionResult, String> {
         self.handle_match_concede_outcome(player_token)
+            .map(|(revision, handled)| (revision, handled.result))
             .map_err(SessionActionError::into_legacy_reason)
     }
 
@@ -2138,20 +2449,83 @@ impl GameSession {
     pub fn handle_match_concede_outcome(
         &mut self,
         player_token: &str,
-    ) -> Result<RevisionedActionResult, SessionActionError> {
+    ) -> Result<(u64, HandledAction), SessionActionError> {
         let player = self
             .player_for_token(player_token)
             .ok_or_else(|| "Invalid player token".to_string())?;
-        self.reject_if_ai_driver_faulted()?;
-        if self.pending_takeback.is_some() {
-            return Err(SessionActionError::RequestRejected(
-                "A takeback request is pending — resolve it before conceding the match".to_string(),
-            ));
-        }
+        self.forfeit_match(player, MatchForfeitCause::MatchConcede)
+    }
 
-        let events =
-            apply_trusted_match_forfeit(&mut self.state, player, MatchForfeitCause::MatchConcede)
-                .map_err(SessionActionError::RequestRejected)?;
+    /// End this session's match as a forfeit by `player`. The caller is the
+    /// trusted transport boundary that established both the seat and the
+    /// cause; the engine decides the resulting match score and winner.
+    pub fn forfeit_match(
+        &mut self,
+        player: PlayerId,
+        cause: MatchForfeitCause,
+    ) -> Result<(u64, HandledAction), SessionActionError> {
+        self.reject_if_ai_driver_faulted()?;
+
+        let events = apply_trusted_match_forfeit(&mut self.state, player, cause)
+            .map_err(SessionActionError::RequestRejected)?;
+        let (revision, result, takeback) = self.finish_trusted_match_end(events);
+        Ok((
+            revision,
+            HandledAction {
+                result,
+                takeback,
+                action: GameAction::Concede { player_id: player },
+            },
+        ))
+    }
+
+    /// The match end this session's organized event settled, `winner` or no
+    /// result, computed on a copy of the match: the session itself is not
+    /// changed until [`Self::apply_settlement`]. The caller is the transport
+    /// boundary holding the event's settlement, which records the staged
+    /// outcome durably first, so a failed write leaves the match as it was.
+    /// Unlike [`Self::forfeit_match`] it also replaces the outcome of a match
+    /// the games already completed. `None` when the match already shows this
+    /// outcome, so there is nothing new to apply or publish.
+    pub fn stage_settlement(
+        &self,
+        winner: Option<PlayerId>,
+    ) -> Result<Option<StagedSettlement>, String> {
+        let mut state = self.state.clone();
+        let events = apply_trusted_match_settlement(&mut state, winner)?;
+        if events.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(StagedSettlement {
+            state,
+            events,
+            revision: self.state_revision.saturating_add(1),
+        }))
+    }
+
+    /// Apply a settlement staged from this session, once its outcome is
+    /// recorded. The session must not have changed since it was staged; the
+    /// caller holds it throughout.
+    ///
+    /// No player acted, so it returns the result to publish, not a
+    /// [`HandledAction`].
+    pub fn apply_settlement(&mut self, staged: StagedSettlement) -> (u64, ActionResult) {
+        self.state = staged.state;
+        let (revision, result, _takeback) = self.finish_trusted_match_end(staged.events);
+        debug_assert_eq!(
+            revision, staged.revision,
+            "a staged settlement is applied to the session it was staged from"
+        );
+        (revision, result)
+    }
+
+    /// The session half of a match ended outside `apply`: withdraw any
+    /// takeback, advance the revision and build the result to publish.
+    fn finish_trusted_match_end(
+        &mut self,
+        events: Vec<GameEvent>,
+    ) -> (u64, ActionResult, Option<TakebackResolution>) {
+        let takeback = self.takeback.observe_match_forfeit();
         let (legal_actions, spell_costs, by_object) = engine_legal_actions_full(&self.state);
         let auto_pass = auto_pass_recommended(&self.state, &legal_actions);
         let revision = self.advance_state_revision();
@@ -2159,7 +2533,7 @@ impl GameSession {
         // "can conceding a match start a turn?" never has to be proved.
         let post_state = self.state.clone();
         self.observe_transition(&events, &post_state);
-        Ok((
+        (
             revision,
             (
                 post_state,
@@ -2170,7 +2544,56 @@ impl GameSession {
                 spell_costs,
                 by_object,
             ),
-        ))
+            takeback,
+        )
+    }
+
+    /// Whether `player` is out of a game that goes on without them: eliminated
+    /// (CR 104.5: a player who loses leaves the game) while some human seat is still
+    /// playing. Leaving such a seat's connection ends nothing, so its reconnect
+    /// grace never lapses.
+    ///
+    /// False in a two-player game, between the games of a match (whose
+    /// eliminated player still has a part in it), once the game is over, and in
+    /// a game only AI seats are still in, whose absent humans' grace is what
+    /// reclaims it.
+    pub fn is_out_of_running_game(&self, player: PlayerId) -> bool {
+        let eliminated = |seat: PlayerId| {
+            self.state
+                .players
+                .get(usize::from(seat.0))
+                .is_some_and(|p| p.is_eliminated)
+        };
+        self.game_started
+            && self.player_count > 2
+            && self.state.match_phase == MatchPhase::InGame
+            && !matches!(self.state.waiting_for, WaitingFor::GameOver { .. })
+            && eliminated(player)
+            && self.human_seats().into_iter().any(|seat| !eliminated(seat))
+    }
+
+    /// Notes every absent seat that was out before an approved takeback and is
+    /// back in after it.
+    pub(crate) fn note_revived_seats(&mut self, eliminated_before: &[PlayerId]) {
+        for &seat in eliminated_before {
+            if !self.state.eliminated_players.contains(&seat)
+                && !self.connected[usize::from(seat.0)]
+                && !self.ai_seats.contains(&seat)
+            {
+                self.revived_absent_seats.insert(seat);
+            }
+        }
+    }
+
+    /// Whether a takeback put the absent `player` back in and the table has
+    /// not been told.
+    pub fn is_revived_absent_seat(&self, player: PlayerId) -> bool {
+        self.revived_absent_seats.contains(&player)
+    }
+
+    /// Hands the caller, who tells the table, the seats a takeback revived.
+    pub fn take_revived_seats(&mut self) -> BTreeSet<PlayerId> {
+        std::mem::take(&mut self.revived_absent_seats)
     }
 
     /// Mark a seat disconnected. The registry half — recording the grace-period
@@ -2185,6 +2608,7 @@ impl GameSession {
         if !self.connected[player.0 as usize] {
             return;
         }
+        self.revived_absent_seats.remove(&player);
         self.connected[player.0 as usize] = false;
         // Queue host-stamped presence; the admitted contest driver applies it.
         self.queue_contest_connection_at(
@@ -2206,6 +2630,7 @@ impl GameSession {
         if self.connected[player.0 as usize] {
             return;
         }
+        self.revived_absent_seats.remove(&player);
         self.connected[player.0 as usize] = true;
         self.queue_contest_connection_at(
             player,
@@ -2302,8 +2727,9 @@ impl GameSession {
     }
 
     /// Set the full list of card names on this session for "name a card" validation.
-    pub fn set_card_names(&mut self, names: Vec<String>) {
-        self.state.all_card_names = names.into();
+    /// Pass `CardDatabase::card_names()`, which every session shares.
+    pub fn set_card_names(&mut self, names: Arc<[String]>) {
+        self.state.all_card_names = names;
     }
 }
 
@@ -2373,6 +2799,32 @@ pub struct SessionManager {
     /// Disabled (no-op writes) unless the transport wires a real one in
     /// (`phase-server` does this once at startup, from `PHASE_LOG_DIR`).
     pub game_log: Arc<GameFileCache>,
+    /// The last game to end on a single-user instance; see [`EndedGame`].
+    ended_game: Option<EndedGame>,
+}
+
+/// A finished local game's final state, kept after its session retires so its
+/// host can still export the game they are looking at (issue #9079). A shared
+/// instance never exports authoritative state, so it keeps none.
+#[derive(Clone)]
+pub struct EndedGame {
+    /// Seat zero's token. It names one game lifetime, so a later game that
+    /// reuses the code neither serves this state nor is served by it.
+    host_token: String,
+    state: Arc<GameState>,
+}
+
+impl EndedGame {
+    /// The record `session` leaves behind, `None` on a shared instance.
+    pub fn of(session: &GameSession) -> Option<Self> {
+        match session.hosting {
+            HostingMode::Shared => None,
+            HostingMode::SingleUser => Some(Self {
+                host_token: session.player_tokens.first()?.clone(),
+                state: Arc::new(session.state.clone()),
+            }),
+        }
+    }
 }
 
 impl SessionManager {
@@ -2384,6 +2836,7 @@ impl SessionManager {
             hosting: HostingMode::Shared,
             token_to_game: HashMap::new(),
             game_log: Arc::default(),
+            ended_game: None,
         }
     }
 
@@ -2397,7 +2850,21 @@ impl SessionManager {
             hosting: HostingMode::SingleUser,
             token_to_game: HashMap::new(),
             game_log: Arc::default(),
+            ended_game: None,
         }
+    }
+
+    /// Keeps `ended` for export in place of any earlier ended game.
+    pub fn retain_ended_game(&mut self, ended: EndedGame) {
+        self.ended_game = Some(ended);
+    }
+
+    /// The final state of the retained ended game `player_token` hosted.
+    pub fn ended_game_state(&self, player_token: &str) -> Option<Arc<GameState>> {
+        self.ended_game
+            .as_ref()
+            .filter(|ended| !player_token.is_empty() && ended.host_token == player_token)
+            .map(|ended| Arc::clone(&ended.state))
     }
 
     /// Clone this game's lock handle out of the registry. The only way to
@@ -2633,8 +3100,9 @@ impl SessionManager {
 
         bind_interaction_session(&mut state, &game_code);
 
-        let rewind_game_number = state.game_number;
+        let takeback = takeback_ledger_for(self.hosting, state.game_number);
         let mut session = GameSession {
+            revived_absent_seats: BTreeSet::new(),
             game_code: game_code.clone(),
             full_runtime: None,
             state_revision: 0,
@@ -2660,12 +3128,11 @@ impl SessionManager {
             ranked: false,
             booster_pack_pool: None,
             start_events: Vec::new(),
-            pending_takeback: None,
-            takeback_history: VecDeque::new(),
-            turn_rewind_history: VecDeque::new(),
+            takeback,
             deck_pools_cache: None,
-            rewind_game_number,
             contest: Default::default(),
+            active_say_expiry_claim: None,
+            next_say_expiry_claim_id: 0,
         };
         // Seat 0 is installed the way every other seat is, through the
         // per-seat setter, rather than seeded into the struct literal.
@@ -2706,7 +3173,7 @@ impl SessionManager {
         timer_seconds: Option<u32>,
         match_config: MatchConfig,
         ai_requests: Vec<AiSeatSetup>,
-        card_names: Vec<String>,
+        card_names: Arc<[String]>,
         format_config: Option<FormatConfig>,
         db: &Arc<CardDatabase>,
     ) -> Result<(String, String), String> {
@@ -2737,7 +3204,7 @@ impl SessionManager {
         timer_seconds: Option<u32>,
         match_config: MatchConfig,
         ai_requests: Vec<AiSeatSetup>,
-        card_names: Vec<String>,
+        card_names: Arc<[String]>,
         format_config: Option<FormatConfig>,
         booster_pack_pool: Option<Vec<String>>,
         requested_code: Option<String>,
@@ -2763,7 +3230,7 @@ impl SessionManager {
             session.seat_ai(setup);
         }
 
-        session.state.all_card_names = card_names.into();
+        session.state.all_card_names = card_names;
         // Both arms are reachable from `CreateGameWithSettings`: a cEDH AI seat
         // with a non-cEDH deck, and a seat left deckless. Refuse the create
         // rather than panicking the connection task.
@@ -2873,12 +3340,15 @@ impl SessionManager {
 
     /// Restore a pre-built session (e.g., from disk persistence).
     /// Registers all player tokens in the token-to-game index.
-    pub fn restore_session(&mut self, mut session: GameSession) {
+    ///
+    /// # Errors
+    /// Refuses an exhausted journal before registering the session or any tokens.
+    pub fn restore_session(&mut self, mut session: GameSession) -> Result<(), String> {
         // Deployment shape is a property of THIS process, never of the
         // persisted blob. Re-stamped here, never deserialized. This is the
         // sole entry for a restored session into a manager (`sessions.insert`
         // has exactly two call sites: create, and this one).
-        session.hosting = self.hosting;
+        session.set_hosting(self.hosting);
         session.game_log = Arc::clone(&self.game_log);
         // The stamp above only stops the blob from driving a future
         // *derivation*. `debug_mode` / `debug_permitted` are serialized state
@@ -2887,7 +3357,7 @@ impl SessionManager {
         // `hosting` just stamped.
         session.revoke_unentitled_debug_capability();
         // A contest's clock epoch did not survive the restart.
-        session.cancel_contest_after_restore();
+        session.cancel_contest_after_restore()?;
         let game_code = session.game_code.clone();
         for token in &session.player_tokens {
             if !token.is_empty() {
@@ -2896,6 +3366,7 @@ impl SessionManager {
         }
         self.sessions
             .insert(game_code, Arc::new(Mutex::new(session)));
+        Ok(())
     }
 }
 
@@ -2923,6 +3394,8 @@ pub fn generate_player_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine::game::object_reads::Reader;
+    use engine::types::game_state::CounterRemovalResponse;
     use std::collections::{BTreeMap, BTreeSet};
 
     use engine::ai_support::legal_actions_for_viewer;
@@ -2933,13 +3406,15 @@ mod tests {
     use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
     use engine::game::scenario_db::GameScenarioDbExt;
     use engine::game::zones::{add_to_zone, remove_from_zone};
-    use engine::types::ability::{Effect, ResolvedAbility, TargetRef};
+    use engine::types::ability::{Effect, QuantityExpr, ResolvedAbility, TargetRef};
     use engine::types::actions::{
         DebugCardCreationKind, MulliganChoice, PrecastCopyShortcutResponse,
         ResolveAllConsentDecision, ResolveAllScope,
     };
     use engine::types::card::CardFace;
     use engine::types::card_type::{CardType, CoreType};
+    use engine::types::counter::CounterType;
+    use engine::types::format::ChallengeDeck;
     use engine::types::game_state::{
         AutoPassMode, CastPaymentMode, PersistedGameState, StackEntry, StackEntryKind,
         StackResolutionAutoPassOverlay, StackResolutionBudget, StackResolutionEntryFence,
@@ -2947,7 +3422,7 @@ mod tests {
     };
     use engine::types::interaction::{
         InteractionAvailability, InteractionChoiceId, InteractionReasonCode, InteractionResponse,
-        MAX_INTERACTION_LIST_LEN,
+        InteractionSlotKind, MAX_INTERACTION_LIST_LEN,
     };
     use engine::types::mana::ManaCost;
     use engine::types::phase::{Phase, PhaseStop, PhaseStopScope};
@@ -3067,6 +3542,8 @@ mod tests {
                     is_commander: false,
                     is_oathbreaker: false,
                     deck_copy_limit: None,
+                    deck_size_override: None,
+                    pregame_color_choice: None,
                     metadata: Default::default(),
                     rarities: Default::default(),
                     attraction_lights: vec![],
@@ -3184,6 +3661,168 @@ mod tests {
         assert_eq!(token2.len(), 32);
     }
 
+    #[test]
+    fn native_session_delivers_assigned_basic_art_on_play_and_reconnect() {
+        use engine::types::actions::MulliganChoice;
+        use engine::types::card_type::{CoreType, Supertype};
+        use engine::types::{phase::Phase, zones::Zone};
+        use serde_json::{json, to_value};
+
+        let mut face = make_deck().main_deck.remove(0).card;
+        face.card_type.supertypes = vec![Supertype::Basic];
+        assert!(face.card_type.core_types.contains(&CoreType::Land));
+        face.scryfall_oracle_id = Some("b34bb2dc-c1af-4d77-b0b3-a0fb342a5fc6".into());
+        let mut forest = to_value(face).unwrap();
+        forest["legalities"] = json!({"standard": "legal"});
+        let db =
+            Arc::new(CardDatabase::from_json_str(&json!({"forest": forest}).to_string()).unwrap());
+        let (mut manager, code) = seated_room(&db, &name_deck("Forest", 60));
+
+        let (guest_token, id, card_id, expected) = {
+            let mut session = manager.try_session(&code).unwrap();
+            session.start_game(&db).expect("both decks start");
+            let tokens = session.player_tokens.clone();
+            let WaitingFor::ChooseStartingPlayer { player, .. } = session.state.waiting_for else {
+                panic!("expected starting-player choice");
+            };
+            session
+                .handle_action(
+                    &tokens[usize::from(player.0)],
+                    GameAction::ChooseStartingPlayer {
+                        player: PlayerId(0),
+                    },
+                )
+                .unwrap();
+            assert!(matches!(
+                session.state.waiting_for,
+                WaitingFor::MulliganDecision { .. }
+            ));
+            let id = *session.state.players[0].hand.front().expect("opening hand");
+            let key = id.0.to_string();
+            let card_id = session.state.objects[&id].card_id;
+            let owner = to_value(filter_state_for_player(&session.state, PlayerId(0))).unwrap();
+            let guest = to_value(filter_state_for_player(&session.state, PlayerId(1))).unwrap();
+            let private = &guest["objects"][&key];
+            assert!(private.is_object());
+            assert_eq!(owner["objects"][&key]["name"], "Forest");
+            assert_eq!(owner["objects"][&key]["card_id"], card_id.0);
+            let printing = &owner["objects"][&key]["printing"];
+            let collector = printing["collector_number"]
+                .as_str()
+                .expect("assigned collector");
+            assert!(matches!(collector, "272" | "273"));
+            let expected = json!({
+                "set_code": "m21", "collector_number": collector, "automatic_art_catalog_version": 1
+            });
+            for field in ["printing", "base_printing"] {
+                assert_eq!(owner["objects"][&key][field], expected);
+                assert!(private.get(field).is_none());
+            }
+            for token in &tokens {
+                session
+                    .handle_action(
+                        token,
+                        GameAction::MulliganDecision {
+                            choice: MulliganChoice::Keep,
+                        },
+                    )
+                    .unwrap();
+            }
+            for _ in 0..8 {
+                if session.state.phase == Phase::PreCombatMain {
+                    break;
+                }
+                let WaitingFor::Priority { player } = session.state.waiting_for else {
+                    panic!("expected priority on the way to main phase");
+                };
+                session
+                    .handle_action(&tokens[usize::from(player.0)], GameAction::PassPriority)
+                    .unwrap();
+            }
+            let (broadcast, ..) = session
+                .handle_action(
+                    &tokens[0],
+                    GameAction::PlayLand {
+                        object_id: id,
+                        card_id,
+                    },
+                )
+                .expect("host plays the stamped land");
+            assert_eq!(broadcast.objects[&id].zone, Zone::Battlefield);
+            for seat in [PlayerId(0), PlayerId(1)] {
+                let wire = to_value(filter_state_for_player(&broadcast, seat)).unwrap();
+                let public = &wire["objects"][&key];
+                assert_eq!(public["name"], "Forest");
+                assert_eq!(public["card_id"], card_id.0);
+                for field in ["printing", "base_printing"] {
+                    assert_eq!(public[field], expected);
+                }
+            }
+            session.mark_disconnected(PlayerId(1));
+            (tokens[1].clone(), id, card_id, expected)
+        };
+        manager.record_disconnect(&code, PlayerId(1), std::time::Instant::now());
+        let restored = handle_reconnect(&mut manager, &code, &guest_token).expect("guest rejoins");
+        assert_eq!(restored.objects[&id].zone, Zone::Battlefield);
+        let wire = to_value(restored).unwrap();
+        let public = &wire["objects"][id.0.to_string()];
+        assert_eq!(public["name"], "Forest");
+        assert_eq!(public["card_id"], card_id.0);
+        for field in ["printing", "base_printing"] {
+            assert_eq!(public[field], expected);
+        }
+    }
+
+    #[test]
+    fn native_session_serializes_marked_art_only_for_disclosed_faces() {
+        use engine::game::zones::create_object;
+        use engine::types::{display_only::DisplayOnly, identifiers::CardId, zones::Zone};
+
+        let mut mgr = SessionManager::new();
+        let (code, host_token) = mgr.create_game(make_deck(), None);
+        let (guest_token, _) = join_game(&mut mgr, &code, make_deck(), None).unwrap();
+        let marked = serde_json::json!({
+            "set_code":"m21","collector_number":"272","automatic_art_catalog_version":1
+        });
+        let [public, hand, foretold] = {
+            let mut session = mgr.try_session(&code).unwrap();
+            [Zone::Battlefield, Zone::Hand, Zone::Exile].map(|zone| {
+                let id = create_object(
+                    &mut session.state,
+                    CardId(271),
+                    PlayerId(0),
+                    "Forest".into(),
+                    zone,
+                );
+                let object = session.state.objects.get_mut(&id).unwrap();
+                if zone == Zone::Exile {
+                    object.face_down = true;
+                    object.foretold = true;
+                }
+                let printing = serde_json::from_value(marked.clone()).unwrap();
+                object.printing = DisplayOnly::new(Some(std::sync::Arc::new(printing)));
+                object.base_printing = object.printing.clone();
+                id
+            })
+        };
+        for (token, sees_hand) in [(&host_token, true), (&guest_token, false)] {
+            let state = handle_reconnect(&mut mgr, &code, token).unwrap();
+            let wire = serde_json::to_value(state).unwrap();
+            for carrier in ["printing", "base_printing"] {
+                assert_eq!(wire["objects"][public.0.to_string()][carrier], marked);
+                for id in [hand, foretold] {
+                    let private = &wire["objects"][id.0.to_string()];
+                    assert!(private.is_object());
+                    if sees_hand {
+                        assert_eq!(private[carrier], marked);
+                    } else {
+                        assert!(private.get(carrier).is_none());
+                    }
+                }
+            }
+        }
+    }
+
     /// `GameState::new` leaves `interaction_session_id` as `None`, and while it is
     /// unset every `derive_viewer_interaction` call returns `AuthorityUnbound` with
     /// zero opportunities. Nothing self-heals it: `ensure_interaction_authority`
@@ -3258,8 +3897,8 @@ mod tests {
         let persisted = mgr.try_session(&code).unwrap().to_persisted();
 
         let db = Arc::new(CardDatabase::default());
-        let restored =
-            GameSession::from_persisted(persisted, &db).expect("supported persisted format config");
+        let restored = GameSession::from_persisted(persisted, &db, &ComboTable::default())
+            .expect("supported persisted format config");
 
         assert_eq!(
             restored.state.interaction_session_id,
@@ -3286,11 +3925,13 @@ mod tests {
         let mut persisted = mgr.try_session(&code).unwrap().to_persisted();
         persisted.player_count = 5;
 
-        let error = GameSession::from_persisted(persisted, &Arc::new(CardDatabase::default()))
-            .err()
-            .expect(
-                "a persisted player_count outside the format's registry range must be rejected",
-            );
+        let error = GameSession::from_persisted(
+            persisted,
+            &Arc::new(CardDatabase::default()),
+            &ComboTable::default(),
+        )
+        .err()
+        .expect("a persisted player_count outside the format's registry range must be rejected");
         assert!(error.contains("player_count"));
     }
 
@@ -3310,9 +3951,13 @@ mod tests {
             }));
         persisted.state = PersistedGameState::capture(state);
 
-        let error = GameSession::from_persisted(persisted, &Arc::new(CardDatabase::default()))
-            .err()
-            .expect("limited range must remain disabled at the restore boundary");
+        let error = GameSession::from_persisted(
+            persisted,
+            &Arc::new(CardDatabase::default()),
+            &ComboTable::default(),
+        )
+        .err()
+        .expect("limited range must remain disabled at the restore boundary");
 
         assert!(error.contains("not supported"));
     }
@@ -3504,11 +4149,15 @@ mod tests {
             .expect("an undeclared config at 4 seats must resolve to a format that admits them");
 
         let persisted = mgr.try_session(&code).unwrap().to_persisted();
-        let restored = GameSession::from_persisted(persisted, &Arc::new(CardDatabase::default()))
-            .expect(
-                "a session created undeclared at 4 seats must restore cleanly: its resolved \
+        let restored = GameSession::from_persisted(
+            persisted,
+            &Arc::new(CardDatabase::default()),
+            &ComboTable::default(),
+        )
+        .expect(
+            "a session created undeclared at 4 seats must restore cleanly: its resolved \
                  format's own registry range already admits 4 players",
-            );
+        );
         assert_eq!(
             restored.state.format_config.format,
             engine::types::format::GameFormat::FreeForAll
@@ -3603,40 +4252,39 @@ mod tests {
     ///
     /// REVERT-FAIL: change either provenance site (create_game_n_players or
     /// rebuild_pregame_state) back to a raw `state.match_config = …` assignment that
-    /// drops the `loop_detection` projection ⇒ the corresponding `is_on()` flips.
+    /// drops the `loop_detection` projection ⇒ the corresponding assertion flips. The config
+    /// is a legacy `On` save, which loads as `Interactive`.
     #[test]
     fn loop_detection_config_persists_across_bo3_rebuild() {
         use engine::types::game_state::LoopDetectionMode;
-        use engine::types::match_config::MatchType;
 
+        let config: MatchConfig =
+            serde_json::from_str(r#"{"match_type":"Bo3","loop_detection":{"type":"On"}}"#)
+                .expect("a legacy On config must still load");
         let mut mgr = SessionManager::new();
         let (code, _) = mgr
-            .create_game_n_players(
-                make_deck(),
-                None,
-                "Host".to_string(),
-                None,
-                2,
-                MatchConfig {
-                    match_type: MatchType::Bo3,
-                    loop_detection: LoopDetectionMode::On,
-                },
-                None,
-            )
+            .create_game_n_players(make_deck(), None, "Host".to_string(), None, 2, config, None)
             .expect("supported format config");
 
         // Game 1: the creation site projects the opt-in onto the runtime flag.
-        assert!(
-            mgr.try_session(&code).unwrap().state.loop_detection.is_on(),
+        assert_eq!(
+            mgr.try_session(&code).unwrap().state.loop_detection,
+            LoopDetectionMode::Interactive,
             "the MatchConfig opt-in must enable the detector at game-1 creation"
         );
 
         // Between-games rebuild (game 2): the immutable config is re-read, so the
         // detector stays consistent across the whole Bo3 match.
         mgr.try_session(&code).unwrap().rebuild_pregame_state(2);
-        assert!(
-            mgr.try_session(&code).unwrap().state.loop_detection.is_on(),
+        let state = &mgr.try_session(&code).unwrap().state;
+        assert_eq!(
+            state.loop_detection,
+            LoopDetectionMode::Interactive,
             "the Bo3 between-games rebuild must re-derive the detector from the immutable MatchConfig"
+        );
+        assert_eq!(
+            serde_json::to_value(state.match_config).unwrap()["loop_detection"]["type"],
+            "Interactive"
         );
     }
 
@@ -3702,14 +4350,18 @@ mod tests {
             &mut seat_state,
             SeatMutation::SetKind {
                 seat_index: 1,
+                expected_kind: None,
                 kind: SeatKind::WaitingHuman,
             },
             &ctx,
         )
         .unwrap();
-        mgr.try_session(&code)
-            .unwrap()
-            .apply_seat_delta(seat_state, &delta, &db);
+        mgr.try_session(&code).unwrap().apply_seat_delta(
+            seat_state,
+            &delta,
+            &db,
+            &ComboTable::default(),
+        );
         mgr.unindex_tokens(&delta.invalidated_tokens);
 
         assert_eq!(delta.invalidated_tokens, vec![token2.clone()]);
@@ -3965,22 +4617,24 @@ mod tests {
         let mut mgr = SessionManager::new();
         let (code, token0) = mgr.create_game(make_deck(), None);
         let (token1, _) = join_game(&mut mgr, &code, make_deck(), None).unwrap();
-        // Advance through mulligan decisions until both players have kept hands.
-        // We loop at most 20 times to avoid infinite loops in unexpected states.
+        keep_opening_hands(&mgr, &code, &[token0.clone(), token1.clone()]);
+        (mgr, code, token0, token1)
+    }
+
+    /// Advance through mulligan decisions until every player has kept a hand.
+    /// `tokens` is indexed by seat. We loop at most 20 times to avoid infinite
+    /// loops in unexpected states.
+    fn keep_opening_hands(mgr: &SessionManager, code: &str, tokens: &[String]) {
         for _ in 0..20 {
-            let session = mgr.try_session(&code).unwrap();
+            let session = mgr.try_session(code).unwrap();
             match &session.state.waiting_for.clone() {
                 // CR 103.5: simultaneous mulligan — submit a Keep for each
                 // pending player using their own token.
                 WaitingFor::MulliganDecision { pending, .. } => {
+                    drop(session);
                     for entry in pending {
-                        let tok = if entry.player == PlayerId(0) {
-                            token0.clone()
-                        } else {
-                            token1.clone()
-                        };
-                        let _ = mgr.try_session(&code).unwrap().handle_action(
-                            &tok,
+                        let _ = mgr.try_session(code).unwrap().handle_action(
+                            &tokens[usize::from(entry.player.0)],
                             GameAction::MulliganDecision {
                                 choice: engine::types::actions::MulliganChoice::Keep,
                             },
@@ -3991,7 +4645,6 @@ mod tests {
                 _ => break,
             }
         }
-        (mgr, code, token0, token1)
     }
 
     /// Proves a production mint point (`handle_action` ->
@@ -4090,7 +4743,7 @@ mod tests {
                 None,
                 MatchConfig::default(),
                 vec![ai_setup(1, AiDifficulty::Easy, make_deck())],
-                Vec::new(),
+                Vec::new().into(),
                 None,
                 &db,
             )
@@ -4132,7 +4785,7 @@ mod tests {
                 None,
                 MatchConfig::default(),
                 vec![ai_setup(1, AiDifficulty::Easy, make_deck())],
-                Vec::new(),
+                Vec::new().into(),
                 None,
                 &db,
             )
@@ -4237,7 +4890,7 @@ mod tests {
         let waiting_before = session.state.waiting_for.clone();
         let stack_before = session.state.stack.clone();
         let pass_before = session.state.priority_passes.clone();
-        let history_before = session.takeback_history.len();
+        let history_before = session.takeback.history().len();
 
         drop(session);
         let (_, events, _, logs, standard, _, _) = mgr
@@ -4247,6 +4900,7 @@ mod tests {
                 &token0,
                 GameAction::SetPriorityPassingMode {
                     mode: PriorityPassingMode::Standard,
+                    boundary: None,
                 },
             )
             .expect("Standard preference route");
@@ -4260,6 +4914,7 @@ mod tests {
                 &token0,
                 GameAction::SetPriorityPassingMode {
                     mode: PriorityPassingMode::SkipLowUseWindows,
+                    boundary: None,
                 },
             )
             .expect("low-use-window preference route");
@@ -4280,6 +4935,7 @@ mod tests {
                 &token0,
                 GameAction::SetPriorityPassingMode {
                     mode: PriorityPassingMode::Standard,
+                    boundary: None,
                 },
             )
             .expect("return to sparse Standard");
@@ -4289,7 +4945,62 @@ mod tests {
         assert_eq!(session.state.waiting_for, waiting_before);
         assert_eq!(session.state.stack, stack_before);
         assert_eq!(session.state.priority_passes, pass_before);
-        assert_eq!(session.takeback_history.len(), history_before);
+        assert_eq!(session.takeback.history().len(), history_before);
+    }
+
+    /// A seat's standing Auto-pass ends when its turn begins, and the state each
+    /// seat is sent shows only that seat's own mode and return memory.
+    #[test]
+    fn auto_pass_expiry_reaches_each_seats_filtered_state_privately() {
+        use engine::types::game_state::PriorityPassingMode::{
+            AutoPass, FullControl, SkipLowUseWindows,
+        };
+
+        let (mgr, code, host, guest) = setup_two_player_game();
+        let mut session = mgr.try_session(&code).unwrap();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::End);
+        session.state = scenario.build().state().clone();
+        session.state.active_player = P1;
+        session.state.priority_player = P1;
+        session.state.waiting_for = WaitingFor::Priority { player: P1 };
+        bind_fresh_interaction_session(&mut session.state, &code);
+        for (token, seat, mode) in [
+            (&host, P0, FullControl),
+            (&host, P0, AutoPass),
+            (&guest, P1, SkipLowUseWindows),
+            (&guest, P1, AutoPass),
+        ] {
+            let pick = GameAction::pick_priority_passing_mode(&session.state, seat, mode);
+            session.handle_action(token, pick).unwrap();
+        }
+
+        // The guest passes its end step; the host's standing pass closes it.
+        session
+            .handle_action(&guest, GameAction::PassPriority)
+            .unwrap();
+        assert_eq!(session.state.active_player, P0, "reach guard: turn changed");
+        assert_eq!(
+            session.state.waiting_for,
+            WaitingFor::Priority { player: P0 }
+        );
+
+        let host_view = filter_state_for_player(&session.state, P0);
+        assert_eq!(
+            host_view.priority_passing_modes,
+            HashMap::from([(P0, FullControl)])
+        );
+        assert!(host_view.priority_passing_returns.is_empty());
+        let guest_view = filter_state_for_player(&session.state, P1);
+        assert_eq!(
+            guest_view.priority_passing_modes,
+            HashMap::from([(P1, AutoPass)])
+        );
+        assert_eq!(guest_view.priority_passing_returns.len(), 1);
+        assert_eq!(
+            guest_view.priority_passing_returns.get(&P1),
+            Some(&SkipLowUseWindows)
+        );
     }
 
     /// `ReorderHand` succeeds even when the sender is not the priority holder.
@@ -4297,7 +5008,7 @@ mod tests {
     #[test]
     fn reorder_hand_succeeds_while_opponent_has_priority() {
         let (mgr, code, token0, token1) = setup_two_player_game();
-        let history_before = mgr.try_session(&code).unwrap().takeback_history.len();
+        let history_before = mgr.try_session(&code).unwrap().takeback.history().len();
 
         // Determine which player has priority; inject two ObjectIds into the
         // *other* player's hand so we can test off-priority reordering.
@@ -4341,7 +5052,7 @@ mod tests {
             .collect();
         assert_eq!(hand, vec![id_b, id_a]);
         assert_eq!(
-            session.takeback_history.len(),
+            session.takeback.history().len(),
             history_before,
             "a cosmetic hand reorder must not create a takeback checkpoint"
         );
@@ -4370,7 +5081,7 @@ mod tests {
             let mut session = mgr.try_session(&code).unwrap();
             session.state.players[off_priority_id].hand = engine::im::vector![id_a, id_b];
         }
-        let history_before = mgr.try_session(&code).unwrap().takeback_history.len();
+        let history_before = mgr.try_session(&code).unwrap().takeback.history().len();
 
         // Send [a, bogus] — not a permutation of [a, b].
         let result = mgr.try_session(&code).unwrap().handle_action(
@@ -4393,9 +5104,164 @@ mod tests {
             "Hand should be unchanged after invalid reorder"
         );
         assert_eq!(
-            session.takeback_history.len(),
+            session.takeback.history().len(),
             history_before,
             "a rejected engine action must not create a takeback checkpoint"
+        );
+    }
+
+    #[test]
+    fn hosted_guest_cannot_spend_a_superseded_pass_and_keeps_only_the_mode_in_game_two() {
+        use engine::types::game_state::PriorityPassingMode;
+        use engine::types::interaction::{
+            InteractionActionCode, InteractionOpportunityResponse, InteractionPresentationSurface,
+        };
+        use engine::types::match_config::{DeckCardCount, MatchType};
+
+        let (mgr, code, host, guest) = setup_two_player_game();
+        let mut session = mgr.try_session(&code).unwrap();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let island = scenario.add_land_to_hand(P1, "Island").id();
+        let ankh = scenario
+            .add_artifact_from_oracle(
+                P0,
+                "Ankh of Mishra",
+                "Whenever a land enters, this artifact deals 2 damage to that land's controller.",
+            )
+            .id();
+        session.state = scenario.build().state().clone();
+        seed_deck_pools(&mut session);
+        session.state.match_config.match_type = MatchType::Bo3;
+        session.state.active_player = P1;
+        session.state.priority_player = P1;
+        session.state.waiting_for = WaitingFor::Priority { player: P1 };
+        bind_fresh_interaction_session(&mut session.state, &code);
+        for (token, seat, mode) in [
+            (&host, P0, PriorityPassingMode::FullControl),
+            (&guest, P1, PriorityPassingMode::SkipLowUseWindows),
+            (&guest, P1, PriorityPassingMode::AutoPass),
+        ] {
+            let pick = GameAction::pick_priority_passing_mode(&session.state, seat, mode);
+            session.handle_action(token, pick).unwrap();
+        }
+        let view = |state: &GameState, seat| {
+            derive_viewer_interaction(state, &filter_state_for_player(state, seat), seat)
+        };
+        let before = view(&session.state, P1);
+        assert!(before.auto_pass_recommended);
+        let opportunity = &before.opportunities[0];
+        let InteractionOpportunityResponse::ExactChoices { choices } = &opportunity.response else {
+            panic!("priority has exact choices");
+        };
+        let pass = choices
+            .iter()
+            .find(|choice| {
+                choice.surfaces.iter().any(|s| {
+                    matches!(
+                        s,
+                        InteractionPresentationSurface::Action {
+                            code: InteractionActionCode::PassPriority,
+                            ..
+                        }
+                    )
+                })
+            })
+            .expect("the guest can pass");
+        let queued = InteractionSubmission {
+            interaction_id: opportunity.interaction_id.clone(),
+            response: InteractionResponse::Choose {
+                choice_id: pass.id.clone(),
+            },
+        };
+        let card_id = session.state.objects[&island].card_id;
+        session
+            .handle_action(
+                &guest,
+                GameAction::PlayLand {
+                    object_id: island,
+                    card_id,
+                },
+            )
+            .unwrap();
+        assert_eq!(session.state.stack.back().unwrap().source_id, ankh);
+        assert!(!view(&session.state, P1).auto_pass_recommended);
+        assert!(session.handle_interaction(&guest, queued).is_err());
+        // The guest's standing Auto-pass answers the host's Ankh trigger itself, so
+        // the window is the host's (Full control), never the guest's.
+        assert_eq!(
+            session.state.waiting_for,
+            WaitingFor::Priority { player: P0 }
+        );
+        assert!(session.state.priority_passes.contains(&P1));
+        assert!(session.state.priority_passing_interrupted.is_empty());
+
+        session
+            .handle_action(&host, GameAction::Concede { player_id: P0 })
+            .unwrap();
+        for token in [&host, &guest] {
+            session
+                .handle_action(
+                    token,
+                    GameAction::SubmitSideboard {
+                        main: vec![DeckCardCount {
+                            name: "Forest".into(),
+                            count: 10,
+                        }],
+                        sideboard: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        session
+            .handle_action(&host, GameAction::ChoosePlayDraw { play_first: true })
+            .unwrap();
+        assert_eq!(session.state.game_number, 2);
+        assert_eq!(
+            session.state.priority_passing_mode(P0),
+            PriorityPassingMode::FullControl
+        );
+        // A live AutoPass ends with its game; the mode held before it carries.
+        assert_eq!(
+            session.state.priority_passing_mode(P1),
+            PriorityPassingMode::SkipLowUseWindows
+        );
+        assert!(session.state.priority_passing_interrupted.is_empty());
+        assert!(
+            session.state.auto_pass.is_empty() && session.state.stack_resolution_session.is_none()
+        );
+        // Chosen again by the seat that does not start, so it lasts into turn 1.
+        let pick = GameAction::pick_priority_passing_mode(
+            &session.state,
+            P1,
+            PriorityPassingMode::AutoPass,
+        );
+        session.handle_action(&guest, pick).unwrap();
+        for token in [&host, &guest] {
+            session
+                .handle_action(
+                    token,
+                    GameAction::MulliganDecision {
+                        choice: MulliganChoice::Keep,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            session.state.waiting_for,
+            WaitingFor::Priority { player: P0 }
+        );
+        let before_phase = session.state.phase;
+        session
+            .handle_action(&host, GameAction::PassPriority)
+            .unwrap();
+        assert_ne!(
+            session.state.phase, before_phase,
+            "the guest's standing pass closed the window"
+        );
+        assert_eq!(
+            session.state.waiting_for,
+            WaitingFor::Priority { player: P0 }
         );
     }
 
@@ -4445,7 +5311,9 @@ mod tests {
 
     // ── Takeback tests (GH #1507) ────────────────────────────────────────
 
-    use crate::takeback::{RewindOption, RewindTarget, TakebackOutcome, MAX_TAKEBACK_HISTORY};
+    use crate::takeback::{
+        RewindOption, RewindTarget, TakebackOutcome, TakebackResolution, MAX_TAKEBACK_HISTORY,
+    };
 
     fn precast_offer_runner() -> (GameRunner, u64) {
         const CHAIN_OF_SMOG: &str = "Target player discards two cards. That player may copy this spell and may choose a new target for that copy.";
@@ -4517,6 +5385,8 @@ mod tests {
         );
 
         let mut session = mgr.try_session(&code).unwrap();
+        let replaced_revision = session.state.state_revision;
+        assert!(state_before.state_revision < replaced_revision);
         let outcome = session
             .request_takeback(priority_player, RewindTarget::LastAction)
             .unwrap();
@@ -4528,12 +5398,16 @@ mod tests {
             .is_err());
 
         let outcome = session.respond_takeback(other_player, true).unwrap();
-        assert_eq!(outcome, TakebackOutcome::Approved);
+        assert_eq!(
+            outcome,
+            TakebackOutcome::Resolved(TakebackResolution::Approved)
+        );
+        assert!(session.state.state_revision > replaced_revision);
         assert_eq!(
             session.state.waiting_for, state_before.waiting_for,
             "approved takeback should restore the pre-action waiting_for"
         );
-        assert!(session.pending_takeback.is_none());
+        assert!(!session.takeback.is_pending());
     }
 
     /// CR 602.2b + CR 601.2h: an activation reversed at its cost election is not
@@ -4627,10 +5501,11 @@ mod tests {
             }
             other => panic!("expected the cost election, got {other:?}"),
         };
-        let depth_at_prompt = session.takeback_history.len();
+        let depth_at_prompt = session.takeback.history().len();
         let pre_activation = session
-            .takeback_history
-            .back()
+            .takeback
+            .history()
+            .next_back()
             .map(|(_, state)| state.clone())
             .expect("the activation itself is a takeback point");
 
@@ -4650,21 +5525,27 @@ mod tests {
         );
         assert!(session.state.stack.is_empty(), "nothing reached the stack");
         assert_eq!(
-            session.takeback_history.len(),
+            session.takeback.history().len(),
             depth_at_prompt,
             "a reversal must not add a takeback point"
         );
         assert_eq!(
-            session.takeback_history.back().map(|(_, state)| state),
+            session
+                .takeback
+                .history()
+                .next_back()
+                .map(|(_, state)| state),
             Some(&pre_activation),
             "the newest takeback point is still the pre-activation state"
         );
     }
 
-    /// A contest's identity must survive a takeback of a COMPLETED contest. Undoing the
-    /// cast and replaying it reaches the same state revision, so an identity derived from
-    /// the revision alone would repeat — and a click frame stamped for the discarded
-    /// branch's contest would count in the replayed one. The restore rotates the
+    /// A contest's identity must survive a takeback of a COMPLETED contest: a click frame
+    /// stamped for the discarded branch's contest must not count in the replayed one.
+    /// A takeback continues the state revision, so the replay already differs by revision;
+    /// the session term the identity also hashes is pinned on its own, at an equal revision,
+    /// by `contest_identity_separates_equal_revisions_by_interaction_session` (V13).
+    /// The restore rotates the
     /// interaction session, and the identity is bound to it.
     #[test]
     fn a_contest_replayed_after_a_takeback_has_a_new_identity_and_rejects_the_old_frame() {
@@ -4719,7 +5600,7 @@ mod tests {
         );
         assert_eq!(
             session.respond_takeback(P1, true),
-            Ok(TakebackOutcome::Approved)
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved))
         );
         assert!(
             !matches!(
@@ -4745,6 +5626,36 @@ mod tests {
         );
         let (current, _) = contest_click(&mut session.state, second, P0, 1, go + 20, &mut events);
         assert_eq!(current, ClickDisposition::Counted);
+    }
+
+    #[test]
+    fn contest_identity_separates_equal_revisions_by_interaction_session() {
+        const EYE_TO_EYE: &str = "You and target creature's controller have a staring contest. If you win, destroy that creature.";
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let victim = scenario.add_vanilla(P1, 2, 2);
+        let spell = scenario
+            .add_spell_to_hand_from_oracle(P0, "Eye to Eye", true, EYE_TO_EYE)
+            .id();
+        let base = scenario.build().state().clone();
+        let mut first = base.clone();
+        let mut second = base;
+        bind_fresh_interaction_session(&mut first, "equal-revision");
+        bind_fresh_interaction_session(&mut second, "equal-revision");
+        assert_ne!(first.interaction_session_id, second.interaction_session_id);
+        assert_eq!(first.state_revision, second.state_revision);
+        let same_session = first.clone();
+        let cast_into_contest = |state| {
+            let mut runner = GameRunner::from_state(state);
+            runner.cast(spell).target_objects(&[victim]).resolve();
+            match &runner.state().waiting_for {
+                WaitingFor::PhysicalContest { contest, .. } => contest.id,
+                other => panic!("the cast must park the game on the contest, got {other:?}"),
+            }
+        };
+        let first_id = cast_into_contest(first);
+        assert_ne!(first_id, cast_into_contest(second));
+        assert_eq!(first_id, cast_into_contest(same_session));
     }
 
     /// A takeback restores a live shortcut offer through the same rekeying
@@ -4773,7 +5684,7 @@ mod tests {
         );
         assert_eq!(
             session.respond_takeback(P1, true),
-            Ok(TakebackOutcome::Approved)
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved))
         );
         let fresh_epoch = match &session.state.waiting_for {
             WaitingFor::PrecastCopyShortcutOffer { epoch, .. } => *epoch,
@@ -4789,6 +5700,239 @@ mod tests {
             },
         )
         .is_err());
+    }
+
+    fn toy_boat_at_upkeep_runner() -> GameRunner {
+        const TOY_BOAT_ORACLE: &str = "Cumulative upkeep\u{2014}Say \"Toy Boat\" quickly. (At the beginning of your upkeep, put an age counter on this creature, then sacrifice it unless you say \"Toy Boat\" once for each age counter on it\u{2014}without pausing between or fumbling it.)";
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::Untap);
+        let toy_boat = scenario
+            .add_creature_from_oracle(P0, "Toy Boat", 3, 3, TOY_BOAT_ORACLE)
+            .with_mana_cost(ManaCost::generic(3))
+            .id();
+        scenario.with_counter(toy_boat, CounterType::Age, 1);
+        let filler = ["Filler"; 4];
+        scenario.with_library_top(P0, &filler);
+        scenario.with_library_top(P1, &filler);
+        let mut runner = scenario.build();
+        runner.state_mut().un_actions.set_enabled(P0, true);
+        runner.advance_to_upkeep();
+        runner.resolve_top();
+        runner
+    }
+
+    #[test]
+    fn say_phrase_action_is_stamped_with_server_clock_rather_than_client_instant() {
+        let (mgr, code, token0, _token1) = setup_two_player_game();
+        let runner = toy_boat_at_upkeep_runner();
+        let mut session = mgr.try_session(&code).unwrap();
+        session.state = runner.state().clone();
+        drop(session);
+
+        let forged_at_ms = 999_999_999;
+        let before = now_ms();
+        let outcome = mgr
+            .try_session(&code)
+            .unwrap()
+            .handle_action_with_card_db_outcome(
+                &token0,
+                GameAction::SayPhrase {
+                    at_ms: forged_at_ms,
+                    seq: 1,
+                    payment: 1,
+                    report: Default::default(),
+                },
+                None,
+            );
+        let after = now_ms();
+        assert!(
+            outcome.is_ok(),
+            "say phrase action should be handled: {outcome:?}"
+        );
+
+        let session = mgr.try_session(&code).unwrap();
+        let payment = session.state.say_payment.as_ref().expect("payment exists");
+        let last_said_ms = payment.last_said_ms.expect("last_said_ms is recorded");
+        assert_ne!(
+            last_said_ms, forged_at_ms,
+            "session must overwrite forged client timestamp with server receipt time"
+        );
+        assert!(
+            last_said_ms >= before && last_said_ms <= after,
+            "server receipt time {last_said_ms} should be within [{before}, {after}]"
+        );
+    }
+
+    /// The transport-supplied ingress instant is the observation's time, not
+    /// the instant its queued handler finally reaches the engine.
+    #[test]
+    fn say_phrase_uses_supplied_ingress_instant() {
+        let (mgr, code, token0, _token1) = setup_two_player_game();
+        let runner = toy_boat_at_upkeep_runner();
+        let mut session = mgr.try_session(&code).unwrap();
+        session.state = runner.state().clone();
+        drop(session);
+
+        let ingress = now_ms().saturating_sub(60_000);
+        let outcome = mgr
+            .try_session(&code)
+            .unwrap()
+            .handle_action_with_card_db_outcome_at(
+                &token0,
+                GameAction::SayPhrase {
+                    at_ms: 999_999_999,
+                    seq: 1,
+                    payment: 1,
+                    report: Default::default(),
+                },
+                None,
+                ingress,
+            );
+        assert!(
+            outcome.is_ok(),
+            "say phrase action should be handled: {outcome:?}"
+        );
+
+        let session = mgr.try_session(&code).unwrap();
+        let payment = session.state.say_payment.as_ref().expect("payment exists");
+        assert_eq!(
+            payment.last_said_ms,
+            Some(ingress),
+            "the saying must be judged at the transport's receipt instant"
+        );
+        assert_eq!(payment.clock_ms, ingress);
+    }
+
+    #[test]
+    fn approved_takeback_rekeys_say_phrase_payment() {
+        let (mgr, code, token0, _token1) = setup_two_player_game();
+        let runner = toy_boat_at_upkeep_runner();
+        let mut session = mgr.try_session(&code).unwrap();
+        session.state = runner.state().clone();
+        assert_eq!(session.state.say_payment.as_ref().unwrap().id, 1);
+        session.push_takeback_snapshot(P0);
+        drop(session);
+
+        let outcome = mgr
+            .try_session(&code)
+            .unwrap()
+            .handle_action_with_card_db_outcome(
+                &token0,
+                GameAction::SayPhrase {
+                    at_ms: now_ms(),
+                    seq: 1,
+                    payment: 1,
+                    report: Default::default(),
+                },
+                None,
+            );
+        assert!(outcome.is_ok(), "say phrase action 1: {outcome:?}");
+        assert_eq!(
+            mgr.try_session(&code)
+                .unwrap()
+                .state
+                .say_payment
+                .as_ref()
+                .unwrap()
+                .said,
+            1
+        );
+
+        let mut session = mgr.try_session(&code).unwrap();
+        assert_eq!(
+            session.request_takeback(P0, RewindTarget::LastAction),
+            Ok(TakebackOutcome::Pending)
+        );
+        assert_eq!(
+            session.respond_takeback(P1, true),
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved))
+        );
+
+        let current_payment_id = session.state.say_payment.as_ref().unwrap().id;
+        assert_eq!(current_payment_id, 2);
+        assert_eq!(session.state.say_payment.as_ref().unwrap().said, 0);
+        drop(session);
+
+        // Frame with payment: 1 (stale) is ignored
+        let _ = mgr
+            .try_session(&code)
+            .unwrap()
+            .handle_action_with_card_db_outcome(
+                &token0,
+                GameAction::SayPhrase {
+                    at_ms: now_ms(),
+                    seq: 2,
+                    payment: 1,
+                    report: Default::default(),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            mgr.try_session(&code)
+                .unwrap()
+                .state
+                .say_payment
+                .as_ref()
+                .unwrap()
+                .said,
+            0,
+            "stale payment id 1 must not advance said count"
+        );
+
+        // Frame with payment: 0 (not accepted as an alias) is ignored
+        let _ = mgr
+            .try_session(&code)
+            .unwrap()
+            .handle_action_with_card_db_outcome(
+                &token0,
+                GameAction::SayPhrase {
+                    at_ms: now_ms(),
+                    seq: 3,
+                    payment: 0,
+                    report: Default::default(),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            mgr.try_session(&code)
+                .unwrap()
+                .state
+                .say_payment
+                .as_ref()
+                .unwrap()
+                .said,
+            0,
+            "payment id 0 must not be accepted as an alias"
+        );
+
+        // Frame with payment: 2 (current) is accepted
+        let _ = mgr
+            .try_session(&code)
+            .unwrap()
+            .handle_action_with_card_db_outcome(
+                &token0,
+                GameAction::SayPhrase {
+                    at_ms: now_ms(),
+                    seq: 4,
+                    payment: 2,
+                    report: Default::default(),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            mgr.try_session(&code)
+                .unwrap()
+                .state
+                .say_payment
+                .as_ref()
+                .unwrap()
+                .said,
+            1,
+            "valid payment id 2 must advance said count"
+        );
     }
 
     /// An approved rollback must rotate the interaction namespace as well as
@@ -4823,7 +5967,7 @@ mod tests {
         );
         assert_eq!(
             session.respond_takeback(approving_player, true),
-            Ok(TakebackOutcome::Approved)
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved))
         );
         assert_ne!(
             session.state.interaction_session_id, original_session,
@@ -4896,7 +6040,7 @@ mod tests {
         );
         assert_eq!(
             session.respond_takeback(approving_player, true),
-            Ok(TakebackOutcome::Approved)
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved))
         );
         let takeback_session = session.state.interaction_session_id.clone();
         assert!(
@@ -4909,7 +6053,7 @@ mod tests {
         drop(session);
 
         let db = Arc::new(CardDatabase::default());
-        let mut restored = GameSession::from_persisted(persisted, &db)
+        let mut restored = GameSession::from_persisted(persisted, &db, &ComboTable::default())
             .expect("a started post-takeback snapshot must restore");
         assert_ne!(
             restored.state.interaction_session_id,
@@ -4943,6 +6087,163 @@ mod tests {
             .expect("the fresh post-restart capability must remain usable");
     }
 
+    mod booster {
+        include!("../../engine/tests/fixtures/player_damage/booster.rs");
+        pub const LEGACY: &str =
+            include_str!("../../engine/tests/fixtures/player_damage/legacy-booster.json");
+    }
+
+    #[test]
+    fn booster_player_damage_history_after_owner_concedes() {
+        let db = booster::database();
+        let mut mgr = SessionManager::new();
+        let (code, _) = mgr
+            .create_game_n_players(
+                make_deck(),
+                None,
+                "Host".into(),
+                None,
+                3,
+                MatchConfig::default(),
+                None,
+            )
+            .unwrap();
+        for _ in 1..3 {
+            join_game(&mut mgr, &code, make_deck(), None).unwrap();
+        }
+        let mut current = mgr.try_session(&code).unwrap().to_persisted();
+        let restore = |bytes: &[u8]| {
+            let decoded = serde_json::from_slice(bytes).unwrap();
+            GameSession::from_persisted(decoded, &db, &ComboTable::default())
+        };
+        let mut legacy = serde_json::to_value(&current).unwrap();
+        legacy["state"] = serde_json::from_str(booster::LEGACY).unwrap();
+        let error = restore(&serde_json::to_vec(&legacy).unwrap())
+            .err()
+            .expect("missing booster history");
+        assert!(
+            error.contains("RESTORE_INCOMPATIBLE_PLAYER_DAMAGE_HISTORY"),
+            "{error}"
+        );
+
+        current.state = PersistedGameState::capture(booster::after_cleanup(&db));
+        let restored = restore(&serde_json::to_vec(&current).unwrap()).unwrap();
+        booster::assert_payoff(restored.state);
+    }
+
+    mod momir {
+        include!("../../engine/tests/fixtures/player_damage/momir.rs");
+        pub const LEGACY: &str =
+            include_str!("../../engine/tests/fixtures/player_damage/legacy-momir.json");
+    }
+
+    #[test]
+    fn momir_player_damage_history_after_token_departs() {
+        let db = momir::database();
+        let (mgr, code, _, _) = setup_two_player_game();
+        let mut current = mgr.try_session(&code).unwrap().to_persisted();
+        let restore = |bytes: &[u8]| {
+            let decoded = serde_json::from_slice(bytes).unwrap();
+            GameSession::from_persisted(decoded, &db, &ComboTable::default())
+        };
+        let mut legacy = serde_json::to_value(&current).unwrap();
+        legacy["state"] = serde_json::from_str(momir::LEGACY).unwrap();
+        let error = restore(&serde_json::to_vec(&legacy).unwrap())
+            .err()
+            .expect("missing Momir history");
+        assert!(
+            error.contains("RESTORE_INCOMPATIBLE_PLAYER_DAMAGE_HISTORY"),
+            "{error}"
+        );
+
+        let state = momir::after_cleanup(db.clone());
+        let seed = state.rng_seed;
+        let rng = state.rng.clone();
+        current.state = PersistedGameState::capture(state);
+        let mut restored = restore(&serde_json::to_vec(&current).unwrap()).unwrap();
+        // Server restore deliberately reseeds. Continue the scenario's seeded
+        // stream so both adapters exercise the same two public rolls.
+        restored.state.rng_seed = seed;
+        restored.state.rng = rng;
+        momir::assert_payoff(restored.state);
+    }
+
+    mod damage_restore {
+        include!("../../engine/tests/fixtures/player_damage/restore.rs");
+    }
+
+    #[test]
+    fn restore_player_damage_history_after_printed_refresh() {
+        let db = damage_restore::database();
+        damage_restore::assert_legacy_refresh(&db);
+        let (mgr, code, _, _) = setup_two_player_game();
+        let original = mgr.try_session(&code).unwrap().to_persisted();
+        let restore = |bytes: &[u8]| {
+            let decoded = serde_json::from_slice(bytes).unwrap();
+            GameSession::from_persisted(decoded, &db, &ComboTable::default())
+        };
+        let mut legacy = serde_json::to_value(&original).unwrap();
+        legacy["state"] = serde_json::from_str(damage_restore::LEGACY).unwrap();
+        let error = restore(&serde_json::to_vec(&legacy).unwrap())
+            .err()
+            .expect("incomplete history");
+        assert!(
+            error.contains("RESTORE_INCOMPATIBLE_PLAYER_DAMAGE_HISTORY"),
+            "{error}"
+        );
+        assert_eq!(
+            mgr.try_session(&code).unwrap().state_revision,
+            original.state_revision
+        );
+
+        for hit in [true, false] {
+            let mut current = original.clone();
+            current.state = PersistedGameState::capture(damage_restore::after_cleanup(&db, hit));
+            let restored = restore(&serde_json::to_vec(&current).unwrap()).unwrap();
+            damage_restore::assert_payoff(restored.state, hit);
+        }
+
+        let mut no_reader = serde_json::to_value(&original).unwrap();
+        no_reader["state"]["state"]
+            .as_object_mut()
+            .unwrap()
+            .remove("player_damage_history")
+            .unwrap();
+        assert!(restore(&serde_json::to_vec(&no_reader).unwrap())
+            .unwrap()
+            .state
+            .player_damage_history
+            .is_empty());
+    }
+
+    #[test]
+    fn player_damage_history_survives_trusted_server_restore() {
+        use engine::types::mana::{parse_mtgjson_mana_cost, ManaColor};
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Red);
+        let shock = scenario
+            .add_spell_to_hand_from_oracle(P0, "Shock", true, "Shock deals 2 damage to any target.")
+            .with_mana_cost(parse_mtgjson_mana_cost("{R}"))
+            .id();
+        let mut runner = scenario.build();
+        runner.cast(shock).target_player(P1).resolve();
+        assert_eq!(runner.life(P1), 18);
+        let state = runner.state();
+        assert_eq!(state.player_damage_history.len(), 1);
+        let (mgr, code, _, _) = setup_two_player_game();
+        let mut persisted = mgr.try_session(&code).unwrap().to_persisted();
+        persisted.state = PersistedGameState::capture(state.clone());
+        let decoded = serde_json::from_slice(&serde_json::to_vec(&persisted).unwrap()).unwrap();
+        let db = Arc::new(CardDatabase::from_json_str("{}").unwrap());
+        let restored = GameSession::from_persisted(decoded, &db, &ComboTable::default()).unwrap();
+        assert_eq!(
+            restored.state.player_damage_history,
+            state.player_damage_history
+        );
+    }
+
     /// Existing server snapshots wrote a raw `GameState` at `state`. That
     /// untrusted representation has no private shortcut transcript, so it
     /// must deserialize and resume at ordinary priority rather than preserving
@@ -4968,8 +6269,8 @@ mod tests {
             )
             .expect("parser fixture must contain Witherbloom Apprentice"),
         );
-        let legacy_restored =
-            GameSession::from_persisted(legacy, &db).expect("supported persisted format config");
+        let legacy_restored = GameSession::from_persisted(legacy, &db, &ComboTable::default())
+            .expect("supported persisted format config");
         assert!(matches!(
             legacy_restored.state.waiting_for,
             WaitingFor::Priority { player } if player == P0
@@ -4981,8 +6282,8 @@ mod tests {
         )
         .expect("trusted persisted session remains decodable");
         assert!(matches!(&trusted.state, PersistedGameState::Trusted(_)));
-        let trusted_restored =
-            GameSession::from_persisted(trusted, &db).expect("supported persisted format config");
+        let trusted_restored = GameSession::from_persisted(trusted, &db, &ComboTable::default())
+            .expect("supported persisted format config");
         let fresh_epoch = match trusted_restored.state.waiting_for {
             WaitingFor::PrecastCopyShortcutOffer { epoch, .. } => epoch,
             ref other => panic!("trusted restore must reissue its offer, got {other:?}"),
@@ -5049,7 +6350,10 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, TakebackOutcome::Pending);
         let outcome = session.respond_takeback(player_b, true).unwrap();
-        assert_eq!(outcome, TakebackOutcome::Approved);
+        assert_eq!(
+            outcome,
+            TakebackOutcome::Resolved(TakebackResolution::Approved)
+        );
 
         assert_eq!(
             session.state.waiting_for, state_before_a.waiting_for,
@@ -5086,8 +6390,11 @@ mod tests {
             .request_takeback(priority_player, RewindTarget::LastAction)
             .unwrap();
         let outcome = session.respond_takeback(other_player, false).unwrap();
-        assert_eq!(outcome, TakebackOutcome::Rejected);
-        assert!(session.pending_takeback.is_none());
+        assert_eq!(
+            outcome,
+            TakebackOutcome::Resolved(TakebackResolution::Declined)
+        );
+        assert!(!session.takeback.is_pending());
         assert_eq!(session.state.waiting_for, state_after_pass.waiting_for);
     }
 
@@ -5116,10 +6423,10 @@ mod tests {
             .unwrap();
 
         assert!(session.cancel_takeback(other_player).is_err());
-        assert!(session.pending_takeback.is_some());
+        assert!(session.takeback.is_pending());
 
         assert!(session.cancel_takeback(priority_player).is_ok());
-        assert!(session.pending_takeback.is_none());
+        assert!(!session.takeback.is_pending());
     }
 
     /// With no prior action, there is nothing to take back.
@@ -5189,7 +6496,7 @@ mod tests {
                 None,
                 MatchConfig::default(),
                 vec![ai_setup(1, AiDifficulty::Easy, make_deck())],
-                Vec::new(),
+                Vec::new().into(),
                 None,
                 &db,
             )
@@ -5202,7 +6509,10 @@ mod tests {
         let outcome = session
             .request_takeback(PlayerId(0), RewindTarget::LastAction)
             .unwrap();
-        assert_eq!(outcome, TakebackOutcome::Approved);
+        assert_eq!(
+            outcome,
+            TakebackOutcome::Resolved(TakebackResolution::Approved)
+        );
     }
 
     /// `pending_takeback_message` is what a reconnecting socket replays to
@@ -5237,8 +6547,11 @@ mod tests {
             .unwrap();
 
         match session.pending_takeback_message() {
-            Some(crate::protocol::ServerMessage::TakebackRequested { requester, .. }) => {
+            Some(crate::protocol::ServerMessage::TakebackRequested {
+                requester, voters, ..
+            }) => {
                 assert_eq!(requester, priority_player);
+                assert_eq!(voters, vec![PlayerId(1 - priority_player.0)]);
             }
             other => panic!("expected TakebackRequested, got {:?}", other),
         }
@@ -5281,10 +6594,15 @@ mod tests {
 
         let session = mgr.try_session(&code).unwrap();
         assert!(
-            session.pending_takeback.is_some(),
+            session.takeback.is_pending(),
             "the pending takeback must still be there for the reconnecting socket to be told about"
         );
-        assert!(session.pending_takeback_message().is_some());
+        match session.pending_takeback_message() {
+            Some(crate::protocol::ServerMessage::TakebackRequested { voters, .. }) => {
+                assert_eq!(voters, vec![approver]);
+            }
+            other => panic!("expected TakebackRequested, got {:?}", other),
+        }
     }
 
     /// GH #1507 follow-up: `run_ai` must not advance the authoritative state
@@ -5352,6 +6670,455 @@ mod tests {
         );
     }
 
+    // ── Concessions during a takeback vote ───────────────────────────────
+
+    /// P0's open takeback vote, with P1 as its voter.
+    fn open_vote_by_p0(mgr: &SessionManager, code: &str) {
+        let mut session = mgr.try_session(code).unwrap();
+        session.push_takeback_snapshot(PlayerId(0));
+        assert_eq!(
+            session.request_takeback(PlayerId(0), RewindTarget::LastAction),
+            Ok(TakebackOutcome::Pending)
+        );
+    }
+
+    /// CR 104.3a: "A player who concedes leaves the game immediately." The
+    /// concession commits at the engine's action boundary; when its follow-up
+    /// auto-pass resolves an unrepresentable energy gain, that follow-up is
+    /// discarded and the session still publishes the departure and its events.
+    /// The next ordinary action starts without any concession state and is
+    /// rejected by the same failing tail. The stack entry is built in code: no
+    /// printed card's ability only gives energy from a hand-placed stack entry;
+    /// the nearest printed card is Fabrication Module ("{4}, {T}: You get
+    /// {E}.").
+    #[test]
+    fn a_concession_with_a_failing_follow_up_is_published_by_the_session() {
+        let mut mgr = SessionManager::new();
+        let (code, token0) = mgr
+            .create_game_n_players(
+                make_deck(),
+                None,
+                "Host".to_string(),
+                None,
+                3,
+                MatchConfig::default(),
+                None,
+            )
+            .expect("a three-player game");
+        let (token1, _) = join_game(&mut mgr, &code, make_deck(), None).unwrap();
+        let (token2, _) = join_game(&mut mgr, &code, make_deck(), None).unwrap();
+        let tokens = [token0, token1, token2];
+        keep_opening_hands(&mgr, &code, &tokens);
+
+        let (holder, conceder) = {
+            let mut session = mgr.try_session(&code).unwrap();
+            let state = &mut session.state;
+            let holder = state.active_player;
+            let conceder = state
+                .players
+                .iter()
+                .map(|player| player.id)
+                .find(|id| *id != holder)
+                .expect("another seat");
+            state.waiting_for = WaitingFor::Priority { player: holder };
+            state.priority_player = holder;
+            state.players[usize::from(holder.0)].energy = u32::MAX - 1;
+            state.stack = vec![StackEntry {
+                id: ObjectId(9_001),
+                source_id: ObjectId(9_001),
+                controller: holder,
+                kind: StackEntryKind::ActivatedAbility {
+                    source_id: ObjectId(9_001),
+                    ability: Box::new(ResolvedAbility::new(
+                        Effect::GainEnergy {
+                            amount: QuantityExpr::Fixed { value: 2 },
+                        },
+                        vec![],
+                        ObjectId(9_001),
+                        holder,
+                    )),
+                },
+            }]
+            .into();
+            let living: Vec<_> = state
+                .players
+                .iter()
+                .map(|player| player.id)
+                .filter(|id| *id != conceder)
+                .collect();
+            for player in living {
+                state.auto_pass.insert(
+                    player,
+                    AutoPassMode::UntilStackEmpty {
+                        initial_stack_len: 1,
+                        policy: Default::default(),
+                    },
+                );
+            }
+            (holder, conceder)
+        };
+
+        let handled = mgr
+            .try_session(&code)
+            .unwrap()
+            .handle_action_with_card_db_outcome(
+                &tokens[usize::from(conceder.0)],
+                GameAction::Concede {
+                    player_id: conceder,
+                },
+                None,
+            )
+            .expect("CR 104.3a: the concession is published");
+        assert!(
+            handled.result.1.iter().any(|event| matches!(
+                event,
+                GameEvent::PlayerEliminated { player_id } if *player_id == conceder
+            )),
+            "the departure event is in the published event batch"
+        );
+        {
+            let session = mgr.try_session(&code).unwrap();
+            assert!(session.state.players[usize::from(conceder.0)].is_eliminated);
+            assert_eq!(
+                session.state.stack.len(),
+                1,
+                "the failed tail is discarded whole"
+            );
+            assert_eq!(
+                session.state.players[usize::from(holder.0)].energy,
+                u32::MAX - 1
+            );
+        }
+
+        mgr.try_session(&code)
+            .unwrap()
+            .handle_action_with_card_db_outcome(
+                &tokens[usize::from(holder.0)],
+                GameAction::PassPriority,
+                None,
+            )
+            .expect_err("the next ordinary action owns no concession and is rejected");
+        let session = mgr.try_session(&code).unwrap();
+        assert_eq!(
+            session.state.stack.len(),
+            1,
+            "the rejected action is restored"
+        );
+        assert!(!session.state.players[usize::from(holder.0)].is_eliminated);
+    }
+
+    /// S1. A game concession is admitted during a vote and reports the
+    /// withdrawal; every other action stays frozen.
+    #[test]
+    fn a_game_concession_during_a_vote_is_accepted_and_withdraws_it() {
+        let (mgr, code, _token0, token1) = setup_two_player_game();
+        open_vote_by_p0(&mgr, &code);
+
+        let frozen = mgr
+            .try_session(&code)
+            .unwrap()
+            .handle_action_with_card_db_outcome(&token1, GameAction::PassPriority, None)
+            .expect_err("the vote freezes every other action");
+        assert!(matches!(
+            frozen,
+            SessionActionError::Rejected(rejection)
+                if rejection.code
+                    == engine::types::action_rejection::ActionRejectionCode::ActionNotAllowed
+        ));
+
+        let handled = mgr
+            .try_session(&code)
+            .unwrap()
+            .handle_action_with_card_db_outcome(
+                &token1,
+                GameAction::Concede {
+                    player_id: PlayerId(1),
+                },
+                None,
+            )
+            .expect("a concession is admitted during a vote");
+        assert_eq!(handled.takeback, Some(TakebackResolution::Withdrawn));
+        assert!(!mgr.try_session(&code).unwrap().takeback.is_pending());
+    }
+
+    fn started_bo3_duel() -> (SessionManager, String, String, String) {
+        use engine::types::match_config::MatchType;
+        let mut mgr = SessionManager::new();
+        let (code, token0) = mgr
+            .create_game_n_players(
+                make_deck(),
+                None,
+                "Host".to_string(),
+                None,
+                2,
+                MatchConfig {
+                    match_type: MatchType::Bo3,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("supported format config");
+        let (token1, _) = join_game(&mut mgr, &code, make_deck(), None).unwrap();
+        keep_opening_hands(&mgr, &code, &[token0.clone(), token1.clone()]);
+        (mgr, code, token0, token1)
+    }
+
+    /// S2. A match concession is admitted during a vote and reports the
+    /// withdrawal.
+    #[test]
+    fn a_match_concession_during_a_vote_is_accepted_and_withdraws_it() {
+        let (mgr, code, _token0, token1) = started_bo3_duel();
+        open_vote_by_p0(&mgr, &code);
+        let (_, handled) = mgr
+            .try_session(&code)
+            .unwrap()
+            .handle_match_concede_outcome(&token1)
+            .expect("a match concession is admitted during a vote");
+        assert_eq!(handled.takeback, Some(TakebackResolution::Withdrawn));
+        assert!(!mgr.try_session(&code).unwrap().takeback.is_pending());
+
+        let (mgr, code, _token0, token1) = started_bo3_duel();
+        let (_, handled) = mgr
+            .try_session(&code)
+            .unwrap()
+            .handle_match_concede_outcome(&token1)
+            .expect("a match concession with no vote");
+        assert_eq!(handled.takeback, None);
+    }
+
+    /// A staged settlement leaves the session's match untouched until it is
+    /// applied, and is applied at the revision it was staged for.
+    #[test]
+    fn a_staged_settlement_changes_nothing_until_applied() {
+        use engine::types::game_state::WaitingFor;
+        use engine::types::match_config::{MatchForfeitCause, MatchPhase};
+
+        let (mgr, code, _token0, _token1) = started_bo3_duel();
+        let mut session = mgr.try_session(&code).unwrap();
+        let before_revision = session.state_revision;
+        let before_wait = session.state.waiting_for.clone();
+
+        let staged = session
+            .stage_settlement(Some(PlayerId(1)))
+            .expect("a two-seat match can be settled")
+            .expect("a match in progress has an outcome to settle");
+        assert_eq!(session.state_revision, before_revision);
+        assert_eq!(session.state.waiting_for, before_wait);
+        assert_eq!(session.state.match_phase, MatchPhase::InGame);
+        assert_eq!(
+            staged.state().waiting_for,
+            WaitingFor::GameOver {
+                winner: Some(PlayerId(1))
+            }
+        );
+        assert_eq!(staged.revision(), before_revision + 1);
+
+        let (revision, result) = session.apply_settlement(staged);
+        assert_eq!(revision, before_revision + 1);
+        assert_eq!(session.state_revision, revision);
+        assert_eq!(session.state.match_phase, MatchPhase::Completed);
+        assert_eq!(
+            session
+                .state
+                .match_forfeit_result
+                .map(|result| result.cause),
+            Some(MatchForfeitCause::EventSettlement)
+        );
+        assert_eq!(result.0.waiting_for, session.state.waiting_for);
+        assert!(session
+            .stage_settlement(Some(PlayerId(1)))
+            .expect("settling again is accepted")
+            .is_none());
+    }
+
+    /// Bolt-AI: three seats at P0's precombat main. P0 (human) holds a Mountain
+    /// on the battlefield and one in hand, and has cast Lightning Bolt at P2
+    /// (human, 3 life); P1 is an AI seat. The Bolt is on the stack and P0 holds
+    /// priority.
+    fn bolt_ai_session() -> (SessionManager, String, [String; 3]) {
+        const LIGHTNING_BOLT: &str = "Lightning Bolt deals 3 damage to any target.";
+        let mut mgr = SessionManager::new();
+        let (code, token0) = mgr
+            .create_game_n_players(
+                make_deck(),
+                None,
+                "Host".to_string(),
+                None,
+                3,
+                MatchConfig::default(),
+                Some(FormatConfig::free_for_all()),
+            )
+            .expect("supported format config");
+        let (token1, _) = join_game(&mut mgr, &code, make_deck(), None).unwrap();
+        let (token2, _) = join_game(&mut mgr, &code, make_deck(), None).unwrap();
+
+        let mut scenario = GameScenario::new_n_player(3, 23);
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.with_life(PlayerId(2), 3);
+        scenario.add_basic_land(P0, engine::types::mana::ManaColor::Red);
+        scenario.add_land_to_hand(P0, "Mountain");
+        let bolt = scenario
+            .add_spell_to_hand_from_oracle(P0, "Lightning Bolt", true, LIGHTNING_BOLT)
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![engine::types::mana::ManaCostShard::Red],
+                generic: 0,
+            })
+            .id();
+        let mut runner = scenario.build();
+        let card_id = runner.state().objects[&bolt].card_id;
+        runner
+            .act(GameAction::CastSpell {
+                object_id: bolt,
+                card_id,
+                targets: Vec::new(),
+                payment_mode: CastPaymentMode::Auto,
+            })
+            .expect("Lightning Bolt is castable");
+        runner
+            .act(GameAction::ChooseTarget {
+                target: Some(TargetRef::Player(PlayerId(2))),
+            })
+            .expect("P2 is a legal target");
+        assert_eq!(runner.state().stack.len(), 1);
+
+        {
+            let mut session = mgr.try_session(&code).unwrap();
+            session.state = runner.state().clone();
+            session.ai_session = None;
+            session.ai_seats.insert(P1);
+            session.ai_configs.insert(
+                P1,
+                phase_ai::config::create_config_for_players(
+                    AiDifficulty::Easy,
+                    Platform::Native,
+                    3,
+                ),
+            );
+        }
+        (mgr, code, [token0, token1, token2])
+    }
+
+    fn holds_play_land(actions: &[GameAction]) -> bool {
+        actions
+            .iter()
+            .any(|action| matches!(action, GameAction::PlayLand { .. }))
+    }
+
+    /// Bolt-AI after the Bolt killed P2, with a takeback requested by P0 pending.
+    fn bolt_vote_pending() -> (SessionManager, String, [String; 3]) {
+        let (mgr, code, [token0, token1, token2]) = bolt_ai_session();
+        bolt_kills_p2(&mgr, &code, &token0, &token2);
+        assert_eq!(
+            mgr.try_session(&code)
+                .unwrap()
+                .request_takeback(P0, RewindTarget::LastAction),
+            Ok(TakebackOutcome::Pending)
+        );
+        (mgr, code, [token0, token1, token2])
+    }
+
+    fn bolt_kills_p2(mgr: &SessionManager, code: &str, token0: &str, token2: &str) {
+        mgr.try_session(code)
+            .unwrap()
+            .handle_action(token0, GameAction::PassPriority)
+            .expect("P0 passes");
+        let ai = mgr.try_session(code).unwrap().run_ai();
+        assert!(ai.failure.is_none(), "{:?}", ai.failure);
+        mgr.try_session(code)
+            .unwrap()
+            .handle_action(token2, GameAction::PassPriority)
+            .expect("P2's pass resolves the Bolt");
+        let session = mgr.try_session(code).unwrap();
+        assert_eq!(session.state.eliminated_players, vec![PlayerId(2)]);
+        assert!(session.state.stack.is_empty());
+        assert!(holds_play_land(
+            &engine_legal_actions_full(&session.state).0
+        ));
+    }
+
+    /// S3. A target-branch voter's no-op concession approves the vote through
+    /// the action handler, which returns the restored state with the
+    /// requester's decision inputs and no batch from the discarded branch.
+    #[test]
+    fn a_voters_noop_concession_returns_the_restored_state_and_its_decision() {
+        let (mgr, code, [_token0, _token1, token2]) = bolt_vote_pending();
+        let handled = mgr
+            .try_session(&code)
+            .unwrap()
+            .handle_action_with_card_db_outcome(
+                &token2,
+                GameAction::Concede {
+                    player_id: PlayerId(2),
+                },
+                None,
+            )
+            .expect("a concession is admitted during a vote");
+        assert_eq!(handled.takeback, Some(TakebackResolution::Approved));
+        let (state, events, legal_actions, log_entries, ..) = handled.result;
+        assert_eq!(state.waiting_for, WaitingFor::Priority { player: P0 });
+        assert_eq!(state.stack.len(), 1, "the Bolt is back on the stack");
+        assert!(state.eliminated_players.is_empty());
+        assert_eq!(state.players[2].life, 3);
+        assert!(events.is_empty(), "{events:?}");
+        assert!(log_entries.is_empty(), "{log_entries:?}");
+        let session = mgr.try_session(&code).unwrap();
+        assert_eq!(legal_actions, engine_legal_actions_full(&session.state).0);
+        assert!(!holds_play_land(&legal_actions));
+    }
+
+    /// S3b. An auto-pass armed for P0 runs on P2's no-op concession. Without a
+    /// vote its passes reach the result and the game log; when the concession
+    /// approves the vote, the handler returns and logs none of them.
+    #[test]
+    fn an_approving_concession_drops_the_batches_of_the_branch_it_discards() {
+        let concede_with_armed_auto_pass = |mgr: &SessionManager, code: &str, token2: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let mut session = mgr.try_session(code).unwrap();
+                session.game_log = Arc::new(GameFileCache::new(dir.path().to_path_buf()));
+                session.state.auto_pass.insert(
+                    P0,
+                    AutoPassMode::UntilTurnBoundary {
+                        until: engine::types::game_state::TurnBoundary::EndOfCurrentTurn,
+                    },
+                );
+            }
+            let handled = mgr
+                .try_session(code)
+                .unwrap()
+                .handle_action_with_card_db_outcome(
+                    token2,
+                    GameAction::Concede {
+                        player_id: PlayerId(2),
+                    },
+                    None,
+                )
+                .expect("P2's concession is admitted");
+            let logged = std::fs::read_to_string(dir.path().join(format!("{code}.events.jsonl")))
+                .unwrap_or_default();
+            (handled, logged)
+        };
+
+        let (mgr, code, [token0, _token1, token2]) = bolt_ai_session();
+        bolt_kills_p2(&mgr, &code, &token0, &token2);
+        let (handled, logged) = concede_with_armed_auto_pass(&mgr, &code, &token2);
+        assert_eq!(handled.takeback, None);
+        let (state, events, _, log_entries, ..) = handled.result;
+        assert_ne!(state.waiting_for, WaitingFor::Priority { player: P0 });
+        assert!(!events.is_empty());
+        assert!(!log_entries.is_empty());
+        assert!(!logged.is_empty());
+
+        let (mgr, code, [_token0, _token1, token2]) = bolt_vote_pending();
+        let (handled, logged) = concede_with_armed_auto_pass(&mgr, &code, &token2);
+        assert_eq!(handled.takeback, Some(TakebackResolution::Approved));
+        let (state, events, _, log_entries, ..) = handled.result;
+        assert_eq!(state.stack.len(), 1, "the Bolt is back on the stack");
+        assert!(events.is_empty(), "{events:?}");
+        assert!(log_entries.is_empty(), "{log_entries:?}");
+        assert!(logged.is_empty(), "{logged}");
+    }
+
     // ── Turn-boundary rewind tests ───────────────────────────────────────
 
     /// `make_deck` is ten cards, so a fixture that drives several turns decks a
@@ -5362,7 +7129,7 @@ mod tests {
         let (mgr, code, token0, token1) = setup_two_player_game();
         {
             let mut session = mgr.try_session(&code).unwrap();
-            session.hosting = hosting;
+            session.set_hosting(hosting);
             for seat in 0..session.player_count {
                 for _ in 0..80 {
                     engine::game::zones::create_object(
@@ -5382,6 +7149,30 @@ mod tests {
     /// it directly is exactly what `SessionManager::restore_session` does.
     fn single_user_game() -> (SessionManager, String, String, String) {
         padded_game(HostingMode::SingleUser)
+    }
+
+    /// Issue #9079: only the ended game's own host token reads its state, only
+    /// the latest ended game is kept, and a shared instance leaves no record.
+    #[test]
+    fn an_ended_game_is_kept_for_its_local_host_only() {
+        let (mut mgr, code, host, guest) = single_user_game();
+        assert!(mgr.ended_game_state(&host).is_none());
+
+        let ended = EndedGame::of(&mgr.try_session(&code).unwrap()).unwrap();
+        let turn = mgr.try_session(&code).unwrap().state.turn_number;
+        mgr.retain_ended_game(ended);
+        assert!(mgr.remove_game(&code));
+        assert_eq!(mgr.ended_game_state(&host).unwrap().turn_number, turn);
+        assert!(mgr.ended_game_state(&guest).is_none());
+        assert!(mgr.ended_game_state("").is_none());
+
+        let (later, later_code, later_host, _) = single_user_game();
+        mgr.retain_ended_game(EndedGame::of(&later.try_session(&later_code).unwrap()).unwrap());
+        assert!(mgr.ended_game_state(&later_host).is_some());
+        assert!(mgr.ended_game_state(&host).is_none());
+
+        let (shared, shared_code, _, _) = padded_game(HostingMode::Shared);
+        assert!(EndedGame::of(&shared.try_session(&shared_code).unwrap()).is_none());
     }
 
     fn priority_token(mgr: &SessionManager, code: &str, token0: &str, token1: &str) -> String {
@@ -5439,7 +7230,12 @@ mod tests {
             "reach guard: game 1 must actually have published turn 2 — got {game_one_options:?}"
         );
         assert!(
-            !mgr.try_session(&code).unwrap().takeback_history.is_empty(),
+            mgr.try_session(&code)
+                .unwrap()
+                .takeback
+                .history()
+                .next()
+                .is_some(),
             "reach guard: the action ring must be non-empty before the boundary"
         );
 
@@ -5484,7 +7280,7 @@ mod tests {
         let session = mgr.try_session(&code).unwrap();
         assert_eq!(session.state.game_number, 2, "sanity: game 2 is live");
         assert!(
-            session.takeback_history.is_empty(),
+            session.takeback.history().next().is_none(),
             "the action ring belongs to the finished game and must be retired"
         );
 
@@ -5538,11 +7334,11 @@ mod tests {
                     turn_number: turn_two
                 }
             ),
-            Ok(TakebackOutcome::Approved),
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved)),
             "a sole human seat has nobody to ask"
         );
         assert_eq!(session.state.turn_number, turn_two);
-        assert!(session.pending_takeback.is_none(), "interlock released");
+        assert!(!session.takeback.is_pending(), "interlock released");
 
         let options = session.rewind_options();
         assert!(
@@ -5562,7 +7358,7 @@ mod tests {
                     turn_number: turn_two
                 }
             ),
-            Ok(TakebackOutcome::Approved)
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved))
         );
         assert_eq!(session.state.turn_number, turn_two);
     }
@@ -5585,7 +7381,7 @@ mod tests {
                     turn_number: turn_three
                 }
             ),
-            Ok(TakebackOutcome::Approved)
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved))
         );
         let turns: Vec<u32> = session
             .rewind_options()
@@ -5621,7 +7417,7 @@ mod tests {
         assert_eq!(session.hosting, HostingMode::Shared, "sanity");
         assert!(session.rewind_options().is_empty());
         assert!(
-            session.turn_rewind_history.is_empty(),
+            session.takeback.turn_history_len() == 0,
             "capture is gated too"
         );
 
@@ -5643,7 +7439,7 @@ mod tests {
         // Over-scoping guard.
         assert_eq!(
             session.request_takeback(PlayerId(0), RewindTarget::LastAction),
-            Ok(TakebackOutcome::Approved),
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved)),
             "the shipped action-granular takeback must be untouched"
         );
 
@@ -5678,7 +7474,7 @@ mod tests {
         }
 
         let mut session = mgr.try_session(&code).unwrap();
-        let depth_before = session.takeback_history.len();
+        let depth_before = session.takeback.history().len();
         assert!(
             depth_before >= 2,
             "reach guard: need at least two ancestors"
@@ -5686,11 +7482,11 @@ mod tests {
 
         assert_eq!(
             session.request_takeback(PlayerId(0), RewindTarget::LastAction),
-            Ok(TakebackOutcome::Approved)
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved))
         );
         assert_eq!(
             session.request_takeback(PlayerId(0), RewindTarget::LastAction),
-            Ok(TakebackOutcome::Approved),
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved)),
             "the second consecutive undo is what fails at BASE_SHA"
         );
 
@@ -5729,7 +7525,7 @@ mod tests {
         );
         assert_eq!(
             session.respond_takeback(PlayerId(1), true),
-            Ok(TakebackOutcome::Approved)
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved))
         );
 
         // Immediately again — `truncate` left ancestors reachable, but that must
@@ -5742,7 +7538,7 @@ mod tests {
         let state_before = session.state.clone();
         assert_eq!(
             session.respond_takeback(PlayerId(1), false),
-            Ok(TakebackOutcome::Rejected)
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Declined))
         );
         assert_eq!(
             session.state.waiting_for, state_before.waiting_for,
@@ -5782,7 +7578,7 @@ mod tests {
         // Multi-authority hostile: a decline must not prune.
         assert_eq!(
             session.respond_takeback(PlayerId(1), false),
-            Ok(TakebackOutcome::Rejected)
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Declined))
         );
         assert_eq!(session.state.turn_number, turn_before);
         assert_eq!(
@@ -5803,7 +7599,7 @@ mod tests {
         );
         assert_eq!(
             session.respond_takeback(PlayerId(1), true),
-            Ok(TakebackOutcome::Approved)
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved))
         );
         assert_eq!(session.state.turn_number, turn_two);
     }
@@ -5824,9 +7620,9 @@ mod tests {
         while turns_played < 8 {
             let saturated = {
                 let s = &mgr.try_session(&code).unwrap();
-                s.takeback_history.len() == MAX_TAKEBACK_HISTORY
-                    && s.takeback_history
-                        .iter()
+                s.takeback.history().len() == MAX_TAKEBACK_HISTORY
+                    && s.takeback
+                        .history()
                         .all(|(_, st)| st.turn_number > target_turn)
             };
             if saturated {
@@ -5838,11 +7634,11 @@ mod tests {
 
         let mut session = mgr.try_session(&code).unwrap();
         // Reach guard: the action ring is full AND can no longer see the target.
-        assert_eq!(session.takeback_history.len(), MAX_TAKEBACK_HISTORY);
+        assert_eq!(session.takeback.history().len(), MAX_TAKEBACK_HISTORY);
         assert!(
             session
-                .takeback_history
-                .iter()
+                .takeback
+                .history()
                 .all(|(_, s)| s.turn_number > target_turn),
             "reach guard: no action-ring entry may still sit in turn {target_turn}"
         );
@@ -5855,7 +7651,7 @@ mod tests {
                     turn_number: turn_two
                 }
             ),
-            Ok(TakebackOutcome::Approved)
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved))
         );
         assert_eq!(session.state.turn_number, turn_two);
 
@@ -5893,7 +7689,7 @@ mod tests {
                     turn_number: turn_two
                 }
             ),
-            Ok(TakebackOutcome::Approved)
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved))
         );
         let after = session
             .ai_session
@@ -5921,7 +7717,7 @@ mod tests {
         );
         assert_eq!(
             session.respond_takeback(PlayerId(1), true),
-            Ok(TakebackOutcome::Approved)
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved))
         );
         assert!(session.ai_session.is_none(), "`None` must stay `None`");
     }
@@ -6190,14 +7986,14 @@ mod tests {
         // the AI's turn, `handle_action` pushes one legitimately.
         assert!(
             session
-                .takeback_history
-                .iter()
+                .takeback
+                .history()
                 .all(|(_, snapshot)| snapshot.turn_number != ai_turn),
             "no action-ring entry may sit in turn {ai_turn} — the boundary must have come \
              from `run_ai`'s own results, not from the `handle_action` capture site"
         );
         assert!(
-            !session.takeback_history.is_empty(),
+            session.takeback.history().next().is_some(),
             "reach guard: the action ring is populated, so the assertion above is a \
              statement about this turn and not about an empty collection"
         );
@@ -6218,7 +8014,7 @@ mod tests {
                     turn_number: ai_turn
                 }
             ),
-            Ok(TakebackOutcome::Approved),
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved)),
             "seat 0 is the sole human — nobody to ask"
         );
         assert_eq!(session.state.turn_number, ai_turn);
@@ -6249,7 +8045,7 @@ mod tests {
         let mut session = mgr.try_session(&code).unwrap();
         assert_eq!(
             session.request_takeback(PlayerId(0), RewindTarget::LastAction),
-            Ok(TakebackOutcome::Approved)
+            Ok(TakebackOutcome::Resolved(TakebackResolution::Approved))
         );
         assert!(
             matches!(session.state.waiting_for, WaitingFor::Priority { player } if player == PlayerId(0)),
@@ -6382,10 +8178,11 @@ mod tests {
             log_player_names,
         ) = {
             let session = mgr.try_session(&code).unwrap();
+            let history_depth = session.takeback.history().len();
             (
-                session.takeback_history.len(),
-                session.turn_rewind_history.len(),
-                session.rewind_game_number,
+                history_depth,
+                session.takeback.turn_history_len(),
+                session.takeback.game_number(),
                 session.state_revision,
                 session.state.state_revision,
                 session.state.objects.len(),
@@ -6443,9 +8240,9 @@ mod tests {
             assert!(result.3.is_empty(), "zero {label} emitted log entries");
         }
         let session = &mgr.try_session(&code).unwrap();
-        assert_eq!(session.takeback_history.len(), history_depth);
-        assert_eq!(session.turn_rewind_history.len(), turn_history_depth);
-        assert_eq!(session.rewind_game_number, rewind_game_number);
+        assert_eq!(session.takeback.history().len(), history_depth);
+        assert_eq!(session.takeback.turn_history_len(), turn_history_depth);
+        assert_eq!(session.takeback.game_number(), rewind_game_number);
         assert_eq!(session.state_revision, session_revision);
         assert_eq!(session.state.state_revision, revision);
         assert_eq!(session.state.objects.len(), object_count);
@@ -6482,8 +8279,9 @@ mod tests {
 
         let (history_depth, revision, public_state_dirty, log_player_names) = {
             let session = mgr.try_session(&code).unwrap();
+            let history_depth = session.takeback.history().len();
             (
-                session.takeback_history.len(),
+                history_depth,
                 session.state.state_revision,
                 session.state.public_state_dirty.clone(),
                 session.state.log_player_names.clone(),
@@ -6509,7 +8307,7 @@ mod tests {
         assert!(lookup_error.contains("requires a card database"));
         {
             let session = mgr.try_session(&code).unwrap();
-            assert_eq!(session.takeback_history.len(), history_depth);
+            assert_eq!(session.takeback.history().len(), history_depth);
             assert_eq!(session.state.state_revision, revision);
             assert_eq!(session.state.public_state_dirty, public_state_dirty);
             assert_eq!(session.state.log_player_names, log_player_names);
@@ -6618,7 +8416,7 @@ mod tests {
                 None,
                 MatchConfig::default(),
                 vec![ai_setup(1, AiDifficulty::Easy, make_deck())],
-                Vec::new(),
+                Vec::new().into(),
                 None,
                 &db,
             )
@@ -6681,7 +8479,7 @@ mod tests {
                 None,
                 MatchConfig::default(),
                 vec![ai_setup(1, AiDifficulty::Easy, make_deck())],
-                Vec::new(),
+                Vec::new().into(),
                 None,
                 &db,
             )
@@ -6792,7 +8590,7 @@ mod tests {
         )
         .unwrap();
         let mut session = mgr.try_session(&code).unwrap();
-        session.apply_seat_delta(seat_state, &delta, &db);
+        session.apply_seat_delta(seat_state, &delta, &db, &ComboTable::default());
 
         // Re-derived at the NEW seat count, not carried stale from 3 seats.
         assert_eq!(session.player_count, 2);
@@ -6821,8 +8619,8 @@ mod tests {
         let mut origin = SessionManager::new();
         let code = single_ai_opponent_game(&mut origin);
         let persisted = origin.try_session(&code).unwrap().to_persisted();
-        let restored =
-            GameSession::from_persisted(persisted, &db).expect("supported persisted format config");
+        let restored = GameSession::from_persisted(persisted, &db, &ComboTable::default())
+            .expect("supported persisted format config");
         assert_eq!(
             restored.hosting,
             HostingMode::Shared,
@@ -6831,7 +8629,9 @@ mod tests {
         );
 
         let mut sidecar = SessionManager::single_user(Duration::from_secs(60));
-        sidecar.restore_session(restored);
+        sidecar
+            .restore_session(restored)
+            .expect("restore sidecar session");
         let mut session = sidecar.try_session(&code).unwrap();
         assert_eq!(session.hosting, HostingMode::SingleUser);
 
@@ -6988,7 +8788,8 @@ mod tests {
         let pools_json = serde_json::to_string(&snapshot.deck_pools).unwrap();
         let json = serde_json::to_string(&snapshot).unwrap();
         let persisted = crate::persist::PersistedSession::decode_row(&json, &pools_json).unwrap();
-        GameSession::from_persisted(persisted, db).expect("supported persisted format config")
+        GameSession::from_persisted(persisted, db, &ComboTable::default())
+            .expect("supported persisted format config")
     }
 
     #[test]
@@ -7044,7 +8845,9 @@ mod tests {
         );
 
         let mut shared = SessionManager::new();
-        shared.restore_session(restored);
+        shared
+            .restore_session(restored)
+            .expect("restore shared session");
         let session = shared.try_session(&code).unwrap();
         assert_eq!(session.hosting, HostingMode::Shared);
         assert!(
@@ -7078,7 +8881,9 @@ mod tests {
 
         let restored = round_trip_through_disk(&origin, &db);
         let mut shared = SessionManager::new();
-        shared.restore_session(restored);
+        shared
+            .restore_session(restored)
+            .expect("restore shared session");
         let session = shared.try_session(&code).unwrap();
         assert!(session.state.debug_mode);
         assert_eq!(
@@ -7100,7 +8905,9 @@ mod tests {
         let restored = round_trip_through_disk(&origin_mgr.try_session(&code).unwrap(), &db);
 
         let mut sidecar = SessionManager::single_user(Duration::from_secs(60));
-        sidecar.restore_session(restored);
+        sidecar
+            .restore_session(restored)
+            .expect("restore sidecar session");
         let session = sidecar.try_session(&code).unwrap();
         assert!(session.state.debug_mode);
         assert_eq!(session.state.debug_permitted, BTreeSet::from([PlayerId(0)]));
@@ -7112,17 +8919,11 @@ mod tests {
     const SAVED_WORD_POS: u128 = 291;
 
     /// `from_persisted` re-seeds `rng` from fresh entropy — deliberately, so restored games do
-    /// not all share one deterministic sequence — and must drop `rng_word_pos` in the same step.
-    /// A fresh stream starts at word 0, so a surviving high-water leaves `advance_rng_high_water`
-    /// guarding a position the live cursor is BEHIND, and the next `capture_rng_word_pos`
-    /// `.expect`-panics `HighWaterRegression`. `resolve_and_apply_library_shuffle` performs that
-    /// capture before every shuffle, so this bit every restored server game that had shuffled.
+    /// not all share one deterministic sequence — and the reseed drops the saved high-water.
     ///
     /// Non-vacuity: the premise assertions measure that the blob really carried a NON-ZERO
     /// position AND that the engine chokepoint really resumed it, so the `== 0` below can only be
     /// this function discarding it — not serde dropping a field that was never there.
-    /// Discrimination: deleting `state.rng_word_pos = 0` reds the high-water assertion with
-    /// `291 != 0` and panics the shuffle underneath it.
     #[test]
     fn restore_reseeds_the_rng_and_drops_the_saved_stream_position() {
         let db = Arc::new(engine::database::CardDatabase::default());
@@ -7133,7 +8934,7 @@ mod tests {
         // Guard, not an assumption: if setup ever consumes past the planted position the
         // capture below would panic in the fixture rather than in the code under test.
         assert!(
-            session.state.rng_word_pos < SAVED_WORD_POS,
+            session.state.rng.high_water() < SAVED_WORD_POS,
             "fixture premise: setup must leave the high-water below the planted position",
         );
         // Plant it the way a shuffle does — advance the live cursor, then promote it through
@@ -7142,7 +8943,8 @@ mod tests {
         session.state.capture_rng_word_pos();
         let saved_seed = session.state.rng_seed;
         assert_eq!(
-            session.state.rng_word_pos, SAVED_WORD_POS,
+            session.state.rng.high_water(),
+            SAVED_WORD_POS,
             "fixture premise: a NON-ZERO saved high-water, or this row measures nothing",
         );
 
@@ -7157,30 +8959,32 @@ mod tests {
             .into_game_state()
             .expect("test snapshot satisfies the checked restore contract");
         assert_eq!(
-            chokepoint_only.rng_word_pos, SAVED_WORD_POS,
+            chokepoint_only.rng.high_water(),
+            SAVED_WORD_POS,
             "premise: the persisted blob carries the position across disk",
         );
         assert_eq!(
             chokepoint_only.rng.get_word_pos(),
-            chokepoint_only.rng_word_pos,
+            chokepoint_only.rng.high_water(),
             "premise: `into_game_state` resumes it, so a zero below is this session's own \
              policy and not a lost field",
         );
 
-        let mut restored =
-            GameSession::from_persisted(blob, &db).expect("supported persisted format config");
+        let mut restored = GameSession::from_persisted(blob, &db, &ComboTable::default())
+            .expect("supported persisted format config");
 
         assert_ne!(
             restored.state.rng_seed, saved_seed,
             "the fresh-seed policy must survive this fix",
         );
         assert_eq!(
-            restored.state.rng_word_pos, 0,
+            restored.state.rng.high_water(),
+            0,
             "a freshly seeded stream must not inherit the old stream's high-water",
         );
         assert_eq!(
             restored.state.rng.get_word_pos(),
-            restored.state.rng_word_pos,
+            restored.state.rng.high_water(),
             "live cursor and persisted high-water must agree after restore",
         );
 
@@ -7196,29 +9000,6 @@ mod tests {
         .expect("a restored session must be able to shuffle");
     }
 
-    /// Paired reach-guard. It does NOT red when the fix is reverted, and is not meant to: its job
-    /// is to prove the panic is REACHABLE through the production shuffle seam on a restored
-    /// session, so the row above's "the shuffle succeeds" is evidence rather than a statement
-    /// about a call that could never have failed.
-    #[test]
-    #[should_panic(expected = "HighWaterRegression")]
-    fn a_restored_session_that_kept_the_saved_stream_position_panics_on_its_next_shuffle() {
-        let db = Arc::new(engine::database::CardDatabase::default());
-        let mut mgr = SessionManager::new();
-        let code = single_ai_opponent_game(&mut mgr);
-        let mut restored = round_trip_through_disk(&mgr.try_session(&code).unwrap(), &db);
-
-        // Re-create the pre-fix pairing on a RESTORED state: a fresh word-0 stream under a
-        // surviving high-water. Exactly what `from_persisted` used to hand back.
-        restored.state.rng_word_pos = SAVED_WORD_POS;
-        engine::game::library::resolve_and_apply_library_shuffle(
-            &mut restored.state,
-            PlayerId(0),
-            &mut Vec::new(),
-        )
-        .expect("unreachable: the capture panics first");
-    }
-
     // CR 107.1c: "remove any number of counters" — a human's intermediate submit
     // ("remove 2 of 3") is not one of the coarse AI candidates (remove-none /
     // remove-all), but the engine validates the full legal space directly.
@@ -7228,7 +9009,7 @@ mod tests {
             Effect, QuantityExpr, ResolvedAbility, TargetFilter, TargetRef,
         };
         use engine::types::counter::CounterType;
-        use engine::types::game_state::{CounterRemoveChoice, GameState, WaitingFor};
+        use engine::types::game_state::{CounterCostChoice, GameState, WaitingFor};
         use engine::types::identifiers::CardId;
         use engine::types::zones::Zone;
 
@@ -7247,13 +9028,14 @@ mod tests {
             .objects
             .get_mut(&bearer)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Plus1Plus1, 3);
         let pending = ResolvedAbility::new(
             Effect::RemoveCounter {
                 counter_type: None,
                 count: QuantityExpr::up_to(QuantityExpr::Fixed { value: -1 }),
                 target: TargetFilter::SelfRef,
+                scope: engine::types::ability::CounterRemovalScope::Single,
             },
             vec![TargetRef::Object(bearer)],
             bearer,
@@ -7262,10 +9044,14 @@ mod tests {
         state.priority_player = PlayerId(0);
         state.waiting_for = WaitingFor::RemoveCountersChoice {
             player: PlayerId(0),
-            source_id: bearer,
-            counter_type: None,
-            available: vec![(CounterType::Plus1Plus1, 3)],
+            available: vec![engine::types::game_state::CounterRemovalBudget {
+                object_id: bearer,
+                counters: vec![(CounterType::Plus1Plus1, 3)],
+            }],
             max_total: None,
+            min_total: 0,
+            optionality: Default::default(),
+            result_producer: None,
             pending_effect: Box::new(pending),
         };
         mgr.try_session(&code).unwrap().state = state;
@@ -7274,10 +9060,11 @@ mod tests {
         // candidate set ({[], remove-all}) but is legal under the engine's
         // structural validation.
         let intermediate_removal = GameAction::ChooseCountersToRemove {
-            selections: vec![CounterRemoveChoice {
+            response: CounterRemovalResponse::Remove(vec![CounterCostChoice {
+                object_id: bearer,
                 counter_type: CounterType::Plus1Plus1,
                 count: 2,
-            }],
+            }]),
         };
         let session = mgr.try_session(&code).unwrap();
         let (candidates, _, _) = engine_legal_actions_full(&session.state);
@@ -7296,7 +9083,7 @@ mod tests {
             "intermediate removal must be accepted, not rejected as illegal: {result:?}"
         );
         let removed_to = mgr.try_session(&code).unwrap().state.objects[&bearer]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or(0);
@@ -7529,6 +9316,7 @@ mod tests {
         );
 
         let mut session = GameSession {
+            revived_absent_seats: BTreeSet::new(),
             game_code: "TEST01".to_string(),
             game_log: Arc::default(),
             full_runtime: None,
@@ -7541,11 +9329,11 @@ mod tests {
             // Both decks present but with non-cEDH bracket tier (Core is the default).
             decks: vec![
                 Some(PlayerDeckPayload {
-                    bracket_tier: CommanderBracketTier::Core,
+                    bracket_tier: Some(CommanderBracketTier::Core),
                     ..Default::default()
                 }),
                 Some(PlayerDeckPayload {
-                    bracket_tier: CommanderBracketTier::Core,
+                    bracket_tier: Some(CommanderBracketTier::Core),
                     ..Default::default()
                 }),
             ],
@@ -7565,12 +9353,11 @@ mod tests {
             ranked: false,
             booster_pack_pool: None,
             start_events: Vec::new(),
-            pending_takeback: None,
-            takeback_history: VecDeque::new(),
-            turn_rewind_history: VecDeque::new(),
+            takeback: TakebackLedger::new(1),
             deck_pools_cache: None,
-            rewind_game_number: 1,
             contest: Default::default(),
+            active_say_expiry_claim: None,
+            next_say_expiry_claim_id: 0,
         };
 
         let game_started_before = session.game_started;
@@ -7590,6 +9377,260 @@ mod tests {
         // No session state should have been mutated — game_started stays false.
         assert_eq!(session.game_started, game_started_before);
         assert!(!session.game_started);
+    }
+
+    /// R2-#4: Two Towers at [human, AI, human] has no contiguous AI run for
+    /// the 2-seat Horde roster, so `start_game` rejects the layout instead
+    /// of designating seat 2 — a human — as a Horde seat carrying the
+    /// challenge library.
+    #[test]
+    fn horde_two_towers_split_layout_is_rejected_at_start() {
+        let db = Arc::new(CardDatabase::default());
+        let mut mgr = SessionManager::new();
+        let two_towers = FormatConfig::horde(ChallengeDeck::LotrTwoTowersHorde.default_ruleset());
+        let (code, _token0) = mgr
+            .create_game_n_players(
+                make_deck(),
+                None,
+                "Host".to_string(),
+                None,
+                3,
+                MatchConfig::default(),
+                Some(two_towers),
+            )
+            .expect("3-player Horde room creates");
+        let (_token1, _) = join_game(&mut mgr, &code, make_deck(), None).unwrap();
+        let (_token2, _) = join_game(&mut mgr, &code, make_deck(), None).unwrap();
+
+        // Seat 1 is the lone AI seat between two humans.
+        let mut session = mgr.try_session(&code).unwrap();
+        session.ai_seats.insert(PlayerId(1));
+
+        let result = session.start_game(&db);
+        assert!(
+            matches!(
+                result,
+                Err(StartGameError::HordeSeatsNotAi {
+                    horde_seat_count: 2,
+                    player_count: 3,
+                })
+            ),
+            "split layout must be rejected, got: {result:?}",
+        );
+        assert!(!session.game_started);
+    }
+
+    /// The reported 2-human Horde co-op failure: a single-Horde table whose
+    /// seats are ALL human has no AI run for the 1-seat roster, so
+    /// `start_game` rejects it instead of loading the challenge library
+    /// onto a human seat. The multiplayer host flow must therefore reserve
+    /// an AI seat for the Horde — the server never reassigns one.
+    #[test]
+    fn horde_all_human_table_is_rejected_at_start() {
+        let db = Arc::new(CardDatabase::default());
+        let mut mgr = SessionManager::new();
+        let horde = FormatConfig::horde(ChallengeDeck::CybermanHorde.default_ruleset());
+        let (code, _token0) = mgr
+            .create_game_n_players(
+                make_deck(),
+                None,
+                "Host".to_string(),
+                None,
+                2,
+                MatchConfig::default(),
+                Some(horde),
+            )
+            .expect("2-player Horde room creates");
+        let (_token1, _) = join_game(&mut mgr, &code, make_deck(), None).unwrap();
+
+        let mut session = mgr.try_session(&code).unwrap();
+        assert!(session.ai_seats.is_empty());
+        let result = session.start_game(&db);
+        assert!(
+            matches!(
+                result,
+                Err(StartGameError::HordeSeatsNotAi {
+                    horde_seat_count: 1,
+                    player_count: 2,
+                })
+            ),
+            "all-human layout must be rejected, got: {result:?}",
+        );
+        assert!(!session.game_started);
+    }
+
+    /// The repaired layout for the report above: two human survivors plus
+    /// one AI seat starts, anchors the Horde on the AI seat, and loads the
+    /// challenge library there (replacing the placeholder the AI seat
+    /// submitted) while the humans stay the survivor team.
+    #[test]
+    fn horde_two_humans_plus_ai_horde_starts() {
+        use engine::game::decks::cyberman_horde::{
+            CYBERMAN_HORDE_NONTOKEN_CARDS, CYBERMAN_HORDE_TOKENS,
+        };
+
+        let mut names = vec!["Forest".to_string(), "Mountain".to_string()];
+        names.extend(
+            CYBERMAN_HORDE_NONTOKEN_CARDS
+                .iter()
+                .map(|(_, name)| name.to_string()),
+        );
+        let db = db_with_names(&names);
+        let data = name_deck("Forest", 40);
+        let mut mgr = SessionManager::new();
+        let horde = FormatConfig::horde(ChallengeDeck::CybermanHorde.default_ruleset());
+        let (code, _token0) = mgr
+            .create_game_n_players(
+                crate::resolve_deck(&db, &ComboTable::default(), &data).unwrap(),
+                None,
+                "Host".to_string(),
+                None,
+                3,
+                MatchConfig::default(),
+                Some(horde),
+            )
+            .expect("3-player Horde room creates");
+        join_game_with_name(
+            &mut mgr,
+            &code,
+            crate::resolve_deck(&db, &ComboTable::default(), &data).unwrap(),
+            Some(DeckChoice::DeckList(Box::new(data.clone()))),
+            "Guest".to_string(),
+        )
+        .unwrap();
+        // Seat 2 becomes the AI Horde through the seat reducer, the way the
+        // pregame lobby assigns it.
+        run_seat_mutation(
+            &mut mgr,
+            &code,
+            &db,
+            seat_ai_at(2, list_choice("Forest", 40)),
+        );
+
+        let mut session = mgr.try_session(&code).unwrap();
+        session
+            .start_game(&db)
+            .expect("two survivors plus an AI Horde starts");
+        assert!(session.game_started);
+        assert_eq!(
+            session.state.format_config.archenemy_player,
+            Some(PlayerId(2))
+        );
+        let expected_library: usize = CYBERMAN_HORDE_NONTOKEN_CARDS
+            .iter()
+            .map(|(count, _)| *count as usize)
+            .sum::<usize>()
+            + CYBERMAN_HORDE_TOKENS
+                .iter()
+                .map(|(count, _)| *count as usize)
+                .sum::<usize>();
+        let horde_library = session
+            .state
+            .players
+            .iter()
+            .find(|p| p.id == PlayerId(2))
+            .expect("Horde seat exists")
+            .library
+            .len();
+        assert_eq!(
+            horde_library, expected_library,
+            "the Horde seat plays the injected challenge library, not the submitted placeholder"
+        );
+    }
+
+    /// The Horde ceiling is 6 seats: five survivors plus the Horde starts,
+    /// anchoring the roster on the lone AI seat.
+    #[test]
+    fn horde_six_seat_table_starts() {
+        use engine::game::decks::cyberman_horde::CYBERMAN_HORDE_NONTOKEN_CARDS;
+
+        let mut names = vec!["Forest".to_string(), "Mountain".to_string()];
+        names.extend(
+            CYBERMAN_HORDE_NONTOKEN_CARDS
+                .iter()
+                .map(|(_, name)| name.to_string()),
+        );
+        let db = db_with_names(&names);
+        let data = name_deck("Forest", 40);
+        let mut mgr = SessionManager::new();
+        let horde = FormatConfig::horde(ChallengeDeck::CybermanHorde.default_ruleset());
+        let (code, _token0) = mgr
+            .create_game_n_players(
+                crate::resolve_deck(&db, &ComboTable::default(), &data).unwrap(),
+                None,
+                "Host".to_string(),
+                None,
+                6,
+                MatchConfig::default(),
+                Some(horde),
+            )
+            .expect("6-player Horde room creates");
+        for guest in 1..5 {
+            join_game_with_name(
+                &mut mgr,
+                &code,
+                crate::resolve_deck(&db, &ComboTable::default(), &data).unwrap(),
+                Some(DeckChoice::DeckList(Box::new(data.clone()))),
+                format!("Guest{guest}"),
+            )
+            .unwrap();
+        }
+        run_seat_mutation(
+            &mut mgr,
+            &code,
+            &db,
+            seat_ai_at(5, list_choice("Forest", 40)),
+        );
+
+        let mut session = mgr.try_session(&code).unwrap();
+        session
+            .start_game(&db)
+            .expect("five survivors plus an AI Horde starts");
+        assert!(session.game_started);
+        assert_eq!(
+            session.state.format_config.archenemy_player,
+            Some(PlayerId(5))
+        );
+    }
+
+    /// R2-#4: the Horde anchor is the lowest seat starting a full-AI run
+    /// covering the roster; without one the rebuild clears the default
+    /// anchor so the pregame state designates nothing (and `start_game`
+    /// rejects — see the test above).
+    #[test]
+    fn horde_anchor_requires_a_full_ai_run() {
+        let mut mgr = SessionManager::new();
+        let two_towers = FormatConfig::horde(ChallengeDeck::LotrTwoTowersHorde.default_ruleset());
+        let (code, _token0) = mgr
+            .create_game_n_players(
+                make_deck(),
+                None,
+                "Host".to_string(),
+                None,
+                3,
+                MatchConfig::default(),
+                Some(two_towers),
+            )
+            .expect("3-player Horde room creates");
+        let (_token1, _) = join_game(&mut mgr, &code, make_deck(), None).unwrap();
+        let (_token2, _) = join_game(&mut mgr, &code, make_deck(), None).unwrap();
+
+        let mut session = mgr.try_session(&code).unwrap();
+        // Contiguous AI run on seats 1+2: anchor 1, both Horde libraries
+        // land on AI seats.
+        session.ai_seats.insert(PlayerId(1));
+        session.ai_seats.insert(PlayerId(2));
+        session.rebuild_pregame_state(3);
+        assert_eq!(
+            session.state.format_config.archenemy_player,
+            Some(PlayerId(1))
+        );
+
+        // Lone AI seat between two humans: no anchor, and the default
+        // seat-0 anchor is cleared rather than left pointing at the host.
+        session.ai_seats.remove(&PlayerId(2));
+        session.rebuild_pregame_state(3);
+        assert_eq!(session.state.format_config.archenemy_player, None);
     }
 
     /// CR 701.22a / CR 701.25a: a reordered (and partial-2+) scry keep-on-top
@@ -7709,19 +9750,27 @@ mod tests {
         let (a, b, c): (ObjectId, ObjectId, ObjectId) = (top_three[0], top_three[1], top_three[2]);
         // Reorder mode: keep all three, library-destined — order matters.
         session.state.waiting_for = WaitingFor::DigChoice {
+            mode: engine::types::game_state::DigChoiceMode::Select,
             player: dig_player,
             library_owner: dig_player,
             cards: top_three.clone(),
             keep_count: 3,
+            public_keep_count: Some(3),
             up_to: false,
             selectable_cards: top_three.clone(),
             kept_destination: Some(Zone::Library),
             rest_destination: Some(Zone::Library),
+            rest_remainder: engine::types::ability::DigRestRemainder::Route,
             rest_split_top_count: None,
             rest_order: engine::types::ability::DigRestOrder::Preserve,
             source_id: None,
             enter_tapped: false,
             enters_attacking: false,
+            enter_with_counters: vec![],
+            second_keep: None,
+            prior_kept: vec![],
+            constraint: None,
+            explore_completion: None,
         };
 
         // Non-canonical permutation [c, a, b] — not an enumerated candidate.
@@ -8176,7 +10225,7 @@ mod tests {
             !candidates.contains(&legal_non_candidate),
             "the legal keep-on-blocker split must be absent from the greedy candidates"
         );
-        let history_before_illegal = session.takeback_history.len();
+        let history_before_illegal = session.takeback.history().len();
 
         // Illegal division first: wrong total (4 != 5). It reaches apply() and
         // is rejected by the engine, proving candidate removal does not weaken
@@ -8207,7 +10256,7 @@ mod tests {
             Ok(_) => panic!("wrong-total combat damage division must be rejected"),
         }
         assert_eq!(
-            mgr.try_session(&code).unwrap().takeback_history.len(),
+            mgr.try_session(&code).unwrap().takeback.history().len(),
             history_before_illegal,
             "rejected engine action must not add a takeback snapshot"
         );
@@ -8394,6 +10443,269 @@ mod tests {
         (mgr, code, token0, token1)
     }
 
+    /// Four authenticated seats in Two-Headed Giant (teams {0, 1} and {2, 3}),
+    /// opening hands kept, at the first priority window. Returns the tokens by
+    /// seat, the seat holding the window and its teammate.
+    fn started_two_headed_giant_game() -> (SessionManager, String, Vec<String>, PlayerId, PlayerId)
+    {
+        let mut mgr = SessionManager::new();
+        let (code, token0) = mgr
+            .create_game_n_players(
+                make_deck(),
+                None,
+                "Host".to_string(),
+                None,
+                4,
+                MatchConfig::default(),
+                Some(FormatConfig::two_headed_giant()),
+            )
+            .expect("supported format config");
+        let mut tokens = vec![token0];
+        for _ in 0..3 {
+            let (token, _) =
+                join_game(&mut mgr, &code, make_deck(), None).expect("a teammate seat joins");
+            tokens.push(token);
+        }
+        keep_opening_hands(&mgr, &code, &tokens);
+        let WaitingFor::Priority { player: holder } =
+            mgr.try_session(&code).unwrap().state.waiting_for.clone()
+        else {
+            panic!("reach guard: the kept game opens a priority window");
+        };
+        let teammate = PlayerId(holder.0 ^ 1);
+        (mgr, code, tokens, holder, teammate)
+    }
+
+    /// The engine-issued Pass turn submission `viewer` may send right now.
+    fn pass_turn_offer(state: &GameState, viewer: PlayerId) -> Option<InteractionSubmission> {
+        let filtered = filter_state_for_player(state, viewer);
+        engine::game::derived_views::derive_filtered_views(state, &filtered, Some(viewer))
+            .pass_turn_submission
+    }
+
+    fn end_of_turn() -> AutoPassMode {
+        AutoPassMode::UntilTurnBoundary {
+            until: engine::types::game_state::TurnBoundary::EndOfCurrentTurn,
+        }
+    }
+
+    /// CR 805.5b + CR 117.3d: a Pass turn captured on one decision is never spent
+    /// on a newer one. In Two-Headed Giant the holder's teammate passes for
+    /// itself through the authenticated session, leaving the same holder, phase
+    /// and stack; the holder's captured submission is then refused and changes
+    /// nothing, while the offer published for the new decision installs.
+    #[test]
+    fn a_stale_pass_turn_capture_is_refused_after_a_teammates_public_pass() {
+        use engine::types::game_state::{AutoPassRequest, FirstPass, TurnBoundary};
+
+        let (mgr, code, tokens, holder, teammate) = started_two_headed_giant_game();
+        let holder_token = tokens[usize::from(holder.0)].clone();
+        let teammate_token = tokens[usize::from(teammate.0)].clone();
+        let (captured, phase, stack) = {
+            let session = mgr.try_session(&code).unwrap();
+            (
+                pass_turn_offer(&session.state, holder).expect("the holder is offered Pass turn"),
+                session.state.phase,
+                session.state.stack.clone(),
+            )
+        };
+
+        mgr.try_session(&code)
+            .unwrap()
+            .handle_action(
+                &teammate_token,
+                GameAction::SetAutoPass {
+                    mode: AutoPassRequest::UntilTurnBoundary {
+                        until: TurnBoundary::EndOfCurrentTurn,
+                        first_pass: FirstPass::Unconditional,
+                    },
+                },
+            )
+            .expect("the teammate passes for itself");
+        let before = mgr.try_session(&code).unwrap().state.clone();
+        assert_eq!(
+            before.waiting_for,
+            WaitingFor::Priority { player: holder },
+            "reach guard: the same holder"
+        );
+        assert_eq!(
+            (before.phase, &before.stack),
+            (phase, &stack),
+            "reach guard: same phase and stack"
+        );
+        assert!(
+            before.priority_passes.contains(&teammate) && !before.priority_passes.contains(&holder),
+            "reach guard: only the teammate has passed"
+        );
+
+        let stale = mgr
+            .try_session(&code)
+            .unwrap()
+            .handle_interaction_with_rejection(&holder_token, captured.clone());
+        match stale {
+            Err(SessionActionError::Rejected(rejection)) => assert_eq!(
+                rejection.code,
+                engine::types::action_rejection::ActionRejectionCode::StaleInteraction,
+                "the capture answered an older decision"
+            ),
+            Err(error) => panic!("the capture must be refused as stale, got: {error:?}"),
+            Ok(_) => panic!("the capture answered an older decision and must be refused"),
+        }
+        {
+            let session = mgr.try_session(&code).unwrap();
+            let after = &session.state;
+            assert_eq!(after.waiting_for, before.waiting_for);
+            assert_eq!(after.priority_passes, before.priority_passes);
+            assert_eq!(after.stack, before.stack);
+            assert_eq!(after.auto_pass.get(&holder), None, "no request installed");
+            assert!(!after.pass_turn_shortcuts.contains_key(&holder));
+        }
+
+        let fresh = pass_turn_offer(&mgr.try_session(&code).unwrap().state, holder)
+            .expect("the new decision is offered Pass turn");
+        assert_ne!(fresh, captured, "the new decision has its own submission");
+        mgr.try_session(&code)
+            .unwrap()
+            .handle_interaction(&holder_token, fresh)
+            .expect("the current submission is admitted");
+        let session = mgr.try_session(&code).unwrap();
+        let after = &session.state;
+        assert_eq!(after.auto_pass.get(&holder), Some(&end_of_turn()));
+        assert_eq!(
+            after
+                .pass_turn_shortcuts
+                .get(&holder)
+                .map(|record| record.installer),
+            Some(holder)
+        );
+    }
+
+    /// The control: with no intervening action the captured Pass turn is
+    /// admitted once and installs the holder's reaction-aware request.
+    #[test]
+    fn an_unchanged_pass_turn_capture_installs_the_request() {
+        let (mgr, code, tokens, holder, teammate) = started_two_headed_giant_game();
+        let holder_token = tokens[usize::from(holder.0)].clone();
+        let captured = pass_turn_offer(&mgr.try_session(&code).unwrap().state, holder)
+            .expect("the holder is offered Pass turn");
+
+        mgr.try_session(&code)
+            .unwrap()
+            .handle_interaction(&holder_token, captured.clone())
+            .expect("the unchanged decision admits its Pass turn");
+
+        {
+            let session = mgr.try_session(&code).unwrap();
+            let after = &session.state;
+            assert_eq!(after.auto_pass.get(&holder), Some(&end_of_turn()));
+            assert_eq!(
+                after
+                    .pass_turn_shortcuts
+                    .get(&holder)
+                    .map(|record| record.installer),
+                Some(holder)
+            );
+            assert_eq!(
+                after.auto_pass.get(&teammate),
+                None,
+                "the holder's press installs nothing for the teammate"
+            );
+        }
+        // The install is a fresh decision boundary, so the spent submission's
+        // interaction no longer exists: it is refused as stale, not for any
+        // unrelated reason.
+        match mgr
+            .try_session(&code)
+            .unwrap()
+            .handle_interaction_with_rejection(&holder_token, captured)
+        {
+            Err(SessionActionError::Rejected(rejection)) => assert_eq!(
+                rejection.code,
+                engine::types::action_rejection::ActionRejectionCode::StaleInteraction,
+                "the same submission is spent once"
+            ),
+            Err(error) => panic!("the spent submission must be refused as stale, got: {error:?}"),
+            Ok(_) => panic!("the same submission is spent once"),
+        };
+    }
+
+    #[test]
+    fn library_top_arrangement_session_authorizes_only_the_current_decision_controller() {
+        use engine::types::game_state::LibraryTopSet;
+        use engine::types::interaction::{
+            InteractionLibraryTopArrangement, InteractionOpportunityResponse, InteractionResponse,
+            InteractionResponseSpec, InteractionSubmission,
+        };
+
+        let db = lands_db();
+        let (mgr, code) = seated_room(&db, &name_deck("Forest", 40));
+        let mut session = mgr.try_session(&code).unwrap();
+        session.start_game(&db).expect("the decked room starts");
+        let chooser = PlayerId(0);
+        let holder = PlayerId(1);
+        let holder_token = session.player_tokens[usize::from(holder.0)].clone();
+        let cards: Vec<_> = session
+            .state
+            .library_of(holder)
+            .iter()
+            .take(2)
+            .copied()
+            .collect();
+        assert_eq!(cards.len(), 2, "the started holder has two cards to offer");
+        session.state.active_player = chooser;
+        session.state.turn_decision_controller = None;
+        session.state.waiting_for = WaitingFor::LibraryTopArrangement {
+            chooser,
+            sets: vec![LibraryTopSet {
+                holder,
+                cards: cards.clone(),
+            }],
+        };
+        let authority = session.state.interaction_session_id.clone().unwrap();
+        bind_interaction_authority(&mut session.state, authority).unwrap();
+        let chooser_view = derive_viewer_interaction(
+            &session.state,
+            &filter_state_for_player(&session.state, chooser),
+            chooser,
+        );
+        assert!(chooser_view.can_submit);
+        let [opportunity] = chooser_view.opportunities.as_slice() else {
+            panic!("the chooser must receive exactly one arrangement opportunity");
+        };
+        assert!(matches!(
+            &opportunity.response,
+            InteractionOpportunityResponse::Schema {
+                spec: InteractionResponseSpec::LibraryTopArrangement { sets, .. },
+                ..
+            } if sets.len() == 1
+                && sets[0].holder == holder.0
+                && sets[0].cards.iter().copied().eq(cards.iter().map(|id| id.0))
+        ));
+        let answer = InteractionSubmission {
+            interaction_id: opportunity.interaction_id.clone(),
+            response: InteractionResponse::LibraryTopArrangement {
+                arrangements: vec![InteractionLibraryTopArrangement {
+                    holder: holder.0,
+                    top: vec![cards[1].0],
+                    bottom: vec![cards[0].0],
+                }],
+            },
+        };
+
+        let error = session
+            .handle_interaction(&holder_token, answer.clone())
+            .expect_err("the holder cannot answer for the chooser");
+        assert_eq!(error, "You are not authorized to answer that interaction.");
+        assert_eq!(session.state.library_of(holder).front(), Some(&cards[0]));
+        session.state.turn_decision_controller = Some(holder);
+        session
+            .handle_interaction(&holder_token, answer.clone())
+            .unwrap();
+        assert_eq!(session.state.library_of(holder).front(), Some(&cards[1]));
+        assert_eq!(session.state.library_of(holder).back(), Some(&cards[0]));
+        assert!(session.handle_interaction(&holder_token, answer).is_err());
+    }
+
     /// The multi-authority hostile fixture: two seats, both legitimately
     /// authenticated, one capability. Seat B holding a *valid* token for the
     /// same game must not be able to spend seat A's `interaction_id`.
@@ -8539,13 +10851,14 @@ mod tests {
         let (mgr, code, token0, token1) = started_two_seat_game();
         let (acting, acting_token, _other, witness) = live_witness(&mgr, &code, &token0, &token1);
 
-        let target_state = mgr.try_session(&code).unwrap().state.clone();
-        mgr.try_session(&code).unwrap().pending_takeback = Some(PendingTakeback {
-            requested_by: acting,
-            target_state,
-            approvals: HashSet::new(),
-            history_truncate_len: 0,
-        });
+        {
+            let mut session = mgr.try_session(&code).unwrap();
+            session.push_takeback_snapshot(acting);
+            assert_eq!(
+                session.request_takeback(acting, RewindTarget::LastAction),
+                Ok(TakebackOutcome::Pending)
+            );
+        }
 
         let before_slots = mgr
             .try_session(&code)
@@ -8569,7 +10882,10 @@ mod tests {
 
         // Reach guard: the very same submission succeeds once the interlock is
         // cleared, so the refusal above is attributable to the takeback.
-        mgr.try_session(&code).unwrap().pending_takeback = None;
+        mgr.try_session(&code)
+            .unwrap()
+            .cancel_takeback(acting)
+            .expect("the requester closes its own vote");
         mgr.try_session(&code)
             .unwrap()
             .handle_interaction(acting_token, witness)
@@ -8652,7 +10968,7 @@ mod tests {
             .map(|player| player.life)
             .collect();
         let before_battlefield = mgr.try_session(&code).unwrap().state.battlefield.clone();
-        let before_takeback_depth = mgr.try_session(&code).unwrap().takeback_history.len();
+        let before_takeback_depth = mgr.try_session(&code).unwrap().takeback.history().len();
         // The field `handle_interaction_with_rejection` writes before applying,
         // for log resolution — the preview route must not reach it.
         let before_log_names = mgr
@@ -8726,7 +11042,7 @@ mod tests {
             before_battlefield
         );
         assert_eq!(
-            mgr.try_session(&code).unwrap().takeback_history.len(),
+            mgr.try_session(&code).unwrap().takeback.history().len(),
             before_takeback_depth
         );
         assert_eq!(
@@ -8830,13 +11146,14 @@ mod tests {
         let (acting, acting_token, _other, witness) = live_witness(&mgr, &code, &token0, &token1);
         let request = preview_request("req-1", &witness);
 
-        let target_state = mgr.try_session(&code).unwrap().state.clone();
-        mgr.try_session(&code).unwrap().pending_takeback = Some(PendingTakeback {
-            requested_by: acting,
-            target_state,
-            approvals: HashSet::new(),
-            history_truncate_len: 0,
-        });
+        {
+            let mut session = mgr.try_session(&code).unwrap();
+            session.push_takeback_snapshot(acting);
+            assert_eq!(
+                session.request_takeback(acting, RewindTarget::LastAction),
+                Ok(TakebackOutcome::Pending)
+            );
+        }
         let refused = mgr
             .try_session(&code)
             .unwrap()
@@ -8850,7 +11167,10 @@ mod tests {
             other => panic!("a pending takeback is a game rejection, not {other:?}"),
         }
 
-        mgr.try_session(&code).unwrap().pending_takeback = None;
+        mgr.try_session(&code)
+            .unwrap()
+            .cancel_takeback(acting)
+            .expect("the requester closes its own vote");
         let cleared = mgr
             .try_session(&code)
             .unwrap()
@@ -9093,7 +11413,7 @@ mod tests {
             entries: vec![StackResolutionEntryFence::capture(entry)],
             cursor: 0,
             representatives: BTreeSet::from([PlayerId(0), ai_player]),
-            verified_pass_representatives: BTreeSet::new(),
+            verified_pass_owners: BTreeSet::new(),
             budget: StackResolutionBudget::Unlimited,
             policy: StackResolutionPolicy::Committed,
             auto_pass_overlay: StackResolutionAutoPassOverlay {
@@ -9113,9 +11433,12 @@ mod tests {
         let revision_before = session.state_revision;
         let persisted = session.to_persisted();
 
-        let mut restored =
-            GameSession::from_persisted(persisted, &Arc::new(CardDatabase::default()))
-                .expect("the snapshot restores");
+        let mut restored = GameSession::from_persisted(
+            persisted,
+            &Arc::new(CardDatabase::default()),
+            &ComboTable::default(),
+        )
+        .expect("the snapshot restores");
 
         assert!(
             restored.state.stack_resolution_session.is_some(),
@@ -9127,7 +11450,9 @@ mod tests {
         );
         assert_eq!(restored.state_revision, revision_before);
 
-        let resumed = restored.resume_restored_stack_automation();
+        let resumed = restored
+            .resume_restored_stack_automation()
+            .expect("the fixture's restore resume is representable");
         assert_eq!(
             resumed.presentation.outcome,
             RestoredStackAutomationOutcome::Progressed,
@@ -9161,7 +11486,9 @@ mod tests {
         assert!(restored.state.stack.is_empty());
         assert!(restored.state.stack_resolution_session.is_none());
 
-        let repeated = restored.resume_restored_stack_automation();
+        let repeated = restored
+            .resume_restored_stack_automation()
+            .expect("the fixture's restore resume is representable");
         assert_eq!(
             repeated.presentation.outcome,
             RestoredStackAutomationOutcome::Noop
@@ -9216,16 +11543,52 @@ mod tests {
         session.state.resolve_all_consent_run = None;
         let persisted = session.to_persisted();
 
-        let mut restored =
-            GameSession::from_persisted(persisted, &Arc::new(CardDatabase::default()))
-                .expect("the snapshot restores");
+        let mut restored = GameSession::from_persisted(
+            persisted,
+            &Arc::new(CardDatabase::default()),
+            &ComboTable::default(),
+        )
+        .expect("the snapshot restores");
 
         assert!(matches!(
             restored.state.waiting_for,
             WaitingFor::ResolveAllReady { .. }
         ));
         let revision_before = restored.state_revision;
-        let resumed = restored.resume_restored_stack_automation();
+        let original = restored.state.resolved_rules_journal.clone();
+        let limit = u64::MAX - engine::types::resolved_commands::RESTORE_ORDINAL_RESERVE;
+        let mut journal = serde_json::to_value(&original).unwrap();
+        journal["next_command_ordinal"] = limit.into();
+        restored.state.resolved_rules_journal = serde_json::from_value(journal).unwrap();
+        restored.state.refuse_exhausted_rules_journal().unwrap();
+        let error = restored
+            .resume_restored_stack_automation()
+            .expect_err("repair would spend the restore reserve");
+        assert!(
+            error
+                .to_string()
+                .contains("resolved-rules journal is exhausted"),
+            "{error}"
+        );
+        assert_eq!(restored.state_revision, revision_before);
+        assert_eq!(
+            restored
+                .state
+                .resolved_rules_journal
+                .next_command_ordinal()
+                .0,
+            limit
+        );
+        assert!(matches!(
+            restored.state.waiting_for,
+            WaitingFor::ResolveAllReady { .. }
+        ));
+        assert_eq!(restored.state.stack.len(), 1);
+
+        restored.state.resolved_rules_journal = original;
+        let resumed = restored
+            .resume_restored_stack_automation()
+            .expect("the fixture's restore resume is representable");
 
         assert!(
             matches!(restored.state.waiting_for, WaitingFor::Priority { .. }),
@@ -9250,12 +11613,17 @@ mod tests {
         let (mgr, game_code, _) = ai_table_awaiting_one_consent();
         let session = mgr.try_session(&game_code).expect("session exists");
         let persisted = session.to_persisted();
-        let mut restored =
-            GameSession::from_persisted(persisted, &Arc::new(CardDatabase::default()))
-                .expect("ordinary state restores");
+        let mut restored = GameSession::from_persisted(
+            persisted,
+            &Arc::new(CardDatabase::default()),
+            &ComboTable::default(),
+        )
+        .expect("ordinary state restores");
         let revision_before = restored.state_revision;
 
-        let resumed = restored.resume_restored_stack_automation();
+        let resumed = restored
+            .resume_restored_stack_automation()
+            .expect("the fixture's restore resume is representable");
 
         assert_eq!(
             resumed.presentation.outcome,
@@ -9440,10 +11808,8 @@ mod tests {
         DeckChoice::DeckList(Box::new(name_deck(name, count)))
     }
 
-    /// Stands in for `phase-server`'s `ServerDeckResolver`. A `DeckList` maps
-    /// to its own names; the starter table's decks are not in these fixture
-    /// databases, and these rows assert what the session RECORDS as the
-    /// choice, not what the resolver produced from it.
+    /// Uses the real conversion for submitted lists. Starter and random decks
+    /// use Forest because the fixture databases don't include the starter table.
     struct NameListResolver;
 
     impl seat_reducer::types::DeckResolver for NameListResolver {
@@ -9451,13 +11817,14 @@ mod tests {
             &self,
             choice: &DeckChoice,
         ) -> Result<engine::game::deck_loading::PlayerDeckList, String> {
-            let main_deck = match choice {
-                DeckChoice::DeckList(data) => data.main_deck.clone(),
-                DeckChoice::Named(_) | DeckChoice::Random => vec!["Forest".to_string()],
-            };
-            Ok(engine::game::deck_loading::PlayerDeckList {
-                main_deck,
-                ..Default::default()
+            Ok(match choice {
+                DeckChoice::DeckList(data) => (**data).clone().into(),
+                DeckChoice::Named(_) | DeckChoice::Random => {
+                    engine::game::deck_loading::PlayerDeckList {
+                        main_deck: vec!["Forest".to_string()],
+                        ..Default::default()
+                    }
+                }
             })
         }
     }
@@ -9475,15 +11842,19 @@ mod tests {
         };
         let mut seat_state = mgr.try_session(code).unwrap().seat_state();
         let delta = seat_reducer::apply(&mut seat_state, mutation, &ctx).expect("legal mutation");
-        mgr.try_session(code)
-            .unwrap()
-            .apply_seat_delta(seat_state, &delta, db);
+        mgr.try_session(code).unwrap().apply_seat_delta(
+            seat_state,
+            &delta,
+            db,
+            &ComboTable::default(),
+        );
         delta
     }
 
     fn seat_ai_at(seat_index: u8, deck: DeckChoice) -> SeatMutation {
         SeatMutation::SetKind {
             seat_index,
+            expected_kind: None,
             kind: SeatKind::Ai {
                 difficulty: AiDifficulty::Easy,
                 deck,
@@ -9497,6 +11868,73 @@ mod tests {
             .iter()
             .flat_map(|entry| std::iter::repeat_n(entry.card.name.clone(), entry.count as usize))
             .collect()
+    }
+
+    /// Mirrors `phase-server`'s `ServerDeckResolver` without its database check: a
+    /// `DeckList` converts through the engine's `From<DeckData> for PlayerDeckList`,
+    /// so every field the wire list carries reaches the seat delta.
+    struct ConvertingResolver;
+
+    impl seat_reducer::types::DeckResolver for ConvertingResolver {
+        fn resolve(
+            &self,
+            choice: &DeckChoice,
+        ) -> Result<engine::game::deck_loading::PlayerDeckList, String> {
+            match choice {
+                DeckChoice::DeckList(data) => Ok(engine::game::deck_loading::PlayerDeckList::from(
+                    (**data).clone(),
+                )),
+                DeckChoice::Named(_) | DeckChoice::Random => {
+                    Err("this resolver only converts submitted lists".to_string())
+                }
+            }
+        }
+    }
+
+    /// An AI seat's submitted list keeps its printings sidecar through the reducer's
+    /// delta into the session's stored payload. Reverting `apply_seat_delta` to a
+    /// hand-written `DeckData` literal without the field leaves `decks[1].printings`
+    /// empty and fails the last assertion.
+    #[test]
+    fn an_ai_seat_deck_list_keeps_its_printings_through_apply_seat_delta() {
+        use engine::types::card_printing::{CardPrinting, DeckPrinting, DeckSection};
+
+        let mut mgr = SessionManager::new();
+        let (code, _token) = mgr.create_game(make_deck(), None);
+        let db = lands_db();
+        let mut data = name_deck("Forest", 1);
+        data.printings = vec![DeckPrinting {
+            section: DeckSection::MainDeck,
+            name: "Forest".to_string(),
+            count: 1,
+            printing: CardPrinting::owner("lea", "294"),
+        }];
+
+        let resolver = ConvertingResolver;
+        let ctx = seat_reducer::types::ReducerCtx {
+            platform: Platform::Native,
+            deck_resolver: &resolver,
+        };
+        let mut seat_state = mgr.try_session(&code).unwrap().seat_state();
+        let delta = seat_reducer::apply(
+            &mut seat_state,
+            seat_ai_at(1, DeckChoice::DeckList(Box::new(data.clone()))),
+            &ctx,
+        )
+        .expect("legal mutation");
+        mgr.try_session(&code).unwrap().apply_seat_delta(
+            seat_state,
+            &delta,
+            &db,
+            &ComboTable::default(),
+        );
+
+        let session = mgr.try_session(&code).unwrap();
+        let payload = session.decks[1].as_ref().expect("the AI seat resolved");
+        // Reach guard: the seat's deck resolved, so the sidecar assertion below
+        // is not reading a seat that was cleared.
+        assert_eq!(main_deck_names(payload), vec!["Forest".to_string()]);
+        assert_eq!(payload.printings, data.printings);
     }
 
     #[test]
@@ -9540,11 +11978,95 @@ mod tests {
         // The durability contract, not a state transition: an empty delta
         // still produces a snapshot that must clear the persistence fence.
         let seat_state = mgr.try_session(&code).unwrap().seat_state();
-        mgr.try_session(&code)
-            .unwrap()
-            .apply_seat_delta(seat_state, &SeatDelta::empty(), &db);
+        mgr.try_session(&code).unwrap().apply_seat_delta(
+            seat_state,
+            &SeatDelta::empty(),
+            &db,
+            &ComboTable::default(),
+        );
 
         assert!(mgr.try_session(&code).unwrap().state_revision > before);
+    }
+
+    #[test]
+    fn conditional_seat_assignment_preserves_joined_session_and_advances_revision() {
+        let mut mgr = SessionManager::new();
+        let (code, host) = mgr
+            .create_game_n_players(
+                make_deck(),
+                None,
+                "Host".to_string(),
+                None,
+                4,
+                MatchConfig::default(),
+                Some(FormatConfig::commander()),
+            )
+            .unwrap();
+        let db = lands_db();
+        let guest_data = name_deck("Forest", 8);
+        let (guest, _) = join_game_with_name(
+            &mut mgr,
+            &code,
+            crate::resolve_deck(&db, &ComboTable::default(), &guest_data).unwrap(),
+            Some(DeckChoice::DeckList(Box::new(guest_data.clone()))),
+            "Guest".to_string(),
+        )
+        .unwrap();
+        let (other, _) =
+            join_game_with_name(&mut mgr, &code, make_deck(), None, "Other".to_string()).unwrap();
+        let before = mgr.try_session(&code).unwrap().state_revision;
+        let mut mutation = seat_ai_at(1, list_choice("Mountain", 1));
+        if let SeatMutation::SetKind { expected_kind, .. } = &mut mutation {
+            *expected_kind = Some(SeatKind::WaitingHuman);
+        }
+        let delta = run_seat_mutation(&mut mgr, &code, &db, mutation);
+        mgr.unindex_tokens(&delta.invalidated_tokens);
+        {
+            let session = mgr.try_session(&code).unwrap();
+            assert_eq!(session.seat_state().seats[1], SeatKind::JoinedHuman);
+            assert_eq!(
+                session.player_tokens,
+                vec![host.clone(), guest.clone(), other.clone(), String::new()]
+            );
+            assert_eq!(session.display_names[1], "Guest");
+            assert!(session.connected[1]);
+            assert_eq!(
+                main_deck_names(session.decks[1].as_ref().unwrap()),
+                guest_data.main_deck
+            );
+            assert_eq!(
+                session.deck_choices[1],
+                Some(DeckChoice::DeckList(Box::new(guest_data)))
+            );
+            assert!(session.state_revision > before);
+        }
+        assert_eq!(mgr.game_for_token(&guest), Some(code.as_str()));
+        assert_eq!(mgr.game_for_token(&other), Some(code.as_str()));
+        run_seat_mutation(
+            &mut mgr,
+            &code,
+            &db,
+            seat_ai_at(3, list_choice("Mountain", 1)),
+        );
+        assert!(matches!(
+            mgr.try_session(&code).unwrap().seat_state().seats[3],
+            SeatKind::Ai { .. }
+        ));
+        let delta = run_seat_mutation(
+            &mut mgr,
+            &code,
+            &db,
+            SeatMutation::SetKind {
+                seat_index: 1,
+                kind: SeatKind::WaitingHuman,
+                expected_kind: None,
+            },
+        );
+        mgr.unindex_tokens(&delta.invalidated_tokens);
+        assert_eq!(delta.invalidated_tokens, vec![guest.clone()]);
+        assert_eq!(mgr.game_for_token(&guest), None);
+        assert_eq!(mgr.game_for_token(&host), Some(code.as_str()));
+        assert_eq!(mgr.game_for_token(&other), Some(code.as_str()));
     }
 
     #[test]
@@ -9609,6 +12131,69 @@ mod tests {
         );
     }
 
+    /// A Horde ruleset admitted at three seats, where two survivors share a pool
+    /// of one and a single survivor would be dealt zero. Dropping the waiting seat
+    /// must be refused up front: the rebuild deals for one survivor and
+    /// `starting_life_seeds` panics on an invalid pool. The room must stay usable
+    /// after the refusal.
+    #[test]
+    fn horde_room_refuses_a_seat_removal_its_ruleset_cannot_deal() {
+        let mut ruleset = engine::types::format::ChallengeDeck::CybermanHorde.default_ruleset();
+        ruleset.combined_base_life = 0;
+        ruleset.per_extra_survivor_life_delta = 1;
+        let format = FormatConfig::horde(ruleset);
+        let mut mgr = SessionManager::new();
+        let (code, _token) = mgr
+            .create_game_n_players(
+                make_deck(),
+                None,
+                "Host".to_string(),
+                None,
+                3,
+                MatchConfig::default(),
+                Some(format),
+            )
+            .expect("two survivors have a pool of 1, so three seats are admitted");
+        let db = lands_db();
+        let resolver = NameListResolver;
+        let ctx = seat_reducer::types::ReducerCtx {
+            platform: Platform::Native,
+            deck_resolver: &resolver,
+        };
+
+        // The Horde is the AI seat; the other two seats are survivors.
+        run_seat_mutation(
+            &mut mgr,
+            &code,
+            &db,
+            seat_ai_at(2, list_choice("Forest", 1)),
+        );
+        let mut seat_state = mgr.try_session(&code).unwrap().seat_state();
+        let seats_before = seat_state.seats.clone();
+        let err = seat_reducer::apply(
+            &mut seat_state,
+            SeatMutation::Remove { seat_index: 1 },
+            &ctx,
+        )
+        .expect_err("a one-survivor pool of 0 is not a dealable roster");
+        assert!(
+            matches!(&err, seat_reducer::types::SeatError::InvalidRoster(reason)
+                if reason.contains("Horde starting totals")),
+            "{err:?}"
+        );
+        assert_eq!(seat_state.seats, seats_before, "no seat was dropped");
+
+        // The refused change never reached the session; the room still takes
+        // a legal change and keeps its three seats.
+        run_seat_mutation(
+            &mut mgr,
+            &code,
+            &db,
+            seat_ai_at(2, list_choice("Mountain", 1)),
+        );
+        assert_eq!(mgr.try_session(&code).unwrap().seat_state().seats.len(), 3);
+    }
+
     #[test]
     fn removing_a_seat_renumbers_deck_and_choice_together() {
         let mut mgr = SessionManager::new();
@@ -9624,6 +12209,15 @@ mod tests {
             )
             .expect("commander supports four seats");
         let db = lands_db();
+        let sleeve = Some(engine::types::sleeve::SleeveRef::Pattern {
+            pattern: engine::types::sleeve::SleevePattern::Slash,
+            color: engine::types::sleeve::SleeveColor::from_rgb(0x763137),
+        });
+        let decorated_choice = {
+            let mut data = name_deck("Forest", 1);
+            data.sleeve = sleeve;
+            DeckChoice::DeckList(Box::new(data))
+        };
         // The removed seat must itself be an AI: the reducer only reports a
         // seat in `removed_ai` when it was one, and that list is the input to
         // the cleanup pass that renumbering can put out of step. Removing a
@@ -9635,12 +12229,17 @@ mod tests {
             &db,
             seat_ai_at(1, list_choice("Mountain", 1)),
         );
-        run_seat_mutation(
+        let DeckChoice::DeckList(human_deck) = &decorated_choice else {
+            unreachable!()
+        };
+        join_game_with_name(
             &mut mgr,
             &code,
-            &db,
-            seat_ai_at(2, list_choice("Forest", 1)),
-        );
+            crate::resolve_deck(&db, &ComboTable::default(), human_deck).unwrap(),
+            Some(decorated_choice.clone()),
+            "Guest".to_owned(),
+        )
+        .unwrap();
         run_seat_mutation(
             &mut mgr,
             &code,
@@ -9655,13 +12254,21 @@ mod tests {
         for (seat, name) in [(1usize, "Forest"), (2usize, "Mountain")] {
             assert_eq!(
                 session.deck_choices[seat],
-                Some(list_choice(name, 1)),
+                Some(if seat == 1 {
+                    decorated_choice.clone()
+                } else {
+                    list_choice(name, 1)
+                }),
                 "seat {seat} choice"
             );
             assert_eq!(
                 main_deck_names(session.decks[seat].as_ref().expect("seat has a deck")),
                 vec![name.to_string()],
                 "seat {seat} resolved deck"
+            );
+            assert_eq!(
+                session.decks[seat].as_ref().unwrap().sleeve,
+                if seat == 1 { sleeve } else { None }
             );
         }
     }
@@ -9686,6 +12293,7 @@ mod tests {
             &db,
             SeatMutation::SetKind {
                 seat_index: 1,
+                expected_kind: None,
                 kind: SeatKind::WaitingHuman,
             },
         );
@@ -9704,7 +12312,7 @@ mod tests {
         join_game_with_name(
             &mut mgr,
             &code,
-            crate::resolve_deck(&db, &data).unwrap(),
+            crate::resolve_deck(&db, &ComboTable::default(), &data).unwrap(),
             Some(DeckChoice::DeckList(Box::new(data.clone()))),
             "Guest".to_string(),
         )
@@ -9729,7 +12337,7 @@ mod tests {
         join_game_with_name(
             &mut mgr,
             &code,
-            crate::resolve_deck(&db, &data).unwrap(),
+            crate::resolve_deck(&db, &ComboTable::default(), &data).unwrap(),
             Some(DeckChoice::DeckList(Box::new(data))),
             "Guest".to_string(),
         )
@@ -9743,7 +12351,7 @@ mod tests {
             );
         };
         assert_eq!(
-            main_deck_names(&crate::resolve_deck(&db, &recorded).unwrap()),
+            main_deck_names(&crate::resolve_deck(&db, &ComboTable::default(), &recorded).unwrap(),),
             main_deck_names(session.decks[1].as_ref().unwrap())
         );
     }
@@ -9771,12 +12379,50 @@ mod tests {
     fn starting_two_seat_room_rebinds_first_interaction_projection() {
         let db = lands_db();
         let data = name_deck("Forest", 40);
-        let (mut mgr, code) = seated_room(&db, &data);
+        let mut mgr = SessionManager::new();
+        // Chooser P1 discriminates: `GameState::new` binds `(P0, Single)` for its
+        // pregame `Priority { player: P0 }`, so a missing post-start rebind
+        // leaves a P0 slot.
+        let (code, ()) = started_with_chooser(&mut mgr, PlayerId(1), |mgr| {
+            let code = seat_room_in(mgr, &db, &data);
+            mgr.try_session(&code)
+                .unwrap()
+                .start_game(&db)
+                .expect("a fully decked room starts");
+            (code, ())
+        });
 
         let session = mgr
             .session_exclusive(&code)
             .expect("a freshly seated room is still solely owned by the manager");
-        session.start_game(&db).expect("a fully decked room starts");
+        // CR 103.1: the first interaction is the choice, bound to the chooser.
+        assert_eq!(session.state.active_interaction_slots.len(), 1);
+        let slot = &session.state.active_interaction_slots[0];
+        assert_eq!(slot.semantic_owner, 1);
+        assert_eq!(slot.slot_kind, InteractionSlotKind::Single);
+        let chooser_view = derive_viewer_interaction(
+            &session.state,
+            &filter_state_for_player(&session.state, PlayerId(1)),
+            PlayerId(1),
+        );
+        assert!(chooser_view.can_submit);
+        assert!(!chooser_view.opportunities.is_empty());
+        let other_view = derive_viewer_interaction(
+            &session.state,
+            &filter_state_for_player(&session.state, PlayerId(0)),
+            PlayerId(0),
+        );
+        assert!(!other_view.can_submit);
+
+        let chooser_token = session.player_tokens[1].clone();
+        session
+            .handle_action(
+                &chooser_token,
+                GameAction::ChooseStartingPlayer {
+                    player: PlayerId(1),
+                },
+            )
+            .expect("the chooser elects to play first");
         assert_eq!(session.state.active_interaction_slots.len(), 2);
         for player in [PlayerId(0), PlayerId(1)] {
             let filtered = filter_state_for_player(&session.state, player);
@@ -9797,7 +12443,7 @@ mod tests {
             seat_index: 1,
             difficulty: AiDifficulty::Hard,
             choice: DeckChoice::DeckList(Box::new(data.clone())),
-            resolved: crate::resolve_deck(&db, &data).unwrap(),
+            resolved: crate::resolve_deck(&db, &ComboTable::default(), &data).unwrap(),
         });
 
         assert_eq!(
@@ -9823,7 +12469,7 @@ mod tests {
                 None,
                 MatchConfig::default(),
                 vec![ai_setup(1, AiDifficulty::Easy, make_deck())],
-                Vec::new(),
+                Vec::new().into(),
                 None,
                 &db,
             )
@@ -9902,7 +12548,7 @@ mod tests {
                 None,
                 MatchConfig::default(),
                 vec![ai_setup(1, AiDifficulty::Easy, make_deck())],
-                Vec::new(),
+                Vec::new().into(),
                 None,
                 None,
                 Some("BOTAI1".to_string()),
@@ -9944,16 +12590,16 @@ mod tests {
 
     // ── Restore ────────────────────────────────────────────────────────────
 
-    /// A two-seat room with only the host seated, its deck recorded the way
-    /// the create path records it.
-    fn hosted_room(
+    /// A two-seat room in `mgr` with only the host seated, its deck recorded
+    /// the way the create path records it.
+    fn host_room_in(
+        mgr: &mut SessionManager,
         db: &CardDatabase,
         data: &crate::starter_decks::DeckData,
-    ) -> (SessionManager, String) {
-        let mut mgr = SessionManager::new();
+    ) -> String {
         let (code, _token) = mgr
             .create_game_n_players(
-                crate::resolve_deck(db, data).unwrap(),
+                crate::resolve_deck(db, &ComboTable::default(), data).unwrap(),
                 Some(DeckChoice::DeckList(Box::new(data.clone()))),
                 "Host".to_string(),
                 None,
@@ -9962,6 +12608,35 @@ mod tests {
                 None,
             )
             .unwrap();
+        code
+    }
+
+    /// `host_room_in` with the second seat joined, both decks re-resolvable.
+    fn seat_room_in(
+        mgr: &mut SessionManager,
+        db: &CardDatabase,
+        data: &crate::starter_decks::DeckData,
+    ) -> String {
+        let code = host_room_in(mgr, db, data);
+        join_game_with_name(
+            mgr,
+            &code,
+            crate::resolve_deck(db, &ComboTable::default(), data).unwrap(),
+            Some(DeckChoice::DeckList(Box::new(data.clone()))),
+            "Guest".to_string(),
+        )
+        .unwrap();
+        code
+    }
+
+    /// A two-seat room with only the host seated, its deck recorded the way
+    /// the create path records it.
+    fn hosted_room(
+        db: &CardDatabase,
+        data: &crate::starter_decks::DeckData,
+    ) -> (SessionManager, String) {
+        let mut mgr = SessionManager::new();
+        let code = host_room_in(&mut mgr, db, data);
         (mgr, code)
     }
 
@@ -9970,16 +12645,412 @@ mod tests {
         db: &CardDatabase,
         data: &crate::starter_decks::DeckData,
     ) -> (SessionManager, String) {
-        let (mut mgr, code) = hosted_room(db, data);
-        join_game_with_name(
-            &mut mgr,
-            &code,
-            crate::resolve_deck(db, data).unwrap(),
-            Some(DeckChoice::DeckList(Box::new(data.clone()))),
-            "Guest".to_string(),
-        )
-        .unwrap();
+        let mut mgr = SessionManager::new();
+        let code = seat_room_in(&mut mgr, db, data);
         (mgr, code)
+    }
+
+    #[test]
+    fn ai_sleeve_survives_install_start_and_restore() {
+        use engine::types::sleeve::{SleeveColor, SleevePattern, SleeveRef};
+
+        // Both are explicit wire lists: one pinned to a saved deck, and one
+        // produced by a catalog draw, which omits the sleeve at submission.
+        for sleeve in [
+            Some(SleeveRef::Pattern {
+                pattern: SleevePattern::Slash,
+                color: SleeveColor::from_rgb(0x763137),
+            }),
+            None,
+        ] {
+            assert_ai_sleeve_across_session_lifecycle(sleeve);
+        }
+    }
+
+    fn assert_ai_sleeve_across_session_lifecycle(
+        bot_sleeve: Option<engine::types::sleeve::SleeveRef>,
+    ) {
+        use crate::protocol::ClientMessage;
+        use engine::types::sleeve::{SleeveColor, SleevePattern, SleeveRef};
+        use serde_json::json;
+
+        let db = lands_db();
+        let human_sleeve = Some(SleeveRef::Pattern {
+            pattern: SleevePattern::Panel,
+            color: SleeveColor::from_rgb(0x171e2a),
+        });
+        let mut bot_deck = json!({"main_deck": vec!["Mountain"; 60]});
+        if let Some(sleeve) = bot_sleeve {
+            bot_deck["sleeve"] = json!(sleeve);
+        }
+        let frame: ClientMessage = serde_json::from_value(json!({
+            "type": "CreateGameWithSettings",
+            "data": {
+                "deck": {"main_deck": vec!["Forest"; 60], "sleeve": human_sleeve},
+                "display_name": "Host",
+                "public": false,
+                "ai_seats": [{
+                    "seatIndex": 1, "difficulty": "Easy",
+                    "deck": {"type": "DeckList", "data": bot_deck}
+                }]
+            }
+        }))
+        .unwrap();
+        let ClientMessage::CreateGameWithSettings { deck, ai_seats, .. } = frame else {
+            unreachable!()
+        };
+        let choice = ai_seats[0].deck.clone().unwrap();
+        let DeckChoice::DeckList(bot) = &choice else {
+            unreachable!()
+        };
+        assert_eq!(bot.sleeve, bot_sleeve);
+
+        for hosting in [HostingMode::Shared, HostingMode::SingleUser] {
+            let mut manager = match hosting {
+                HostingMode::Shared => SessionManager::new(),
+                HostingMode::SingleUser => SessionManager::single_user(Duration::from_secs(60)),
+            };
+            let code = host_room_in(&mut manager, &db, &deck);
+            let pending = if hosting == HostingMode::Shared {
+                let mut session = manager.try_session(&code).unwrap();
+                session.seat_ai(AiSeatSetup {
+                    seat_index: 1,
+                    difficulty: AiDifficulty::Easy,
+                    choice: choice.clone(),
+                    resolved: crate::resolve_deck(&db, &ComboTable::default(), bot).unwrap(),
+                });
+                assert_eq!(session.decks[1].as_ref().unwrap().sleeve, bot_sleeve);
+                round_trip_through_disk(&session, &db)
+            } else {
+                run_seat_mutation(&mut manager, &code, &db, seat_ai_at(1, choice.clone()));
+                let session = manager.try_session(&code).unwrap();
+                assert_eq!(session.decks[1].as_ref().unwrap().sleeve, bot_sleeve);
+                round_trip_through_disk(&session, &db)
+            };
+            manager
+                .restore_session(pending)
+                .expect("restore pending session");
+            let mut pending = manager.try_session(&code).unwrap();
+            assert_eq!(pending.hosting(), hosting);
+            assert_eq!(pending.decks[0].as_ref().unwrap().sleeve, human_sleeve);
+            assert_eq!(pending.decks[1].as_ref().unwrap().sleeve, bot_sleeve);
+            pending.start_game(&db).unwrap();
+            let restored = round_trip_through_disk(&pending, &db);
+            for session in [&*pending, &restored] {
+                let viewer = filter_state_for_player(&session.state, PlayerId(0));
+                assert_eq!(*viewer.players[0].sleeve.get(), human_sleeve);
+                assert_eq!(*viewer.players[1].sleeve.get(), bot_sleeve);
+            }
+        }
+    }
+
+    #[test]
+    fn native_guest_sleeve_admission_projects_on_start_and_reconnect() {
+        use crate::protocol::ClientMessage;
+        use serde_json::{json, Value};
+
+        let db = lands_db();
+        for (sleeve, expected_design) in [
+            (
+                Some(json!({"type": "Pattern", "pattern": "Slash", "color": "#763137"})),
+                Some("Slash"),
+            ),
+            (None, None),
+            (
+                Some(json!({"type": "Pattern", "pattern": "Future", "color": "#171e2a"})),
+                None,
+            ),
+            (
+                Some(json!({"type": "Pattern", "pattern": 7, "color": "#171e2a"})),
+                None,
+            ),
+        ] {
+            let mut manager = SessionManager::single_user(Duration::from_secs(60));
+            let code = host_room_in(&mut manager, &db, &name_deck("Forest", 60));
+            let mut deck = json!({"main_deck": vec!["Mountain"; 60]});
+            if let Some(sleeve) = sleeve {
+                deck["sleeve"] = sleeve;
+            }
+            // Native P2P guests attach through the same Full JoinGameWithPassword decoder and
+            // session methods as other WebSocket clients.
+            let message = serde_json::from_value::<ClientMessage>(json!({
+                "type": "JoinGameWithPassword",
+                "data": {"game_code": code, "deck": deck, "display_name": "Guest"}
+            }));
+            let ClientMessage::JoinGameWithPassword {
+                game_code,
+                deck,
+                display_name,
+                ..
+            } = message.unwrap()
+            else {
+                unreachable!()
+            };
+            let (guest_token, _) = join_game_with_name(
+                &mut manager,
+                &game_code,
+                crate::resolve_deck(&db, &ComboTable::default(), &deck).unwrap(),
+                Some(DeckChoice::DeckList(Box::new(deck))),
+                display_name,
+            )
+            .unwrap();
+
+            let assert_projection = |view: &GameState| {
+                let wire = serde_json::to_value(view).unwrap();
+                assert_eq!(
+                    wire["players"][1]["sleeve"]["pattern"].as_str(),
+                    expected_design
+                );
+                let object = view.players[1].hand.front().expect("opening hand");
+                assert_eq!(
+                    wire["card_back_seats"][object.0.to_string()],
+                    expected_design.map_or(Value::Null, |_| json!(1))
+                );
+            };
+            {
+                let mut session = manager.try_session(&code).unwrap();
+                session.start_game(&db).unwrap();
+                let setup = filter_state_for_player(&session.state, PlayerId(1));
+                let setup = serde_json::to_value(setup).unwrap();
+                assert_eq!(
+                    setup["players"][1]["sleeve"]["pattern"].as_str(),
+                    expected_design
+                );
+                let WaitingFor::ChooseStartingPlayer { player, .. } = session.state.waiting_for
+                else {
+                    panic!("expected starting-player choice");
+                };
+                let token = session.player_tokens[usize::from(player.0)].clone();
+                session
+                    .handle_action(
+                        &token,
+                        GameAction::ChooseStartingPlayer {
+                            player: PlayerId(0),
+                        },
+                    )
+                    .unwrap();
+                assert_projection(&filter_state_for_player(&session.state, PlayerId(0)));
+                assert_projection(&filter_state_for_player(&session.state, PlayerId(1)));
+            }
+            handle_disconnect(&mut manager, &code, PlayerId(1));
+            assert_projection(&handle_reconnect(&mut manager, &code, &guest_token).unwrap());
+        }
+    }
+
+    #[test]
+    fn ws_create_and_join_sleeves_survive_pending_and_started_restore() {
+        use crate::protocol::ClientMessage;
+        use engine::types::sleeve::{SleeveColor, SleevePattern, SleeveRef};
+        use serde_json::json;
+
+        let db = lands_db();
+        for (design, expected) in [
+            (
+                Some("Panel"),
+                Some(SleeveRef::Pattern {
+                    pattern: SleevePattern::Panel,
+                    color: SleeveColor::from_rgb(0x171e2a),
+                }),
+            ),
+            (None, None),
+            (Some("Future"), None),
+        ] {
+            let mut data = json!({"main_deck": vec!["Forest"; 60]});
+            if let Some(design) = design {
+                data["sleeve"] = json!({"type": "Pattern", "pattern": design, "color": "#171e2a"});
+            }
+            let host: ClientMessage = serde_json::from_value(json!({
+                "type": "CreateGame", "data": {"deck": data}
+            }))
+            .unwrap();
+            let ClientMessage::CreateGame { deck } = host else {
+                unreachable!()
+            };
+            let (mut manager, code) = hosted_room(&db, &deck);
+            let guest: ClientMessage = serde_json::from_value(json!({
+                "type": "JoinGame", "data": {"game_code": code, "deck": data}
+            }))
+            .unwrap();
+            let ClientMessage::JoinGame { game_code, deck } = guest else {
+                unreachable!()
+            };
+            join_game_with_name(
+                &mut manager,
+                &game_code,
+                crate::resolve_deck(&db, &ComboTable::default(), &deck).unwrap(),
+                Some(DeckChoice::DeckList(Box::new(deck))),
+                "Guest".to_owned(),
+            )
+            .unwrap();
+
+            let mut pending = round_trip_through_disk(&manager.try_session(&code).unwrap(), &db);
+            pending.start_game(&db).unwrap();
+            let restored = round_trip_through_disk(&pending, &db);
+            for session in [&pending, &restored] {
+                assert_eq!(*session.state.players[0].sleeve.get(), expected);
+                assert_eq!(*session.state.players[1].sleeve.get(), expected);
+                let viewer = filter_state_for_player(&session.state, PlayerId(0));
+                assert_eq!(*viewer.players[1].sleeve.get(), expected);
+            }
+        }
+    }
+
+    /// CR 103.1: `GameSession::start_game` rolls the contest on an OS-random seed
+    /// (`rebuild_pregame_state`), so a test that needs a particular chooser starts
+    /// fresh sessions until one waits on that seat. A two-seat contest names each
+    /// seat with probability at least (1 − 20⁻¹⁶)/2, so 64 attempts all miss with
+    /// probability at most ((1 + 20⁻¹⁶)/2)⁶⁴ ≈ 2⁻⁶⁴. Every session not kept is removed.
+    fn started_with_chooser<T>(
+        mgr: &mut SessionManager,
+        chooser: PlayerId,
+        mut start: impl FnMut(&mut SessionManager) -> (String, T),
+    ) -> (String, T) {
+        for _ in 0..64 {
+            let (code, kept) = start(mgr);
+            let found = matches!(
+                mgr.try_session(&code).unwrap().state.waiting_for,
+                WaitingFor::ChooseStartingPlayer { player, .. } if player == chooser
+            );
+            if found {
+                return (code, kept);
+            }
+            mgr.remove_game(&code);
+        }
+        panic!("64 fresh sessions never made {chooser:?} the chooser");
+    }
+
+    /// CR 103.1: a server game reaches the choice, and its answer starts the
+    /// game, for a human chooser and for an AI chooser.
+    #[test]
+    fn server_game_one_waits_for_the_chooser() {
+        // (a) Two humans: the chooser names the other seat.
+        let db = lands_db();
+        let data = name_deck("Forest", 40);
+        let mut mgr = SessionManager::new();
+        let code = seat_room_in(&mut mgr, &db, &data);
+        let mut session = mgr.try_session(&code).unwrap();
+        session.start_game(&db).expect("a fully decked room starts");
+        let WaitingFor::ChooseStartingPlayer {
+            player: chooser, ..
+        } = session.state.waiting_for
+        else {
+            panic!("the start rests at the CR 103.1 choice");
+        };
+        assert!(
+            matches!(
+                session.start_events.as_slice(),
+                [GameEvent::StartingPlayerContest { .. }]
+            ),
+            "the start batch is the contest alone: {:?}",
+            session.start_events
+        );
+        let other = PlayerId(1 - chooser.0);
+        let chooser_token = session.player_tokens[usize::from(chooser.0)].clone();
+        let other_token = session.player_tokens[usize::from(other.0)].clone();
+
+        assert!(
+            session
+                .handle_action(
+                    &other_token,
+                    GameAction::ChooseStartingPlayer { player: other },
+                )
+                .is_err(),
+            "only the chooser may answer"
+        );
+        assert!(
+            matches!(
+                session.state.waiting_for,
+                WaitingFor::ChooseStartingPlayer { player, .. } if player == chooser
+            ),
+            "the refused answer leaves the prompt in place"
+        );
+
+        session
+            .handle_action(
+                &chooser_token,
+                GameAction::ChooseStartingPlayer { player: other },
+            )
+            .expect("the chooser names the other seat");
+        assert_eq!(session.state.current_starting_player, other);
+        assert!(matches!(
+            session.state.waiting_for,
+            WaitingFor::MulliganDecision { .. }
+        ));
+        drop(session);
+
+        // (b) An AI chooser answers through the session's AI driver.
+        let db = Arc::new(CardDatabase::default());
+        let mut mgr = SessionManager::new();
+        let (code, _token) = started_with_chooser(&mut mgr, PlayerId(1), |mgr| {
+            mgr.create_game_with_ai(
+                make_deck(),
+                DeckChoice::Random,
+                "Host".to_string(),
+                None,
+                MatchConfig::default(),
+                vec![ai_setup(1, AiDifficulty::Easy, make_deck())],
+                Vec::new().into(),
+                None,
+                &db,
+            )
+            .expect("supported format config")
+        });
+        let mut session = mgr.try_session(&code).unwrap();
+        session.run_ai();
+        assert_eq!(session.state.turn_number, 1);
+        assert_eq!(session.state.current_starting_player, PlayerId(1));
+        assert!(!matches!(
+            session.state.waiting_for,
+            WaitingFor::ChooseStartingPlayer { .. }
+        ));
+    }
+
+    /// Single-user hosting offers game one's opening rewind boundary once the
+    /// CR 103.1 choice starts turn 1, as game two's `ChoosePlayDraw` does, and
+    /// the chooser's answer is an action-ring takeback point.
+    #[test]
+    fn game_one_opening_boundary_is_offered_after_the_choice() {
+        let db = lands_db();
+        let data = name_deck("Forest", 40);
+        let mut mgr = SessionManager::new();
+        let code = seat_room_in(&mut mgr, &db, &data);
+        let mut session = mgr.try_session(&code).unwrap();
+        session.start_game(&db).expect("a fully decked room starts");
+        session.set_hosting(HostingMode::SingleUser);
+        let WaitingFor::ChooseStartingPlayer {
+            player: chooser, ..
+        } = session.state.waiting_for
+        else {
+            panic!("the start rests at the CR 103.1 choice");
+        };
+        let starter = PlayerId(1 - chooser.0);
+        assert!(session.rewind_options().is_empty());
+        assert_eq!(session.takeback.history().len(), 0);
+
+        let chooser_token = session.player_tokens[usize::from(chooser.0)].clone();
+        session
+            .handle_action(
+                &chooser_token,
+                GameAction::ChooseStartingPlayer { player: starter },
+            )
+            .expect("the chooser names the other seat");
+
+        assert_eq!(
+            session.rewind_options(),
+            vec![RewindOption {
+                turn_number: 1,
+                active_player: starter,
+            }]
+        );
+        let history: Vec<_> = session.takeback.history().collect();
+        assert_eq!(history.len(), 1, "the answer is one takeback point");
+        let (actor, point) = history[0];
+        assert_eq!(actor, chooser);
+        assert!(matches!(
+            point.waiting_for,
+            WaitingFor::ChooseStartingPlayer { .. }
+        ));
+        assert_eq!(point.turn_number, 0);
     }
 
     fn install_ai_seat(
@@ -9994,8 +13065,171 @@ mod tests {
             seat_index: 1,
             difficulty,
             choice,
-            resolved: crate::resolve_deck(db, data).unwrap(),
+            resolved: crate::resolve_deck(db, &ComboTable::default(), data).unwrap(),
         });
+    }
+
+    #[test]
+    fn horde_start_rejects_each_supplementary_registration_on_the_supplied_seat() {
+        let db = Arc::new(CardDatabase::from_integration_fixture_typing_faces_on_read().unwrap());
+        let mut survivor = name_deck("Plains", 99);
+        survivor.commander.push("Isamaru, Hound of Konda".into());
+        let (mut mgr, code) = hosted_room(&db, &survivor);
+        mgr.try_session(&code).unwrap().state.format_config =
+            FormatConfig::horde(ChallengeDeck::SauronHorde.default_ruleset());
+
+        for registration in [
+            crate::starter_decks::DeckData {
+                attraction_deck: vec!["Clown Extruder".into()],
+                ..Default::default()
+            },
+            crate::starter_decks::DeckData {
+                contraption_deck: vec!["Hard Hat Area".into()],
+                ..Default::default()
+            },
+            crate::starter_decks::DeckData {
+                sticker_sheets: vec!["Playable Delusionary Hydra".into()],
+                ..Default::default()
+            },
+        ] {
+            install_ai_seat(
+                &mut mgr,
+                &code,
+                &db,
+                AiDifficulty::Easy,
+                DeckChoice::DeckList(Box::new(registration.clone())),
+                &registration,
+            );
+            let mut session = mgr.try_session(&code).unwrap();
+            let revision = session.state_revision;
+            assert!(matches!(
+                session.start_game(&db),
+                Err(StartGameError::InvalidSupplementaryDeck { seat_index: 1, reasons })
+                    if reasons[0].starts_with("Horde challenge seats")
+            ));
+            assert_eq!(session.state_revision, revision);
+            assert!(!session.game_started);
+        }
+        let empty = crate::starter_decks::DeckData::default();
+        install_ai_seat(
+            &mut mgr,
+            &code,
+            &db,
+            AiDifficulty::Easy,
+            DeckChoice::DeckList(Box::new(empty.clone())),
+            &empty,
+        );
+        let mut session = mgr.try_session(&code).unwrap();
+        session.decks[0].as_mut().unwrap().sticker_sheets =
+            vec!["Playable Delusionary Hydra".into()];
+        assert!(matches!(
+            session.start_game(&db),
+            Err(StartGameError::InvalidSupplementaryDeck { seat_index: 0, reasons })
+                if reasons[0].contains("at least 10")
+        ));
+        session.decks[0].as_mut().unwrap().sticker_sheets.clear();
+        session.start_game(&db).expect("empty Horde seat starts");
+        assert!(session.game_started);
+        assert!(session.state.seats_with_empty_library().is_empty());
+    }
+
+    #[test]
+    fn supplementary_gate_at_start_uses_the_changed_ai_seats_resolved_counts_and_custom_bans() {
+        let names = [
+            "Balloon Stand",
+            "Bounce Chamber",
+            "Bumper Cars",
+            "Clown Extruder",
+            "Concession Stand",
+            "Costume Shop",
+            "Drop Tower",
+            "Ferris Wheel",
+            "Foam Weapons Kiosk",
+            "Fortune Teller",
+        ];
+        let mut rows = serde_json::Map::new();
+        let forest = make_deck().main_deck[0].card.clone();
+        rows.insert("forest".into(), serde_json::to_value(forest).unwrap());
+        for name in names {
+            let mut card = CardFace {
+                name: name.into(),
+                ..Default::default()
+            };
+            card.card_type.core_types = vec![engine::types::card_type::CoreType::Artifact];
+            card.card_type.subtypes = vec!["Attraction".into()];
+            rows.insert(name.to_lowercase(), serde_json::to_value(card).unwrap());
+        }
+        let db = Arc::new(
+            CardDatabase::from_json_str(&serde_json::Value::Object(rows).to_string()).unwrap(),
+        );
+        let host = name_deck("Forest", 40);
+        let (mut mgr, code) = hosted_room(&db, &host);
+        let mut ai = host.clone();
+        ai.attraction_deck = names.iter().map(|name| name.to_string()).collect();
+        ai.attraction_deck.push(names[0].into());
+        install_ai_seat(
+            &mut mgr,
+            &code,
+            &db,
+            AiDifficulty::Easy,
+            DeckChoice::DeckList(Box::new(ai.clone())),
+            &ai,
+        );
+        let mut rules = engine::types::custom_format::CustomFormatDef::from_lobby_config(
+            "Registered pool".into(),
+            &FormatConfig::standard(),
+        )
+        .unwrap()
+        .rules;
+        rules.legality.banned.push("Clown Extruder".into());
+        let mut session = mgr.try_session(&code).unwrap();
+        session.state.format_config = FormatConfig::for_custom_rules(&rules);
+        let revision = session.state_revision;
+        assert_eq!(
+            session.decks[1].as_ref().unwrap().attraction_deck[0].count,
+            2
+        );
+        let Err(StartGameError::InvalidSupplementaryDeck {
+            seat_index: 1,
+            reasons,
+        }) = session.start_game(&db)
+        else {
+            panic!("AI registration must be refused")
+        };
+        assert!(reasons
+            .iter()
+            .any(|reason| reason.contains("Attraction deck: duplicate card Balloon Stand")));
+        assert!(reasons
+            .iter()
+            .any(|reason| reason.contains("Attraction deck: Clown Extruder is not legal")));
+        assert_eq!(session.state_revision, revision);
+        assert!(!session.game_started);
+        drop(session);
+        ai.attraction_deck.pop();
+        install_ai_seat(
+            &mut mgr,
+            &code,
+            &db,
+            AiDifficulty::Easy,
+            DeckChoice::DeckList(Box::new(ai.clone())),
+            &ai,
+        );
+        let mut session = mgr.try_session(&code).unwrap();
+        let Err(StartGameError::InvalidSupplementaryDeck {
+            seat_index: 1,
+            reasons,
+        }) = session.start_game(&db)
+        else {
+            panic!("the custom ban still applies at a legal count")
+        };
+        assert_eq!(reasons.len(), 1);
+        assert!(reasons[0].contains("Attraction deck: Clown Extruder is not legal"));
+        rules.legality.banned.clear();
+        session.state.format_config = FormatConfig::for_custom_rules(&rules);
+        session
+            .start_game(&db)
+            .expect("legacy admission checks only the supplied registration");
+        assert!(session.game_started);
     }
 
     #[test]
@@ -10064,7 +13298,8 @@ mod tests {
         assert!(persisted.deck_choices.iter().any(Option::is_some));
         persisted.game_started = true;
 
-        let restored = GameSession::from_persisted(persisted, &db).expect("the snapshot restores");
+        let restored = GameSession::from_persisted(persisted, &db, &ComboTable::default())
+            .expect("the snapshot restores");
         assert!(
             restored.decks.iter().all(Option::is_none),
             "a started restore re-resolved decks that nothing will read"
@@ -10091,7 +13326,7 @@ mod tests {
     fn a_restored_cedh_table_still_starts() {
         let db = lands_db();
         let mut data = name_deck("Forest", 40);
-        data.bracket_tier = CommanderBracketTier::Cedh;
+        data.bracket_tier = Some(CommanderBracketTier::Cedh);
         let (mut mgr, code) = hosted_room(&db, &data);
         install_ai_seat(
             &mut mgr,
@@ -10181,7 +13416,7 @@ mod tests {
     #[test]
     fn a_client_emitted_host_deck_without_a_declared_tier_is_refused_at_cedh() {
         // Paired negative isolating the host payload: the pre-fix host deck
-        // omitted `bracket_tier`, which deserializes to Core.
+        // omitted `bracket_tier`, which deserializes to undeclared (`None`).
         let db = lands_db();
         let (mgr, code) = client_emitted_cedh_table(&db, None, Some("cedh"));
 
@@ -10236,28 +13471,36 @@ mod tests {
     }
 
     #[test]
-    fn a_restored_named_seat_resolves_to_its_starter_deck() {
-        let starter = crate::starter_decks::find_starter_deck("Red Deck Wins")
+    fn a_restored_named_seat_resolves_to_its_starter_deck_and_keeps_its_sleeve() {
+        let mut starter = crate::starter_decks::find_starter_deck("Red Deck Wins")
             .expect("the starter table names this deck");
+        starter.sleeve = Some(engine::types::sleeve::SleeveRef::Pattern {
+            pattern: engine::types::sleeve::SleevePattern::Panel,
+            color: engine::types::sleeve::SleeveColor::from_rgb(0x171e2a),
+        });
         let mut names = starter.main_deck.clone();
         names.push("Forest".to_string());
         let db = db_with_names(&names);
-        let data = name_deck("Forest", 40);
-        let (mut mgr, code) = hosted_room(&db, &data);
-        install_ai_seat(
-            &mut mgr,
-            &code,
-            &db,
-            AiDifficulty::Easy,
-            DeckChoice::Named("Red Deck Wins".to_string()),
-            &starter,
-        );
+        let mut mgr = SessionManager::new();
+        let (code, _) = mgr
+            .create_game_n_players(
+                crate::resolve_deck(&db, &ComboTable::default(), &starter).unwrap(),
+                Some(DeckChoice::Named("Red Deck Wins".to_string())),
+                "Host".to_string(),
+                None,
+                2,
+                MatchConfig::default(),
+                None,
+            )
+            .unwrap();
 
         let restored = round_trip_through_disk(&mgr.try_session(&code).unwrap(), &db);
 
+        let restored_deck = restored.decks[0].as_ref().expect("named seat restored");
+        assert_eq!(restored_deck.sleeve, starter.sleeve);
         assert_eq!(
-            main_deck_names(restored.decks[1].as_ref().expect("named seat restored")),
-            main_deck_names(&crate::resolve_deck(&db, &starter).unwrap())
+            main_deck_names(restored_deck),
+            main_deck_names(&crate::resolve_deck(&db, &ComboTable::default(), &starter).unwrap(),)
         );
     }
 
@@ -10358,7 +13601,7 @@ mod tests {
 
         let persisted: crate::persist::PersistedSession =
             serde_json::from_value(json).expect("a pre-field snapshot still decodes");
-        let restored = GameSession::from_persisted(persisted, &db).unwrap();
+        let restored = GameSession::from_persisted(persisted, &db, &ComboTable::default()).unwrap();
 
         assert!(restored.decks.iter().all(Option::is_none));
         assert_eq!(restored.deck_choices.len(), restored.player_count as usize);
@@ -10432,11 +13675,14 @@ mod tests {
         let db = lands_db();
         let data = name_deck("Forest", 40);
         let mut mgr = SessionManager::new();
-        let (code, _token) = mgr.create_game(crate::resolve_deck(&db, &data).unwrap(), None);
+        let (code, _token) = mgr.create_game(
+            crate::resolve_deck(&db, &ComboTable::default(), &data).unwrap(),
+            None,
+        );
         join_game_with_name(
             &mut mgr,
             &code,
-            crate::resolve_deck(&db, &data).unwrap(),
+            crate::resolve_deck(&db, &ComboTable::default(), &data).unwrap(),
             Some(DeckChoice::DeckList(Box::new(data.clone()))),
             "Guest".to_string(),
         )
@@ -10506,11 +13752,11 @@ mod tests {
     fn the_bracket_message_is_unchanged_and_is_not_reused() {
         let bracket = StartGameError::Bracket(CedhBracketError::DeckNotCedh {
             seat_index: 0,
-            actual_tier: CommanderBracketTier::Core,
+            actual_tier: Some(CommanderBracketTier::Core),
         });
         let inner = CedhBracketError::DeckNotCedh {
             seat_index: 0,
-            actual_tier: CommanderBracketTier::Core,
+            actual_tier: Some(CommanderBracketTier::Core),
         };
 
         let rendered = bracket.to_string();
@@ -10609,8 +13855,8 @@ mod tests {
         for ai_opts in [0, 1] {
             let mut mgr = SessionManager::new();
             let db = Arc::new(CardDatabase::default());
-            let (code, token) = mgr
-                .create_game_with_ai(
+            let (code, token) = started_with_chooser(&mut mgr, PlayerId(0), |mgr| {
+                mgr.create_game_with_ai(
                     pile.clone(),
                     DeckChoice::Random,
                     "Host".to_string(),
@@ -10621,12 +13867,23 @@ mod tests {
                         AiDifficulty::Easy,
                         PlayerDeckPayload::default(),
                     )],
-                    Vec::new(),
+                    Vec::new().into(),
                     Some(engine::types::format::FormatConfig::dandan()),
                     &db,
                 )
-                .unwrap();
+                .unwrap()
+            });
             let mut session = mgr.try_session(&code).unwrap();
+            // CR 103.1: the human chooser elects to play first, the starter
+            // `pin_dandan_hands` writes.
+            session
+                .handle_action(
+                    &token,
+                    GameAction::ChooseStartingPlayer {
+                        player: PlayerId(0),
+                    },
+                )
+                .expect("the human chooses to play first");
             pin_dandan_hands(&mut session.state, 0, ai_opts);
             assert!(
                 legal_actions_for_viewer(&session.state, PlayerId(1))
@@ -10658,6 +13915,396 @@ mod tests {
                 ),
                 "{ai_opts} Opts: the AI left the mulligan"
             );
+        }
+    }
+
+    /// PR #10440 B2: an old save (no `dealt_damage_kinds`, the OLD
+    /// `Unrecognized` Ruric static) restored through
+    /// `GameSession::from_persisted`. Rows i, ii, iii, ix and x of the shared
+    /// recipe (the engine file `tests/integration/ruric_thar_magecrusher_hexproof.rs`
+    /// holds the real-combat rows); the latch recovery is the engine's
+    /// `prepare_for_restore` authority, shared with engine-wasm.
+    mod ruric_legacy_restore {
+        use super::*;
+        use engine::database::mtgjson::AtomicCard;
+        use engine::database::synthesis::build_oracle_face;
+        use engine::game::keywords::has_hexproof;
+        use engine::game::layers::flush_layers;
+        use engine::game::scenario::{GameScenario, P0, P1};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::ability::{
+            ContinuousModification, DamageKindFilter, StaticCondition, StaticDefinition, TargetRef,
+        };
+        use engine::types::card::PrintedCardRef;
+        use engine::types::game_state::{DamageRecord, PersistedGameState};
+        use engine::types::keywords::Keyword;
+        use engine::types::phase::Phase;
+        use engine::types::zones::Zone;
+        use serde_json::{json, Map, Value};
+
+        /// Verbatim Oracle text of Ruric Thar, Magecrusher.
+        const RURIC_ORACLE_TEXT: &str = "This spell can't be countered.\nReach, vigilance, trample\nRuric Thar has hexproof as long as they haven't dealt combat damage yet. (They can't be the target of spells or abilities your opponents control.)";
+        const RURIC_NAME: &str = "Ruric Thar, Magecrusher";
+        const RURIC_ORACLE_ID: &str = "ruric-thar-test-oracle";
+        /// The condition the pre-PR parser wrote for Ruric's hexproof static.
+        const OLD_RURIC_CONDITION_TEXT: &str = "they haven't dealt combat damage yet";
+
+        fn current_ruric_condition() -> StaticCondition {
+            StaticCondition::Not {
+                condition: Box::new(StaticCondition::SourceHasDealtDamage {
+                    kind: DamageKindFilter::CombatOnly,
+                }),
+            }
+        }
+
+        fn hexproof_conditions<'a>(
+            defs: impl IntoIterator<Item = &'a StaticDefinition>,
+        ) -> Vec<Option<StaticCondition>> {
+            defs.into_iter()
+                .filter(|def| {
+                    def.modifications.iter().any(|m| {
+                        matches!(
+                            m,
+                            ContinuousModification::AddKeyword {
+                                keyword: Keyword::Hexproof
+                            }
+                        )
+                    })
+                })
+                .map(|def| def.condition.clone())
+                .collect()
+        }
+
+        /// F1: one-face database whose Ruric face comes from the real card-data
+        /// pipeline (`build_oracle_face`), with the current-static face guard.
+        fn ruric_face_db() -> CardDatabase {
+            let atomic: AtomicCard = serde_json::from_value(json!({
+                "name": RURIC_NAME,
+                "manaCost": "{5}{G}{G}",
+                "colors": ["G"],
+                "colorIdentity": ["G"],
+                "power": "7",
+                "toughness": "7",
+                "text": RURIC_ORACLE_TEXT,
+                "layout": "normal",
+                "type": "Legendary Creature — Ogre Warrior",
+                "types": ["Creature"],
+                "subtypes": ["Ogre", "Warrior"],
+                "supertypes": ["Legendary"],
+                "keywords": ["Reach", "Trample", "Vigilance"],
+                "manaValue": 7.0,
+                "identifiers": {
+                    "scryfallOracleId": RURIC_ORACLE_ID,
+                    "scryfallId": "ruric-thar-test-face"
+                }
+            }))
+            .expect("MTGJSON-shaped Ruric deserializes");
+            let face = build_oracle_face(&atomic, Some(RURIC_ORACLE_ID.to_string()));
+            assert_eq!(
+                hexproof_conditions(&face.static_abilities),
+                vec![Some(current_ruric_condition())],
+                "face guard: the parser emits the current Ruric static"
+            );
+            let face_json = serde_json::to_value(&face).expect("CardFace serializes");
+            assert!(!face_json.to_string().contains("\"Unrecognized\""));
+            let mut export = Map::new();
+            export.insert(face.name.to_lowercase(), face_json);
+            CardDatabase::from_json_str(&Value::Object(export).to_string())
+                .expect("one-face export parses")
+        }
+
+        /// F3: rewrite the object's hexproof static in both static lists to the
+        /// OLD `Unrecognized` condition; returns the patch count.
+        fn patch_old_static(value: &mut Value, id: ObjectId) -> usize {
+            match value {
+                Value::Object(map) => {
+                    let mut patched = 0;
+                    if map.get("id") == Some(&json!(id)) && map.contains_key("static_definitions") {
+                        for key in ["static_definitions", "base_static_definitions"] {
+                            if let Some(Value::Array(defs)) = map.get_mut(key) {
+                                for def in defs.iter_mut() {
+                                    let gated = def.get("condition").is_some_and(|c| {
+                                        c.to_string().contains("SourceHasDealtDamage")
+                                    });
+                                    if gated {
+                                        def["condition"] = json!({
+                                            "type": "Unrecognized",
+                                            "text": OLD_RURIC_CONDITION_TEXT
+                                        });
+                                        patched += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for child in map.values_mut() {
+                        patched += patch_old_static(child, id);
+                    }
+                    patched
+                }
+                Value::Array(items) => items
+                    .iter_mut()
+                    .map(|item| patch_old_static(item, id))
+                    .sum(),
+                _ => 0,
+            }
+        }
+
+        /// Remove `source_incarnation` from every damage record of `source` (a
+        /// save written before that field existed).
+        fn strip_record_incarnation(value: &mut Value, source: ObjectId) -> usize {
+            match value {
+                Value::Object(map) => {
+                    let mut removed = 0;
+                    if let Some(Value::Array(records)) = map.get_mut("damage_dealt_this_turn") {
+                        for record in records.iter_mut() {
+                            if record.get("source_id") == Some(&json!(source)) {
+                                if let Some(record) = record.as_object_mut() {
+                                    removed +=
+                                        usize::from(record.remove("source_incarnation").is_some());
+                                }
+                            }
+                        }
+                    }
+                    for child in map.values_mut() {
+                        removed += strip_record_incarnation(child, source);
+                    }
+                    removed
+                }
+                Value::Array(items) => items
+                    .iter_mut()
+                    .map(|item| strip_record_incarnation(item, source))
+                    .sum(),
+                _ => 0,
+            }
+        }
+
+        /// Damage history installed by typed mutation, exactly what an old build
+        /// wrote (the latch is left empty). The record shape is pinned against
+        /// real combat by the engine guard test
+        /// `s_guard_adapter_record_shape_matches_real_combat_record`.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum History {
+            /// Row x control: no damage history.
+            None,
+            /// Rows i and x: combat damage this turn, entered a previous turn.
+            SameTurnCombat,
+            /// Row iii: an Any-set entry from an earlier turn, no record.
+            PreviousTurn,
+            /// Row ii: entered this turn, one trusted noncombat record.
+            SameTurnNoncombatEntrant,
+            /// Row ix: row ii with the record's `source_incarnation` key removed.
+            PreFieldNoncombatEntrant,
+        }
+
+        const HISTORIES: [History; 5] = [
+            History::None,
+            History::SameTurnCombat,
+            History::PreviousTurn,
+            History::SameTurnNoncombatEntrant,
+            History::PreFieldNoncombatEntrant,
+        ];
+
+        impl History {
+            /// `None`: the save cannot prove its combat history and Ruric\'s static
+            /// reads it, so the restore is refused (CR 120.2a + CR 120.2b).
+            /// (combat latch, noncombat latch, hexproof) after restore.
+            fn expected(self) -> Option<(bool, bool, bool)> {
+                match self {
+                    History::None => Some((false, false, true)),
+                    History::SameTurnCombat => Some((true, false, false)),
+                    // Unprovable earlier history is refused, never attributed to a kind.
+                    History::PreviousTurn => None,
+                    History::SameTurnNoncombatEntrant => Some((false, true, true)),
+                    // An incarnation-less record is not trusted: refused.
+                    History::PreFieldNoncombatEntrant => None,
+                }
+            }
+        }
+
+        /// F2 + F3: a printed Ruric (`add_real_card`, carrying `printed_ref`) with
+        /// `history`, captured, then rewritten into an old save (no latch key, the
+        /// OLD `Unrecognized` static in both lists). Returns the pre-save state,
+        /// Ruric and the old-format JSON.
+        fn old_save(db: &CardDatabase, history: History) -> (GameState, ObjectId, Value) {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            let ruric = scenario.add_real_card(P0, RURIC_NAME, Zone::Battlefield, db);
+            let mut state = scenario.build().state().clone();
+            assert_eq!(
+                state.objects[&ruric].printed_ref,
+                Some(PrintedCardRef {
+                    oracle_id: RURIC_ORACLE_ID.to_string(),
+                    face_name: RURIC_NAME.to_string(),
+                })
+            );
+            assert_eq!(
+                hexproof_conditions(state.objects[&ruric].static_definitions.0.iter()),
+                vec![Some(current_ruric_condition())]
+            );
+            let incarnation = state.objects[&ruric].incarnation;
+            let turn = state.turn_number;
+            if matches!(
+                history,
+                History::SameTurnNoncombatEntrant | History::PreFieldNoncombatEntrant
+            ) {
+                state
+                    .objects
+                    .get_mut(&ruric)
+                    .unwrap()
+                    .entered_battlefield_turn = Some(turn);
+            }
+            let record = |is_combat: bool| -> DamageRecord {
+                serde_json::from_value(json!({
+                    "source_id": ruric,
+                    "source_controller": P0,
+                    "target": TargetRef::Player(P1),
+                    "amount": 7,
+                    "is_combat": is_combat,
+                    "source_incarnation": incarnation,
+                }))
+                .expect("old-format damage record decodes")
+            };
+            match history {
+                History::None => {}
+                History::SameTurnCombat => {
+                    state.objects_that_dealt_damage.insert(ruric);
+                    state.damage_dealt_this_turn.push_back(record(true));
+                }
+                History::PreviousTurn => {
+                    state.objects_that_dealt_damage.insert(ruric);
+                }
+                History::SameTurnNoncombatEntrant | History::PreFieldNoncombatEntrant => {
+                    state.objects_that_dealt_damage.insert(ruric);
+                    state.damage_dealt_this_turn.push_back(record(false));
+                }
+            }
+            state.layers_dirty.mark_full();
+            flush_layers(&mut state);
+            let obj = &state.objects[&ruric];
+            assert!(
+                obj.dealt_damage_kinds.is_empty(),
+                "an old build wrote no latch"
+            );
+            if matches!(
+                history,
+                History::SameTurnNoncombatEntrant | History::PreFieldNoncombatEntrant
+            ) {
+                assert_eq!(obj.entered_battlefield_turn, Some(state.turn_number));
+                assert_eq!(
+                    state.damage_dealt_this_turn[0].source_incarnation,
+                    Some(obj.incarnation)
+                );
+            } else {
+                assert_ne!(obj.entered_battlefield_turn, Some(state.turn_number));
+            }
+            // The unmigrated live reading: an empty latch leaves the current
+            // static TRUE, so a FALSE after restore comes from the recovery.
+            assert!(
+                has_hexproof(obj),
+                "pre-save: the empty latch reads as hexproof"
+            );
+
+            let mut json = serde_json::to_value(PersistedGameState::capture(state.clone()))
+                .expect("persisted state serializes");
+            assert!(
+                !json.to_string().contains("dealt_damage_kinds"),
+                "old format: the empty latch is elided, no latch key is saved"
+            );
+            assert_eq!(
+                patch_old_static(&mut json, ruric),
+                2,
+                "both static lists patched"
+            );
+            let saved = json.to_string();
+            assert!(
+                !saved.contains("SourceHasDealtDamage"),
+                "only the old static is saved"
+            );
+            assert!(saved.contains(OLD_RURIC_CONDITION_TEXT));
+            assert!(saved.contains("printed_ref"));
+            if history == History::PreFieldNoncombatEntrant {
+                assert_eq!(strip_record_incarnation(&mut json, ruric), 1);
+            }
+            (state, ruric, json)
+        }
+
+        /// The restored-state assertions shared by every adapter row.
+        fn assert_restored(
+            history: History,
+            pre: &GameState,
+            restored: &GameState,
+            ruric: ObjectId,
+        ) {
+            let obj = &restored.objects[&ruric];
+            assert_eq!(
+                hexproof_conditions(obj.static_definitions.0.iter()),
+                vec![Some(current_ruric_condition())],
+                "{history:?}: reapply replaced the saved Unrecognized static"
+            );
+            assert_eq!(
+                hexproof_conditions(obj.base_static_definitions.iter()),
+                vec![Some(current_ruric_condition())],
+                "{history:?}"
+            );
+            assert_eq!(
+                restored.objects_that_dealt_damage.contains(&ruric),
+                pre.objects_that_dealt_damage.contains(&ruric),
+                "{history:?}: the Any-set entry survives restore"
+            );
+            assert_eq!(
+                restored.damage_dealt_this_turn.len(),
+                pre.damage_dealt_this_turn.len(),
+                "{history:?}: the records survive restore"
+            );
+            if history == History::PreFieldNoncombatEntrant {
+                assert!(restored.damage_dealt_this_turn[0]
+                    .source_incarnation
+                    .is_none());
+                assert!(!restored.damage_dealt_this_turn[0].is_combat);
+            }
+            assert!(
+                !restored.layers_dirty.is_dirty(),
+                "{history:?}: the restore finalized with layers flushed"
+            );
+            let latch = &obj.dealt_damage_kinds;
+            assert_eq!(
+                (
+                    latch.has(DamageKindFilter::CombatOnly),
+                    latch.has(DamageKindFilter::NoncombatOnly),
+                    has_hexproof(obj),
+                ),
+                history
+                    .expected()
+                    .expect("a restored history has expectations"),
+                "{history:?}: (combat latch, noncombat latch, hexproof)"
+            );
+        }
+
+        #[test]
+        fn from_persisted_recovers_old_save_damage_kinds() {
+            let db = Arc::new(ruric_face_db());
+            for history in HISTORIES {
+                let (mgr, code, _token0, _token1) = setup_two_player_game();
+                let mut persisted = mgr.try_session(&code).unwrap().to_persisted();
+                let (pre, ruric, json) = old_save(&db, history);
+                persisted.state = serde_json::from_value::<PersistedGameState>(json)
+                    .expect("old-format persisted state decodes");
+                let result = GameSession::from_persisted(persisted, &db, &ComboTable::default());
+                if history.expected().is_none() {
+                    let error = result.err().unwrap_or_else(|| {
+                        panic!("{history:?}: an ambiguous save must be refused")
+                    });
+                    assert!(
+                        error.to_string().contains("ambiguous"),
+                        "{history:?}: refused for the ambiguity, got: {error}"
+                    );
+                    continue;
+                }
+                let restored =
+                    result.unwrap_or_else(|error| panic!("{history:?}: restore failed: {error}"));
+                assert_restored(history, &pre, &restored.state, ruric);
+            }
         }
     }
 }
