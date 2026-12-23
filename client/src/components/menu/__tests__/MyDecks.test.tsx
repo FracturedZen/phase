@@ -203,8 +203,8 @@ describe("MyDecks", () => {
     const commanderTile = (await screen.findByText("Commander Bracket")).closest<HTMLElement>("[role='button']");
     expect(standardTile).not.toBeNull();
     expect(commanderTile).not.toBeNull();
-    expect(within(standardTile!).queryByLabelText("Declared bracket: B3 Upgraded")).not.toBeInTheDocument();
-    expect(within(commanderTile!).getByLabelText("Declared bracket: B3 Upgraded")).toBeInTheDocument();
+    expect(within(standardTile!).queryByLabelText("Declared bracket: B3 Clash")).not.toBeInTheDocument();
+    expect(within(commanderTile!).getByLabelText("Declared bracket: B3 Clash")).toBeInTheDocument();
   });
 
   it("estimates an untagged Commander deck with its own combo answer", async () => {
@@ -1156,6 +1156,7 @@ describe("MyDecks", () => {
     expect(await screen.findByText("Basics Only (BAS)")).toBeInTheDocument();
     expect(useCardImage).toHaveBeenCalledWith("", {
       size: "art_crop",
+      scryfallId: undefined,
       sourcePrinting: undefined,
     });
     expect(useCardImage).not.toHaveBeenCalledWith("Saved Fallback", expect.anything());
@@ -1837,6 +1838,7 @@ describe("MyDecks", () => {
     expect(await screen.findByText("Printed Deck")).toBeInTheDocument();
     expect(useCardImage).toHaveBeenCalledWith("Opt", {
       size: "art_crop",
+      scryfallId: undefined,
       sourcePrinting: { setCode: "DAR", collectorNumber: "60" },
     });
     const image = container.querySelector('img[src="visual-pack://installed/deck-art"]');
