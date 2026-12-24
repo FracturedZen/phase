@@ -2,9 +2,9 @@
 
 Consolidated from 50 per-batch clustering passes over the whole card database. Synonymous per-batch clusters were merged into canonical root causes, their card lists unioned and deduped, and ranked by total card appearances (largest first).
 
-- **Canonical root causes:** 29
-- **Distinct cards implicated:** 4434
-- **Total card appearances across root causes:** 4466 (a card may appear under more than one root cause when it exhibits multiple distinct misparses)
+- **Canonical root causes:** 29 (numbered 1–31; 22 and 29 have no entries)
+- **Distinct cards implicated:** 4288
+- **Total card appearances across root causes:** 4318 (a card may appear under more than one root cause when it exhibits multiple distinct misparses)
 
 > **Staleness warning.** This list is pruned one card at a time and has not been
 > regenerated from current parser state. A measurement at `bd1f78ed0` (#8907)
@@ -52,45 +52,60 @@ Saw in Half's Metamorph copies each offer their own copy choice before Moonlight
 Mycoloth copies can resolve Devour before redirection; Moonlight-first skips Devour.
 Devour counters belong only to that entrant's event, never the next copy's batch seed.
 
+The per-player target announcement covers the initial instruction of Demonic Junker,
+The Curse of Fenric chapter I, Unexplained Absence, and Vault 13 chapter I.
+Their other instructions still have separate gaps:
+
+- Demonic Junker’s condition needs to identify a creature the triggered ability's controller controlled when this instruction destroyed it.
+- The Curse of Fenric must create each Mutant token for the former controller of the corresponding destroyed creature.
+- Unexplained Absence’s per-permanent cloak clause remains unrecognized.
+- Vault 13: Dweller’s Journey chapter III needs to return exactly two cards exiled with the Saga
+  and put the remaining exiled cards on the bottom of their owners’ libraries. The current parse
+  loses the count and bottom placement and reads the wrong tracked set for the remainder.
+
+The Gaming Explainer’s −3 remains unsupported. Its legacy parse drops the
+“without reminder text” target restriction, so the clause is excluded from
+per-player target announcement.
+
 ## Ranked root causes
 
 | # | Root cause | # cards | Fix hint (where it likely lives) |
 |---|------------|--------:|----------------------------------|
-| 1 | Relative-clause / filter restriction on target dropped | 708 | oracle_target.rs / game/filter.rs — extend TargetFilter property extraction for trailing relative clauses |
-| 2 | Dropped intervening-if / gating condition (condition: null) | 565 | oracle_nom/condition.rs parse_inner_condition — trigger/static parsers must delegate condition extraction here |
-| 3 | Anaphor bound to wrong referent | 393 | oracle_quantity.rs context-ref resolution + game/ability_utils.rs forward_result wiring |
-| 4 | Conjoined / chained second effect clause dropped | 374 | oracle.rs effect-chain composition — split on 'and'/'then'/sentence boundaries and build sub_ability chain |
-| 5 | Dropped 'for each' / dynamic count collapsed to Fixed | 316 | oracle_quantity.rs parse_for_each_clause / parse_quantity_ref — thread ForEach/ObjectCount into the effect count field |
-| 6 | Disjunctive (or-list) collapsed to first branch | 222 | oracle_nom/filter.rs + oracle_target.rs — build TargetFilter::Or across all alt() branches |
-| 7 | Wrong / dropped zone parameters on zone-change effect | 206 | game/zones.rs + oracle parser zone routing — derive correct origin/destination/owner from Oracle |
-| 8 | Additional / alternative casting cost dropped | 205 | oracle_cost.rs — parse additional/alternative cost clauses into Spell.cost / AdditionalCost |
-| 9 | Wrong player/controller scope (You where Opponent/Scoped/Target/Defending needed) | 176 | oracle parser ControllerRef binding — resolve scoped/defending/iterated player refs instead of defaulting to You |
-| 10 | Trigger event/mode unrecognized → Unknown | 162 | oracle_trigger.rs — add typed TriggerMode variants for the unrecognized event classes |
-| 11 | Replacement / prevention / 'instead' effect mis-modeled | 150 | add-replacement-effect: route 'would … instead' into replacements[]; preserve damage_source/target filters |
-| 12 | Modal 'choose one/N' parsed as independent abilities | 131 | oracle.rs modal dispatch — detect 'Choose one —' header, wrap modes in Effect::ChooseOneOf |
+| 1 | Relative-clause / filter restriction on target dropped | 677 | oracle_target.rs / game/filter.rs — extend TargetFilter property extraction for trailing relative clauses |
+| 2 | Dropped intervening-if / gating condition (condition: null) | 553 | oracle_nom/condition.rs parse_inner_condition — trigger/static parsers must delegate condition extraction here |
+| 3 | Anaphor bound to wrong referent | 379 | oracle_quantity.rs context-ref resolution + game/ability_utils.rs forward_result wiring |
+| 4 | Conjoined / chained second effect clause dropped | 358 | oracle.rs effect-chain composition — split on 'and'/'then'/sentence boundaries and build sub_ability chain |
+| 5 | Dropped 'for each' / dynamic count collapsed to Fixed | 309 | oracle_quantity.rs parse_for_each_clause / parse_quantity_ref — thread ForEach/ObjectCount into the effect count field |
+| 6 | Disjunctive (or-list) collapsed to first branch | 219 | oracle_nom/filter.rs + oracle_target.rs — build TargetFilter::Or across all alt() branches |
+| 7 | Wrong / dropped zone parameters on zone-change effect | 195 | game/zones.rs + oracle parser zone routing — derive correct origin/destination/owner from Oracle |
+| 8 | Additional / alternative casting cost dropped | 204 | oracle_cost.rs — parse additional/alternative cost clauses into Spell.cost / AdditionalCost |
+| 9 | Wrong player/controller scope (You where Opponent/Scoped/Target/Defending needed) | 170 | oracle parser ControllerRef binding — resolve scoped/defending/iterated player refs instead of defaulting to You |
+| 10 | Trigger event/mode unrecognized → Unknown | 159 | oracle_trigger.rs — add typed TriggerMode variants for the unrecognized event classes |
+| 11 | Replacement / prevention / 'instead' effect mis-modeled | 145 | add-replacement-effect: route 'would … instead' into replacements[]; preserve damage_source/target filters |
+| 12 | Modal 'choose one/N' parsed as independent abilities | 128 | oracle.rs modal dispatch — detect 'Choose one —' header, wrap modes in Effect::ChooseOneOf |
 | 13 | State/game-state condition → StaticCondition::Unrecognized | 123 | oracle_nom/condition.rs parse_inner_condition — add typed variant for the predicate class |
-| 14 | Granted/quoted ability or continuous modification dropped | 91 | oracle_static.rs continuous-modification extraction — emit all conjuncts incl. GrantAbility/GrantKeyword |
-| 15 | Multi-target / 'up to N' optionality or count dropped | 77 | parser/oracle_effect/lower.rs `apply_optional_target_fixup` + `imperative.rs` Attach host capture — preserve MultiTargetSpec / optional_targeting; lift the detector exclusions (DealDamage, Transform, Any-target, Token, Counter, MoveCounters, BecomeCopy, CopySpell) as each resolver grows a declined-target no-op |
-| 16 | Keyword payload / multiplicity / mis-tokenization | 80 | game/keywords.rs + oracle keyword parsing — use typed discriminants and guard ability-word labels |
-| 17 | Copy 'except' / additional-modification clause dropped | 79 | oracle parser copy handling — populate BecomeCopy/CopyTokenOf additional_modifications from the except-list (CR 707.2) |
-| 18 | Subtype / type-change modification malformed or dropped | 78 | oracle_util.rs SUBTYPES + parse_enchanted_is_type — register subtypes and emit full type-change set |
-| 20 | Damage subject/recipient set incomplete | 70 | Effect::DealDamage handling — capture all damage subjects/recipients per CR 120 |
+| 14 | Granted/quoted ability or continuous modification dropped | 88 | oracle_static.rs continuous-modification extraction — emit all conjuncts incl. GrantAbility/GrantKeyword |
+| 15 | Multi-target / 'up to N' optionality or count dropped | 74 | parser/oracle_effect/lower.rs `apply_optional_target_fixup` + `imperative.rs` Attach host capture — preserve MultiTargetSpec / optional_targeting; lift the detector exclusions (Transform, Any-target, Token, Counter, MoveCounters, BecomeCopy, CopySpell) as each resolver grows a declined-target no-op |
+| 16 | Keyword payload / multiplicity / mis-tokenization | 77 | game/keywords.rs + oracle keyword parsing — use typed discriminants and guard ability-word labels |
+| 17 | Copy 'except' / additional-modification clause dropped | 77 | oracle parser copy handling — populate BecomeCopy/CopyTokenOf additional_modifications from the except-list (CR 707.2) |
+| 18 | Subtype / type-change modification malformed or dropped | 73 | oracle_util.rs SUBTYPES + parse_enchanted_is_type — register subtypes and emit full type-change set |
+| 20 | Damage subject/recipient set incomplete | 66 | Effect::DealDamage handling — capture all damage subjects/recipients per CR 120 |
 | 19 | Perpetual (Alchemy) duration mis-mapped to UntilEndOfTurn | 55 | oracle_nom/duration.rs — add Perpetual duration combinator branch |
 | 21 | Token entry flags / keyword / attachment clause dropped | 50 | oracle parser token-description handling — preserve attacking/tapped flags, keyword grants, attach target |
-| 23 | Effect modeled with structurally wrong variant / ability class | 49 | add-engine-effect: select the correct Effect/ability variant for the clause class |
+| 23 | Effect modeled with structurally wrong variant / ability class | 45 | add-engine-effect: select the correct Effect/ability variant for the clause class |
 | 24 | Variable X / where-X count unbound (sentinel or unresolved Variable) | 30 | oracle_cost.rs / oracle_quantity.rs — allow QuantityExpr in count fields and bind trailing 'where X is' clauses |
-| 25 | Wrong / dropped effect duration | 19 | oracle_nom/duration.rs — add until-event / two-turn / permanent duration variants |
+| 25 | Wrong / dropped effect duration | 16 | oracle_nom/duration.rs — add until-event / two-turn / permanent duration variants |
 | 26 | Delayed / future-phase trigger flattened to immediate effect | 19 | add-trigger: wrap future-phase effects in CreateDelayedTrigger |
-| 27 | Cross-target group / shared-quality constraint dropped | 12 | oracle_target.rs multi_target — add SameController/SameZone/DistinctNames/Parity constraints |
+| 27 | Cross-target group / shared-quality constraint dropped | 10 | oracle_target.rs multi_target — add SameController/SameZone/DistinctNames/Parity constraints |
 | 28 | Trigger/activation timing or ordinal restriction dropped | 10 | oracle_casting.rs scan_timing_restrictions + trigger constraint parsing |
-| 30 | Token/named-card name corrupted by normalization or overrun | 7 | oracle_util.rs SELF_REF normalization + Named-filter parsing — guard literal 'named X' spans |
+| 30 | Token/named-card name corrupted by normalization or overrun | 5 | oracle_util.rs SELF_REF normalization + Named-filter parsing — guard literal 'named X' spans |
 | 31 | Other / uncategorized misparse | 4 | manual triage |
 
-> The top **5** root causes cover 2360/4468 ≈ 52.8% of all misparse appearances; the top 10 cover 3331/4468 ≈ 74.6%. Fix these first. Row order is the original ranking; counts have since shifted as cards were fixed.
+> The top **5** root causes cover 2284/4330 ≈ 52.7% of all misparse appearances; the top 10 cover 3232/4330 ≈ 74.6%. Fix these first. Row order is the original ranking; counts have since shifted as cards were fixed.
 
 ## Full card lists per root cause
 
-### 1. Relative-clause / filter restriction on target dropped  (708 cards)
+### 1. Relative-clause / filter restriction on target dropped  (677 cards)
 
 **Signature.** TargetFilter/affected emitted with empty or missing properties; a trailing restrictive clause (type, subtype, color, mana value, zone, combat/temporal/control predicate, exclusion) is silently dropped, over-broadening the filter.
 
@@ -115,7 +130,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Addle
 - Admiral Beckett Brass
 - Aetherplasm
-- Agadeem's Awakening
 - Agent Phil Coulson
 - Airlift Chaplain
 - Akoum
@@ -130,7 +144,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Arashin Sunshield
 - Arc Spitter
 - Arcade Gannon
-- Archon of the Wild Rose
 - Argivian Blacksmith
 - Arrogant Bloodlord
 - Ashiok's Erasure
@@ -138,7 +151,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Assassin's Blade
 - Assembly Hall
 - Assembly-Worker
-- Aura Graft
 - Autumn Willow and Baron Sengir
 - Autumn-Tail, Kitsune Sage
 - Avatar Kuruk
@@ -187,7 +199,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Callous Giant
 - Cantor of the Refrain
 - Captain America's Shield
-- Captain N'ghathrod
 - Cathedral Membrane
 - Cephalid Shrine
 - Challenger Troll
@@ -225,7 +236,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Crown of the Ages
 - Cryptic Gateway
 - Culling Scales
-- Curious Herd
 - Cycle of Life
 - Cyclone Summoner
 - Dance of the Manse
@@ -261,7 +271,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Dread Fugue
 - Dread Wight
 - Dromar, the Banisher
-- Drown in the Loch
 - Duelist's Flame
 - Duh
 - Dutiful Replicator
@@ -283,7 +292,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Emrakul's Evangel
 - Enchantment Alteration
 - End Hostilities
-- Enduring Friendship
 - Enigma Sphinx Avatar
 - Enigmatic Incarnation
 - Epic Experiment
@@ -295,7 +303,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Euroakus
 - Everett K. Ross, Hapless Attaché
 - Executioner's Swing
-- Expel the Interlopers
 - Extirpate
 - Eye of Singularity
 - Faerie Artisans
@@ -303,7 +310,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - False Memories
 - Famished Worldsire
 - Feasting Hobbit
-- Felix Five-Boots
 - Feral Deathgorger
 - Fiendslayer Paladin
 - Fight to the Death
@@ -338,10 +344,8 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Giltspire Avenger
 - Glamer Spinners
 - Glass-Cast Heart
-- Gleam of Authority
 - Glen Elendra Pranksters
 - Glittering Wish
-- Glyph of Life
 - Glyph of Reincarnation
 - Goblin Javelineer
 - Goblin Mutant
@@ -349,7 +353,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Golden Argosy
 - Golden Demise
 - Golden Sidekick
-- Gollum, Obsessed Stalker
 - Gonti, Canny Acquisitor
 - Goreclaw, Terror of Qal Sisma
 - Gorgon Recluse
@@ -370,7 +373,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Gyrus, Waker of Corpses
 - Hammerfest Boomtacular
 - Harness the Storm
-- Harsh Mercy
 - Harvester Druid
 - Haunting Echoes
 - Haunting Voyage
@@ -385,7 +387,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Hidetsugu's Poison Rite
 - Hinterland Drake
 - Hipparion
-- Homing Lightning
 - Hour of Devastation
 - Hubris
 - Icatian Skirmishers
@@ -405,10 +406,8 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Inquisitor's Snare
 - Inscription of Abundance
 - Invasion of Karsus
-- Invasion of Ravnica
 - Invasion of Regatha
 - Involuntary Cooldown
-- Iridian Maelstrom
 - Isamaru and Yoshimaru
 - Isareth the Awakener
 - Iterative Analysis
@@ -421,7 +420,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Joven's Ferrets
 - Jungle Creeper
 - Junkyard Scrapper
-- Kaima, the Fractured Calm
 - Kamachal, Ship's Mascot
 - Karona, False God Avatar
 - Karplusan Strider
@@ -458,7 +456,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Ladies' Knight
 - Lae'zel, Primal Warrior
 - Lae'zel, Vlaakith's Champion
-- Laquatus's Disdain
 - Lara Croft, Tomb Raider
 - Lazav, Wearer of Faces
 - Legion of Clay
@@ -467,7 +464,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Lesser Werewolf
 - Lethal Scheme
 - Liara of the Flaming Fist
-- Likeness Looter
 - Lila, Hospitality Hostess
 - Lithomancer's Focus
 - Localized Destruction
@@ -489,7 +485,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Memory Theft
 - Memory Vampire
 - Mesmeric Fiend
-- Michelangelo's Technique
 - Midnight Arsonist
 - Mimeoplasm, Revered One
 - Mindlink Mech
@@ -504,8 +499,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Monastery Siege
 - Mongrel Pack
 - Murasa Sproutling
-- Murkfiend Liege
-- Naban, Dean of Iteration
 - Narset, Enlightened Master
 - Necromantic Selection
 - Necrotic Plague
@@ -514,7 +507,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Neural Network
 - Niambi, Esteemed Speaker
 - Nick Fury, Agent of S.H.I.E.L.D.
-- Night Nurse, Healer of Heroes
 - Nightshade Seer
 - Nimble Obstructionist
 - Noctis, Heir Apparent
@@ -573,14 +565,11 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Prophecy
 - Providence of Night
 - Psychomancer
-- Puca's Covenant
 - Pull from Eternity
-- Puresteel Angel
 - Pyromancer's Gauntlet
 - Quandrix Cultivator
 - Qutrub Forayer
 - Radiant Kavu
-- Radiant Strike
 - Ragefire Hellkite
 - Rakdos Augermage
 - Rally the Troops
@@ -602,7 +591,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Restrain
 - Retaliate
 - Retraced Image
-- Reunion of the House
 - Revered Elder
 - Riddle of Lightning
 - Riffsweeper-Riftsweeper
@@ -635,13 +623,11 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Scent of Jasmine
 - Scent of Nightshade
 - Scientist Supreme of A.I.M.
-- Scrap Trawler
 - Scrap Welder
 - Seal of the Guildpact
 - Seasinger
 - Second Guess
 - Seedling Charm
-- Selective Obliteration
 - Selective Snare
 - Sentinel of Lost Lore
 - Serene Remembrance
@@ -696,7 +682,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Stroke of Luck
 - Strong Back
 - Strongarm Tactics
-- Surgical Extraction
 - Sweet-Gum Recluse
 - Tariel, Reckoner of Souls
 - Tato Farmer
@@ -729,7 +714,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Turn to Slag
 - Twisted Riddlekeeper
 - Tzaangor Shaman
-- Ulalek, Fused Atrocity
 - Ultimecia, Time Sorceress
 - Uncage the Menagerie
 - Uncle Istvan
@@ -766,7 +750,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Wallop
 - Wandermare
 - Warpath
-- Wash Away
 - Waste Not
 - Weathered Runestone
 - Weaver of Harmony
@@ -809,7 +792,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 2. Dropped intervening-if / gating condition (condition: null)  (564 cards)
+### 2. Dropped intervening-if / gating condition (condition: null)  (553 cards)
 
 **Signature.** Trigger/static/replacement/spell condition left null though Oracle has an 'if/while/as long as/unless' game-state gate; the effect resolves unconditionally (CR 603.4 / 608.2c).
 
@@ -898,7 +881,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Clockwork Servant
 - Clowning Around
 - Codespell Cleric
-- Colfenor's Urn
 - Collectigull
 - Command Mine
 - Command Power Plant
@@ -974,7 +956,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Fated Clash
 - Fear of Immobility
 - Feast of Blood
-- Feast of Worms
 - Feast on the Fallen
 - Feed the Infection
 - Festival
@@ -1024,7 +1005,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Grizzled Angler
 - Growing Detective
 - Grunn, the Lonely King
-- Gríma Wormtongue
 - Guardian Naga
 - Guardian Project
 - Guardian Sunmare
@@ -1179,12 +1159,10 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Peer Pressure
 - Pentarch Paladin
 - Perennial Gravewarden
-- Phelia, Exuberant Shepherd
 - Phyrexian Atlas
 - Pick Up the Pace
 - Pious Kitsune
 - Planar Collapse
-- Platinum Angel Avatar
 - Play with Fire
 - Polis Crusher
 - Portcullis
@@ -1274,7 +1252,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Spirit Mirror
 - Spirit of Resistance
 - Spiritual Sanctuary
-- Splitting the Powerstone
 - Stalwart Successor
 - Steel Exemplar
 - Stomping Slabs
@@ -1317,7 +1294,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Tsabo's Assassin
 - Tunnel Ignus
 - Twinning Glass
-- Typhoid Mary, Fractured
 - Ulamog's Despoiler
 - Ultra Magnus, Armored Carrier
 - Ultros, Obnoxious Octopus
@@ -1339,7 +1315,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Venom, Eddie Brock
 - Verity Circle
 - Vessel of the All-Consuming
-- Vesuvan Drifter
 - Visage of Bolas
 - Vision, Synthezoid Avenger
 - Visions of Beyond
@@ -1354,7 +1329,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Vulpine Harvester
 - Wakka, Devoted Guardian
 - Wall of Caltrops
-- Wall of Reverence
 - Wall of Shadows
 - Warchanter Skald
 - Wardens of the Cycle
@@ -1382,7 +1356,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 3. Anaphor bound to wrong referent  (393 cards)
+### 3. Anaphor bound to wrong referent  (379 cards)
 
 **Signature.** A pronoun/demonstrative ('it', 'that creature/player', 'them', 'they') resolves to the wrong slot (Self/Source/Controller/Any/ParentTarget) instead of the bound parent target, forwarded result, or triggering player (CR 608.2k). Includes the runtime half of the same defect class, where the referent slot is bound correctly but resolves to a STALE prior answer.
 
@@ -1433,7 +1407,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Braids's Frightful Return
 - Braids, Arisen Nightmare
 - Brain Maggot
-- Brainstealer Dragon
 - Breaking of the Fellowship
 - Bring the Ending
 - Bronze Bombshell
@@ -1448,7 +1421,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Chaos Warp
 - Chaotic Backlash
 - Citadel Siege
-- Citadel of Pain
 - Clamavus
 - Cleaving Reaper
 - Colossal Collision
@@ -1555,7 +1527,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Illuna, Apex of Wishes
 - Illusory Gains
 - Iridescent Drake
-- Iridian Maelstrom
 - Jaded Response
 - Jetsam
 - Join Forces
@@ -1588,7 +1559,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Lich-Knights' Conquest
 - Lie in Wait
 - Light of Judgment
-- Light-Paws, Emperor's Voice
 - Lightning Surge
 - Littjara
 - Loafing Giant
@@ -1639,9 +1609,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Ovika, Enigma Goliath
 - Owlbear Cub
 - Pact Weapon
-- Pact of the Serpent
 - Panther Habit
-- Parapet Thrasher
 - Pay Tribute to Me
 - Petra Sphinx
 - Petty Larceny
@@ -1668,7 +1636,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Retromancer
 - Rhystic Shield
 - Rime Chill
-- Ripples of Potential
 - Rotating Fireplace
 - Rush the Room
 - Samite Censer-Bearer
@@ -1703,12 +1670,10 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Slimy Aquarium
 - Snaremaster Sprite
 - So Tiny
-- Solar Blaze
 - Soul Scourge
 - Soul Seizer
 - Spark of Creativity
 - Spectacular Showdown
-- Spectral Grasp
 - Spellbane Centaur
 - Spellbound Dragon
 - Spellshift
@@ -1729,7 +1694,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Strixhaven Stadium
 - Stump Stomp
 - Stumpsquall Hydra
-- Sunspine Lynx
 - Super Intelligence
 - Teferi's Protection
 - Teleportal
@@ -1740,13 +1704,11 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - The Dogronmaster
 - The Hive
 - Thelonite Druid
-- Thorin, Mountain-king
 - Thryx, the Sudden Storm
 - Toluz, Clever Conductor
 - Tomik, Wielder of Law
 - Tourach's Canticle
 - Tranquil Frillback
-- Treasure Map
 - Trial of Agony
 - Tribal Forcemage
 - Tribal Unity
@@ -1781,12 +1743,10 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Winged Temple of Orazca
 - Wolf's Quarry
 - Zurgo Bellstriker
-- Zurgo, Thunder's Decree
-- Éowyn, Fearless Knight
 
 </details>
 
-### 4. Conjoined / chained second effect clause dropped  (373 cards)
+### 4. Conjoined / chained second effect clause dropped  (358 cards)
 
 **Signature.** A multi-clause effect ('X and Y' / 'then Z') emits only the first conjunct; sub_ability is null and the trailing imperative/effect chain is omitted.
 
@@ -1806,7 +1766,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Anavolver
 - Angel of Destiny
 - Armament of Nyx
-- Auxiliary Boosters
 - Azor's Gateway
 - Baba Lysaga, Night Witch
 - Bag Check
@@ -1825,7 +1784,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Chance for Glory
 - Chaos Mutation
 - Choco, Seeker of Paradise
-- Choose Your Demise
 - Circle of Power
 - Clandestine Meddler
 - Clockwork Fox
@@ -1848,9 +1806,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Deal Broker
 - Death to Our Enemies
 - Death-Mask Duplicant
-- Deathrender
 - Decimator Beetle
-- Dimir Keyrune
 - Disorder
 - Divine Purge
 - Dominating Licid
@@ -1877,7 +1833,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Escaped Shapeshifter
 - Essence Vortex
 - Eternal Flame
-- Ethereal Grasp
 - Exocrine
 - Expedition Lookout
 - Experimental Frenzy
@@ -1887,7 +1842,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Fearless Swashbuckler
 - Feast of Dreams
 - Feast of the Victorious Dead
-- Field-Tested Frying Pan
 - Filigree Vector
 - Firemind's Foresight
 - First Family
@@ -1905,7 +1859,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Goblin Ringleader
 - Goblin Swine-Rider
 - Goldmane Griffin
-- Grand Abolisher
 - Grave Defiler
 - Great Fang Chroniclers
 - Grim Captain's Call
@@ -1916,7 +1869,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Guildpact Greenwalker
 - Hail Storm
 - Haldir, Lórien Lieutenant
-- Hand to Hand
 - Harmonious Emergence
 - Heart of Bogardan
 - Heart-Shaped Herb
@@ -1936,7 +1888,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Invasive Maneuvers
 - Invoke Despair
 - Invoke Justice
-- Izzet Staticaster
 - Jet's Brainwashing
 - Jetfire, Air Guardian
 - Judgment Bolt
@@ -1946,7 +1897,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Kavu Titan
 - Keeper of Tresserhorn
 - Kheru Spellsnatcher
-- Killer
 - Kor Blademaster
 - Kor Castigator
 - Krovikan Vampire
@@ -1983,7 +1933,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - My Followers Ascend
 - My Tendrils Run Deep
 - My Wealth Will Bury You
-- Myrel, Shield of Argive
 - Need for Speed (Not the Odyssey One)
 - Neurok Transmuter
 - Next of Kin
@@ -2057,7 +2006,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Scourglass
 - Scriv, the Obligator
 - Seismic Wave
-- Sensational Spider-Man
 - Serendib Djinn
 - Serpent of the Pass
 - Serra Bestiary
@@ -2074,7 +2022,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Signaling Roar
 - Silver-Inlaid Dagger
 - Singularity Rupture
-- Sinister Strength
 - Skeletal Swarming
 - Slash the Ranks
 - Slinn Voda, the Rising Deep
@@ -2089,7 +2036,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Sparksmith
 - Spell Suck
 - Spelunking
-- Sphinx of Foresight
 - Spirit Water Revival
 - Splinter, Aging Champion
 - Spry and Mighty
@@ -2169,7 +2115,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 5. Dropped 'for each' / dynamic count collapsed to Fixed  (316 cards)
+### 5. Dropped 'for each' / dynamic count collapsed to Fixed  (309 cards)
 
 **Signature.** Effect quantity (count/amount/P-T) parses as Fixed(1)/constant instead of a dynamic QuantityExpr::Ref over a 'for each X' / 'that many' / 'equal to' clause; the multiplier is dropped.
 
@@ -2207,7 +2153,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - B-I-N-G-O
 - Behemoth of Vault 0
 - Biomantic Mastery
-- Birth of the Imperium
 - Black Hole
 - Blackmail
 - Blademane Baku
@@ -2241,7 +2186,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Commander's Insight
 - Concert Kaboomist
 - Conflagrate
-- Consuming Tide
 - Contagion Dispenser
 - Covetous Elegy
 - Dead Man's Chest
@@ -2258,7 +2202,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Drafna's Restoration
 - Dragonhawk, Fate's Tempest
 - Dragonscale General
-- Drakuseth, Maw of Flames
 - Dramatist's Puppet
 - Dust Elemental
 - Ellywick Tumblestrum
@@ -2325,7 +2268,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Killing Wave
 - Killmonger, Ruthless Usurper
 - Klaw, Sonic Subjugator
-- Knickknack Ouphe
 - Kodama of the Center Tree
 - Krav, the Unredeemed
 - Krumar Initiate
@@ -2419,7 +2361,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Rowan's Grim Search
 - Rushed Rebirth
 - Sage of Hours
-- Sage's Reverie
 - Sasaya's Essence
 - Say Its Name
 - Search for Glory
@@ -2462,7 +2403,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Tormented Thoughts
 - Treva, the Renewer
 - Ulasht, the Hate Seed
-- Umbris, Fear Manifest
 - Undead Sprinter
 - Unlucky Cabbage Merchant
 - Ursine Monstrosity
@@ -2476,7 +2416,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Vitalizing Cascade
 - Vivien's Stampede
 - Voda Sea Scavenger
-- Voice of Many
 - Waking the Trolls
 - Warden of the Grove
 - Wasp, Shrinking Savior
@@ -2496,7 +2435,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 6. Disjunctive (or-list) collapsed to first branch  (222 cards)
+### 6. Disjunctive (or-list) collapsed to first branch  (219 cards)
 
 **Signature.** An 'A or B (or C)' enumeration in a target/filter/cost/trigger/effect collapses to the first branch (or splits into a dangling Unknown); the OR/AnyOf union is never built.
 
@@ -2651,10 +2590,8 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Ornery Goblin
 - Overgrown Pest
 - Overlord of the Balemurk
-- Paladin Danse, Steel Maverick
 - Palazzo Archers
 - Parnesse, the Subtle Brush
-- Pestilent Spirit
 - Planeswalker's Mischief
 - Price of Betrayal
 - Purphoros, Bronze-Blooded
@@ -2706,7 +2643,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Tinfoil Helm
 - Track Down
 - Training Compound
-- Traveling Chocobo
 - Umara Mystic
 - Umara Wizard
 - Underground Sea
@@ -2731,7 +2667,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 7. Wrong / dropped zone parameters on zone-change effect  (206 cards)
+### 7. Wrong / dropped zone parameters on zone-change effect  (195 cards)
 
 **Signature.** ChangeZone/ChangeZoneAll/Dig uses the wrong origin/destination zone, drops a count, inverts hand↔library, defaults origin to Exile, or omits a graveyard/owner-library routing.
 
@@ -2766,7 +2702,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Celestus Sanctifier
 - Cherished Hatchling
 - Clay Revenant
-- Collected Conjuring
 - Cosmic Cube
 - Curse of Oblivion
 - Cybership
@@ -2784,7 +2719,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Dwarven Armory
 - Dwarven Strike Force
 - Echo of Eons
-- Elemental Teachings
 - Encroaching Mycosynth
 - Endless Detour
 - Enlistment Officer
@@ -2801,14 +2735,10 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Fool's Demise
 - Foresight
 - Fortune Teller's Talent
-- Fortune's Favor
-- Frenetic Sliver
-- From Father to Son
 - Frontier Explorer
 - Gadget Technician
 - Gale, Waterdeep Prodigy
 - Galvanic Blast
-- Garna, the Bloodflame
 - Geist of Regret
 - Glimmer Seeker
 - Glimpse the Impossible
@@ -2820,7 +2750,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Haunted Angel
 - Hazardroot Herbalist
 - Hellkite Courser
-- Hildibrand Manderville
 - Hinder
 - Holy Avenger
 - Hurkyl's Recall
@@ -2848,11 +2777,9 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Merchant of Many Hats
 - Merfolk Wayfinder
 - Mikey & Don, Party Planners
-- Mission Briefing
 - Moment of Truth
 - Moonlight Bargain
 - Moonring Mirror
-- Mosswood Dreadknight
 - Munda, Ambush Leader
 - Muse Vortex
 - Nael, Avizoa Aeronaut
@@ -2876,7 +2803,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Prismatic Undercurrents
 - Purging Scythe
 - Radagast the Brown
-- Ransack
 - Realms Uncharted
 - Reins of the Vinesteed
 - Reset
@@ -2885,7 +2811,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - River Song's Diary
 - Rohirrim Chargers
 - Rory Williams
-- Saheeli's Directive
 - Scaled Destruction
 - Scholar of New Horizons
 - Season of the Witch
@@ -2914,6 +2839,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - The Five Doctors
 - The Moonbase
 - The Spot, Living Portal
+- The War in Heaven — Chapter III drops the requirement that targets be creature cards in your graveyard. The return instruction defaults to a battlefield origin.
 - Thought Dissector
 - Threats Undetected
 - Tidal Courier
@@ -2929,7 +2855,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Vampire Charmseeker
 - Vault 101: Birthday Party
 - Vaultborn Tyrant
-- Verdant Crescendo
 - Verdant Mastery
 - Verdant Rejuvenation
 - Viewpoint Synchronization
@@ -2948,7 +2873,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 8. Additional / alternative casting cost dropped  (205 cards)
+### 8. Additional / alternative casting cost dropped  (204 cards)
 
 **Signature.** Spell ability cost is null; an 'As an additional cost' / 'rather than pay its mana cost' / pitch / disjunctive cost clause is not parsed onto the ability.
 
@@ -3090,7 +3015,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Outbreak
 - Patrician's Scorn
 - Phyrexian Purge
-- Plumb the Forbidden
 - Plunderer's Prize
 - Powerstone Fracture
 - Processor Assault
@@ -3164,7 +3088,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 9. Wrong player/controller scope (You where Opponent/Scoped/Target/Defending needed)  (176 cards)
+### 9. Wrong player/controller scope (You where Opponent/Scoped/Target/Defending needed)  (170 cards)
 
 **Signature.** Effect recipient / filter controller / chooser uses You/Controller where Opponent/TargetPlayer/ScopedPlayer/DefendingPlayer is required, or per-player fan-out is dropped.
 
@@ -3181,7 +3105,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Acorn Catapult
 - Aether Syphon
 - Aggravate
-- Aku Djinn
 - Alora, Cheerful Thief
 - Alpha Brawl
 - Ashiok, Sculptor of Fears
@@ -3203,7 +3126,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Creeping Dread
 - Crow Scarer
 - Cruel Fate
-- Curator of Destinies
 - Dark Intimations
 - Deluxe Dragster
 - Demolition Field
@@ -3214,7 +3136,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Diaochan, Artful Beauty
 - Dictate of Erebos
 - Din of the Fireherd
-- Domestication
 - Dong Zhou, the Tyrant
 - Drach'Nyen
 - Dragon's Eye Savants
@@ -3257,7 +3178,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Infernal Offering
 - Inferno of the Star Mounts
 - Intrude on the Mind
-- Inzerva, Master of Insights
 - Kitt Kanto, Mayhem Diva
 - Kogla, the Titan Ape
 - Kraven the Hunter
@@ -3265,7 +3185,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Lembas
 - Liliana's Indignation
 - Liliana's Triumph
-- Lobelia, Defender of Bag End
 - Lord of Tresserhorn
 - Lozhan, Dragons' Legacy
 - Lyla, Holographic Assistant
@@ -3345,13 +3264,12 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Visions of Dread
 - Vohar, Vodalian Desecrator
 - Voracious Fell Beast
-- Walking Sponge
 - Wrong Turn
 - Yosei, the Morning Star
 
 </details>
 
-### 10. Trigger event/mode unrecognized → Unknown  (162 cards)
+### 10. Trigger event/mode unrecognized → Unknown  (159 cards)
 
 **Signature.** TriggerMode parses as Unknown(text); the event/subject combinator (state-trigger, taps-for-mana, becomes-blocked, keyword-action, loyalty-activated, die-roll) doesn't recognize the phrasing so the trigger never fires.
 
@@ -3442,7 +3360,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Marvel Boy, Noh-Varr
 - Mistmoon Griffin
 - Mob Mentality
-- Molten Lavamancer
 - Monoxa, Midway Manager
 - Ms. Marvel, Elastic Ally
 - Mul Daya Channelers
@@ -3468,7 +3385,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Righteous Indignation
 - Roots of Life
 - Rowan's Talent
-- Runescale Stormbrood
 - Samite Ministration
 - Scythe of the Wretched
 - Selfless Squire
@@ -3512,7 +3428,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Virtual Assistant
 - Vizier of the Anointed
 - Volo, Guide to Monsters
-- Voltaic Visionary
 - War Historian
 - Warden of the Beyond
 - White Scarab
@@ -3524,7 +3439,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 11. Replacement / prevention / 'instead' effect mis-modeled  (150 cards)
+### 11. Replacement / prevention / 'instead' effect mis-modeled  (145 cards)
 
 **Signature.** A continuous replacement / damage-prevention / redirection clause (CR 614/615) is emitted as a one-shot Spell or unconditional sequential sibling, dropping the 'instead'/replacement semantics or the source/recipient filter.
 
@@ -3553,7 +3468,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Betrayal at the Vault
 - Bloatfly Swarm
 - Chains of Mephistopheles
-- Chameleon Blur
 - Channel Harm
 - Charm Peddler
 - Circle of Protection: Art
@@ -3569,14 +3483,11 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Divine Presence
 - Don't Blink
 - Flaying Tendrils
-- Forbidden Crypt
 - Forethought Amulet
 - Forfend
 - Forgotten Cellar
-- Frenzied Baloth
 - Frontline Strategist
 - Fylgja
-- Genesis Wave
 - Ghosts of the Innocent
 - Gift of Growth
 - Gleemax
@@ -3597,7 +3508,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Leeching Licid
 - Lidless Gaze
 - Liesa, Forgotten Archangel
-- Lightning, Army of One
 - Liliana's Other Contract
 - Lyzolda, the Blood Witch Avatar
 - Magma Pummeler
@@ -3685,7 +3595,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 12. Modal 'choose one/N' parsed as independent abilities  (131 cards)
+### 12. Modal 'choose one/N' parsed as independent abilities  (128 cards)
 
 **Signature.** Modal header (Choose one/two/one-or-both) not detected; bullet modes emitted as flat independent Spell abilities with no ChooseOneOf/Modal wrapper, so all modes resolve.
 
@@ -3790,7 +3700,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Lunar Avenger
 - Mercurial Transformation
 - Molten Collapse
-- Nasty End
 - Nature's Blessing
 - Ojutai's Command
 - Ooze Flux
@@ -3814,7 +3723,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Saheeli's Artistry
 - Sarkhan, the Dragonspeaker
 - Scour for Scrap
-- Season of Gathering
 - See Double
 - Settle Beyond Reality
 - Shifting Ceratops
@@ -3833,7 +3741,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Trial and Error
 - Trystan's Command
 - Tundra Kavu
-- Typhoid Mary, Fractured
 - Umbral Juke
 - Umezawa's Charm
 - Unite the Coalition
@@ -3982,7 +3889,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 14. Granted/quoted ability or continuous modification dropped  (91 cards)
+### 14. Granted/quoted ability or continuous modification dropped  (88 cards)
 
 **Signature.** A static-grant modification list omits a granted activated/triggered ability, keyword, color, subtype, or P/T conjunct that the Oracle conjoins ('is a … with "<ability>"', 'and has flying').
 
@@ -4005,7 +3912,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Conspicuous Snoop
 - Dan Lewis
 - Deadeye Navigator
-- Disciple of Kangee
 - Display of Dominance
 - Dog Umbra
 - Dollhouse of Horrors
@@ -4020,7 +3926,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Gibbering Hyenas
 - Gift of the Deity
 - Goddric, Cloaked Reveler
-- Grave Servitude
 - Henrika, Infernal Seer
 - Hold for Ransom
 - Hunting Wilds
@@ -4061,7 +3966,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - True-Faith Censer
 - U.S.Agent, John Walker
 - Ultima, Origin of Oblivion
-- Ultimate Spider-Man
 - Unable to Scream
 - Uncontrolled Infestation
 - Unexpected Potential
@@ -4084,11 +3988,11 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 15. Multi-target / 'up to N' optionality or count dropped  (78 cards)
+### 15. Multi-target / 'up to N' optionality or count dropped  (74 cards)
 
 **Signature.** MultiTargetSpec / 'up to one/two target' optionality dropped to a mandatory single Typed target (or collapsed into DamageAll), losing the multi_target / up_to slot and per-target distinctness.
 
-**Fix hint.** parser/oracle_effect/lower.rs `apply_optional_target_fixup` + `imperative.rs` Attach host capture — preserve MultiTargetSpec / optional_targeting; lift the detector exclusions (DealDamage, Transform, Any-target, Token, Counter, MoveCounters, BecomeCopy, CopySpell) as each resolver grows a declined-target no-op
+**Fix hint.** parser/oracle_effect/lower.rs `apply_optional_target_fixup` + `imperative.rs` Attach host capture — preserve MultiTargetSpec / optional_targeting; lift the detector exclusions (Transform, Any-target, Token, Counter, MoveCounters, BecomeCopy, CopySpell) as each resolver grows a declined-target no-op
 
 **Status (2026-10-18).** Partially closed by the clause-level optional-count fixup. Residual classes: `Effect::DealDamage`
 (a declined damage continuation inherits the previous segment's player target through `inherited_parent_occurrences`),
@@ -4097,7 +4001,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 (no count field), `Effect::MoveCounters` (engine arms read only the ability flag), `Effect::BecomeCopy` (empty-source
 `MissingParam`), and `Effect::CopySpell` (zero-target decline copies the top of the stack); attachment-operand
 optionality and the Attach per-operand minimum are separate follow-ups; cards whose clauses remain unsupported stay
-listed; Capricious Efreet (mandatory first target), Time Spiral (no "target"), and Kaya, Ghost Assassin (SelfRef head)
+listed; Capricious Efreet (mandatory first target) and Kaya, Ghost Assassin (SelfRef head)
 are outside the detector's class.
 
 <details><summary>Cards</summary>
@@ -4121,7 +4025,6 @@ are outside the detector's class.
 - Clattering Augur
 - Cleansing Meditation
 - Comet Storm
-- Conduct Electricity
 - Conjurer's Bauble
 - Fire Juggler
 - Gravegouger
@@ -4152,7 +4055,6 @@ are outside the detector's class.
 - Put Away
 - Raff, Weatherlight Stalwart
 - Raiding Party
-- Rakdos Firewheeler
 - Razorgrass Invoker
 - Reconstruct History
 - Redeem
@@ -4176,13 +4078,12 @@ are outside the detector's class.
 - The Triumph of Anax
 - Thousand Moons Smithy
 - Tidal Terror
-- Time Spiral
 - Venom Blast
 - Wand of Vertebrae
 
 </details>
 
-### 16. Keyword payload / multiplicity / mis-tokenization  (80 cards)
+### 16. Keyword payload / multiplicity / mis-tokenization  (77 cards)
 
 **Signature.** A keyword cost or discriminant is wrong (ward life cost as {0}, devour type hardcoded, multi-kicker merged, protection color stored on CardType axis), a keyword is deduped, or a flavor ability-word label is read as a keyword.
 
@@ -4225,7 +4126,6 @@ are outside the detector's class.
 - Emrakul, the World Anew
 - Encase in Ice
 - Evil's Thrall
-- Expel the Interlopers (forward)
 - Extinction
 - Extinction Event
 - Fascist Art Director
@@ -4251,16 +4151,13 @@ are outside the detector's class.
 - Nahiri, Storm of Stone
 - Necravolver
 - Nightscape Battlemage
-- Quilled Greatwurm
 - Rakavolver
 - Really Epic Punch
 - Rebbec, Architect of Ascension
-- Samite Elder
 - Stave Off
 - Stormscape Master
 - Story Circle
 - Tetsuo Umezawa
-- The Aetherspark
 - The Serpent Society
 - Thor Odinson
 - Urborg Scavengers
@@ -4273,7 +4170,7 @@ are outside the detector's class.
 
 </details>
 
-### 17. Copy 'except' / additional-modification clause dropped  (79 cards)
+### 17. Copy 'except' / additional-modification clause dropped  (77 cards)
 
 **Signature.** Copy-spell/animate/token-copy drops the 'except it's X' / 'with <ability>' override (P/T, keyword, type, supertype, non-legendary, retarget) from the copy.
 
@@ -4306,7 +4203,6 @@ are outside the detector's class.
 - Higher Level Zone Monster
 - Honored Hydra
 - Hulking Metamorph
-- Hulkling, Young Avenger
 - Idol of False Gods
 - Imposter Mech
 - Imprisoned in the Moon
@@ -4331,7 +4227,6 @@ are outside the detector's class.
 - Rebuild the City
 - Saheeli, the Sun's Brilliance
 - Sakashima's Student
-- Sauron's Ransom
 - Scrambleverse
 - Sea Gate Stormcaller
 - Snickering Squirrel
@@ -4363,7 +4258,7 @@ are outside the detector's class.
 
 </details>
 
-### 18. Subtype / type-change modification malformed or dropped  (78 cards)
+### 18. Subtype / type-change modification malformed or dropped  (73 cards)
 
 **Signature.** A subtype is missing from SUBTYPES (silently discarded), singularized wrongly, a state/type word is mis-encoded as a Subtype, or a 'becomes/is a [color][type]' modification drops the color/subtype/P-T piece.
 
@@ -4376,9 +4271,7 @@ are outside the detector's class.
 - Beluna Grandsquall
 - Black Lotus Lounge
 - Blex, Vexing Pest
-- Brood Birthing
 - Builder's Blessing
-- Cast Through Time
 - Caught in the Crossfire
 - Champion of Wits
 - Citizen V, Helmut Zemo
@@ -4402,7 +4295,6 @@ are outside the detector's class.
 - Halsin, Emerald Archdruid
 - Hazezon Tamar
 - Hazezon, Shaper of Sand
-- Heartflame Duelist
 - Hulk, Strongest There Is
 - Ichthyomorphosis
 - Invisible Woman, Sue Storm
@@ -4412,14 +4304,12 @@ are outside the detector's class.
 - Kaya, Intangible Slayer
 - Lavabrink Venturer
 - Leonardo da Vinci
-- Lord of the Nazgûl
 - Lush Growth
 - Myojin of Roaring Blades
 - Nyx Herald
 - Ooze Spill
 - Origin of the Avengers
 - Paired Tactician
-- Radiant Scrollwielder
 - Sagrada Familiar
 - Sand Scout
 - Sceptre of Eternal Glory
@@ -4518,7 +4408,7 @@ are outside the detector's class.
 
 </details>
 
-### 20. Damage subject/recipient set incomplete  (70 cards)
+### 20. Damage subject/recipient set incomplete  (66 cards)
 
 **Signature.** A DealDamage/DamageDone clause drops a second source/recipient, the 'and each creature/planeswalker they control' sweep, a Battle target, or a 'shares a color' radiance expansion.
 
@@ -4545,7 +4435,6 @@ are outside the detector's class.
 - Cerebral Eruption
 - Chandra Nalaar
 - Chandra's Flame Wave
-- Chandra's Fury
 - Chandra, Bold Pyromancer
 - Chandra, Fire of Kaladesh
 - Chandra, Flame's Fury
@@ -4553,7 +4442,6 @@ are outside the detector's class.
 - Cleansing Beam
 - Collective Voyage
 - Dispense Justice
-- Durkwood Tracker
 - Duty Beyond Death
 - Dwarven Catapult
 - Dwarven Driller
@@ -4564,7 +4452,6 @@ are outside the detector's class.
 - Incite Hysteria
 - Knollspine Dragon
 - Korvold and the Noble Thief
-- Malignus
 - Mana Vapors
 - Martyr's Cause
 - Martyrdom
@@ -4659,7 +4546,7 @@ are outside the detector's class.
 
 </details>
 
-### 23. Effect modeled with structurally wrong variant / ability class  (49 cards)
+### 23. Effect modeled with structurally wrong variant / ability class  (45 cards)
 
 **Signature.** A clause is lowered to the wrong AST shape: continuous static as one-shot Spell, replacement as static, single-target vs PumpAll, RevealHand vs library look, Bounce vs ChangeZone, or other categorical mismatch.
 
@@ -4680,18 +4567,15 @@ are outside the detector's class.
 - Dreamshaper Shaman
 - Geistlight Snare
 - Gifts Ungiven
-- Goblin Archaeologist
 - Into the Fray
 - Jhoira's Familiar
 - Kraken of the Straits
 - Leonardo, Sewer Samurai
-- Leyline of Punishment
 - Mental Modulation
 - Nighthowler
 - Nissa, Who Shakes the World
 - Noble Quarry
 - Ogre Shaman
-- Optimus Prime, Hero
 - Oriss, Samite Guardian
 - Page, Loose Leaf
 - Panoptic Projektor
@@ -4703,7 +4587,6 @@ are outside the detector's class.
 - Possessed Aven
 - Possessed Barbarian
 - Prop Room
-- Prophet of Kruphix
 - Protector of the Wastes
 - Psychic Network
 - Pyromancy
@@ -4760,7 +4643,7 @@ are outside the detector's class.
 
 </details>
 
-### 25. Wrong / dropped effect duration  (19 cards)
+### 25. Wrong / dropped effect duration  (16 cards)
 
 **Signature.** Effect duration is wrong (UntilEndOfTurn where permanent/until-event/two-turn needed, or a spurious expiry added), or a 'until <state change>' delayed-return is dropped.
 
@@ -4771,14 +4654,11 @@ are outside the detector's class.
 - Elvish Bard
 - Enkira, Hostile Scavenger
 - Etched Oracle Avatar
-- Excruciator
 - Faerie Conclave
-- Faith's Reward
 - Ferris Wheel
 - Firja's Retribution
 - Fraying Sanity
 - Glorious End
-- Golden Guardian
 - Monoist Gravliner
 - Mythos of Vadrok
 - Nezumi Ronin
@@ -4820,7 +4700,7 @@ are outside the detector's class.
 
 </details>
 
-### 27. Cross-target group / shared-quality constraint dropped  (12 cards)
+### 27. Cross-target group / shared-quality constraint dropped  (10 cards)
 
 **Signature.** A multi-target group constraint ('from a single graveyard', 'with different names', same controller, parity) is not carried; the FilterProp/SharedQuality linkage is missing.
 
@@ -4828,10 +4708,8 @@ are outside the detector's class.
 
 <details><summary>Cards</summary>
 
-- Cannibalize
 - Desecrate Reality
 - Echoing Echo
-- Eerie Ultimatum
 - Rain of Riches
 - Rashmi, Eternities Crafter
 - Soundwave, Superior Captain
@@ -4864,7 +4742,7 @@ are outside the detector's class.
 
 </details>
 
-### 30. Token/named-card name corrupted by normalization or overrun  (7 cards)
+### 30. Token/named-card name corrupted by normalization or overrun  (5 cards)
 
 **Signature.** A quoted/literal card name is rewritten by '~' self-reference normalization, an 'or'-list of names isn't split, a zone phrase is absorbed into the name, or trailing punctuation is left on a list option.
 
@@ -4875,8 +4753,6 @@ are outside the detector's class.
 - Hecatomb
 - Thran Golem
 - Thrasta, Tempest's Roar
-- Wrathful Raptors
-- Wrathful Red Dragon
 - Zenos yae Galvus
 - capital offense
 
