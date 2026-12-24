@@ -1,6 +1,8 @@
 use serde::Serialize;
 
-use crate::game::game_object::{ExileSupplier, LinkedAbilitySource};
+use crate::game::game_object::{
+    CharacteristicTriggerSlot, ExileSupplier, LinkedAbilitySource, PairedExileSupplier,
+};
 use crate::types::ability::{AbilityProvenance, Duration, ResolvedAbility};
 use crate::types::game_state::{
     ExileLink, ExileLinkKind, ExiledStopInput, GameState, LibrarySearchDeliveryResume,
@@ -13,6 +15,7 @@ use crate::types::zones::Zone;
 
 const LINKED_EXILE_CONSUMER_TAGS: &[&str] = &[
     "ExiledBySource",
+    "ExiledWithSource",
     "CardsExiledBySource",
     "OwnersOfCardsExiledBySource",
     "ChoiceAmongExiledColors",
@@ -45,7 +48,8 @@ pub(crate) fn should_track_exiled_by_source(
     source_id: ObjectId,
     ability: &ResolvedAbility,
 ) -> bool {
-    ability_contains_linked_exile_consumer(ability)
+    printed_exile_supplier(state, source_id, ability).is_some()
+        || ability_contains_linked_exile_consumer(ability)
         || source_is_linked_exile_consumer(state, source_id)
 }
 
@@ -310,6 +314,49 @@ pub(crate) fn tracked_exile_of_acting_incarnation(
             .any(|snap| snap.exiled_id == exiled_id)
 }
 
+/// CR 400.7 + CR 607.2a: Capture the paired suppliers while this exact card
+/// occurrence is still in exile. Live links are pruned on departure. LKI
+/// snapshots also check the card's incarnation before contributing.
+pub(super) fn paired_suppliers_for_play(
+    state: &GameState,
+    object_id: ObjectId,
+    origin: Zone,
+) -> Vec<LinkedAbilitySource> {
+    if origin != Zone::Exile
+        || !state
+            .objects
+            .get(&object_id)
+            .is_some_and(|obj| obj.zone == Zone::Exile && obj.is_represented_by_a_card())
+    {
+        return Vec::new();
+    }
+
+    let live = state
+        .exile_links
+        .iter()
+        .filter(|link| link.exiled_id == object_id)
+        .map(|link| link.supplier);
+    let mut departed: Vec<_> = state.linked_exile_lki.iter().collect();
+    departed.sort_by_key(|(source, _)| **source);
+    let snapshots = departed
+        .into_iter()
+        .flat_map(|(_, piles)| piles)
+        .flat_map(|pile| &pile.snapshot)
+        .filter(|entry| entry.exiled_id == object_id && entry.is_still_exiled(state))
+        .map(|entry| entry.supplier);
+
+    let mut suppliers = Vec::new();
+    for supplier in live.chain(snapshots).flatten() {
+        let ExileSupplier::Paired(pair) = supplier else {
+            continue;
+        };
+        if !suppliers.contains(&pair.pair) {
+            suppliers.push(pair.pair);
+        }
+    }
+    suppliers
+}
+
 /// CR 607.2a: `exiled_id` as an entry of a "cards exiled with" pile, or `None`
 /// when it is not in exile.
 pub(crate) fn exiled_card_snapshot(
@@ -492,31 +539,47 @@ fn record_departed_linked_exile(
     let Some(snapshot) = exiled_card_snapshot(state, exiled_id, supplier) else {
         return false;
     };
-    let entries = state.linked_exile_lki.entry(source_id).or_default();
-    match entries.iter_mut().find(|lki| lki.admits(creator)) {
-        // CR 400.7: a card exiled again is a new object, so it is recorded even
-        // when an earlier incarnation of it is already in the pile (readers drop
-        // that stale entry).
-        Some(lki)
-            if lki.snapshot.iter().any(|snap| {
-                snap.exiled_id == snapshot.exiled_id && snap.incarnation == snapshot.incarnation
-            }) =>
-        {
-            false
+    // CR 400.7 + CR 607.2a: a printed producer writes to its own departure
+    // even when a previous departure record also admits it as a successor.
+    let exact = matches!(
+        supplier,
+        Some(ExileSupplier::Paired(PairedExileSupplier {
+            slot: Some(_),
+            ..
+        }))
+    );
+    crate::game::triggers::rewrite_linked_exile_lki(state, source_id, |entries| {
+        match entries.iter_mut().find(|lki| {
+            if exact {
+                lki.departed == creator
+            } else {
+                lki.admits(creator)
+            }
+        }) {
+            // CR 400.7: a card exiled again is a new object, so it is recorded even
+            // when an earlier incarnation of it is already in the pile (readers drop
+            // that stale entry).
+            Some(lki)
+                if lki.snapshot.iter().any(|snap| {
+                    snap.exiled_id == snapshot.exiled_id && snap.incarnation == snapshot.incarnation
+                }) =>
+            {
+                false
+            }
+            Some(lki) => {
+                lki.snapshot.push(snapshot);
+                true
+            }
+            None => {
+                entries.push(LinkedExileLki {
+                    departed: creator,
+                    successor: creator,
+                    snapshot: vec![snapshot],
+                });
+                true
+            }
         }
-        Some(lki) => {
-            lki.snapshot.push(snapshot);
-            true
-        }
-        None => {
-            entries.push(LinkedExileLki {
-                departed: creator,
-                successor: creator,
-                snapshot: vec![snapshot],
-            });
-            true
-        }
-    }
+    })
 }
 
 /// The dedupe/upgrade body of [`push_with_kind`]. Returns `true` only when a
@@ -566,6 +629,39 @@ pub(crate) fn linked_exile_incarnation(state: &GameState, source_id: ObjectId) -
         .or_else(|| state.objects.get(&source_id).map(|obj| obj.incarnation))
 }
 
+/// CR 607.2a + CR 607.5: a printed exile instruction keeps its own
+/// characteristic occurrence through copies, choices and source departure.
+fn printed_exile_supplier(
+    state: &GameState,
+    source_id: ObjectId,
+    ability: &ResolvedAbility,
+) -> Option<PairedExileSupplier> {
+    if ability.linked_exile_role != Some(crate::types::ability::LinkedExileRole::Supplier) {
+        return None;
+    }
+    let definition = ability.trigger_definition_ref.as_ref()?;
+    let creator = ability.source_ref(state)?;
+    let provenance = definition.occurrence.provenance()?;
+    if creator.object_id != source_id
+        || definition.source != creator
+        || Some(provenance) != ability.source_ability_provenance()
+    {
+        return None;
+    }
+    let AbilityProvenance::Characteristic(characteristic_set) = provenance else {
+        return None;
+    };
+    Some(PairedExileSupplier {
+        pair: LinkedAbilitySource {
+            creator,
+            characteristic_set,
+        },
+        slot: Some(CharacteristicTriggerSlot::from_occurrence(
+            &definition.occurrence,
+        )?),
+    })
+}
+
 /// CR 607.1 + CR 607.2a + CR 607.5 + CR 113.7a: attribution of a resolving
 /// ability of `source_id`. A characteristic ability carries the incarnation
 /// that put it on the stack and its copiable set; a granted ability is foreign
@@ -586,17 +682,87 @@ pub(crate) fn resolving_exile_supplier(
         | StackEntryKind::KeywordAction { .. }
         | StackEntryKind::CombatDamage { .. } => return None,
     };
+    if matches!(entry.kind, StackEntryKind::TriggeredAbility { .. }) {
+        if let Some(supplier) = printed_exile_supplier(state, source_id, ability) {
+            return Some(ExileSupplier::Paired(supplier));
+        }
+    }
     match ability.source_ability_provenance()? {
         // CR 400.7 + CR 113.7a: the push-time capture names the object that
         // put the ability on the stack even after it changed zones.
-        AbilityProvenance::Characteristic(characteristic_set) => {
-            Some(ExileSupplier::Paired(LinkedAbilitySource {
+        AbilityProvenance::Characteristic(characteristic_set) => Some(ExileSupplier::Paired(
+            LinkedAbilitySource {
                 creator: ability.source_ref(state)?,
                 characteristic_set,
-            }))
-        }
+            }
+            .into(),
+        )),
         AbilityProvenance::Granted => Some(ExileSupplier::Granted),
     }
+}
+
+/// CR 607.2a: A permission supplied by the object's characteristic activated
+/// or triggered exile instructions reads that incarnation and characteristic set.
+/// This identifies the printed set, so all its exile suppliers share the pair.
+/// CR 607.2b: a permission on an object whose pile comes from a replacement
+/// effect (Valgavoth, Terror Eater) is linked to that replacement instead. This
+/// reader returns `None` for it, which leaves it on the engine's existing
+/// source-wide lookup.
+pub(crate) fn characteristic_exile_permission_reader(
+    obj: &crate::game::GameObject,
+) -> Option<ExileSupplier> {
+    use crate::types::ability::{AbilityDefinition, AbilityKind, AbilityProvenance, Effect};
+    use crate::types::ability_visit::{visit_ability_def_scoped, ResolutionScope};
+    use crate::types::identifiers::ObjectIncarnationRef;
+    use std::ops::ControlFlow;
+
+    fn exiles(ability: &AbilityDefinition) -> bool {
+        visit_ability_def_scoped(ability, ResolutionScope::OwnResolutionOnly, &mut |effect| {
+            match effect {
+                Effect::ChangeZone {
+                    destination: Zone::Exile,
+                    ..
+                }
+                | Effect::ChangeZoneAll {
+                    destination: Zone::Exile,
+                    ..
+                }
+                | Effect::ExileTop { .. } => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        })
+        .is_break()
+    }
+
+    // CR 607.5 + CR 707.2: read the live abilities of the current copiable
+    // set (a copy's are the copied ones); layer-6 grants (CR 613.1f) never
+    // supply this reader.
+    let characteristic = AbilityProvenance::Characteristic(obj.characteristic_set());
+    let has_supplier = obj
+        .abilities
+        .iter()
+        .enumerate()
+        .filter(|(index, ability)| {
+            ability.kind == AbilityKind::Activated
+                && obj.activated_ability_provenance(*index) == characteristic
+        })
+        .map(|(_, ability)| ability)
+        .chain(
+            obj.trigger_definitions
+                .iter_all()
+                .filter(|entry| entry.occurrence.provenance() == Some(characteristic))
+                .filter_map(|entry| entry.definition.execute.as_deref()),
+        )
+        .any(exiles);
+    has_supplier.then(|| {
+        ExileSupplier::Paired(
+            LinkedAbilitySource {
+                creator: ObjectIncarnationRef::of(obj.id, obj.incarnation),
+                characteristic_set: obj.characteristic_set(),
+            }
+            .into(),
+        )
+    })
 }
 
 /// CR 607.1d + CR 607.2a + CR 114.4: a card exiled by an object is also
@@ -620,7 +786,7 @@ fn mirror_link_to_linked_emblems(state: &mut GameState, exiled_id: ObjectId, sou
         .filter(|id| {
             state.objects.get(id).is_some_and(|obj| {
                 obj.is_emblem
-                    && obj.linked_ability_source == Some(supplier)
+                    && obj.linked_ability_source == Some(supplier.pair)
                     && source_contains_linked_exile_consumer(obj)
             })
         })
@@ -696,14 +862,9 @@ pub(crate) fn record_exiling_player(state: &mut GameState, exiled_id: ObjectId, 
 fn expire_until_source_exiles_another_card_durations(state: &mut GameState, source_id: ObjectId) {
     expire_source_exile_linked_casting_permissions(state, source_id);
 
-    let before = state.transient_continuous_effects.len();
-    state.transient_continuous_effects.retain(|effect| {
-        !(effect.duration == Duration::UntilSourceExilesAnotherCard
-            && effect.source_id == source_id)
+    state.retire_and_journal_continuous_effects(|_, effect| {
+        effect.duration == Duration::UntilSourceExilesAnotherCard && effect.source_id == source_id
     });
-    if state.transient_continuous_effects.len() != before {
-        state.layers_dirty.mark_full();
-    }
 }
 
 /// Removes every casting permission whose duration lasts until `source_id`
@@ -992,6 +1153,7 @@ mod tests {
         let play_grant = exiled(
             "Play grant",
             CastingPermission::PlayFromExile {
+                graveyard_replacement: None,
                 provenance: crate::types::ability::PlayFromExileProvenance::Impulse,
                 mode: crate::types::ability::CardPlayMode::Play,
                 duration: Duration::UntilSourceExilesAnotherCard,
@@ -999,6 +1161,7 @@ mod tests {
                 frequency: CastFrequency::Unlimited,
                 source_id: Some(source),
                 invalidation: None,
+                source_name: None,
                 exiled_by_ability_controller: Some(PlayerId(0)),
                 mana_spend_permission: None,
                 card_filter: None,
@@ -1008,6 +1171,7 @@ mod tests {
                 alt_ability_cost: None,
                 without_paying_mana_cost: false,
                 land_enter_tapped: EtbTapState::Unspecified,
+                play_window: None,
             },
         );
         let alt_ability_cost = exiled(
@@ -1173,12 +1337,14 @@ mod tests {
 
     fn play_from_exile_permission(duration: Duration, source_id: ObjectId) -> CastingPermission {
         CastingPermission::PlayFromExile {
+            graveyard_replacement: None,
             provenance: crate::types::ability::PlayFromExileProvenance::Impulse,
             mode: crate::types::ability::CardPlayMode::Play,
             duration,
             granted_to: PlayerId(0),
             frequency: CastFrequency::Unlimited,
             source_id: Some(source_id),
+            source_name: None,
             exiled_by_ability_controller: None,
             mana_spend_permission: None,
             card_filter: None,
@@ -1189,6 +1355,7 @@ mod tests {
             without_paying_mana_cost: false,
             land_enter_tapped: EtbTapState::Unspecified,
             invalidation: None,
+            play_window: None,
         }
     }
 
@@ -1374,7 +1541,9 @@ mod tests {
                 enters_blocking: None,
                 name: "Illusion".to_string(),
                 power: crate::types::ability::PtValue::Quantity(QuantityExpr::Ref {
-                    qty: QuantityRef::CardsExiledBySource,
+                    qty: QuantityRef::CardsExiledBySource {
+                        card_types: Vec::new(),
+                    },
                 }),
                 toughness: crate::types::ability::PtValue::Quantity(QuantityExpr::Fixed {
                     value: 1,
@@ -1998,6 +2167,7 @@ mod tests {
                 description: None,
                 source_name: String::new(),
                 subject_match_count: None,
+                damage_total: None,
                 die_result: None,
                 provenance: None,
             },
@@ -2284,9 +2454,9 @@ mod tests {
         state.objects.get_mut(&source).unwrap().incarnation = 5;
         assert!(matches!(
             resolving_exile_supplier(&state, source),
-            Some(ExileSupplier::Paired(LinkedAbilitySource {
-                creator,
-                characteristic_set: CharacteristicSetRef::Own,
+            Some(ExileSupplier::Paired(PairedExileSupplier {
+                pair: LinkedAbilitySource { creator, characteristic_set: CharacteristicSetRef::Own },
+                slot: None,
             })) if creator == ObjectIncarnationRef::of(source, 4)
         ));
         resolving_as(&mut state, source, ResolvingKind::Activated, |ability| {
@@ -2297,9 +2467,9 @@ mod tests {
         });
         assert!(matches!(
             resolving_exile_supplier(&state, source),
-            Some(ExileSupplier::Paired(LinkedAbilitySource {
-                creator,
-                characteristic_set: CharacteristicSetRef::Own,
+            Some(ExileSupplier::Paired(PairedExileSupplier {
+                pair: LinkedAbilitySource { creator, characteristic_set: CharacteristicSetRef::Own },
+                slot: None,
             })) if creator == ObjectIncarnationRef::of(source, 5)
         ));
         state.resolving_stack_entry = None;
@@ -2341,8 +2511,21 @@ mod tests {
                 Some(serde_json::json!({ "type": "Granted" })),
             ),
             (
-                Some(ExileSupplier::Paired(pair)),
+                Some(ExileSupplier::Paired(pair.into())),
                 Some(serde_json::json!({ "type": "Paired", "data": pair })),
+            ),
+            (
+                Some(ExileSupplier::Paired(PairedExileSupplier {
+                    pair,
+                    slot: Some(CharacteristicTriggerSlot::Printed {
+                        base_set: crate::types::ability::TriggerBaseSetInstanceRef(7),
+                        printed_index: 1,
+                    }),
+                })),
+                Some(serde_json::json!({ "type": "Paired", "data": {
+                    "creator": pair.creator, "characteristic_set": pair.characteristic_set,
+                    "slot": {"type":"Printed","data":{"base_set":7,"printed_index":1}}
+                } })),
             ),
         ] {
             let link = ExileLink {
@@ -2403,6 +2586,51 @@ mod tests {
 
     fn snapshot_of(state: &GameState, card: ObjectId) -> LinkedExileSnapshot {
         exiled_card_snapshot(state, card, None).expect("the card is in exile")
+    }
+
+    #[test]
+    fn exact_departed_supplier_never_writes_to_a_predecessors_record() {
+        use crate::types::ability::TriggerBaseSetInstanceRef;
+
+        let (mut state, source) = departed_creator_fixture();
+        let card = exile_card(&mut state);
+        let supplier = PairedExileSupplier {
+            pair: LinkedAbilitySource {
+                creator: ObjectIncarnationRef::of(source, 4),
+                characteristic_set: CharacteristicSetRef::Own,
+            },
+            slot: Some(CharacteristicTriggerSlot::Printed {
+                base_set: TriggerBaseSetInstanceRef::INITIAL,
+                printed_index: 1,
+            }),
+        };
+        state.linked_exile_lki.insert(
+            source,
+            vec![LinkedExileLki {
+                departed: 3,
+                successor: 4,
+                snapshot: Vec::new(),
+            }],
+        );
+        assert!(record_departed_linked_exile(
+            &mut state,
+            card,
+            source,
+            4,
+            Some(ExileSupplier::Paired(supplier))
+        ));
+        // CR 607.2a + CR 400.7: the predecessor's empty record holds no card still in exile, so
+        // the rewrite drops it; the card is kept only under its exact producer.
+        assert_eq!(
+            state.linked_exile_lki[&source]
+                .iter()
+                .map(|lki| (lki.departed, lki.snapshot.len()))
+                .collect::<Vec<_>>(),
+            [(4, 1)]
+        );
+        let pile = crate::game::players::linked_exile_cards_for_supplier(&state, supplier);
+        assert_eq!(pile.len(), 1);
+        assert_eq!(pile[0].exiled_id, card);
     }
 
     /// CR 400.7 + CR 113.7a + CR 607.2a: a tracked exile made by an ability of
@@ -2533,9 +2761,9 @@ mod tests {
         );
         assert!(matches!(
             link_of(&state, card, source).supplier,
-            Some(ExileSupplier::Paired(LinkedAbilitySource {
-                creator,
-                characteristic_set: CharacteristicSetRef::Own,
+            Some(ExileSupplier::Paired(PairedExileSupplier {
+                pair: LinkedAbilitySource { creator, characteristic_set: CharacteristicSetRef::Own },
+                slot: None,
             })) if creator == ObjectIncarnationRef::of(source, 6)
         ));
 
@@ -2821,6 +3049,7 @@ mod object_sweep_sharing_tests {
     /// A "play from exile" permission with the given lifetime and source.
     fn play_from_exile(duration: Duration, source_id: ObjectId) -> CastingPermission {
         CastingPermission::PlayFromExile {
+            graveyard_replacement: None,
             provenance: crate::types::ability::PlayFromExileProvenance::Impulse,
             mode: crate::types::ability::CardPlayMode::Play,
             duration,
@@ -2828,6 +3057,7 @@ mod object_sweep_sharing_tests {
             frequency: crate::types::statics::CastFrequency::Unlimited,
             source_id: Some(source_id),
             invalidation: None,
+            source_name: None,
             exiled_by_ability_controller: None,
             mana_spend_permission: None,
             card_filter: None,
@@ -2837,6 +3067,7 @@ mod object_sweep_sharing_tests {
             alt_ability_cost: None,
             without_paying_mana_cost: false,
             land_enter_tapped: crate::types::zones::EtbTapState::Unspecified,
+            play_window: None,
         }
     }
 
