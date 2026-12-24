@@ -1,6 +1,6 @@
 import type { ChallengeDeck, GameFormat, ManaColor, MatchType } from "../adapter/types";
 import { getSharedAdapter } from "../adapter/wasm-adapter";
-import { expandParsedDeck, type ParsedDeck } from "./deckParser";
+import { expandParsedDeck, type ExpandedDeck, type ParsedDeck } from "./deckParser";
 
 export interface CompatibilityCheck {
   compatible: boolean;
@@ -80,15 +80,7 @@ export interface DeckCompatibilityResult {
   format_legality?: Record<string, string>;
 }
 
-interface DeckCompatibilityRequest {
-  main_deck: string[];
-  sideboard: string[];
-  commander: string[];
-  planar_deck: string[];
-  scheme_deck: string[];
-  /** Oathbreaker RC: signature spell card name (empty for non-Oathbreaker formats). */
-  signature_spell: string[];
-  companion: string[];
+interface DeckCompatibilityRequest extends ExpandedDeck {
   /** CR 903.13f(3): set codes the draft contained, latched by the draft session. */
   draft_set_codes: string[];
   /**
@@ -160,6 +152,9 @@ function compatibilityCacheKey(request: DeckCompatibilityRequest): string {
     commander: request.commander,
     planar_deck: request.planar_deck,
     scheme_deck: request.scheme_deck,
+    attraction_deck: request.attraction_deck,
+    contraption_deck: request.contraption_deck,
+    sticker_sheets: request.sticker_sheets,
     signature_spell: request.signature_spell,
     companion: request.companion,
     selected_format: request.selected_format ?? null,
@@ -217,6 +212,18 @@ export async function evaluateDeckCompatibility(
   });
   inflightMap.set(cacheKey, promise);
   return promise;
+}
+
+/**
+ * The engine's enforcing deck/format gate (`evaluate_deck_format_gate`): the same
+ * `validate_deck_for_format` that game creation runs, so a verdict here agrees with launch.
+ * UI legality hints keep using `evaluateDeckCompatibility`.
+ */
+export async function evaluateDeckFormatGate(
+  deck: ParsedDeck,
+  options: Pick<EvaluateOptions, "selectedFormat" | "selectedMatchType" | "playerCount">,
+): Promise<CompatibilityCheck> {
+  return await getSharedAdapter().evaluateDeckFormatGate(buildRequest(deck, options)) as CompatibilityCheck;
 }
 
 async function evaluateDeckCompatibilityUncached(
