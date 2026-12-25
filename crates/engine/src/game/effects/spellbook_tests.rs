@@ -16,6 +16,7 @@ use crate::types::phase::Phase;
 use crate::types::player::PlayerId;
 use crate::types::triggers::TriggerMode;
 use crate::types::zones::Zone;
+use std::sync::Arc;
 
 fn draft_ability(
     source: crate::types::identifiers::ObjectId,
@@ -28,6 +29,7 @@ fn draft_ability(
             selection: SpellbookSelection::Draft,
             face_down: false,
             enter_with_counters: vec![],
+            book: None,
         },
         Vec::new(),
         source,
@@ -64,6 +66,58 @@ fn resolve_is_a_noop_when_the_source_has_no_spellbook() {
         !matches!(state.waiting_for, WaitingFor::SpellbookDraft { .. }),
         "an empty spellbook must not pause on a choice"
     );
+}
+
+#[test]
+fn an_instruction_with_its_own_list_ignores_the_sources_spellbook() {
+    for (list, expected) in [(vec!["Shuko".to_string()], Some("Shuko")), (vec![], None)] {
+        let mut state = GameState::new_two_player(42);
+        let source = source_with_spellbook(&mut state, &["Fireshrieker"]);
+        let mut ability = draft_ability(source, Zone::Hand);
+        let Effect::DraftFromSpellbook { book, .. } = &mut ability.effect else {
+            unreachable!();
+        };
+        *book = Some(Arc::new(list));
+
+        resolve(&mut state, &ability, &mut Vec::new()).expect("resolves");
+
+        let offered = match &state.waiting_for {
+            WaitingFor::SpellbookDraft { options, .. } => Some(options[0].as_str()),
+            _ => None,
+        };
+        assert_eq!(offered, expected);
+    }
+}
+
+#[test]
+fn an_abilitys_usage_fingerprint_leaves_out_nested_spellbook_lists() {
+    use crate::game::restrictions::ability_fingerprint;
+    use crate::types::ability::{AbilityDefinition, ChooseOneOfKind, PlayerFilter};
+
+    let fingerprint = |destination, book: Option<&str>| {
+        let draft = AbilityDefinition::new(
+            AbilityKind::Spell,
+            Effect::DraftFromSpellbook {
+                destination,
+                tapped: false,
+                selection: SpellbookSelection::Draft,
+                face_down: false,
+                enter_with_counters: vec![],
+                book: book.map(|name| Arc::new(vec![name.to_string()])),
+            },
+        );
+        ability_fingerprint(&AbilityDefinition::new(
+            AbilityKind::Activated,
+            Effect::ChooseOneOf {
+                chooser: PlayerFilter::Controller,
+                branches: vec![draft],
+                kind: ChooseOneOfKind::Ordinary,
+            },
+        ))
+    };
+    let older = fingerprint(Zone::Hand, None);
+    assert_eq!(fingerprint(Zone::Hand, Some("Shuko")), older);
+    assert_ne!(fingerprint(Zone::Battlefield, Some("Shuko")), older);
 }
 
 #[test]
@@ -171,6 +225,7 @@ fn parser_maps_draft_clauses_to_the_right_destination() {
             tapped: false,
             selection: SpellbookSelection::Draft,
             face_down: false,
+            book: None,
             ..
         }
     ));
@@ -184,6 +239,7 @@ fn parser_maps_draft_clauses_to_the_right_destination() {
             tapped: false,
             selection: SpellbookSelection::Draft,
             face_down: false,
+            book: None,
             ..
         }
     ));
@@ -203,6 +259,7 @@ fn parser_maps_draft_clauses_to_the_right_destination() {
                     destination: Zone::Hand,
                     tapped: false,
                     selection: SpellbookSelection::Draft,
+                    book: None,
                     ..
                 }
             ),
@@ -278,6 +335,7 @@ fn parser_honours_the_tapped_rider() {
             tapped: true,
             selection: SpellbookSelection::Draft,
             face_down: false,
+            book: None,
             ..
         }
     ));
@@ -339,6 +397,7 @@ fn spellbook_pick_drives_the_draft_and_conjures_the_chosen_card() {
                     selection: SpellbookSelection::Draft,
                     face_down: false,
                     enter_with_counters: vec![],
+                    book: None,
                 },
             )
             .cost(AbilityCost::Tap),
@@ -406,6 +465,7 @@ fn random_spellbook_draft_conjures_without_pausing() {
                     selection: SpellbookSelection::Random,
                     face_down: false,
                     enter_with_counters: vec![],
+                    book: None,
                 },
             )
             .cost(AbilityCost::Tap),
@@ -461,6 +521,7 @@ fn spellbook_draft_offers_only_the_activated_sources_list() {
                 selection: SpellbookSelection::Draft,
                 face_down: false,
                 enter_with_counters: vec![],
+                book: None,
             },
         )
         .cost(AbilityCost::Tap)
@@ -556,6 +617,7 @@ fn assert_draft_then_exile_then_grant(
                 destination: Zone::Hand,
                 tapped: false,
                 selection: SpellbookSelection::Draft,
+                book: None,
                 ..
             }
         ),
@@ -719,6 +781,7 @@ fn brood_astronomer_parse_oracle_text_shape() {
                 destination: Zone::Battlefield,
                 tapped: true,
                 selection: SpellbookSelection::Draft,
+                book: None,
                 ..
             }
         ),

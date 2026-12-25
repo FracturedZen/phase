@@ -120,7 +120,7 @@ pub fn resolve(
     }
 
     let available_total = choices.iter().map(|choice| choice.count as usize).sum();
-    state.waiting_for = WaitingFor::OutsideGameChoice {
+    state.set_waiting_for(WaitingFor::OutsideGameChoice {
         player: ability.controller,
         source_id: ability.source_id,
         count: count.min(available_total),
@@ -128,7 +128,7 @@ pub fn resolve(
         reveal: *reveal,
         up_to,
         destination: *destination,
-    };
+    });
     events.push(GameEvent::EffectResolved {
         kind: EffectKind::SearchOutsideGame,
         source_id: ability.source_id,
@@ -218,6 +218,7 @@ pub(crate) fn put_face_up_exile_into(
         // Search-from-outside brings cards in face up.
         face_down_profile: None,
         with_entry_effect: None,
+        host_restriction: None,
         library_placement: None,
         library_shuffle: LibraryShuffleMode::PerObject,
         enter_attached_to: None,

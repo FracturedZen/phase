@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import userEvent from "@testing-library/user-event";
 import "fake-indexeddb/auto";
 import { Outlet } from "react-router";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { disposeConnectivity, initializeConnectivity, useConnectivityStore } from "../stores/connectivityStore";
 import { useCardImage } from "../hooks/useCardImage";
@@ -321,7 +321,7 @@ vi.mock("../services/scryfall", async (importOriginal) => {
     isCardImageFlipLayoutSync: vi.fn(() => false),
     isCardImageRotatedSync: vi.fn(() => false),
     isLocaleArtReady: vi.fn(() => true),
-    loadLocaleArt: vi.fn(async () => new Map()),
+    loadLocaleArt: vi.fn(async () => undefined),
     loadPrintingsData: vi.fn(async () => null),
     loadScryfallData: vi.fn(async () => null),
     manaSymbolSourceUrl: vi.fn(() => "data:,mana"),
@@ -468,6 +468,12 @@ function ledgerSnapshot() {
 let originalServiceWorkerDescriptor: PropertyDescriptor | undefined;
 let pwaServiceWorkerProfileActive = false;
 
+// The app loads the deck builder lazily. The first load is slow, more than the
+// 1 s a findByRole waits on a busy machine, so pay it here, outside any test.
+beforeAll(async () => {
+  await import("../pages/DeckBuilderPage");
+}, 120_000);
+
 beforeEach(async () => {
   vi.useFakeTimers();
   vi.stubEnv("DEV", false);
@@ -586,11 +592,11 @@ describe("offline local play integration", () => {
       await user.click(candidate);
       await waitFor(() => expect(commanderCandidates).toHaveBeenLastCalledWith({
         main_deck: [name], commander: [name], selected_format: "Commander",
-        sideboard: [], companion: [], signature_spell: [], planar_deck: [], scheme_deck: [], sticker_sheets: [],
+        sideboard: [], companion: [], signature_spell: [], planar_deck: [], scheme_deck: [], attraction_deck: [], contraption_deck: [], sticker_sheets: [],
       }, "commanders-outside"));
       expect(commanderCandidates).toHaveBeenCalledWith({
         main_deck: [name, name], commander: [], selected_format: "Commander",
-        sideboard: [], companion: [], signature_spell: [], planar_deck: [], scheme_deck: [], sticker_sheets: [],
+        sideboard: [], companion: [], signature_spell: [], planar_deck: [], scheme_deck: [], attraction_deck: [], contraption_deck: [], sticker_sheets: [],
       }, "commanders-outside");
       expect(screen.getByRole("button", { name: "Remove" })).toBeInTheDocument();
     } finally {

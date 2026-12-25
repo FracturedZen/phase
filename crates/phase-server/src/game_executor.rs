@@ -4,6 +4,7 @@
 //! guard through blocking work, then retain it until the resulting messages and
 //! persistence work have been queued. No worker waits for socket delivery.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -54,6 +55,8 @@ pub(crate) struct GameExecutor {
     ai_step_hook: Option<AiStepHook>,
     #[cfg(test)]
     historical_publication: PublicationGate,
+    #[cfg(test)]
+    terminal_handoff: PublicationGate,
     #[cfg(test)]
     persistence_admission: PersistenceNotice,
     #[cfg(test)]
@@ -109,6 +112,8 @@ impl GameExecutor {
             ai_step_hook: None,
             #[cfg(test)]
             historical_publication: Arc::default(),
+            #[cfg(test)]
+            terminal_handoff: Arc::default(),
             #[cfg(test)]
             persistence_admission: Arc::default(),
             #[cfg(test)]
@@ -264,6 +269,24 @@ impl GameExecutor {
         }
     }
 
+    /// Pause the next action or interaction that ends its game, holding its
+    /// game, before its terminal reaches the result handoff.
+    #[cfg(test)]
+    pub(crate) fn arm_terminal_handoff(&self) -> Arc<crate::socket_test_hooks::BootstrapGate> {
+        let gate = Arc::new(crate::socket_test_hooks::BootstrapGate::default());
+        *self.terminal_handoff.lock() = Some(gate.clone());
+        gate
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn before_terminal_handoff(&self) {
+        let gate = self.terminal_handoff.lock().take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+    }
+
     /// One prepared buffer/writer at a time, independently of game CPU work.
     pub(crate) async fn admit_persistence_io(&self) -> OwnedSemaphorePermit {
         let admission = self.persistence_io.clone().acquire_owned();
@@ -351,9 +374,10 @@ impl<'a> From<&'a DecisionSnapshot> for DecisionInputs<'a> {
 pub(crate) struct StateUpdateSource<'a> {
     pub(crate) revision: u64,
     pub(crate) state: &'a GameState,
-    pub(crate) events: &'a [GameEvent],
+    pub(crate) events: Cow<'a, [GameEvent]>,
     pub(crate) log_entries: &'a [GameLogEntry],
     pub(crate) decision: Option<DecisionInputs<'a>>,
+    pub(crate) saying: bool,
 }
 
 impl<'a> StateUpdateSource<'a> {
@@ -361,30 +385,37 @@ impl<'a> StateUpdateSource<'a> {
         Self {
             revision,
             state: &result.0,
-            events: &result.1,
+            events: Cow::Borrowed(&result.1),
             log_entries: &result.3,
             decision: Some(DecisionInputs {
                 legal_actions: &result.2,
                 spell_costs: &result.5,
                 by_object: &result.6,
             }),
+            saying: false,
         }
+    }
+
+    pub(crate) fn saying(mut self, saying: bool) -> Self {
+        self.saying = saying;
+        self
     }
 
     pub(crate) fn from_transition(transition: &'a AiTransition) -> Self {
         Self {
             revision: transition.state_revision,
             state: &transition.state,
-            events: &transition.events,
+            events: Cow::Borrowed(&transition.events),
             log_entries: &transition.log_entries,
             decision: transition.decision.as_ref().map(DecisionInputs::from),
+            saying: false,
         }
     }
 
     /// Checks every bound except events and log, which `guarded` trims.
     pub(crate) fn admissible(&self) -> Result<(), String> {
         Self {
-            events: &[],
+            events: Cow::Borrowed(&[]),
             log_entries: &[],
             ..*self
         }
@@ -400,7 +431,7 @@ impl<'a> StateUpdateSource<'a> {
             .log_entries
             .len()
             .saturating_sub(MAX_SNAPSHOT_LOG_ENTRIES);
-        self.events = &self.events[events_dropped..];
+        self.events = bound_snapshot_events(self.events);
         self.log_entries = &self.log_entries[log_dropped..];
         if events_dropped > 0 || log_dropped > 0 {
             warn!(
@@ -420,7 +451,7 @@ impl<'a> StateUpdateSource<'a> {
         let empty_by_object = HashMap::new();
         guard_state_snapshot_broadcast(StateSnapshotParts {
             state: self.state,
-            events: self.events,
+            events: &self.events,
             log_entries: self.log_entries,
             legal_actions: self
                 .decision
@@ -443,6 +474,70 @@ impl<'a> StateUpdateSource<'a> {
     pub(crate) fn without_decision(mut self) -> Self {
         self.decision = None;
         self
+    }
+}
+
+/// Select newest rules first, then newest cosmetics, preserving source order.
+fn bound_snapshot_events(events: Cow<'_, [GameEvent]>) -> Cow<'_, [GameEvent]> {
+    let is_rule = |event: &GameEvent| {
+        !matches!(
+            event,
+            GameEvent::PowerToughnessChanged {
+                kind: engine::types::events::PowerToughnessChangeKind::BoundaryPresentation,
+                ..
+            }
+        )
+    };
+    let cap = MAX_SNAPSHOT_EVENTS;
+    if events.len() <= cap {
+        return events;
+    }
+    let tail = events.len() - cap;
+    let end = if !events[..tail].iter().any(is_rule) {
+        events.len()
+    } else {
+        events
+            .iter()
+            .rposition(is_rule)
+            .expect("prefix contains a rule")
+            + 1
+    };
+    let start = end.saturating_sub(cap);
+    if (end == events.len() && !events[..start].iter().any(is_rule))
+        || (end - start == cap && events[start..end].iter().all(is_rule))
+    {
+        return match events {
+            Cow::Borrowed(slice) => Cow::Borrowed(&slice[start..end]),
+            Cow::Owned(mut vec) => {
+                vec.truncate(end);
+                vec.drain(..start);
+                Cow::Owned(vec)
+            }
+        };
+    }
+    let rules = events.iter().filter(|event| is_rule(event)).count();
+    let mut skip_rules = rules.saturating_sub(cap);
+    let mut skip_glows = events.len() - cap - skip_rules;
+    let mut keep = |event: &GameEvent| {
+        let skip = if is_rule(event) {
+            &mut skip_rules
+        } else {
+            &mut skip_glows
+        };
+        let keep = *skip == 0;
+        *skip = skip.saturating_sub(1);
+        keep
+    };
+    match events {
+        Cow::Borrowed(slice) => {
+            let mut selected = Vec::with_capacity(cap);
+            selected.extend(slice.iter().filter(|event| keep(event)).cloned());
+            Cow::Owned(selected)
+        }
+        Cow::Owned(mut vec) => {
+            vec.retain(keep);
+            Cow::Owned(vec)
+        }
     }
 }
 
@@ -605,6 +700,7 @@ impl StateUpdatePublisher {
         mut self,
         executor: &GameExecutor,
         transitions: Vec<AiTransition>,
+        saying: bool,
     ) -> Self {
         self.flush_spectators(executor).await;
         let transition_count = transitions.len();
@@ -613,9 +709,16 @@ impl StateUpdatePublisher {
                 transition.decision.is_none() || index + 1 == transition_count,
                 "only the final AI transition may carry a decision",
             );
+            // Carry the accepted action's saying classification into continuation transitions,
+            // or mark saying if the AI itself performed a phrase saying.
+            let is_saying = saying
+                || transition
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, GameEvent::PhraseSaid { .. }));
             self = executor
                 .run(move || {
-                    let source = StateUpdateSource::from_transition(&transition);
+                    let source = StateUpdateSource::from_transition(&transition).saying(is_saying);
                     let revision = source.revision;
                     match source.guarded(&self.full_key.game_code) {
                         Ok(source) => self.publish(&source),
@@ -702,7 +805,7 @@ impl StateUpdatePublisher {
         let Ok(message) = build_spectator_state_update_message(
             &self.full_key,
             source.state,
-            source.events,
+            &source.events,
             source.log_entries,
             source.revision,
         ) else {
@@ -1185,6 +1288,10 @@ mod tests {
                         &game_db,
                         &spectators,
                         &identity,
+                        std::time::Instant::now(),
+                        &Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                        &Arc::new(tokio::sync::Mutex::new(Vec::new())),
+                        &Arc::new(engine::database::ComboTable::default()),
                     )
                     .await;
                     messages.recv().await.unwrap()
@@ -1289,6 +1396,7 @@ mod tests {
                         player_id: PlayerId(0),
                         amount,
                         new_total: Default::default(),
+                        damage_source: Default::default(),
                     })
                     .collect()
             };
@@ -1302,6 +1410,7 @@ mod tests {
                         category: LogCategory::Game,
                         segments: vec![LogSegment::Text("entry".to_string())],
                         presentation: Default::default(),
+                        token_image_ref: None,
                     })
                     .collect()
             };
@@ -1338,7 +1447,12 @@ mod tests {
                 state_revision: 3,
                 decision: Some(DecisionSnapshot::from_state(&state)),
                 state,
-                events: events(MAX_SNAPSHOT_EVENTS as i32 + 500),
+                events: events(MAX_SNAPSHOT_EVENTS as i32 + 500).into_iter().chain(
+                    (0..8).map(|id| serde_json::from_value(serde_json::json!({
+                        "type":"PowerToughnessChanged","data":{"object_id":id,"incarnation":0,
+                        "kind":"BoundaryPresentation","power":5,"toughness":5,"power_delta":3,"toughness_delta":3}
+                    })).unwrap())
+                ).collect(),
                 log_entries: log(MAX_SNAPSHOT_LOG_ENTRIES as u32 + 500),
             };
             let full_key = FullSessionKey {
@@ -1371,7 +1485,7 @@ mod tests {
             )
             .await;
             publisher
-                .publish_ai(&executor, vec![small, untrimmable, oversized])
+                .publish_ai(&executor, vec![small, untrimmable, oversized], false)
                 .await
                 .finish(&executor)
                 .await;
@@ -1402,6 +1516,10 @@ mod tests {
             assert_eq!(*state_revision, 3);
             assert!(!legal_actions.is_empty());
             assert_eq!(events.len(), MAX_SNAPSHOT_EVENTS);
+            assert!(matches!(
+                events.first(),
+                Some(GameEvent::LifeChanged { amount: 501, .. })
+            ));
             assert!(matches!(
                 events.last(),
                 Some(GameEvent::LifeChanged { amount, .. })
@@ -1555,6 +1673,10 @@ mod tests {
                         &game_db,
                         &spectators,
                         &identity,
+                        std::time::Instant::now(),
+                        &Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                        &Arc::new(tokio::sync::Mutex::new(Vec::new())),
+                        &Arc::new(engine::database::ComboTable::default()),
                     )
                     .await;
                 }
@@ -1623,6 +1745,138 @@ mod tests {
                 failure => panic!("the driven fixture failed for a different reason: {failure:?}"),
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod pt_cap_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_boundary_glows_use_only_free_snapshot_slots() {
+        // Giant Growth: "Target creature gets +3/+3 until end of turn."
+        // JSON readings are transport fixtures for textless Grizzly Bears, not rule execution.
+        let rule = |number| GameEvent::TurnStarted {
+            player_id: PlayerId(0),
+            turn_number: number,
+        };
+        let glow = |number, kind| {
+            serde_json::from_value::<GameEvent>(serde_json::json!({
+                "type":"PowerToughnessChanged","data":{"object_id":number,"incarnation":0,
+                "kind":kind,"power":5,"toughness":5,"power_delta":3,"toughness_delta":3}
+            }))
+            .unwrap()
+        };
+        let state = GameState::new_two_player(42);
+        let cap = MAX_SNAPSHOT_EVENTS;
+        for count in [cap - 1, cap, cap + 1] {
+            for interleaved in [false, true] {
+                let mut input = Vec::new();
+                for n in 1..=count {
+                    input.push(rule(n as u32));
+                    if interleaved {
+                        input.push(glow(n as u64, "BoundaryPresentation"));
+                    }
+                }
+                if !interleaved {
+                    input.extend((1..=8).map(|n| glow(n, "BoundaryPresentation")));
+                }
+                let selected = StateUpdateSource {
+                    revision: 1,
+                    state: &state,
+                    events: input.as_slice().into(),
+                    log_entries: &[],
+                    decision: None,
+                    saying: false,
+                }
+                .guarded("PTCAP")
+                .unwrap();
+                let turns: Vec<_> = selected
+                    .events
+                    .iter()
+                    .filter_map(|e| match e {
+                        GameEvent::TurnStarted { turn_number, .. } => Some(*turn_number),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    turns,
+                    (count.saturating_sub(cap) + 1..=count)
+                        .map(|n| n as u32)
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(selected.events.len(), cap);
+                let projected = selected
+                    .events
+                    .iter()
+                    .map(|e| serde_json::to_value(e).unwrap())
+                    .collect::<Vec<_>>();
+                // Rules retain source order; residual cosmetics are the newest, not the oldest.
+                if count < cap {
+                    let last = projected
+                        .iter()
+                        .find(|e| e["type"] == "PowerToughnessChanged")
+                        .unwrap();
+                    assert_eq!(
+                        last["data"]["object_id"],
+                        if interleaved { count as u64 } else { 8 }
+                    );
+                }
+            }
+        }
+        for count in [cap - 1, cap, cap + 1] {
+            for cosmetic in [false, true] {
+                let input: Vec<_> = (0..count)
+                    .map(|n| {
+                        if cosmetic {
+                            glow(n as u64, "BoundaryPresentation")
+                        } else {
+                            rule(n as u32)
+                        }
+                    })
+                    .collect();
+                let selected = StateUpdateSource {
+                    revision: 1,
+                    state: &state,
+                    events: input.as_slice().into(),
+                    log_entries: &[],
+                    decision: None,
+                    saying: false,
+                }
+                .guarded("PTTAIL")
+                .unwrap();
+                let original_tail = &input[count.saturating_sub(cap)..];
+                assert_eq!(selected.events.as_ref(), original_tail);
+            }
+        }
+    }
+
+    #[test]
+    fn power_toughness_cap_owned_and_borrowed_storage_agree() {
+        // Giant Growth: "Target creature gets +3/+3 until end of turn."
+        let cap = MAX_SNAPSHOT_EVENTS;
+        let glow = |number, kind| {
+            serde_json::from_value::<GameEvent>(serde_json::json!({
+                "type":"PowerToughnessChanged","data":{"object_id":number,"incarnation":0,
+                "kind":kind,"power":5,"toughness":5,"power_delta":3,"toughness_delta":3}
+            }))
+            .unwrap()
+        };
+        // Candidate-only storage paths, plus protection of the nonvisual layer report.
+        let input = (0..cap + 1)
+            .map(|n| glow(n as u64, "LayerReevaluation"))
+            .chain((0..8).map(|n| glow(n, "BoundaryPresentation")))
+            .collect::<Vec<_>>();
+        let borrowed = bound_snapshot_events(Cow::Borrowed(&input));
+        let owned = bound_snapshot_events(Cow::Owned(input.clone()));
+        assert_eq!(borrowed.as_ref(), owned.as_ref());
+        assert!(borrowed
+            .iter()
+            .all(|e| serde_json::to_value(e).unwrap()["data"]["kind"] == "LayerReevaluation"));
+        assert_eq!(
+            serde_json::to_value(&borrowed[0]).unwrap()["data"]["object_id"],
+            1
+        );
     }
 }
 
