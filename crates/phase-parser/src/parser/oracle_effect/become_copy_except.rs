@@ -57,11 +57,18 @@
 //!   ([`ContinuousModification::SetCardTypes`], CR 205.1a; the CR 205.1b
 //!   "artifact creature" form stays additive) and "colorless" →
 //!   [`ContinuousModification::SetColor`] with no colors (CR 105.2c).
+//! - `<subject><copula> a(n) {descriptor word list}[ token] instead of a(n)
+//!   {core type}` → the same replacement of card types, and the named
+//!   noncreature subtypes replace the copied ones of their set (CR 205.1a).
 //! - `<possessive> power|toughness is equal to <quantity>`
 //!   → [`ContinuousModification::SetPowerDynamic`] /
 //!   [`ContinuousModification::SetToughnessDynamic`] (CR 707.9b).
-//! - `it has {keyword[, keyword, ...]}`
-//!   → [`ContinuousModification::AddKeyword`] per recognised keyword.
+//! - `it has {keyword[, keyword, ...]}` (and the subject-elided `has` /
+//!   `have` form)
+//!   → [`ContinuousModification::AddKeyword`] per recognised keyword; a list
+//!   member `this ability` ("it has flying and this ability", "and has this
+//!   ability") yields the same retain modification as the pronoun form below
+//!   (CR 707.9a).
 //! - `<subject pronoun> has this ability`
 //!   → [`ContinuousModification::RetainPrintedTriggerFromSource`] when
 //!   `current_trigger_index` is set (triggered abilities), or
@@ -98,8 +105,8 @@ use crate::parser::oracle_nom::error::{OracleError, OracleResult};
 use nom::branch::alt;
 use nom::bytes::complete::{tag, take_until};
 use nom::character::complete::{char, space1};
-use nom::combinator::{eof, opt, peek, recognize, value};
-use nom::sequence::preceded;
+use nom::combinator::{all_consuming, eof, opt, peek, recognize, value};
+use nom::sequence::{preceded, terminated};
 use nom::Parser;
 
 use super::super::oracle_keyword::parse_granted_keyword_fragment;
@@ -114,6 +121,8 @@ use crate::types::ability::{
     ContinuousModification, ObjectScope, QuantityExpr, QuantityRef, RoundingMode,
 };
 use crate::types::card_type::{noncreature_subtype_set, CoreType, SubtypeSet, Supertype};
+use crate::types::keywords::Keyword;
+use crate::types::mana::ManaCost;
 
 /// CR 707.9a: Split a mixed-case `"<head>[,] except <body>"` clause into its
 /// head and the typed modifications the except body declares.
@@ -290,9 +299,13 @@ fn parse_except_bodies<'a>(
 ///   - `<subject><copula> a(n) {descriptor word list}` naming a core type,
 ///     with no P/T and no carve-out                            → SetCardTypes /
 ///     SetColor / subtype replacement per the type-list helper
+///   - `<subject><copula> a(n) {descriptor word list}[ token] instead of a(n)
+///     {core type}`                                            → same outputs, plus
+///     RemoveAllSubtypes for each named noncreature subtype's set
 ///   - `<possessive> starting loyalty is N`                    → SetStartingLoyalty
 ///   - `it has "<triggered/activated/static ability>"`         → GrantTrigger/GrantAbility/etc.
-///   - `it has {keyword[, keyword, ...]}`                      → AddKeyword per kw
+///   - `it has {keyword[, keyword, ...]}` / `has {keyword…}`   → AddKeyword per kw, and the
+///     retain modification for a `this ability` list member (CR 707.9a)
 pub(crate) fn parse_except_body<'a>(
     input: &'a str,
     card_name: &str,
@@ -352,16 +365,19 @@ pub(crate) fn parse_except_body<'a>(
     if let Some((rest, modifications)) = parse_subject_types_only(input) {
         return Some((rest, modifications));
     }
+    if let Some((rest, modifications)) = parse_types_instead_of_core_type(input) {
+        return Some((rest, modifications));
+    }
     if let Some((rest, modifications)) = parse_it_has_quoted_ability(input) {
         return Some((rest, modifications));
     }
-    if let Some((rest, modifications)) = parse_it_has_keywords_then_quoted_ability(input) {
+    if let Some((rest, modifications)) = parse_it_has_keywords_then_quoted_ability(input, ctx) {
         return Some((rest, modifications));
     }
-    if let Some((rest, keywords)) = parse_it_has_keywords(input) {
+    if let Some((rest, keywords)) = parse_it_has_keywords(input, ctx) {
         return Some((rest, keywords));
     }
-    if let Some((rest, keywords)) = parse_has_keywords(input) {
+    if let Some((rest, keywords)) = parse_has_keywords(input, ctx) {
         return Some((rest, keywords));
     }
     None
@@ -378,21 +394,53 @@ pub(crate) fn parse_except_body<'a>(
 /// haste" conjunct re-enters this dispatch chain with the plural subject
 /// ("they") already consumed by the prior body — exactly the shape this arm
 /// exists for, just with "have" instead of "has".
-fn parse_has_keywords(input: &str) -> Option<(&str, Vec<ContinuousModification>)> {
+///
+/// The list members are read by [`has_list_modifications`], so a subject-elided
+/// "and has this ability" (Mimeoplasm, Revered One: "except it's 0/0 and has
+/// this ability") retains the enclosing printed ability (CR 707.9a).
+fn parse_has_keywords<'a>(
+    input: &'a str,
+    ctx: &ParseContext,
+) -> Option<(&'a str, Vec<ContinuousModification>)> {
     let (rest, _) = alt((tag::<_, _, OracleError<'_>>("has "), tag("have ")))
         .parse(input)
         .ok()?;
     let (kw_text, remainder) = split_at_body_boundary(rest);
-    let mut modifications = Vec::new();
-    for part in split_keyword_list(kw_text) {
-        if let Some(keyword) = parse_granted_keyword_fragment(part.trim()) {
-            modifications.push(ContinuousModification::AddKeyword { keyword });
-        }
-    }
+    let modifications = has_list_modifications(kw_text, ctx);
     if modifications.is_empty() {
         return None;
     }
     Some((remainder, modifications))
+}
+
+/// CR 707.9a: read each member of a copy exception's "has/have" grant list.
+/// A keyword member becomes [`ContinuousModification::AddKeyword`]; the member
+/// "this ability" names the printed ability that contains the copy effect
+/// (CR 603.1 / CR 602.1) and becomes its retain modification through
+/// [`parse_this_ability_retain`], so it is part of the copy's copiable values
+/// alongside the granted keywords. Class: Likeness Looter ("it has flying and
+/// this ability"), Hulkling, Young Avenger ("he has flying and this ability"),
+/// Kimahri, Valiant Guardian ("it has vigilance and this ability"), Lazav,
+/// Dimir Mastermind ("it has hexproof and this ability"), and Mimeoplasm,
+/// Revered One's subject-elided "and has this ability".
+///
+/// A member that is neither is skipped (the module's fail-soft semantics); a
+/// "this ability" member with no ability index in `ctx` is skipped the same
+/// way, exactly as the pronoun arm [`parse_has_this_ability`] declines.
+fn has_list_modifications(list_text: &str, ctx: &ParseContext) -> Vec<ContinuousModification> {
+    split_keyword_list(list_text)
+        .iter()
+        .filter_map(|part| {
+            let part = part.trim();
+            parse_this_ability_retain(part, ctx)
+                .filter(|(rest, _)| rest.is_empty())
+                .map(|(_, retain)| retain)
+                .or_else(|| {
+                    parse_granted_keyword_fragment(part)
+                        .map(|keyword| ContinuousModification::AddKeyword { keyword })
+                })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,6 +619,7 @@ fn parse_half_pt_override(input: &str) -> Option<(&str, Vec<ContinuousModificati
         inner: Box::new(QuantityExpr::Ref {
             qty: QuantityRef::Power {
                 scope: ObjectScope::Source,
+                target_slot: crate::types::ability::PowerTargetSlot::Derived,
             },
         }),
         divisor: 2,
@@ -665,7 +714,8 @@ fn parse_body_end(input: &str) -> OracleResult<'_, ()> {
 /// rider, so a body such as "it's a legendary Alien named Prisoner Zero" or
 /// "it's an Equipment artifact token instead of a creature" declines rather
 /// than turning its other words into subtypes. The single-core-type form ("it's
-/// an artifact") has its own arm, which runs first.
+/// an artifact") has its own arm, which runs first, and the "instead of" form
+/// has [`parse_types_instead_of_core_type`].
 fn parse_subject_types_only(input: &str) -> Option<(&str, Vec<ContinuousModification>)> {
     let (rest, ()) = parse_copy_subject_and_copula(input).ok()?;
     let (rest, ()) = nom_primitives::parse_article(rest).ok()?;
@@ -682,6 +732,98 @@ fn parse_subject_types_only(input: &str) -> Option<(&str, Vec<ContinuousModifica
     let mut mods = Vec::new();
     append_color_and_type_modifications(type_text.trim(), true, true, &mut mods);
     Some((rest, mods))
+}
+
+/// CR 707.9b + CR 205.1a: "<copy subject><copula> a(n) <descriptor list>[ token]
+/// instead of a(n) <core type>" — the exception supplies the copy's card types
+/// and subtypes outright (The Miniaturizer: "except it's an Equipment artifact
+/// token instead of a creature").
+///
+/// The card has no ruling. The documented reading is CR 205.1a's default: the
+/// named card types replace every copied card type, because the text has none of
+/// CR 205.1b's "in addition to its other types" or "still a" wording. Creature
+/// types go with the creature type, a named artifact type replaces the copied
+/// artifact types, and supertypes, color, power and toughness are still copied.
+pub(crate) fn parse_types_instead_of_core_type(
+    input: &str,
+) -> Option<(&str, Vec<ContinuousModification>)> {
+    let (rest, ()) = parse_copy_subject_and_copula(input).ok()?;
+    let (rest, ()) = nom_primitives::parse_article(rest).ok()?;
+    let (body, rest) = split_at_body_boundary(rest);
+    let (replaced, type_text) = terminated(
+        take_until::<_, _, OracleError<'_>>(" instead of "),
+        tag(" instead of "),
+    )
+    .parse(body)
+    .ok()?;
+    let (replaced, ()) = nom_primitives::parse_article(replaced).ok()?;
+    descriptor_core_type(replaced)?;
+    // "token" restates what the instruction creates and changes no characteristic.
+    let type_text = nom_primitives::split_once_on(type_text, " token")
+        .ok()
+        .filter(|(_, (_, after))| after.is_empty())
+        .map_or(type_text, |(_, (before, _))| before);
+    let words: Vec<&str> = type_text.split_whitespace().collect();
+    if !words
+        .iter()
+        .any(|word| descriptor_core_type(word).is_some())
+        || !words.iter().all(|word| is_descriptor_word(word))
+    {
+        return None;
+    }
+    // CR 205.1a: a named subtype replaces the copied subtypes of its own set.
+    let mut replaced_sets: Vec<SubtypeSet> = Vec::new();
+    for set in words
+        .iter()
+        .filter_map(|word| noncreature_subtype_set(&canonicalize_subtype_name(word)))
+    {
+        if !replaced_sets.contains(&set) {
+            replaced_sets.push(set);
+        }
+    }
+    let mut mods: Vec<ContinuousModification> = replaced_sets
+        .into_iter()
+        .map(|set| ContinuousModification::RemoveAllSubtypes { set })
+        .collect();
+    append_color_and_type_modifications(type_text, true, true, &mut mods);
+    Some((rest, mods))
+}
+
+/// CR 707.9a + CR 707.9b: a whole sentence (or its ", and" conjunct) that goes on
+/// defining a token copy after the copy instruction's own `except` clause:
+///
+/// - "its equip cost is equal to its mana cost" → the token has equip, and the
+///   cost reads the token's own mana cost (CR 702.6a), which is unpayable when
+///   it has none (CR 118.6).
+/// - "it has \"<ability>\"" → the quoted ability.
+///
+/// Both state what the token *is*, like the `except` clause before them, so they
+/// are part of the copying process and of the token's copiable values. The
+/// Miniaturizer is the only printed card of this shape and has no ruling.
+///
+/// `text` keeps its printed case, so a quoted ability keeps its description.
+pub(super) fn parse_copy_exception_sentence(text: &str) -> Option<Vec<ContinuousModification>> {
+    let text = text.trim();
+    let lower = text.to_lowercase();
+    if all_consuming((
+        parse_possessive_subject,
+        tag::<_, _, OracleError<'_>>(" equip cost is equal to its mana cost"),
+        opt(char('.')),
+    ))
+    .parse(lower.as_str())
+    .is_ok()
+    {
+        return Some(vec![ContinuousModification::AddKeyword {
+            keyword: Keyword::Equip(ManaCost::SelfManaCost),
+        }]);
+    }
+    let ((), quoted) = nom_on_lower(text, &lower, |input| value((), tag("it has ")).parse(input))?;
+    let (quoted, rest) = split_single_quoted_ability(quoted)?;
+    all_consuming(opt(char::<_, OracleError<'_>>('.')))
+        .parse(rest)
+        .ok()?;
+    let modifications = parse_quoted_ability_modifications(quoted);
+    (!modifications.is_empty()).then_some(modifications)
 }
 
 /// CR 205.2a: the core type a descriptor word names, singular or plural.
@@ -1101,9 +1243,10 @@ fn parse_theyre_pt_and_types(input: &str) -> Option<(&str, Vec<ContinuousModific
 /// CR 707.9b + CR 707.9d: append the color and type modifications declared by a
 /// copy exception's type list. `replace_color` selects `SetColor` (no carve-out
 /// for color) vs per-color `AddColor`; `replace_types` selects whether an exact
-/// creature subtype REPLACES the copied creature types (via `RemoveAllSubtypes`
-/// plus `AddType { Creature }`) or is merely added. Color is applied at layer 5
-/// (CR 613.1e); type/subtype changes at layer 4 (CR 613.1d). A `N/M` token
+/// creature subtype replaces the copied creature types (via `RemoveAllSubtypes`)
+/// or is merely added. The descriptor must name a card type to change it.
+/// Under CR 613.2a and CR 707.9b, these exceptions modify the token’s
+/// copiable values as part of the copy effect. A `N/M` token
 /// inside the list (Absorbing Man: "a legendary 4/4 Human Villain creature in
 /// addition to his other types") is a CR 707.9b power/toughness override, not
 /// a type word — classified before the type/subtype arms below so it never
@@ -1232,18 +1375,9 @@ fn append_color_and_type_modifications(
         mods.push(ContinuousModification::SetCardTypes { core_types });
     }
     if replace_types && has_exact_creature_subtype {
-        // CR 707.9d + CR 205.1a: no "in addition" carve-out means the new
-        // creature subtypes replace the copied creature types. Re-add the
-        // Creature core type so the wipe doesn't strip it, unless the named
-        // card types already set it.
-        if !sets_card_types {
-            type_mods.insert(
-                0,
-                ContinuousModification::AddType {
-                    core_type: CoreType::Creature,
-                },
-            );
-        }
+        // CR 205.1a + CR 205.3d + CR 707.9b: the specified creature subtypes
+        // replace the copied creature subtypes. Subtype replacement preserves
+        // the card types supplied by the source and any explicit type overrides.
         mods.push(ContinuousModification::RemoveAllSubtypes {
             set: SubtypeSet::Creature,
         });
@@ -1288,8 +1422,9 @@ fn parse_has_source_other_abilities(input: &str) -> Option<(&str, ContinuousModi
     ))
 }
 
-/// CR 707.9a: "<subject pronoun> has this ability" — emit a retain modification
-/// keyed to the printed ability that contains the `BecomeCopy` effect.
+/// CR 707.9a + CR 603.1 / CR 602.1: "this ability" inside a copy exception's
+/// grant — emit a retain modification keyed to the printed ability that
+/// contains the `BecomeCopy` effect.
 ///
 /// "this ability" inside a triggered ability's body refers to that very
 /// trigger (CR 603.1); inside an activated ability it refers to that activated
@@ -1299,25 +1434,22 @@ fn parse_has_source_other_abilities(input: &str) -> Option<(&str, ContinuousModi
 /// `GrantAbility` would require a pre-built definition, which we cannot
 /// construct mid-parse without a forward reference to the partial ability.
 ///
-/// When neither `ctx.current_trigger_index` nor `ctx.current_ability_index`
-/// is set (e.g. parsing inside a replacement effect), the arm declines so the
-/// surrounding except clause continues parsing.
+/// The single producer of the retain for "this ability": reached from the
+/// pronoun arm [`parse_has_this_ability`] ("it has this ability") and from the
+/// has-list member reader [`has_list_modifications`] ("it has flying and this
+/// ability", "and has this ability").
 ///
-/// Subject pronouns accepted: `he`, `she`, `it` (and `they` for plural). All
-/// are treated identically — this clause is a self-reference to the ability
-/// containing it.
-fn parse_has_this_ability<'a>(
+/// When neither `ctx.current_trigger_index` nor `ctx.current_ability_index`
+/// is set (e.g. parsing inside a replacement effect), the producer declines so
+/// the surrounding except clause continues parsing. The trigger index takes
+/// precedence when both are set.
+fn parse_this_ability_retain<'a>(
     input: &'a str,
     ctx: &ParseContext,
 ) -> Option<(&'a str, ContinuousModification)> {
-    let (rest, _) = alt((
-        tag::<_, _, OracleError<'_>>("he has this ability"),
-        tag("she has this ability"),
-        tag("it has this ability"),
-        tag("they have this ability"),
-    ))
-    .parse(input)
-    .ok()?;
+    let (rest, _) = tag::<_, _, OracleError<'_>>("this ability")
+        .parse(input)
+        .ok()?;
     if let Some(source_trigger_index) = ctx.current_trigger_index {
         return Some((
             rest,
@@ -1333,6 +1465,29 @@ fn parse_has_this_ability<'a>(
             source_ability_index,
         },
     ))
+}
+
+/// CR 707.9a: "<subject pronoun> has this ability" — the pronoun form of the
+/// "this ability" retain. Consumes the subject and delegates to
+/// [`parse_this_ability_retain`], which selects the retained printed trigger or
+/// activated ability from `ctx` and declines when neither index is set.
+///
+/// Subject pronouns accepted: `he`, `she`, `it` (and `they` for plural). All
+/// are treated identically — this clause is a self-reference to the ability
+/// containing it.
+fn parse_has_this_ability<'a>(
+    input: &'a str,
+    ctx: &ParseContext,
+) -> Option<(&'a str, ContinuousModification)> {
+    let (rest, _) = alt((
+        tag::<_, _, OracleError<'_>>("he has "),
+        tag("she has "),
+        tag("it has "),
+        tag("they have "),
+    ))
+    .parse(input)
+    .ok()?;
+    parse_this_ability_retain(rest, ctx)
 }
 
 /// CR 707.9b + CR 205.1b: "it's a(n) {type word list} in addition to its
@@ -1669,7 +1824,10 @@ pub(super) fn parse_becomes_type_loses_all(
     Some(result)
 }
 
-/// "it has {keyword[, keyword, ...]}" — each keyword becomes `AddKeyword`.
+/// "it has {keyword[, keyword, ...]}" — each keyword becomes `AddKeyword`, and a
+/// "this ability" member becomes the retain modification (CR 707.9a; Likeness
+/// Looter's "it has flying and this ability"), both read by
+/// [`has_list_modifications`].
 /// Terminates at the next body separator (" and it ", end-of-string, or '.').
 ///
 /// CR 702.63a: a numeric grant carrying a trailing condition (Flesh Duplicate's
@@ -1681,7 +1839,10 @@ pub(super) fn parse_becomes_type_loses_all(
 /// CR 702.63c: Multiple vanishing instances each work separately, so in the rare
 /// copy-a-vanishing-creature case we only over-grant a redundant, benign
 /// instance rather than producing wrong behavior.
-fn parse_it_has_keywords(input: &str) -> Option<(&str, Vec<ContinuousModification>)> {
+fn parse_it_has_keywords<'a>(
+    input: &'a str,
+    ctx: &ParseContext,
+) -> Option<(&'a str, Vec<ContinuousModification>)> {
     // CR 707.9a: accept the same subject alternation the two quoted-ability arms
     // beside this one already use (`parse_it_has_quoted_ability`,
     // `parse_it_has_keywords_then_quoted_ability`). Without the plural "they
@@ -1700,12 +1861,7 @@ fn parse_it_has_keywords(input: &str) -> Option<(&str, Vec<ContinuousModificatio
     .ok()?;
     // Keyword list terminates at " and it " (next body), the period, or end.
     let (kw_text, remainder) = split_at_body_boundary(rest);
-    let mut modifications = Vec::new();
-    for part in split_keyword_list(kw_text) {
-        if let Some(keyword) = parse_granted_keyword_fragment(part.trim()) {
-            modifications.push(ContinuousModification::AddKeyword { keyword });
-        }
-    }
+    let modifications = has_list_modifications(kw_text, ctx);
     if modifications.is_empty() {
         return None;
     }
@@ -1747,9 +1903,10 @@ fn parse_it_has_quoted_ability(input: &str) -> Option<(&str, Vec<ContinuousModif
 /// keyword list and silently drops the quoted ability; this arm peels the
 /// quoted-ability suffix off at ` and "` so both the keyword(s) and the quoted
 /// ability reach the modification set.
-fn parse_it_has_keywords_then_quoted_ability(
-    input: &str,
-) -> Option<(&str, Vec<ContinuousModification>)> {
+fn parse_it_has_keywords_then_quoted_ability<'a>(
+    input: &'a str,
+    ctx: &ParseContext,
+) -> Option<(&'a str, Vec<ContinuousModification>)> {
     let (rest, _) = alt((
         tag::<_, _, OracleError<'_>>("it has "),
         tag("he has "),
@@ -1771,12 +1928,7 @@ fn parse_it_has_keywords_then_quoted_ability(
             .ok()?;
     let (quoted_text, remainder) = split_single_quoted_ability(quoted_region)?;
 
-    let mut modifications = Vec::new();
-    for part in split_keyword_list(keyword_text) {
-        if let Some(keyword) = parse_granted_keyword_fragment(part.trim()) {
-            modifications.push(ContinuousModification::AddKeyword { keyword });
-        }
-    }
+    let mut modifications = has_list_modifications(keyword_text, ctx);
     modifications.extend(parse_quoted_ability_modifications(quoted_text));
     if modifications.is_empty() {
         return None;
@@ -2476,7 +2628,7 @@ mod tests {
                 inner.as_ref(),
                 QuantityExpr::Ref {
                     qty: QuantityRef::Power {
-                        scope: ObjectScope::Source
+                        scope: ObjectScope::Source, ..
                     }
                 }
             )
@@ -2693,6 +2845,138 @@ mod tests {
                 source_trigger_index: 0
             }
         )));
+    }
+
+    /// CR 707.9a + CR 602.1: Likeness Looter — "{X}: This creature becomes a
+    /// copy of target creature card in your graveyard with mana value X, except
+    /// it has flying and this ability." The has-list carries a keyword AND
+    /// "this ability"; both are part of the copy's copiable values. Base:
+    /// `[AddKeyword(Flying)]` — the "this ability" member was dropped by the
+    /// keyword-only list reader.
+    #[test]
+    fn has_list_keyword_and_this_ability_retains_activated_ability() {
+        let ctx = ParseContext {
+            current_ability_index: Some(1),
+            ..Default::default()
+        };
+        let (rest, mods) = parse_except_clause(
+            ", except it has flying and this ability.",
+            "Likeness Looter",
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(rest, "");
+        assert_eq!(
+            mods,
+            vec![
+                ContinuousModification::AddKeyword {
+                    keyword: Keyword::Flying
+                },
+                ContinuousModification::RetainPrintedAbilityFromSource {
+                    source_ability_index: 1,
+                },
+            ]
+        );
+    }
+
+    /// CR 707.9a + CR 707.9b + CR 603.1: Kimahri, Valiant Guardian — "…you may
+    /// have Kimahri become a copy of that creature, except its name is Kimahri,
+    /// Valiant Guardian and it has vigilance and this ability." Inside a
+    /// triggered ability "this ability" is the trigger itself.
+    #[test]
+    fn has_list_after_name_override_retains_trigger() {
+        let ctx = ParseContext {
+            current_trigger_index: Some(0),
+            ..Default::default()
+        };
+        let (rest, mods) = parse_except_clause(
+            ", except its name is ~ and it has vigilance and this ability.",
+            "Kimahri, Valiant Guardian",
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(rest, "");
+        assert_eq!(
+            mods,
+            vec![
+                ContinuousModification::SetName {
+                    name: "Kimahri, Valiant Guardian".to_string()
+                },
+                ContinuousModification::AddKeyword {
+                    keyword: Keyword::Vigilance
+                },
+                ContinuousModification::RetainPrintedTriggerFromSource {
+                    source_trigger_index: 0,
+                },
+            ]
+        );
+    }
+
+    /// CR 707.9a + CR 707.9b + CR 603.1: Lazav, Dimir Mastermind — "…except its
+    /// name is Lazav, Dimir Mastermind, it's legendary in addition to its other
+    /// types, and it has hexproof and this ability." The comma-separated body
+    /// list reaches the has-list last; SetName and AddSupertype ahead of it are
+    /// the reach-guard that the earlier bodies were read.
+    #[test]
+    fn has_list_after_comma_bodies_retains_trigger() {
+        let ctx = ParseContext {
+            current_trigger_index: Some(0),
+            ..Default::default()
+        };
+        let (rest, mods) = parse_except_clause(
+            ", except its name is ~, it's legendary in addition to its other types, and it has hexproof and this ability.",
+            "Lazav, Dimir Mastermind",
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(rest, "");
+        assert_eq!(
+            mods,
+            vec![
+                ContinuousModification::SetName {
+                    name: "Lazav, Dimir Mastermind".to_string()
+                },
+                ContinuousModification::AddSupertype {
+                    supertype: Supertype::Legendary
+                },
+                ContinuousModification::AddKeyword {
+                    keyword: Keyword::Hexproof
+                },
+                ContinuousModification::RetainPrintedTriggerFromSource {
+                    source_trigger_index: 0,
+                },
+            ]
+        );
+    }
+
+    /// CR 707.9a + CR 707.9b + CR 602.1: Mimeoplasm, Revered One — "{2}:
+    /// Mimeoplasm becomes a copy of target creature card exiled with it, except
+    /// it's 0/0 and has this ability." The subject is elided before "has", so
+    /// the pronoun arm cannot see the member; the subject-less has-list reader
+    /// must. Base: `[SetPower(0), SetToughness(0)]`.
+    #[test]
+    fn subject_elided_has_this_ability_retains_activated_ability() {
+        let ctx = ParseContext {
+            current_ability_index: Some(0),
+            ..Default::default()
+        };
+        let (rest, mods) = parse_except_clause(
+            ", except it's 0/0 and has this ability.",
+            "Mimeoplasm, Revered One",
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(rest, "");
+        assert_eq!(
+            mods,
+            vec![
+                ContinuousModification::SetPower { value: 0 },
+                ContinuousModification::SetToughness { value: 0 },
+                ContinuousModification::RetainPrintedAbilityFromSource {
+                    source_ability_index: 0,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -3180,9 +3464,8 @@ mod tests {
 
     /// CR 707.9b + CR 707.9d: The Scarab God — "except it's a 4/4 black Zombie"
     /// (no "in addition to its other types" suffix). With no carve-out, color
-    /// and creature subtypes REPLACE the copied values: `SetColor` (not
-    /// `AddColor`) and `RemoveAllSubtypes { Creature }` + `AddType { Creature }`
-    /// + `AddSubtype("Zombie")`.
+    /// and creature subtypes replace the copied values via `SetColor`,
+    /// `RemoveAllSubtypes { Creature }`, and `AddSubtype("Zombie")`.
     #[test]
     fn scarab_god_copy_token_except_sets_pt_color_and_zombie() {
         let (_, mods) = parse_except_clause(
@@ -3224,13 +3507,13 @@ mod tests {
             "missing RemoveAllSubtypes(Creature); got {mods:?}"
         );
         assert!(
-            mods.iter().any(|m| matches!(
+            !mods.iter().any(|m| matches!(
                 m,
                 ContinuousModification::AddType {
                     core_type: CoreType::Creature
                 }
             )),
-            "missing AddType(Creature); got {mods:?}"
+            "the Zombie exception preserves copied card types; got {mods:?}"
         );
         assert!(
             mods.iter().any(|m| matches!(
@@ -3643,8 +3926,79 @@ mod tests {
         }));
     }
 
+    /// CR 205.1a: "instead of a <core type>" replaces the copied card types, and a
+    /// named noncreature subtype replaces its own set.
+    /// Only The Miniaturizer prints the form; the other bodies are synthetic and
+    /// vary its type words.
+    #[test]
+    fn types_instead_of_a_core_type_replace_the_copied_ones() {
+        assert_eq!(
+            mods_of(
+                ", except it's an equipment artifact token instead of a creature.",
+                "Test"
+            ),
+            vec![
+                ContinuousModification::RemoveAllSubtypes {
+                    set: SubtypeSet::Artifact,
+                },
+                ContinuousModification::SetCardTypes {
+                    core_types: vec![CoreType::Artifact],
+                },
+                ContinuousModification::AddSubtype {
+                    subtype: "Equipment".to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            mods_of(
+                ", except it's an enchantment instead of an artifact.",
+                "Test"
+            ),
+            vec![ContinuousModification::SetCardTypes {
+                core_types: vec![CoreType::Enchantment],
+            }]
+        );
+        for body in [
+            "it's an equipment artifact instead of a copy",
+            "it's a mysterious artifact instead of a creature",
+            "it's an equipment token instead of a creature",
+        ] {
+            assert!(parse_types_instead_of_core_type(body).is_none(), "{body}");
+        }
+    }
+
+    /// CR 707.9a + CR 707.9b: the sentences that keep defining a token copy, and the
+    /// ones that are separate instructions.
+    /// The first two are The Miniaturizer's; Loose in the Park prints "It's still
+    /// a land." and Transcantation "Its controller may choose new targets for it."
+    #[test]
+    fn copy_exception_sentences_define_the_token() {
+        assert_eq!(
+            parse_copy_exception_sentence("Its equip cost is equal to its mana cost"),
+            Some(vec![ContinuousModification::AddKeyword {
+                keyword: Keyword::Equip(ManaCost::SelfManaCost),
+            }])
+        );
+        assert!(matches!(
+            parse_copy_exception_sentence(
+                "it has \"Equipped creature gets +X/+X, where X is this card's power.\""
+            )
+            .as_deref(),
+            Some([ContinuousModification::GrantStaticAbility { .. }])
+        ));
+        for sentence in [
+            "It's still a land.",
+            "Its controller may choose new targets for it.",
+            "its equip cost is equal to its mana cost plus {1}",
+            "it has \"{T}: Draw a card.\" until end of turn",
+        ] {
+            assert_eq!(parse_copy_exception_sentence(sentence), None, "{sentence}");
+        }
+    }
+
     /// The P/T-less type list declines words that aren't descriptors, so they
-    /// never become subtypes (The Eleventh Hour, The Miniaturizer).
+    /// never become subtypes (The Eleventh Hour, The Miniaturizer, whose "instead
+    /// of" body has its own arm).
     #[test]
     fn types_only_body_declines_non_descriptor_words() {
         for body in [
@@ -3731,18 +4085,31 @@ mod tests {
         );
     }
 
-    /// CR 707.9b: `parse_subject_pt_only`'s remainder proof — Hulkling, Young
-    /// Avenger's bare P/T body must hand the trailing ", and he has flying and
-    /// this ability." conjunct back to `parse_except_clause`'s loop rather
-    /// than swallowing it. Base: `[SetName, AddKeyword(Flying)]` — the P/T
-    /// override was silently dropped.
+    /// CR 707.9a + CR 707.9b: Hulkling, Young Avenger — "Whenever you cast a
+    /// noncreature spell, Hulkling becomes a copy of up to one other target
+    /// creature until end of turn, except his name is Hulkling, Young Avenger,
+    /// he's 4/4, and he has flying and this ability." Parsed under the
+    /// trigger's index (CR 603.1: "this ability" is the trigger). The name
+    /// (SetName) and the bare P/T (SetPower + SetToughness) are modified
+    /// characteristics (CR 707.9b); flying and this ability are gained as part
+    /// of the copying process (CR 707.9a). `parse_subject_pt_only`'s remainder
+    /// proof: SetPower/SetToughness followed by the has-list mods show the bare
+    /// P/T body handed the trailing ", and he has flying and this ability."
+    /// conjunct back to `parse_except_clause`'s loop rather than swallowing it.
     #[test]
     fn except_bare_pt_body_leaves_following_conjunct_to_the_loop() {
+        let ctx = ParseContext {
+            current_trigger_index: Some(0),
+            ..Default::default()
+        };
+        let (_, mods) = parse_except_clause(
+            ", except his name is ~, he's 4/4, and he has flying and this ability.",
+            "Hulkling, Young Avenger",
+            &ctx,
+        )
+        .unwrap();
         assert_eq!(
-            mods_of(
-                ", except his name is ~, he's 4/4, and he has flying and this ability.",
-                "Hulkling, Young Avenger"
-            ),
+            mods,
             vec![
                 ContinuousModification::SetName {
                     name: "Hulkling, Young Avenger".to_string()
@@ -3751,6 +4118,9 @@ mod tests {
                 ContinuousModification::SetToughness { value: 4 },
                 ContinuousModification::AddKeyword {
                     keyword: Keyword::Flying
+                },
+                ContinuousModification::RetainPrintedTriggerFromSource {
+                    source_trigger_index: 0,
                 },
             ]
         );

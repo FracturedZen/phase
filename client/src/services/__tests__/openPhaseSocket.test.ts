@@ -344,6 +344,19 @@ describe("openPhaseSocket", () => {
     expect(ws.close).toHaveBeenCalled();
   });
 
+  it("rejects a compatible lobby-only response before a gameplay attachment can send", async () => {
+    const promise = openPhaseSocket("ws://test", { requireFull: true });
+    const ws = MockWebSocket.instances[0];
+    ws.deliverMessage(helloFrame({ mode: "LobbyOnly", lobby_protocol_version: LOBBY_PROTOCOL_VERSION }));
+    await expect(promise).rejects.toMatchObject({
+      kind: "protocol_mismatch",
+      reason: "lobby_only",
+      serverInfo: { mode: "LobbyOnly", lobbyProtocolVersion: LOBBY_PROTOCOL_VERSION },
+    });
+    expect(ws.send).not.toHaveBeenCalled();
+    expect(ws.close).toHaveBeenCalled();
+  });
+
   it("rejects Full v142 before it can read modal history keyed by incarnation", async () => {
     const promise = openPhaseSocket("ws://test");
     const ws = MockWebSocket.instances[0];
@@ -683,24 +696,28 @@ describe("openPhaseSocket", () => {
 
   // ── Lobby-owned protocol version ────────────────────────────────────────
 
-  it("accepts a LobbyOnly broker with a stale full-game protocol when its lobby version is current", async () => {
-    // The regression this whole change exists for. `main` drifting two
-    // GameState-only bumps ahead of the deployed broker used to reject here
-    // with "Server protocol version N is older than supported".
-    const promise = openPhaseSocket("ws://test");
-    const ws = MockWebSocket.instances[0];
-    ws.deliverMessage(
-      helloFrame({
+  it.each([25, LOBBY_PROTOCOL_VERSION])(
+    "opens a browsing socket to Lobby %i with a stale full-game protocol",
+    async (lobbyVersion) => {
+      const promise = openPhaseSocket("ws://test", { surface: "lobby" });
+      const ws = MockWebSocket.instances[0];
+      ws.deliverMessage(helloFrame({
         protocol_version: PROTOCOL_VERSION - 9,
         mode: "LobbyOnly",
-        lobby_protocol_version: LOBBY_PROTOCOL_VERSION,
-      }),
-    );
+        lobby_protocol_version: lobbyVersion,
+      }));
 
-    const socket = await promise;
-    expect(socket.serverInfo.lobbyProtocolVersion).toBe(LOBBY_PROTOCOL_VERSION);
-    expect(ws.close).not.toHaveBeenCalled();
-  });
+      const socket = await promise;
+      expect(socket.serverInfo.lobbyProtocolVersion).toBe(lobbyVersion);
+      expect(JSON.parse(ws.send.mock.calls[0][0])).toMatchObject({
+        type: "ClientHello",
+        data: { lobby_protocol_version: LOBBY_PROTOCOL_VERSION },
+      });
+      socket.ws.send(JSON.stringify({ type: "SubscribeLobby" }));
+      expect(ws.send).toHaveBeenLastCalledWith('{"type":"SubscribeLobby"}');
+      expect(ws.close).not.toHaveBeenCalled();
+    },
+  );
 
   it("accepts a LobbyOnly broker whose lobby version is NEWER than this client", async () => {
     // No ceiling on the lobby surface. This is the case that used to strand
@@ -1709,6 +1726,10 @@ describe("openPhaseSocket — codec stream, recovery and teardown", () => {
   });
 });
 
+// These frames are megabytes of real gzip: inflating them outlasts waitFor's
+// second on a busy machine.
+const INFLATE_WAIT = { timeout: 10_000 };
+
 describe("openPhaseSocket — bounded expanded codec backlog", () => {
   // Count includes the logical active decode; bytes bound only queued backlog.
   const messageLimit = 64;
@@ -1774,7 +1795,7 @@ describe("openPhaseSocket — bounded expanded codec backlog", () => {
       expect(full[0]).toBe(0x01);
       expect(delta[0]).toBe(0x01);
       raw.deliverMessage(full.buffer);
-      await vi.waitFor(() => expect(fake.decode).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(fake.decode).toHaveBeenCalledOnce(), INFLATE_WAIT);
 
       if (bound === "message count") {
         // One active Full plus 64 queued Deltas exceeds the 64-message budget.
@@ -1788,7 +1809,7 @@ describe("openPhaseSocket — bounded expanded codec backlog", () => {
         raw.deliverMessage((await encodeJsonEnvelope(paddedFrame("Delta"))).buffer);
       }
 
-      await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce(), INFLATE_WAIT);
       expect(recovery.mock.calls).toEqual([[
         { kind: "failed", reason: "receiveOverload", joinCredentials: null },
       ]]);
@@ -1813,6 +1834,7 @@ describe("openPhaseSocket — bounded expanded codec backlog", () => {
       expect(fake.close).toHaveBeenCalledOnce();
       expect(raw.close).toHaveBeenCalledOnce();
     },
+    15_000,
   );
 
   it("preserves FIFO delivery and restores the message budget as each backlog drains", async () => {
@@ -1829,7 +1851,7 @@ describe("openPhaseSocket — bounded expanded codec backlog", () => {
       }));
       const first = paddedFrame(wave === 0 ? "Full" : "Delta");
       raw.deliverMessage((await encodeJsonEnvelope(first)).buffer);
-      await vi.waitFor(() => expect(fake.decode).toHaveBeenCalledTimes(wave * messageLimit + 1));
+      await vi.waitFor(() => expect(fake.decode).toHaveBeenCalledTimes(wave * messageLimit + 1), INFLATE_WAIT);
       expected.push(first);
       for (let index = 1; index < messageLimit; index++) {
         const text = JSON.stringify({
@@ -1839,14 +1861,14 @@ describe("openPhaseSocket — bounded expanded codec backlog", () => {
         raw.deliverMessage((await encodeJsonEnvelope(text)).buffer);
       }
       release({ kind: "decoded", json: first });
-      await vi.waitFor(() => expect(received).toHaveBeenCalledTimes((wave + 1) * messageLimit));
+      await vi.waitFor(() => expect(received).toHaveBeenCalledTimes((wave + 1) * messageLimit), INFLATE_WAIT);
       expect(received.mock.calls.map(([event]) => event.data)).toEqual(expected);
       expect(raw.close).not.toHaveBeenCalled();
     }
     expect(recovery).not.toHaveBeenCalled();
     socket.close();
     expect(fake.close).toHaveBeenCalledOnce();
-  });
+  }, 15_000);
 
   // These are scripted-decoder queue tests, not native serializer evidence.
   // The separate largeSpectatorFull integration probe covers genuine native
@@ -1898,7 +1920,7 @@ describe("openPhaseSocket — bounded expanded codec backlog", () => {
     };
     for (let wave = 0; wave < 2; wave++) {
       raw.deliverMessage(compressed.buffer);
-      await vi.waitFor(() => expect(received).toHaveBeenCalledTimes(wave + 1));
+      await vi.waitFor(() => expect(received).toHaveBeenCalledTimes(wave + 1), INFLATE_WAIT);
       expect(consumer).toEqual({ revision: 100, turn: 7, objectCount: 9_000, spectator: 255 });
       expect(fake.close).not.toHaveBeenCalled();
       expect(raw.close).not.toHaveBeenCalled();
@@ -1912,19 +1934,19 @@ describe("openPhaseSocket — bounded expanded codec backlog", () => {
     }));
     const ordinary = await encodeJsonEnvelope(paddedFrame("Delta", frameCharacters));
     raw.deliverMessage(ordinary.buffer);
-    await vi.waitFor(() => expect(fake.decode).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(fake.decode).toHaveBeenCalledTimes(3), INFLATE_WAIT);
     for (let index = 0; index < textByteLimit / (frameCharacters * 2); index++) {
       raw.deliverMessage(ordinary.buffer);
     }
     socket.ws.onmessage = received;
     fake.decode.mockImplementation(() => ({ kind: "decoded", json: DECODED_PONG }));
     release({ kind: "decoded", json: DECODED_PONG });
-    await vi.waitFor(() => expect(received).toHaveBeenCalledTimes(11));
+    await vi.waitFor(() => expect(received).toHaveBeenCalledTimes(11), INFLATE_WAIT);
     expect(recovery).not.toHaveBeenCalled();
     socket.close();
     expect(fake.close).toHaveBeenCalledOnce();
     expect(raw.close).toHaveBeenCalledOnce();
-  });
+  }, 15_000);
 
   it.each(["ordinary backlog bytes", "another oversized Full"] as const)(
     "bounds %s behind a stalled oversized Full and fences its late result",
@@ -1940,7 +1962,7 @@ describe("openPhaseSocket — bounded expanded codec backlog", () => {
       const closed = vi.fn();
       socket.ws.onclose = closed;
       raw.deliverMessage(compressed.buffer);
-      await vi.waitFor(() => expect(fake.decode).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(fake.decode).toHaveBeenCalledOnce(), INFLATE_WAIT);
       expect(raw.close).not.toHaveBeenCalled();
       expect(fake.close).not.toHaveBeenCalled();
       if (bound === "another oversized Full") {
@@ -1953,7 +1975,7 @@ describe("openPhaseSocket — bounded expanded codec backlog", () => {
         // This must be the overflowing frame, not the active large Full.
         raw.deliverMessage((await encodeJsonEnvelope(paddedFrame("Delta"))).buffer);
       }
-      await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce(), INFLATE_WAIT);
       expect(recovery.mock.calls).toEqual([[
         { kind: "failed", reason: "receiveOverload", joinCredentials: null },
       ]]);
@@ -1974,6 +1996,7 @@ describe("openPhaseSocket — bounded expanded codec backlog", () => {
       expect(fake.close).toHaveBeenCalledOnce();
       expect(raw.close).toHaveBeenCalledOnce();
     },
+    15_000,
   );
 });
 
