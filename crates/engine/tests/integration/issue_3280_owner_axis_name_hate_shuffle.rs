@@ -627,15 +627,12 @@ fn surgical_extraction_released_checkpoint_zero_cards_shuffles_the_owner_in_two_
 
 /// Announce Deadly Cover-Up with its optional collect-evidence cost paid by
 /// exiling `evidence` (CR 601.2b + CR 701.59a), leaving it on the stack.
-/// `exiled` is the opponent-graveyard card P0 picks and the set offered; with
-/// a single opponent-graveyard card (`None`) the engine asks nothing. The
-/// cast-time prompt is a known pre-existing deviation from the printed card,
-/// whose choice is untargeted and made on resolution (CR 115.1, CR 608.2c).
+/// Its opponent-graveyard exile is untargeted and chosen on resolution
+/// (CR 115.1, CR 608.2c), not at cast time.
 fn cast_deadly_cover_up_with_evidence(
     runner: &mut GameRunner,
     spell: ObjectId,
     evidence: ObjectId,
-    exiled: Option<(ObjectId, BTreeSet<ObjectId>)>,
 ) {
     let card_id = runner.state().objects[&spell].card_id;
     runner
@@ -646,41 +643,6 @@ fn cast_deadly_cover_up_with_evidence(
             payment_mode: CastPaymentMode::Auto,
         })
         .unwrap();
-    if let Some((choice, offered)) = exiled {
-        // Pre-existing engine behaviour, not the printed rules: Deadly Cover-Up's
-        // untargeted "exile a card from an opponent's graveyard" (CR 115.1, CR 608.2c)
-        // is asked here as a cast-time target, before the collect-evidence decision
-        // (CR 601.2b precedes CR 601.2c). This helper drives whatever the engine asks so
-        // the search/shuffle assertions can run. Update it when that lowering is fixed.
-        let WaitingFor::TargetSelection {
-            player: P0,
-            target_slots,
-            ..
-        } = &runner.state().waiting_for
-        else {
-            panic!(
-                "expected P0 to choose the exiled card: {:?}",
-                runner.state().waiting_for
-            );
-        };
-        let [slot] = target_slots.as_slice() else {
-            panic!("expected one slot: {target_slots:?}")
-        };
-        let legal: BTreeSet<_> = slot
-            .legal_targets
-            .iter()
-            .filter_map(|target| match target {
-                TargetRef::Object(id) => Some(*id),
-                TargetRef::Player(_) => None,
-            })
-            .collect();
-        assert_eq!(legal, offered);
-        runner
-            .act(GameAction::ChooseTarget {
-                target: Some(TargetRef::Object(choice)),
-            })
-            .unwrap();
-    }
     // CR 601.2b + CR 701.59a: Elect the additional cost and exile six mana value.
     assert!(
         matches!(
@@ -749,7 +711,7 @@ fn deadly_cover_up_shuffles_the_owner_when_no_copies_remain_to_find() {
     ];
     let mut runner = scenario.build();
     // The only opponent-graveyard card is exiled without a prompt.
-    cast_deadly_cover_up_with_evidence(&mut runner, spell, evidence, None);
+    cast_deadly_cover_up_with_evidence(&mut runner, spell, evidence);
     let owner_hidden = hidden_zone_cards(&runner, P1);
     assert_eq!(owner_hidden.len(), 3);
 
@@ -1196,13 +1158,7 @@ fn deadly_cover_up_no_candidate_search_shuffles_the_searched_owner_in_four_seats
         scenario.add_spell_to_library_top(player, "Counterspell", true);
     }
     let mut runner = scenario.build();
-    // P0 picks P2's Lightning Bolt among all three opponents' graveyard cards.
-    cast_deadly_cover_up_with_evidence(
-        &mut runner,
-        spell,
-        evidence,
-        Some((seed, BTreeSet::from([p1_card, seed, p3_card]))),
-    );
+    cast_deadly_cover_up_with_evidence(&mut runner, spell, evidence);
     let owner_hidden = hidden_zone_cards(&runner, P2);
     assert_eq!(owner_hidden.len(), 2);
     let others_hidden: BTreeSet<_> = [P0, P1, P3]
@@ -1210,7 +1166,26 @@ fn deadly_cover_up_no_candidate_search_shuffles_the_searched_owner_in_four_seats
         .flat_map(|player| hidden_zone_cards(&runner, player))
         .collect();
     let hands_before = hand_sizes(&runner);
-    let events = pass_until_resolution_stops(&mut runner);
+    let mut events = pass_until_resolution_stops(&mut runner);
+    // CR 115.1 + CR 608.2c: P0 picks P2's Lightning Bolt on resolution among
+    // all three opponents' graveyard cards.
+    let WaitingFor::EffectZoneChoice {
+        player: P0, cards, ..
+    } = &runner.state().waiting_for
+    else {
+        panic!(
+            "expected P0 to choose the exiled card on resolution: {:?}",
+            runner.state().waiting_for
+        );
+    };
+    let offered: BTreeSet<_> = cards.iter().copied().collect();
+    assert_eq!(offered, BTreeSet::from([p1_card, seed, p3_card]));
+    events.extend(
+        runner
+            .act(GameAction::SelectCards { cards: vec![seed] })
+            .unwrap()
+            .events,
+    );
     // CR 701.23a: No card in the searched zones matches the description, so there is
     // nothing to choose and no choice is offered.
     assert!(
