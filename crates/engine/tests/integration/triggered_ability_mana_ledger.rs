@@ -27,6 +27,7 @@
 //! - `ENTERS_ADD_RED` (synthetic): an ETB trigger whose object can be blinked
 //!   to mint a fresh incarnation.
 
+use engine::game::object_reads::Reader;
 use engine::types::game_state::CastPaymentMode;
 use std::collections::HashSet;
 
@@ -439,14 +440,16 @@ fn carpet_copy_by_opponent_does_not_suppress_original() {
     assert_eq!(pool_count(&runner, P0, ManaType::Green), 0);
     assert_eq!(ledger(&runner), &HashSet::from([(definition.clone(), P1)]));
 
+    // CR 400.2 + CR 401.2: the authoritative ledger above keeps the entry, while
+    // every viewer projection redacts the trigger-limit ledgers.
     let projected = serde_json::to_value(ClientGameStateRef::wrap(runner.state(), Some(P0)))
         .expect("paused state projects to the client");
-    let pair = serde_json::to_value((definition.clone(), P1)).expect("pair serializes");
-    assert!(
+    assert_eq!(
         projected["state"]["triggered_abilities_added_mana_this_turn"]
             .as_array()
-            .expect("projected ledger")
-            .contains(&pair)
+            .expect("projected ledger"),
+        &Vec::<serde_json::Value>::new(),
+        "the viewer projection redacts the trigger-limit ledger"
     );
     assert!(projected["state"]["stack"]
         .to_string()
@@ -730,14 +733,17 @@ fn stackless_triggered_mana_ability_records_its_own_ref() {
         .into_iter()
         .flatten()
         .find_map(|action| match action {
-            GameAction::TapLandForMana { selection } => Some(selection.clone()),
+            GameAction::TapLandForMana { selection, .. } => Some(selection.clone()),
             _ => None,
         })
         .expect("the Forest offers a tap-for-mana action");
     assert!(runner.state().stack.is_empty());
 
     runner
-        .act(GameAction::TapLandForMana { selection })
+        .act(GameAction::TapLandForMana {
+            selection,
+            payment_mode: CastPaymentMode::Auto,
+        })
         .expect("tapping the Forest for mana is legal");
 
     // Reach: no stack entry was created for Mana Flare, and the land's mana
@@ -1187,7 +1193,12 @@ fn paying_braid_of_fire_cumulative_upkeep_records_its_trigger() {
     let braid_object = &runner.state().objects[&braid];
     assert_eq!(runner.state().phase, Phase::Upkeep);
     assert_eq!(braid_object.zone, Zone::Battlefield);
-    assert_eq!(braid_object.counters.get(&CounterType::Age), Some(&1));
+    assert_eq!(
+        braid_object
+            .counters(Reader::Outside)
+            .get(&CounterType::Age),
+        Some(&1)
+    );
     assert_eq!(red_before, 0);
     assert_eq!(pool_count(&runner, P0, ManaType::Red), 1);
     assert_eq!(ledger(&runner), &HashSet::from([(stack_ref.clone(), P0)]));
@@ -1248,7 +1259,12 @@ fn paying_a_zero_counter_cumulative_upkeep_records_nothing() {
     let braid_object = &runner.state().objects[&braid];
     assert_eq!(runner.state().phase, Phase::Upkeep);
     assert_eq!(braid_object.zone, Zone::Battlefield);
-    assert_eq!(braid_object.counters.get(&CounterType::Age), None);
+    assert_eq!(
+        braid_object
+            .counters(Reader::Outside)
+            .get(&CounterType::Age),
+        None
+    );
     assert_eq!(pool_count(&runner, P0, ManaType::Red), 0);
     assert!(ledger(&runner).is_empty());
 }
@@ -1286,10 +1302,12 @@ fn ref_less_resolution_mana_cost_records_nothing() {
                 target: None,
             }),
         },
-        pending_effect: Box::new(pending_effect),
+        pending_effect: Box::new(pending_effect).into(),
         trigger_event: None,
         effect_description: None,
         remaining: vec![],
+        affected_object: None,
+        repeat: None,
     };
 
     runner

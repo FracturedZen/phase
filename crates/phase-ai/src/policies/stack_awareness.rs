@@ -1,7 +1,13 @@
+use engine::game::effects::deal_damage::CombatDamageForecast;
 use engine::game::effects::stack_reach::{stack_entry_node_reach, NodeReach};
+use engine::game::effects::{bound_object_move_destination, is_selected_object_library_move};
 use engine::game::game_object::GameObject;
-use engine::game::keywords::protection_prevents_from;
-use engine::types::ability::{Effect, QuantityExpr, ResolvedAbility, TargetRef};
+use engine::game::object_reads::Reader;
+use engine::game::players;
+use engine::game::stack::stack_object_controller;
+use engine::types::ability::{
+    Effect, QuantityExpr, ResolvedAbility, SpellStackToGraveyardReplacement, TargetRef,
+};
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::{GameState, StackEntry, StackEntryKind};
@@ -9,30 +15,84 @@ use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
 use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
+use std::collections::HashMap;
 
 use crate::eval::evaluate_creature;
 use crate::features::DeckFeatures;
 
 use super::activation::turn_only;
 use super::chalice_avoidance::spell_can_be_countered;
-use super::context::{collect_resolved_abilities, PolicyContext};
+use super::context::{collect_resolved_abilities, PolicyContext, PolicySweep};
 use super::effect_classify::{effect_polarity, is_spell_beneficial, EffectPolarity};
+use super::effect_legs::{slot_reading, SlotReading};
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use super::removal_lethality::{outcome_is_lethal, DamageOutcome};
-use super::self_protection_classify::{damage_becomes_marked, source_has_effective_deathtouch};
+
+/// Shared by the gate and policies for one immutable decision. Cache the
+/// resolution walk as well as the result of each budgeted damage probe.
+pub(crate) struct StackForecast<'a> {
+    pub(super) damage: CombatDamageForecast<'a>,
+    reaches: HashMap<ObjectId, Vec<NodeReach<'a>>>,
+}
+
+impl<'a> StackForecast<'a> {
+    pub(crate) fn new(state: &'a GameState) -> Self {
+        Self {
+            damage: CombatDamageForecast::new(state),
+            reaches: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn state(&self) -> &'a GameState {
+        self.damage.original()
+    }
+
+    pub(crate) fn reaches(
+        &mut self,
+        entry: &'a StackEntry,
+        judged: fn(&Effect) -> bool,
+    ) -> Vec<NodeReach<'a>> {
+        if !chain_has_effect(entry, judged) {
+            return Vec::new();
+        }
+        self.reaches
+            .entry(entry.id)
+            .or_insert_with(|| {
+                // CR 701.14a + CR 701.14c: fights also propose damage events
+                // during reach discovery, even though the fighters are the dealers.
+                if chain_has_effect(entry, |effect| {
+                    is_damage(effect) || matches!(effect, Effect::Fight { .. })
+                }) {
+                    self.damage.stack_reach(entry)
+                } else {
+                    stack_entry_node_reach(self.damage.original(), entry)
+                }
+            })
+            .iter()
+            .filter(|reach| judged(&reach.node.effect))
+            .cloned()
+            .collect()
+    }
+}
 
 pub struct StackAwarenessPolicy;
 
 impl StackAwarenessPolicy {
+    #[cfg(test)]
     pub fn score(&self, ctx: &PolicyContext<'_>) -> f64 {
+        self.score_in_sweep(ctx, &mut StackForecast::new(ctx.state))
+    }
+
+    fn score_in_sweep(&self, ctx: &PolicyContext<'_>, stack: &mut StackForecast<'_>) -> f64 {
         match &ctx.candidate.action {
             GameAction::ChooseTarget {
                 target: Some(TargetRef::Object(id)),
-            } => score_target(ctx, *id),
+            } => score_target(ctx, 0, *id, stack),
             GameAction::SelectTargets { targets } => targets
                 .iter()
-                .map(|t| match t {
-                    TargetRef::Object(id) => score_target(ctx, *id),
+                .enumerate()
+                .map(|(position, t)| match t {
+                    TargetRef::Object(id) => score_target(ctx, position, *id, stack),
                     _ => 0.0,
                 })
                 .sum(),
@@ -60,33 +120,62 @@ impl TacticalPolicy for StackAwarenessPolicy {
     }
 
     fn verdict(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
+        self.verdict_in_sweep(ctx, &mut PolicySweep::new(ctx.state, ctx.decision))
+    }
+
+    fn verdict_in_sweep(
+        &self,
+        ctx: &PolicyContext<'_>,
+        sweep: &mut PolicySweep<'_>,
+    ) -> PolicyVerdict {
         PolicyVerdict::Score {
-            delta: self.score(ctx),
+            delta: self.score_in_sweep(ctx, &mut sweep.stack),
             reason: PolicyReason::new("stack_awareness_score"),
         }
     }
 }
 
-fn score_target(ctx: &PolicyContext<'_>, target_id: ObjectId) -> f64 {
-    score_target_redundancy(ctx, target_id)
-        + score_counter_target_value(ctx, target_id)
-        + score_pump_response(ctx, target_id)
+fn score_target(
+    ctx: &PolicyContext<'_>,
+    position: usize,
+    target_id: ObjectId,
+    stack: &mut StackForecast<'_>,
+) -> f64 {
+    score_target_redundancy(ctx, position, target_id, stack)
+        + score_counter_target_value(ctx, target_id, stack)
+        + score_pump_response(ctx, position, target_id, stack)
 }
 
-fn score_target_redundancy(ctx: &PolicyContext<'_>, target_id: ObjectId) -> f64 {
-    if is_spell_beneficial(ctx) {
+/// Whether the pending spell helps the object that fills the slot at `position`
+/// of the submission, by the slot's own reading where it has one.
+fn helps_target(ctx: &PolicyContext<'_>, position: usize, target_id: ObjectId) -> bool {
+    match slot_reading(ctx, position, &TargetRef::Object(target_id)) {
+        SlotReading::Helps => true,
+        SlotReading::Hurts => false,
+        SlotReading::Survives | SlotReading::Takes(_) | SlotReading::NoOp | SlotReading::Unread => {
+            is_spell_beneficial(ctx)
+        }
+    }
+}
+
+fn score_target_redundancy(
+    ctx: &PolicyContext<'_>,
+    position: usize,
+    target_id: ObjectId,
+    stack: &mut StackForecast<'_>,
+) -> f64 {
+    if helps_target(ctx, position, target_id) {
         return 0.0;
     }
 
-    if !has_pending_removal(ctx.state, target_id) {
+    if !has_pending_removal(stack, target_id) {
         return 0.0;
     }
 
-    if will_target_die_from_stack(ctx.state, target_id) {
-        0.0
-    } else {
-        // Pending removal that might not kill — still penalize but less
+    if stack_lethality(stack, target_id) == Some(false) {
         ctx.penalties().redundant_damage_penalty * 0.5
+    } else {
+        0.0
     }
 }
 
@@ -108,76 +197,398 @@ pub(crate) const COUNTER_IMPACT_THRESHOLD: f64 = 3.0;
 /// [`assess_spell_impact`], not in this constant.
 pub(crate) const COUNTER_BREAK_EVEN_IMPACT: f64 = 1.0;
 
-/// CR 701.6a: countering removes a spell from the stack. If `entry` is itself a
-/// counter, report what countering *it* is worth to `ai_player`: the impact of
-/// the most valuable AI-controlled stack object one of its `Counter` nodes acts
-/// on ([`stack_entry_node_reach`]) and can counter, or `0.0` when there is none
-/// (a rival counter aimed at a third player's spell is someone else's fight —
-/// countering it buys the AI nothing).
-///
-/// Returns `None` when no node of `entry` is a counter, so callers can fall back
-/// to [`assess_spell_impact`]. Single authority for the "which spell does this
-/// foreign counter threaten" walk, shared with `effect_timing`.
-pub(crate) fn foreign_counter_target_of_ai(
-    state: &GameState,
-    entry: &StackEntry,
-    ai_player: PlayerId,
-) -> Option<f64> {
-    let reaches = stack_entry_node_reach(state, entry);
-    let counters: Vec<&NodeReach<'_>> = reaches
-        .iter()
-        .filter(|reach| matches!(reach.node.effect, Effect::Counter { .. }))
-        .collect();
-    if counters.is_empty() {
-        return None;
-    }
+/// The most one stack object can be worth, on the [`assess_spell_impact`] scale.
+const MAX_SPELL_IMPACT: f64 = 8.0;
 
-    let mut worth = 0.0_f64;
-    for target in counters.iter().flat_map(|reach| &reach.acted_on) {
-        let TargetRef::Object(target_id) = target else {
-            continue;
-        };
-        if let Some(threatened) = state.stack.iter().find(|e| e.id == *target_id) {
-            // CR 101.2: a spell that can't be countered is not threatened.
-            if threatened.controller == ai_player && spell_can_be_countered(state, *target_id) {
-                worth = worth.max(assess_spell_impact(state, threatened));
-            }
-        }
-    }
-    Some(worth)
+/// What countering one stack object does for the AI's side. The values are on
+/// the [`assess_spell_impact`] scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum CounterWorth {
+    /// No gain found.
+    Nothing,
+    /// Stops an opposing stack object that would have resolved.
+    Stops(f64),
+    /// Lets a stack object of the AI's side survive.
+    Protects(f64),
 }
 
-/// When the AI is casting a counter spell, score the target stack entry by its
-/// impact. Higher-value spells (by mana value, creature stats, effects) should be
-/// preferred counter targets. Returns 0.0 if the pending spell is not a counter.
-fn score_counter_target_value(ctx: &PolicyContext<'_>, target_id: ObjectId) -> f64 {
-    // Only applies when the AI's pending spell has a Counter effect
-    let is_counter = ctx
-        .effects()
-        .iter()
-        .any(|e| matches!(e, Effect::Counter { .. }));
-    if !is_counter {
-        return 0.0;
+impl CounterWorth {
+    pub(crate) fn value(self) -> f64 {
+        match self {
+            CounterWorth::Nothing => 0.0,
+            CounterWorth::Stops(value) | CounterWorth::Protects(value) => value,
+        }
     }
+}
+
+/// A stack entry and the stack objects it counters if it resolves.
+struct StackLink<'a> {
+    entry: &'a StackEntry,
+    /// `None` for an entry that is no counter, and for a counter whose targets
+    /// the reach authority does not answer.
+    aims: Option<Vec<ObjectId>>,
+}
+
+impl StackLink<'_> {
+    fn is_aimed_at(&self, object: ObjectId) -> bool {
+        self.aims
+            .as_ref()
+            .is_some_and(|aims| aims.contains(&object))
+    }
+
+    /// CR 118.12a: whether the controller of what this counters can pay to keep
+    /// it, as with Mana Leak and ward.
+    fn is_payable_counter(&self) -> bool {
+        self.entry.ability().is_some_and(|root| {
+            collect_resolved_abilities(root)
+                .into_iter()
+                .filter(|node| is_counter(&node.effect))
+                .all(|node| node.unless_pay.is_some())
+        })
+    }
+}
+
+/// How the AI's counter changes what becomes of one stack object.
+#[derive(Clone, Copy)]
+enum Fate {
+    Resolves,
+    Leaves,
+}
+
+/// CR 405.5 + CR 701.6a: which stack objects resolve, read from the top of the
+/// stack down: an entry resolves unless a counter above it that resolves is
+/// aimed at it. Countering one object is worth the difference between the stack
+/// as it stands and the stack without that object, so a spell that is countered
+/// anyway is worth nothing, and a counter is worth whatever it was going to
+/// stop. The single authority for that question, shared with `effect_timing`.
+pub(crate) struct CounterForecast<'a> {
+    state: &'a GameState,
+    ai: PlayerId,
+    /// Top of the stack first.
+    links: Vec<StackLink<'a>>,
+    /// Whether each of `links` resolves as the stack stands.
+    resolves: Vec<bool>,
+    waiting_is_free: bool,
+}
+
+impl<'a> CounterForecast<'a> {
+    /// The forecast for the decision in `ctx`, whose pending spell, if any, is
+    /// the counter being priced.
+    pub(crate) fn for_decision(stack: &mut StackForecast<'a>, ctx: &PolicyContext<'_>) -> Self {
+        let casting = ctx
+            .decision
+            .waiting_for
+            .pending_cast_ref()
+            .map(|pending| pending.object_id);
+        Self::new(stack, ctx.ai_player, casting)
+    }
+
+    /// `casting` is the spell the AI is announcing: its entry is already on the
+    /// stack (CR 601.2a), and it is not part of what the counter would change.
+    pub(crate) fn new(
+        stack: &mut StackForecast<'a>,
+        ai: PlayerId,
+        casting: Option<ObjectId>,
+    ) -> Self {
+        let state = stack.state();
+        let links: Vec<_> = state
+            .stack
+            .iter()
+            .rev()
+            .filter(|entry| Some(entry.id) != casting)
+            .map(|entry| {
+                let targets: Vec<_> = stack
+                    .reaches(entry, is_counter)
+                    .into_iter()
+                    .flat_map(|reach| reach.acted_on)
+                    .collect();
+                let aims = (!targets.is_empty()).then(|| {
+                    targets
+                        .into_iter()
+                        .filter_map(|target| match target {
+                            // CR 101.2: a spell that can't be countered is not
+                            // threatened.
+                            TargetRef::Object(id)
+                                if state.stack.iter().any(|below| below.id == id)
+                                    && spell_can_be_countered(state, id) =>
+                            {
+                                Some(id)
+                            }
+                            TargetRef::Object(_) | TargetRef::Player(_) => None,
+                        })
+                        .collect()
+                });
+                StackLink { entry, aims }
+            })
+            .collect();
+        Self {
+            state,
+            ai,
+            resolves: resolving(&links, |_, counters| counters.is_empty()),
+            waiting_is_free: links
+                .first()
+                .is_some_and(|top| leaves_later_counters_castable(top.entry)),
+            links,
+        }
+    }
+
+    /// What countering `target` is worth. `redirect` is where the AI's counter
+    /// puts a spell it counters, if not into the graveyard.
+    pub(crate) fn worth(
+        &self,
+        target: ObjectId,
+        redirect: Option<&SpellStackToGraveyardReplacement>,
+    ) -> CounterWorth {
+        self.links
+            .iter()
+            .position(|link| link.entry.id == target)
+            .map_or(CounterWorth::Nothing, |index| {
+                self.worth_at(index, redirect)
+            })
+    }
+
+    /// [`Self::worth`] of every stack object.
+    pub(crate) fn worths(
+        &self,
+        redirect: Option<&SpellStackToGraveyardReplacement>,
+    ) -> Vec<CounterWorth> {
+        (0..self.links.len())
+            .map(|index| self.worth_at(index, redirect))
+            .collect()
+    }
+
+    fn worth_at(
+        &self,
+        index: usize,
+        redirect: Option<&SpellStackToGraveyardReplacement>,
+    ) -> CounterWorth {
+        let link = &self.links[index];
+        let target = link.entry.id;
+        let doomed = !self.resolves[index];
+        if self.is_ours(link.entry) {
+            return if doomed
+                && matches!(redirect, Some(SpellStackToGraveyardReplacement::Hand))
+                && self.returns_to_our_hand(link.entry)
+            {
+                CounterWorth::Protects(COUNTER_BREAK_EVEN_IMPACT)
+            } else {
+                CounterWorth::Nothing
+            };
+        }
+        if doomed && self.waiting_is_free && !self.first_counter_redirects(target) {
+            return CounterWorth::Nothing;
+        }
+
+        // From here a doomed target is priced as if it would resolve: the
+        // counter already aimed at it may fail, or leaves its owner the card.
+        let changes: Vec<(&StackLink<'_>, Fate)> =
+            if link.aims.as_ref().is_some_and(|aims| !aims.is_empty()) {
+                let standing = resolving(&self.links, |at, counters| {
+                    at == index || counters.is_empty()
+                });
+                let without = resolving(&self.links, |at, counters| {
+                    at != index
+                        && (counters.is_empty()
+                            || self.only_payment_is_left(at, counters, &standing))
+                });
+                self.links
+                    .iter()
+                    .zip(standing.into_iter().zip(without))
+                    .filter_map(|(link, resolves)| match resolves {
+                        (true, false) => Some((link, Fate::Leaves)),
+                        (false, true) => Some((link, Fate::Resolves)),
+                        (true, true) | (false, false) => None,
+                    })
+                    .collect()
+            } else {
+                vec![(link, Fate::Leaves)]
+            };
+
+        let mut net = 0.0;
+        let mut stops = false;
+        let mut protects = false;
+        for (changed, fate) in changes {
+            let ours = self.is_ours(changed.entry);
+            let value = self.link_value(changed, ours);
+            match (ours, fate) {
+                (true, Fate::Resolves) => {
+                    protects = true;
+                    net += value;
+                }
+                (true, Fate::Leaves) => net -= value,
+                (false, Fate::Resolves) => net -= value,
+                (false, Fate::Leaves) => {
+                    // A counter is worth stopping only for what it stops, which
+                    // the other changes hold: the card it draws is no reason.
+                    stops |= !chain_has_effect(changed.entry, is_counter);
+                    net += value;
+                }
+            }
+        }
+        if net < 0.0 {
+            CounterWorth::Nothing
+        } else if protects {
+            CounterWorth::Protects(net.min(MAX_SPELL_IMPACT))
+        } else if stops {
+            CounterWorth::Stops(net.min(MAX_SPELL_IMPACT))
+        } else {
+            CounterWorth::Nothing
+        }
+    }
+
+    /// Whether the AI's counter leaves the entry at `at`, one of ours, under
+    /// nothing but counters its controller can pay for. `counters` are the ones
+    /// still aimed at it, and one that would have resolved in `standing` must be
+    /// gone: paying alone is no gain from the AI's counter.
+    fn only_payment_is_left(&self, at: usize, counters: &[usize], standing: &[bool]) -> bool {
+        let entry = self.links[at].entry;
+        self.is_ours(entry)
+            && counters
+                .iter()
+                .all(|&counter| self.links[counter].is_payable_counter())
+            && (0..at).any(|above| {
+                standing[above]
+                    && self.links[above].is_aimed_at(entry.id)
+                    && !counters.contains(&above)
+            })
+    }
+
+    /// CR 102.3 + CR 112.2: teammates' stack objects and spells the AI's side
+    /// took control of are ours.
+    fn is_ours(&self, entry: &StackEntry) -> bool {
+        !players::is_opponent(
+            self.state,
+            self.ai,
+            stack_object_controller(self.state, entry),
+        )
+    }
+
+    /// Whether a counter that puts `entry`'s spell into its owner's hand gives
+    /// the AI's side the card. CR 707.10a: a copy ceases to exist there.
+    fn returns_to_our_hand(&self, entry: &StackEntry) -> bool {
+        let StackEntryKind::Spell {
+            casting_variant, ..
+        } = &entry.kind
+        else {
+            return false;
+        };
+        !casting_variant.exiles_when_leaving_stack_for_any_reason()
+            && self.state.objects.get(&entry.id).is_some_and(|spell| {
+                spell.is_represented_by_a_card()
+                    && !players::is_opponent(self.state, self.ai, spell.owner)
+            })
+    }
+
+    /// Whether the counter that will counter `target`, the topmost one that
+    /// resolves and is aimed at it, leaves the card out of the graveyard.
+    fn first_counter_redirects(&self, target: ObjectId) -> bool {
+        self.links
+            .iter()
+            .zip(&self.resolves)
+            .find(|(link, resolves)| **resolves && link.is_aimed_at(target))
+            .is_some_and(|(first, _)| {
+                chain_has_effect(first.entry, |effect| {
+                    matches!(
+                        effect,
+                        Effect::Counter {
+                            countered_spell_zone: Some(_),
+                            ..
+                        }
+                    )
+                })
+            })
+    }
+
+    /// What `link` resolving is worth to its side. What a counter stops is in
+    /// the walk, so the counter itself is worth only its other nodes. With its
+    /// targets unknown, ours is priced as any spell and a rival's as no threat.
+    fn link_value(&self, link: &StackLink<'_>, ours: bool) -> f64 {
+        match link.aims {
+            Some(_) => link
+                .entry
+                .ability()
+                .map(collect_resolved_abilities)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|node| !is_counter(&node.effect))
+                .map(|node| effect_impact(self.state, node))
+                .sum(),
+            None if !ours && chain_has_effect(link.entry, is_counter) => 0.0,
+            None => assess_spell_impact(self.state, link.entry),
+        }
+    }
+}
+
+/// Whether each of `links`, top of the stack first, resolves. `judge` answers
+/// for one entry, given its index and those of the resolving counters aimed at
+/// it.
+fn resolving(links: &[StackLink<'_>], judge: impl Fn(usize, &[usize]) -> bool) -> Vec<bool> {
+    let mut counters: HashMap<ObjectId, Vec<usize>> = HashMap::new();
+    links
+        .iter()
+        .enumerate()
+        .map(|(at, link)| {
+            let aimed_here = counters.get(&link.entry.id).map_or(&[][..], Vec::as_slice);
+            let resolves = judge(at, aimed_here);
+            if resolves {
+                for &aim in link.aims.iter().flatten() {
+                    counters.entry(aim).or_default().push(at);
+                }
+            }
+            resolves
+        })
+        .collect()
+}
+
+/// CR 117.3b + CR 117.4: only the top of the stack resolves before the AI next
+/// has priority. Whether `top` is sure to leave the AI able to counter then: a
+/// closed list, so an entry with no ability or any other effect answers no.
+fn leaves_later_counters_castable(top: &StackEntry) -> bool {
+    top.ability().is_some_and(|root| {
+        collect_resolved_abilities(root).into_iter().all(|node| {
+            matches!(
+                node.effect,
+                Effect::Counter {
+                    source_rider: None,
+                    ..
+                } | Effect::Draw { .. }
+                    | Effect::Scry { .. }
+                    | Effect::GainLife { .. }
+            )
+        })
+    })
+}
+
+/// When the AI is casting a counter spell, score the target stack entry by what
+/// countering it changes ([`CounterForecast`]). Returns 0.0 if the pending spell
+/// is not a counter.
+fn score_counter_target_value(
+    ctx: &PolicyContext<'_>,
+    target_id: ObjectId,
+    stack: &mut StackForecast<'_>,
+) -> f64 {
+    // Only applies when the AI's pending spell has a Counter effect
+    let Some(redirect) = ctx.effects().into_iter().find_map(|effect| match effect {
+        Effect::Counter {
+            countered_spell_zone,
+            ..
+        } => Some(countered_spell_zone.as_ref()),
+        _ => None,
+    }) else {
+        return 0.0;
+    };
 
     // Find the stack entry being targeted
     let Some(entry) = ctx.state.stack.iter().find(|e| e.id == target_id) else {
         return 0.0;
     };
 
-    // Not a legitimate counter target: countering your own spell is almost always
-    // wrong, and so is countering a rival's counter that is aimed at a third
-    // player's spell — that resolves someone else's fight at the AI's expense.
-    if entry.controller == ctx.ai_player
-        || matches!(
-            foreign_counter_target_of_ai(ctx.state, entry, ctx.ai_player),
-            Some(worth) if worth <= 0.0
-        )
-    {
-        return -10.0;
-    }
-
-    let mut score = assess_spell_impact(ctx.state, entry);
+    let mut score = match CounterForecast::for_decision(stack, ctx).worth(target_id, redirect) {
+        CounterWorth::Nothing => return -10.0,
+        // Saving a counter for a better threat is no reason to lose the spell.
+        CounterWorth::Protects(value) => return value,
+        CounterWorth::Stops(value) => value,
+    };
 
     // Last-counter reservation: if this is the AI's only counterspell, penalize
     // spending it on low-impact targets. Save it for something that matters.
@@ -216,26 +627,27 @@ fn score_counter_target_value(ctx: &PolicyContext<'_>, target_id: ObjectId) -> f
 /// When the AI's pending spell is harmful, boost targeting a creature that an
 /// opponent is currently pumping on the stack — removing it wastes both the
 /// creature and the pump spell (2-for-1).
-fn score_pump_response(ctx: &PolicyContext<'_>, target_id: ObjectId) -> f64 {
-    if is_spell_beneficial(ctx) {
+fn score_pump_response(
+    ctx: &PolicyContext<'_>,
+    position: usize,
+    target_id: ObjectId,
+    stack: &mut StackForecast<'_>,
+) -> f64 {
+    if helps_target(ctx, position, target_id) {
         return 0.0;
     }
 
-    // Skip if target is already dying — redundancy penalty handles that case
-    if will_target_die_from_stack(ctx.state, target_id) {
+    // The bonus assumes the target survives the pending removal.
+    if stack_lethality(stack, target_id) != Some(false) {
         return 0.0;
     }
 
-    let has_opponent_pump = ctx.state.stack.iter().any(|entry| {
+    let has_opponent_pump = stack.state().stack.iter().any(|entry| {
         entry.controller != ctx.ai_player
-            && stack_entry_node_reach(ctx.state, entry)
+            && stack
+                .reaches(entry, is_pump)
                 .iter()
-                .any(|reach| {
-                    matches!(
-                        reach.node.effect,
-                        Effect::Pump { .. } | Effect::DoublePT { .. }
-                    ) && acts_on(reach, target_id)
-                })
+                .any(|reach| acts_on(reach, target_id))
     });
 
     if has_opponent_pump {
@@ -263,27 +675,7 @@ pub(crate) fn assess_spell_impact(state: &GameState, entry: &StackEntry) -> f64 
                 .map(collect_resolved_abilities)
                 .unwrap_or_default();
             for ability in abilities {
-                score += match &ability.effect {
-                    Effect::ExtraTurn { count, .. } => {
-                        engine::game::quantity::resolve_quantity_with_targets(state, count, ability)
-                            .max(0) as f64
-                            * 5.0
-                    }
-                    Effect::DestroyAll { .. }
-                    | Effect::DamageAll { .. }
-                    | Effect::ChangeZoneAll { .. } => 4.0,
-                    Effect::GainControl { .. } | Effect::GainControlAll { .. } => 2.5,
-                    Effect::Destroy { .. } | Effect::Fight { .. } => 1.5,
-                    Effect::Counter { .. } => 1.5,
-                    Effect::Draw {
-                        count: QuantityExpr::Fixed { value },
-                        ..
-                    } => *value as f64 * 1.5,
-                    Effect::DealDamage { .. } => 1.0,
-                    Effect::SearchLibrary { .. } => 1.0,
-                    Effect::Token { .. } => 0.5,
-                    _ => 0.0,
-                };
+                score += effect_impact(state, ability);
             }
 
             // Creature spells: factor in the creature's board value
@@ -292,7 +684,7 @@ pub(crate) fn assess_spell_impact(state: &GameState, entry: &StackEntry) -> f64 
                 score += creature_value * 0.3;
             }
 
-            score.min(8.0)
+            score.min(MAX_SPELL_IMPACT)
         }
         // Activated/triggered abilities: moderate value — they're free to re-trigger.
         // KeywordAction (Crew/Equip/Saddle/Station) is similarly low-value to counter:
@@ -308,58 +700,223 @@ pub(crate) fn assess_spell_impact(state: &GameState, entry: &StackEntry) -> f64 
     }
 }
 
+/// What one node of a spell adds to its [`assess_spell_impact`].
+fn effect_impact(state: &GameState, node: &ResolvedAbility) -> f64 {
+    match &node.effect {
+        Effect::ExtraTurn { count, .. } => {
+            engine::game::quantity::resolve_quantity_with_targets(state, count, node).max(0) as f64
+                * 5.0
+        }
+        // CR 608.2c: a selected-object library move (Chaos Warp)
+        // moves its declared target, not a population.
+        effect if is_selected_object_library_move(effect) => 0.0,
+        Effect::DestroyAll { .. } | Effect::DamageAll { .. } | Effect::ChangeZoneAll { .. } => 4.0,
+        Effect::GainControl { .. } | Effect::GainControlAll { .. } => 2.5,
+        Effect::Destroy { .. } | Effect::Fight { .. } => 1.5,
+        Effect::Counter { .. } => 1.5,
+        Effect::Draw {
+            count: QuantityExpr::Fixed { value },
+            ..
+        } => *value as f64 * 1.5,
+        Effect::DealDamage { .. } => 1.0,
+        Effect::SearchLibrary { .. } => 1.0,
+        Effect::Token { .. } => 0.5,
+        _ => 0.0,
+    }
+}
+
 fn acts_on(reach: &NodeReach<'_>, object: ObjectId) -> bool {
     reach.acted_on.contains(&TargetRef::Object(object))
 }
 
+/// Whether a node of `entry`'s chain (the root, its `sub_ability` subtree and
+/// its `else_ability` subtree, [`collect_resolved_abilities`]) has an effect
+/// `judged` accepts. False for an entry with no ability.
+///
+/// Every [`NodeReach::node`] that [`stack_entry_node_reach`] returns for
+/// `entry` is borrowed from this chain (its `push_node` pushes a node and walks
+/// its two children, `push_unanswered_below` pushes the nodes below a stop). So
+/// when this is false no node of the entry's reach is one `judged` accepts,
+/// and a reader that reads only such nodes skips the entry before building its
+/// reach ([`judged_reaches`]).
+pub(crate) fn chain_has_effect(entry: &StackEntry, judged: fn(&Effect) -> bool) -> bool {
+    entry.ability().is_some_and(|root| {
+        collect_resolved_abilities(root)
+            .into_iter()
+            .any(|node| judged(&node.effect))
+    })
+}
+
+/// The nodes of `entry`'s reach ([`stack_entry_node_reach`]) whose effect
+/// `judged` accepts, in reach order. When no node of the entry's chain has
+/// such an effect ([`chain_has_effect`]) the answer is empty and the reach is
+/// not built: every reach node is a node of that chain.
+///
+/// The one place a stack reader pairs its chain prefilter with its node
+/// filter, so the entries a reader skips and the nodes it reads are decided
+/// by the same predicate.
+pub(crate) fn judged_reaches<'a>(
+    state: &GameState,
+    entry: &'a StackEntry,
+    judged: fn(&Effect) -> bool,
+) -> Vec<NodeReach<'a>> {
+    if !chain_has_effect(entry, judged) {
+        return Vec::new();
+    }
+    stack_entry_node_reach(state, entry)
+        .into_iter()
+        .filter(|reach| judged(&reach.node.effect))
+        .collect()
+}
+
+/// A harmful effect ([`effect_polarity`]): the nodes [`has_pending_removal`],
+/// `self_protection_classify::any_stack_harmful_answerable_by_grants` and
+/// `spellskite_priority::stack_has_redirectable_threat` read.
+pub(crate) fn is_harmful(effect: &Effect) -> bool {
+    matches!(effect_polarity(effect), EffectPolarity::Harmful)
+}
+
+/// What a node that acts on an object does to it, as the walks in
+/// [`will_target_die_from_stack`] and
+/// `tactical_gate::pump_can_save_from_hostile_stack` read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemovalStep {
+    /// CR 701.8a: destroys it.
+    Destroy,
+    /// CR 701.6a: counters it.
+    Counter,
+    /// Returns it to a hand or the zone the bounce names.
+    Bounce,
+    /// Moves it to `destination`.
+    ChangeZone { destination: Zone },
+    /// CR 120.3: deals damage to it.
+    Damage,
+}
+
+/// The [`RemovalStep`] a node with `effect` takes, or `None` for an effect
+/// neither walk acts on. Both walks match on this, and
+/// [`removes_or_damages`] is whether it answers a step, so the entries and
+/// nodes their prefilter skips are exactly those neither walk reads.
+pub(crate) fn removal_step(effect: &Effect) -> Option<RemovalStep> {
+    match effect {
+        Effect::Destroy { .. } => Some(RemovalStep::Destroy),
+        Effect::Counter { .. } => Some(RemovalStep::Counter),
+        Effect::Bounce { .. } => Some(RemovalStep::Bounce),
+        Effect::DealDamage { .. } => Some(RemovalStep::Damage),
+        // CR 608.2c: the engine's classification of a move of the object(s) a
+        // node acts on, the selected-object library move (Chaos Warp) included.
+        _ => bound_object_move_destination(effect)
+            .map(|destination| RemovalStep::ChangeZone { destination }),
+    }
+}
+
+/// Whether `effect` takes a [`RemovalStep`]: the nodes the walks in
+/// [`will_target_die_from_stack`] and
+/// `tactical_gate::pump_can_save_from_hostile_stack` read.
+pub(crate) fn removes_or_damages(effect: &Effect) -> bool {
+    removal_step(effect).is_some()
+}
+
+/// The [`RemovalStep`] of each node that acts on `object_id`, with the node,
+/// in the order the entries resolve ([`nodes_acting_on`]).
+pub(crate) fn removal_steps_acting_on<'a>(
+    stack: &mut StackForecast<'a>,
+    object_id: ObjectId,
+) -> Vec<(RemovalStep, ObjectId, NodeReach<'a>)> {
+    nodes_acting_on(stack, object_id, removes_or_damages)
+        .into_iter()
+        .filter_map(|(entry, reach)| {
+            removal_step(&reach.node.effect).map(|step| (step, entry, reach))
+        })
+        .collect()
+}
+
+/// Whether `object` is a creature permanent `player` controls: a creature that
+/// is a phased-in permanent ([`GameObject::is_phased_in_permanent`], the
+/// engine's existence test for a permanent: CR 109.2 + CR 110.1). A phased-out
+/// permanent is treated as though it does not exist and is not on the
+/// battlefield (CR 702.26b + CR 702.26d), and a card that left the battlefield
+/// is a new object (CR 400.7), so neither is a creature a pump or a protective
+/// grant can reach.
+pub(crate) fn is_creature_permanent_controlled_by(object: &GameObject, player: PlayerId) -> bool {
+    object.is_phased_in_permanent()
+        && object.controller == player
+        && object.card_types.core_types.contains(&CoreType::Creature)
+}
+
+/// The effects [`score_pump_response`] reads: a pump of power and toughness.
+fn is_pump(effect: &Effect) -> bool {
+    matches!(effect, Effect::Pump { .. } | Effect::DoublePT { .. })
+}
+
+/// The effect [`CounterForecast`] walks.
+fn is_counter(effect: &Effect) -> bool {
+    matches!(effect, Effect::Counter { .. })
+}
+
+/// The effect whose damage
+/// `self_protection_classify::any_stack_harmful_answerable_by_grants` totals.
+pub(crate) fn is_damage(effect: &Effect) -> bool {
+    matches!(effect, Effect::DealDamage { .. })
+}
+
 /// Whether another stack entry has a harmful node that acts on this object
 /// ([`stack_entry_node_reach`]). An entry is not its own pending removal: a
-/// spell that exiles itself does so only by resolving.
-pub(crate) fn has_pending_removal(state: &GameState, target_id: ObjectId) -> bool {
+/// spell that exiles itself does so only by resolving. An entry with no
+/// harmful node ([`judged_reaches`]) is skipped before its reach is built.
+pub(crate) fn has_pending_removal(stack: &mut StackForecast<'_>, target_id: ObjectId) -> bool {
+    let state = stack.state();
     state
         .stack
         .iter()
         .filter(|entry| entry.id != target_id)
         .any(|entry| {
-            stack_entry_node_reach(state, entry).iter().any(|reach| {
-                acts_on(reach, target_id)
-                    && matches!(effect_polarity(&reach.node.effect), EffectPolarity::Harmful)
-            })
+            stack
+                .reaches(entry, is_harmful)
+                .iter()
+                .any(|reach| acts_on(reach, target_id))
         })
 }
 
 /// Estimate whether pending stack effects will remove this object (creature or spell).
-pub(crate) fn will_target_die_from_stack(state: &GameState, target_id: ObjectId) -> bool {
-    let Some(object) = state.objects.get(&target_id) else {
-        return false;
-    };
+pub(crate) fn will_target_die_from_stack(
+    stack: &mut StackForecast<'_>,
+    target_id: ObjectId,
+) -> bool {
+    stack_lethality(stack, target_id) == Some(true)
+}
 
-    let mut dealt = Vec::new();
+/// A definite removal settles the question even if a damage hit is unknown.
+fn stack_lethality(stack: &mut StackForecast<'_>, target_id: ObjectId) -> Option<bool> {
+    let state = stack.state();
+    let object = state.objects.get(&target_id)?;
+    let mut hits = Vec::new();
 
-    for reach in nodes_acting_on(state, target_id) {
-        match &reach.node.effect {
+    for (step, entry, reach) in removal_steps_acting_on(stack, target_id) {
+        match step {
             // Destroy is lethal unless target is indestructible
-            Effect::Destroy { .. } if can_be_destroyed(object) => {
-                return true;
+            RemovalStep::Destroy if can_be_destroyed(object) => {
+                return Some(true);
             }
             // Counter removes the spell from the stack. CR 101.2: unless
             // it can't be countered.
-            Effect::Counter { .. } if spell_can_be_countered(state, target_id) => return true,
+            RemovalStep::Counter if spell_can_be_countered(state, target_id) => return Some(true),
             // Bounce removes from battlefield
-            Effect::Bounce { .. } => return true,
+            RemovalStep::Bounce => return Some(true),
             // ChangeZone to non-battlefield removes from battlefield
-            Effect::ChangeZone {
+            RemovalStep::ChangeZone {
                 destination: Zone::Exile | Zone::Graveyard | Zone::Hand | Zone::Library,
-                ..
             } => {
-                return true;
+                return Some(true);
             }
-            Effect::DealDamage { .. } => dealt.extend(node_damage(state, reach.node, object)),
-            _ => {}
+            RemovalStep::Damage => hits.push((entry, reach)),
+            // An indestructible object, a spell that can't be countered and a
+            // move to another zone: the read goes on.
+            RemovalStep::Destroy | RemovalStep::Counter | RemovalStep::ChangeZone { .. } => {}
         }
     }
 
-    damage_kills(object, &dealt, 0)
+    stack_damage(stack, object, hits).map(|dealt| damage_kills(object, &dealt, 0))
 }
 
 /// CR 702.12b: a permanent with indestructible can't be destroyed.
@@ -367,57 +924,68 @@ pub(crate) fn can_be_destroyed(object: &GameObject) -> bool {
     !object.has_keyword(&Keyword::Indestructible)
 }
 
-/// The nodes that act on `object_id` ([`stack_entry_node_reach`]) of every
-/// stack entry except the one whose id is `object_id`, in the order the entries
-/// resolve (CR 405.5: the top one first).
-pub(crate) fn nodes_acting_on(state: &GameState, object_id: ObjectId) -> Vec<NodeReach<'_>> {
-    state
+/// The nodes with an effect `judged` accepts that act on `object_id`
+/// ([`stack_entry_node_reach`]) of every stack entry except the one whose id is
+/// `object_id`, in the order the entries resolve (CR 405.5: the top one first).
+///
+/// A caller passes every effect its walk acts on. An entry with no such node
+/// ([`judged_reaches`]) is skipped before its reach is built, and leaving
+/// out the other nodes keeps the order of the rest.
+pub(crate) fn nodes_acting_on<'a>(
+    stack: &mut StackForecast<'a>,
+    object_id: ObjectId,
+    judged: fn(&Effect) -> bool,
+) -> Vec<(ObjectId, NodeReach<'a>)> {
+    stack
+        .state()
         .stack
         .iter()
         .rev()
         .filter(|entry| entry.id != object_id)
-        .flat_map(|entry| stack_entry_node_reach(state, entry))
-        .filter(|reach| acts_on(reach, object_id))
+        .flat_map(|entry| {
+            stack
+                .reaches(entry, judged)
+                .into_iter()
+                .map(move |reach| (entry.id, reach))
+        })
+        .filter(|(_, reach)| acts_on(reach, object_id))
         .collect()
 }
 
-/// CR 120.3: what a `DealDamage` node with a fixed amount does to `object`, on
-/// the scale [`outcome_is_lethal`] judges. `None` for any other node.
+/// CR 704.5g: only a complete total can establish that damage is nonlethal.
+/// An unknown amount, unresolved placement or exhausted probe invalidates
+/// the total. No hits and fully prevented hits both have a known zero total.
+pub(crate) fn stack_damage<'a>(
+    stack: &mut StackForecast<'_>,
+    object: &GameObject,
+    hits: impl IntoIterator<Item = (ObjectId, NodeReach<'a>)>,
+) -> Option<Vec<DamageOutcome>> {
+    hits.into_iter()
+        .map(|(entry, reach)| node_damage(stack, entry, &reach, object))
+        .collect()
+}
+
+/// CR 120.3: what a `DealDamage` node with a known amount does to `object`, on
+/// the scale [`outcome_is_lethal`] judges.
 ///
-/// The damage of a node that names no other source (`damage_source: None`) is
-/// dealt by the node's own source: its deathtouch (CR 702.2b), wither and
-/// infect (CR 120.3d) are read, and `object`'s protection from it prevents the
-/// damage (CR 702.16e). Damage a node attributes to another source is counted
-/// as marked damage.
-pub(crate) fn node_damage(
-    state: &GameState,
-    node: &ResolvedAbility,
+/// CR 702.16e + CR 120.3d + CR 702.2b: use the bound dealer for protection
+/// prevention, the damage result, and deathtouch. Recipient-wide statics can
+/// still change the damage result when the dealer is unknown.
+fn node_damage(
+    stack: &mut StackForecast<'_>,
+    entry: ObjectId,
+    reach: &NodeReach<'_>,
     object: &GameObject,
 ) -> Option<DamageOutcome> {
-    let Effect::DealDamage {
-        amount: QuantityExpr::Fixed { value },
-        damage_source,
-        ..
-    } = &node.effect
-    else {
-        return None;
-    };
-    let amount = u32::try_from(*value).unwrap_or(0);
-    let source = damage_source
-        .is_none()
-        .then(|| state.objects.get(&node.source_id))
-        .flatten();
-    // CR 702.16e: protection prevents the damage.
-    if source.is_some_and(|source| protection_prevents_from(object, source)) {
-        return Some(DamageOutcome::default());
-    }
-    // CR 120.3d: wither and infect damage is dealt to a creature as counters.
-    let as_counters = object.card_types.core_types.contains(&CoreType::Creature)
-        && damage_becomes_marked(state, source) == Some(false);
-    Some(DamageOutcome {
-        marked: if as_counters { 0 } else { amount },
-        minus_counters: if as_counters { amount } else { 0 },
-        deathtouch: amount > 0 && source_has_effective_deathtouch(state, source),
+    let amount = reach.damage_to(&TargetRef::Object(object.id))?;
+    let hit = stack
+        .damage
+        .stack_hit(entry, reach.damage_source, object.id, amount)?;
+    // CR 702.2b: uncertain counter placement still permits deathtouch.
+    (hit.minus_counters.is_some() || hit.deathtouch).then_some(DamageOutcome {
+        marked: hit.marked,
+        minus_counters: hit.minus_counters.unwrap_or_default(),
+        deathtouch: hit.deathtouch,
     })
 }
 
@@ -439,17 +1007,30 @@ pub(crate) fn damage_kills(
         return outcome_is_lethal(object, &total);
     }
     let mut pumped = object.clone();
-    pumped.toughness = object
-        .toughness
-        .map(|toughness| toughness.saturating_add(toughness_bonus));
+    pumped.set_toughness(
+        object
+            .toughness(Reader::Outside)
+            .map(|toughness| toughness.saturating_add(toughness_bonus)),
+    );
     outcome_is_lethal(&pumped, &total)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine::game::effects::deal_damage::stack_damage_would_result_in_counters;
+
+    fn has_pending_removal(state: &GameState, target: ObjectId) -> bool {
+        super::has_pending_removal(&mut StackForecast::new(state), target)
+    }
+
+    fn will_target_die_from_stack(state: &GameState, target: ObjectId) -> bool {
+        super::will_target_die_from_stack(&mut StackForecast::new(state), target)
+    }
+
     use crate::config::AiConfig;
     use engine::ai_support::{ActionMetadata, AiDecisionContext, CandidateAction, TacticalClass};
+    use engine::game::scenario::{GameScenario, P0, P1};
     use engine::game::zones::create_object;
     use engine::types::ability::{
         BounceSelection, EffectKind, QuantityRef, ResolvedAbility, TargetFilter,
@@ -463,6 +1044,15 @@ mod tests {
     use engine::types::mana::ManaCost;
     use engine::types::player::PlayerId;
     use engine::types::zones::Zone;
+
+    /// What a plain counter of `target` is worth to `ai`.
+    fn counter_worth(state: &GameState, target: ObjectId, ai: PlayerId) -> CounterWorth {
+        CounterForecast::new(&mut StackForecast::new(state), ai, None).worth(target, None)
+    }
+
+    fn protects(worth: CounterWorth) -> bool {
+        matches!(worth, CounterWorth::Protects(value) if value > 0.0)
+    }
 
     fn make_state() -> GameState {
         let mut state = GameState::new_two_player(42);
@@ -485,8 +1075,8 @@ mod tests {
         );
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(power);
-        obj.toughness = Some(toughness);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
         id
     }
 
@@ -638,6 +1228,112 @@ mod tests {
         id
     }
 
+    #[test]
+    fn server_target_selection_bounds_stack_damage_work() {
+        use crate::auto_play::run_ai_action;
+        use crate::config::{create_config, AiDifficulty, Platform};
+        use crate::session::AiSession;
+        use engine::game::replacement::measure_replacement_work;
+        use engine::types::game_state::CastPaymentMode;
+        use engine::types::mana::{parse_mtgjson_mana_cost, ManaType, ManaUnit};
+        use engine::types::phase::Phase;
+        use rand::{rngs::SmallRng, SeedableRng};
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.with_mana_pool(
+            P0,
+            vec![ManaUnit::new(ManaType::Black, ObjectId(0), false, vec![]); 3],
+        );
+        let spell = scenario
+            .add_spell_to_hand_from_oracle(P0, "Murder", true, "Destroy target creature.")
+            .with_mana_cost(parse_mtgjson_mana_cost("{1}{B}{B}"))
+            .id();
+        scenario.add_enchantment_from_oracle(
+            P0, "Everlasting Torment",
+            "Players can't gain life.\nDamage can't be prevented.\nAll damage is dealt as though its source had wither. (A source with wither deals damage to creatures in the form of -1/-1 counters.)",
+        );
+        let targets: Vec<_> = (0..40)
+            .map(|_| scenario.add_creature(P1, "Grizzly Bears", 2, 2).id())
+            .collect();
+        scenario.with_mana_pool(
+            P1,
+            vec![ManaUnit::new(ManaType::Red, ObjectId(0), false, vec![]); targets.len()],
+        );
+        let shocks: Vec<_> = targets
+            .iter()
+            .map(|_| {
+                scenario
+                    .add_spell_to_hand_from_oracle(
+                        P1,
+                        "Shock",
+                        true,
+                        "Shock deals 2 damage to any target.",
+                    )
+                    .with_mana_cost(parse_mtgjson_mana_cost("{R}"))
+                    .id()
+            })
+            .collect();
+        let mut runner = scenario.build();
+        runner
+            .pass_holding_team()
+            .expect("pass to the Shock caster");
+        for (shock, &target) in shocks.into_iter().zip(&targets) {
+            runner.cast(shock).target_object(target).commit();
+        }
+        runner
+            .pass_holding_team()
+            .expect("pass to the Murder caster");
+        assert_eq!(runner.state().stack.len(), targets.len());
+        assert_eq!(
+            runner.state().waiting_for,
+            WaitingFor::Priority { player: P0 }
+        );
+        runner
+            .act(GameAction::CastSpell {
+                object_id: spell,
+                card_id: runner.state().objects[&spell].card_id,
+                targets: vec![],
+                payment_mode: CastPaymentMode::Auto,
+            })
+            .expect("announce removal");
+        let state = runner.state_mut();
+        assert!(matches!(
+            state.waiting_for,
+            WaitingFor::TargetSelection { .. }
+        ));
+        assert!(
+            engine::ai_support::build_decision_context(state)
+                .candidates
+                .len()
+                >= targets.len()
+        );
+        let session = AiSession::arc_from_game(state);
+        let mut config = create_config(AiDifficulty::VeryEasy, Platform::Native);
+        config.search.time_budget_ms = Some(0);
+        let mut rng = SmallRng::seed_from_u64(42);
+        let (result, work) = measure_replacement_work(|| {
+            run_ai_action(
+                state,
+                &[P0].into(),
+                &[(P0, config)].into(),
+                &mut rng,
+                &session,
+            )
+        });
+        let action = result
+            .continue_value()
+            .expect("server committed target")
+            .action;
+        assert!(
+            matches!(action, GameAction::ChooseTarget { target: Some(TargetRef::Object(id)) } if targets.contains(&id))
+        );
+        assert!(
+            work.static_walks <= 32 && work.legacy_object_scans == 0 && work.index_rebuilds == 1,
+            "{work:?}"
+        );
+    }
+
     fn make_target_ctx(
         _state: &GameState,
         target_id: ObjectId,
@@ -756,6 +1452,54 @@ mod tests {
             vec![TargetRef::Object(creature)],
         );
         assert!(!will_target_die_from_stack(&state, creature));
+    }
+
+    #[test]
+    fn exhausted_stack_forecast_keeps_cached_hits_and_declines_new_ones() {
+        use engine::types::mana::{parse_mtgjson_mana_cost, ManaColor};
+        use engine::types::phase::Phase;
+
+        for torment in [false, true] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            if torment {
+                scenario.add_enchantment_from_oracle(
+                    P0, "Everlasting Torment",
+                    "Players can't gain life.\nDamage can't be prevented.\nAll damage is dealt as though its source had wither. (A source with wither deals damage to creatures in the form of -1/-1 counters.)",
+                );
+            }
+            let first = scenario.add_creature(P1, "Grizzly Bears", 2, 2).id();
+            let second = scenario.add_creature(P1, "Grizzly Bears", 2, 2).id();
+            let spells = [first, second].map(|target| {
+                scenario.add_basic_land(P0, ManaColor::Red);
+                let spell = scenario
+                    .add_spell_to_hand_from_oracle(
+                        P0,
+                        "Shock",
+                        true,
+                        "Shock deals 2 damage to any target.",
+                    )
+                    .with_mana_cost(parse_mtgjson_mana_cost("{R}"))
+                    .id();
+                (spell, target)
+            });
+            let mut runner = scenario.build();
+            for (spell, target) in spells {
+                runner.cast(spell).target_object(target).commit();
+            }
+            let state = runner.state();
+            assert_eq!(state.stack.len(), 2);
+            assert_eq!(state.waiting_for, WaitingFor::Priority { player: P0 });
+            let mut stack = StackForecast::new(state);
+            assert_eq!(stack_lethality(&mut stack, first), Some(true));
+            while stack.damage.reserve_projection().is_some() {}
+            assert_eq!(stack_lethality(&mut stack, first), Some(true));
+            assert_eq!(
+                stack_lethality(&mut stack, second),
+                (!torment).then_some(true)
+            );
+            assert!(will_target_die_from_stack(state, second));
+        }
     }
 
     #[test]
@@ -941,6 +1685,8 @@ mod tests {
         );
     }
 
+    const CHAOS_WARP: &str = "The owner of target permanent shuffles it into their library, then reveals the top card of their library. If it's a permanent card, they put it onto the battlefield.";
+
     const SWALLOWED_BY_LEVIATHAN: &str = "Choose target spell. Surveil 2, then counter the chosen spell unless its controller pays {1} for each card in your graveyard. (To surveil 2, look at the top two cards of your library, then put any number of them into your graveyard and the rest on top of your library in any order.)";
     const BOON_OF_EREBOS: &str =
         "Target creature gets +2/+0 until end of turn. Regenerate it. You lose 2 life.";
@@ -1033,6 +1779,51 @@ mod tests {
         runner
     }
 
+    /// CR 608.2c: Chaos Warp lowers to a `TargetOnly` declaration and a bound
+    /// `ChangeZoneAll` move. The removal walk reads that move through the
+    /// engine's shared classification and reach, so its live target is pending
+    /// removal into its owner's library, and the single-object move is not
+    /// valued as a board wipe.
+    #[test]
+    fn chaos_warp_on_the_stack_tucks_its_live_target() {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        let bear = scenario.add_creature(P0, "Grizzly Bears", 2, 2).id();
+        let chaos_warp = scenario
+            .add_spell_to_hand_from_oracle(P1, "Chaos Warp", true, CHAOS_WARP)
+            .id();
+        let mut runner = main_phase_runner(scenario);
+        engine::game::engine::apply_as_current_for_simulation(
+            runner.state_mut(),
+            GameAction::PassPriority,
+        )
+        .expect("P0 passes priority");
+        runner.cast(chaos_warp).target_object(bear).commit();
+        let state = runner.state();
+        let entry = state.stack.back().expect("Chaos Warp").clone();
+        assert!(
+            chain_nodes(state, entry.id)
+                .iter()
+                .any(|node| matches!(node.effect, Effect::ChangeZoneAll { .. })),
+            "reach guard: the move is the bound ChangeZoneAll"
+        );
+        let steps: Vec<_> = removal_steps_acting_on(&mut StackForecast::new(state), bear)
+            .into_iter()
+            .map(|(step, _, _)| step)
+            .collect();
+        assert_eq!(
+            steps,
+            vec![RemovalStep::ChangeZone {
+                destination: Zone::Library
+            }]
+        );
+        assert!(will_target_die_from_stack(state, bear));
+        assert!(
+            assess_spell_impact(state, &entry) < 4.0,
+            "a single declared target is not priced as a sweeper"
+        );
+    }
+
     #[test]
     fn swallowed_by_leviathan_still_answers_the_spell_it_chose() {
         use engine::game::scenario::{GameScenario, P0, P1};
@@ -1088,7 +1879,7 @@ mod tests {
         );
         assert!(has_pending_removal(state, bear_spell));
         assert!(will_target_die_from_stack(state, bear_spell));
-        assert!(foreign_counter_target_of_ai(state, &entry, P0).is_some_and(|worth| worth > 0.0));
+        assert!(protects(counter_worth(state, entry.id, P0)));
     }
 
     #[test]
@@ -1383,16 +2174,15 @@ mod tests {
                 PlayerId(0),
             )));
             let id = push_chain(state, PlayerId(0), root);
-            let entry = state.stack.iter().find(|e| e.id == id).cloned().unwrap();
-            let worth = foreign_counter_target_of_ai(state, &entry, PlayerId(1));
+            let worth = counter_worth(state, id, PlayerId(1));
             state.stack.pop_back();
             worth
         };
         assert!(
-            worth(&mut state, ai_spell).is_some_and(|worth| worth > 0.0),
+            protects(worth(&mut state, ai_spell)),
             "reach guard: a counter node aimed at the AI's spell is read"
         );
-        assert_eq!(worth(&mut state, rival_spell), Some(0.0));
+        assert_eq!(worth(&mut state, rival_spell), CounterWorth::Nothing);
     }
 
     #[test]
@@ -1415,14 +2205,6 @@ mod tests {
                 PlayerId(0),
             ),
         );
-        let counter_entry = |state: &GameState| {
-            state
-                .stack
-                .iter()
-                .find(|e| e.id == counter)
-                .cloned()
-                .unwrap()
-        };
         assert!(
             has_pending_removal(&state, spell),
             "control: above the spell"
@@ -1432,8 +2214,7 @@ mod tests {
             "control: above the spell"
         );
         assert!(
-            foreign_counter_target_of_ai(&state, &counter_entry(&state), PlayerId(1))
-                .is_some_and(|worth| worth > 0.0),
+            protects(counter_worth(&state, counter, PlayerId(1))),
             "control: above the spell"
         );
         state.stack.swap(0, 1);
@@ -1445,8 +2226,8 @@ mod tests {
         assert!(!has_pending_removal(&state, spell));
         assert!(!will_target_die_from_stack(&state, spell));
         assert_eq!(
-            foreign_counter_target_of_ai(&state, &counter_entry(&state), PlayerId(1)),
-            Some(0.0)
+            counter_worth(&state, counter, PlayerId(1)),
+            CounterWorth::Nothing
         );
     }
 
@@ -1532,7 +2313,7 @@ mod tests {
             entry.ability().is_some_and(|root| root.targets.is_empty()),
             "reach guard: the trigger declares no target"
         );
-        assert!(foreign_counter_target_of_ai(state, entry, P1).is_some_and(|worth| worth > 0.0));
+        assert!(protects(counter_worth(state, entry.id, P1)));
         assert!(has_pending_removal(state, bear));
     }
 
@@ -1662,6 +2443,544 @@ mod tests {
     }
 
     #[test]
+    fn ballista_deathtouch_kills_through_solemnity_under_torment() {
+        use crate::context::AiContext;
+        use crate::policies::context::{PolicyContext, SearchDepth};
+        use crate::policies::removal_lethality::{
+            lethality_bonus, pending_damage_to_object, PendingDamage,
+        };
+        use engine::types::counter::CounterType;
+        use engine::types::mana::{ManaType, ManaUnit};
+        use engine::types::phase::Phase;
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.with_mana_pool(
+            P0,
+            vec![ManaUnit::new(ManaType::Colorless, ObjectId(0), false, vec![]); 2],
+        );
+        let ballista = scenario
+            .add_creature_from_oracle(
+                P0, "Walking Ballista", 0, 0,
+                "This creature enters with X +1/+1 counters on it.\n{4}: Put a +1/+1 counter on this creature.\nRemove a +1/+1 counter from this creature: It deals 1 damage to any target.",
+            )
+            .as_artifact_creature()
+            .id();
+        scenario.with_counter(ballista, CounterType::Plus1Plus1, 2);
+        let collar = scenario
+            .add_artifact_from_oracle(
+                P0, "Basilisk Collar",
+                "Equipped creature has deathtouch and lifelink. (Any amount of damage it deals to a creature is enough to destroy it. Damage dealt by this creature also causes you to gain that much life.)\nEquip {2} ({2}: Attach to target creature you control. Equip only as a sorcery.)",
+            )
+            .with_subtypes(vec!["Equipment"])
+            .id();
+        scenario.add_enchantment_from_oracle(
+            P0, "Everlasting Torment",
+            "Players can't gain life.\nDamage can't be prevented.\nAll damage is dealt as though its source had wither. (A source with wither deals damage to creatures in the form of -1/-1 counters.)",
+        );
+        scenario.add_enchantment_from_oracle(
+            P1, "Solemnity",
+            "Players can't get counters.\nCounters can't be put on artifacts, creatures, enchantments, or lands.",
+        );
+        let bears = scenario.add_creature(P1, "Grizzly Bears", 2, 2).id();
+        let mut runner = scenario.build();
+        engine::game::layers::evaluate_layers(runner.state_mut());
+        runner.activate(collar, 0).target_object(ballista).resolve();
+        assert!(runner.state().objects[&ballista].has_keyword(&Keyword::Deathtouch));
+        let ping_index = runner.state().objects[&ballista]
+            .abilities
+            .iter()
+            .position(|ability| matches!(ability.effect.as_ref(), Effect::DealDamage { .. }))
+            .expect("Walking Ballista's damage ability");
+        runner
+            .act(GameAction::ActivateAbility {
+                source_id: ballista,
+                ability_index: ping_index,
+                payment_mode: Default::default(),
+            })
+            .expect("announce the Ballista ping");
+        let state = runner.state();
+        let decision = engine::ai_support::build_decision_context(state);
+        let target_action = GameAction::ChooseTarget {
+            target: Some(TargetRef::Object(bears)),
+        };
+        let candidate = decision
+            .candidates
+            .iter()
+            .find(|candidate| candidate.action == target_action)
+            .expect("Grizzly Bears is a legal target");
+        let config = AiConfig::default();
+        let context = AiContext::empty(&config.weights);
+        let ctx = PolicyContext {
+            state,
+            decision: &decision,
+            candidate,
+            ai_player: P0,
+            config: &config,
+            context: &context,
+            cast_facts: None,
+            search_depth: SearchDepth::Root,
+        };
+        assert_eq!(
+            pending_damage_to_object(&ctx, bears),
+            PendingDamage::Dealt(DamageOutcome {
+                deathtouch: true,
+                ..DamageOutcome::default()
+            }),
+        );
+        assert!(lethality_bonus(&ctx, bears, &state.objects[&bears]) > 0.0);
+        runner.act(target_action).expect("target Grizzly Bears");
+        assert_eq!(runner.state().stack.len(), 1);
+        assert_eq!(runner.state().stack[0].source_id, ballista);
+        let predicted_death = will_target_die_from_stack(runner.state(), bears);
+        assert!(predicted_death);
+        runner.resolve_top();
+        let state = runner.state();
+        assert!(state.stack.is_empty());
+        assert_eq!(
+            state.objects[&bears].zone == Zone::Graveyard,
+            predicted_death
+        );
+        assert!(
+            !state.counter_added_this_turn.entries().iter().any(|entry| {
+                entry.record.object_id == bears
+                    && entry.record.counter_type == CounterType::Minus1Minus1
+            })
+        );
+    }
+
+    fn darksteel_myr(scenario: &mut GameScenario) -> ObjectId {
+        scenario
+                .add_creature(P1, "Darksteel Myr", 0, 1)
+                .as_artifact_creature()
+                .from_oracle_text_with_keywords(
+                    &["Indestructible"],
+                    r#"Indestructible (Damage and effects that say "destroy" don't destroy this creature. If its toughness is 0 or less, it still dies.)"#,
+                )
+                .id()
+    }
+
+    /// CR 120.2b + CR 702.90c: the attacking creature deals the damage, so
+    /// its infect determines whether the Myr gets counters or marked damage.
+    #[test]
+    fn extra_arms_stack_lethality_tracks_attacking_dealer() {
+        use engine::game::combat::AttackTarget;
+        use engine::types::counter::CounterType;
+        use engine::types::phase::Phase;
+
+        for infect in [false, true] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            let attacker = if infect {
+                scenario.add_creature(P0, "Glistener Elf", 1, 1)
+                    .from_oracle_text_with_keywords(
+                        &["Infect"],
+                        "Infect (This creature deals damage to creatures in the form of -1/-1 counters and to players in the form of poison counters.)",
+                    ).id()
+            } else {
+                scenario
+                    .add_creature_from_oracle(P0, "Llanowar Elves", 1, 1, "{T}: Add {G}.")
+                    .id()
+            };
+            let aura = scenario.add_enchantment_from_oracle(
+                P0, "Extra Arms",
+                "Enchant creature\nWhenever enchanted creature attacks, it deals 2 damage to any target.",
+            ).with_subtypes(vec!["Aura"]).id();
+            let myr = darksteel_myr(&mut scenario);
+            let mut runner = scenario.build();
+            engine::game::effects::attach::attach_to(runner.state_mut(), aura, attacker);
+            engine::game::layers::evaluate_layers(runner.state_mut());
+            runner.advance_to_combat();
+            runner
+                .declare_attackers(&[(attacker, AttackTarget::Player(P1))])
+                .expect("attack alone");
+            assert!(matches!(
+                &runner.state().waiting_for,
+                WaitingFor::TriggerTargetSelection { player: P0, selection, .. }
+                    if selection.current_legal_targets.contains(&TargetRef::Object(myr))
+            ));
+            runner
+                .act(GameAction::ChooseTarget {
+                    target: Some(TargetRef::Object(myr)),
+                })
+                .expect("target Darksteel Myr with Extra Arms");
+            let state = runner.state();
+            assert!(matches!(state.waiting_for, WaitingFor::Priority { .. }));
+            assert_eq!(state.stack.len(), 1);
+            assert_eq!(state.stack[0].source_id, aura);
+            assert_eq!(
+                state.objects[&attacker].has_keyword(&Keyword::Infect),
+                infect
+            );
+            assert!(state.objects[&myr].has_keyword(&Keyword::Indestructible));
+            let predicted = will_target_die_from_stack(state, myr);
+            assert_eq!(predicted, infect);
+            runner.resolve_top();
+            let state = runner.state();
+            assert!(state.stack.is_empty());
+            assert!(matches!(state.waiting_for, WaitingFor::Priority { .. }));
+            // CR 704.5f + CR 702.12b: zero toughness bypasses indestructible.
+            if predicted {
+                assert_eq!(state.objects[&myr].zone, Zone::Graveyard);
+                assert!(state
+                    .counter_added_this_turn
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.record.object_id == myr
+                        && entry.record.counter_type == CounterType::Minus1Minus1
+                        && entry.record.count == 2));
+            } else {
+                assert_eq!(state.objects[&myr].zone, Zone::Battlefield);
+                assert_eq!(state.objects[&myr].damage_marked(Reader::Outside), 2);
+            }
+        }
+    }
+
+    fn tainted_strike(scenario: &mut GameScenario) -> ObjectId {
+        use engine::types::mana::parse_mtgjson_mana_cost;
+        scenario
+                .add_spell_to_hand_from_oracle(P0, "Tainted Strike", true,
+                    "Target creature gets +1/+0 and gains infect until end of turn. (It deals damage to creatures in the form of -1/-1 counters and to players in the form of poison counters.)")
+                .with_mana_cost(parse_mtgjson_mana_cost("{B}"))
+                .id()
+    }
+
+    /// CR 602.2b + CR 608.2h: sacrifice is paid before the pending ability
+    /// deals damage. The dealer's last-known infect changes the result under
+    /// CR 120.3d and can kill an indestructible creature under CR 704.5f.
+    #[test]
+    fn sacrificed_fanatic_uses_last_known_infect() {
+        use engine::types::counter::CounterType;
+        use engine::types::game_state::CastPaymentMode;
+        use engine::types::mana::{ManaType, ManaUnit};
+        use engine::types::phase::Phase;
+
+        for infect in [false, true] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.with_mana_pool(
+                P0,
+                vec![ManaUnit::new(ManaType::Black, ObjectId(0), false, vec![])],
+            );
+            let fanatic = scenario
+                .add_creature_from_oracle(
+                    P0,
+                    "Mogg Fanatic",
+                    1,
+                    1,
+                    "Sacrifice this creature: It deals 1 damage to any target.",
+                )
+                .id();
+            let myr = darksteel_myr(&mut scenario);
+            let strike = tainted_strike(&mut scenario);
+            let mut runner = scenario.build();
+            engine::game::layers::evaluate_layers(runner.state_mut());
+            if infect {
+                runner.cast(strike).target_object(fanatic).resolve();
+            }
+            assert_eq!(
+                runner.state().objects[&fanatic].has_keyword(&Keyword::Infect),
+                infect
+            );
+            assert!(runner.state().objects[&myr].has_keyword(&Keyword::Indestructible));
+            runner
+                .act(GameAction::ActivateAbility {
+                    source_id: fanatic,
+                    ability_index: 0,
+                    payment_mode: CastPaymentMode::Auto,
+                })
+                .expect("announce Mogg Fanatic's ability");
+            assert!(matches!(
+                runner.state().waiting_for,
+                WaitingFor::TargetSelection { .. }
+            ));
+            runner
+                .act(GameAction::ChooseTarget {
+                    target: Some(TargetRef::Object(myr)),
+                })
+                .expect("target Darksteel Myr");
+            let state = runner.state();
+            assert!(matches!(state.waiting_for, WaitingFor::Priority { .. }));
+            assert_eq!(state.stack.len(), 1);
+            assert_eq!(state.stack[0].source_id, fanatic);
+            assert_eq!(state.objects[&fanatic].zone, Zone::Graveyard);
+            assert!(!state.objects[&fanatic].has_keyword(&Keyword::Infect));
+            assert_eq!(state.objects[&myr].zone, Zone::Battlefield);
+            let predicted = will_target_die_from_stack(state, myr);
+            assert_eq!(
+                predicted, infect,
+                "pending Fanatic damage with infect={infect}"
+            );
+            runner.resolve_top();
+            let state = runner.state();
+            assert!(state.stack.is_empty());
+            assert!(matches!(state.waiting_for, WaitingFor::Priority { .. }));
+            let target = &state.objects[&myr];
+            assert_eq!(
+                target.zone,
+                if predicted {
+                    Zone::Graveyard
+                } else {
+                    Zone::Battlefield
+                }
+            );
+            assert_eq!(
+                state
+                    .counter_added_this_turn
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.record.object_id == myr
+                        && entry.record.counter_type == CounterType::Minus1Minus1
+                        && entry.record.count == 1),
+                infect
+            );
+            if !infect {
+                assert_eq!(target.damage_marked(Reader::Outside), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn asmo_self_damage_uses_the_myrs_infect_and_protection() {
+        use engine::types::counter::CounterType;
+        use engine::types::game_state::{CastPaymentMode, PayCostKind};
+        use engine::types::mana::{ManaType, ManaUnit};
+        use engine::types::phase::Phase;
+
+        for (torment, infect, protected, expected_counters) in [
+            (false, true, false, 6),
+            (false, true, true, 0),
+            (false, false, false, 0),
+            (true, false, false, 6),
+            (true, false, true, 6),
+        ] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.with_mana_pool(
+                P0,
+                vec![ManaUnit::new(ManaType::Black, ObjectId(0), false, vec![])],
+            );
+            scenario.with_mana_pool(
+                P1,
+                vec![ManaUnit::new(
+                    ManaType::Colorless,
+                    ObjectId(0),
+                    false,
+                    vec![],
+                )],
+            );
+            let myr = darksteel_myr(&mut scenario);
+            let asmo = scenario
+                .add_creature_from_oracle(
+                    P0, "Asmoranomardicadaistinaculdacar", 3, 3,
+                    "As long as you've discarded a card this turn, you may pay {B/R} to cast this spell.\nWhen Asmoranomardicadaistinaculdacar enters, you may search your library for a card named The Underworld Cookbook, reveal it, put it into your hand, then shuffle.\nSacrifice two Foods: Target creature deals 6 damage to itself.",
+                )
+                .id();
+            let foods = [0, 1].map(|_| {
+                scenario
+                    .add_artifact_from_oracle(P0, "Candy Trail", "When this artifact enters, scry 2.\n{2}, {T}, Sacrifice this artifact: You gain 3 life and draw a card.")
+                    .with_subtypes(vec!["Food", "Clue"])
+                    .id()
+            });
+            let strike = tainted_strike(&mut scenario);
+            let tower = scenario
+                .add_land_from_oracle(P1, "Tower of the Magistrate",
+                    "{T}: Add {C}.\n{1}, {T}: Target creature gains protection from artifacts until end of turn.")
+                .id();
+            if torment {
+                scenario.add_enchantment_from_oracle(
+                    P0, "Everlasting Torment",
+                    "Players can't gain life.\nDamage can't be prevented.\nAll damage is dealt as though its source had wither. (A source with wither deals damage to creatures in the form of -1/-1 counters.)",
+                );
+            }
+            let mut runner = scenario.build();
+            engine::game::layers::evaluate_layers(runner.state_mut());
+            if infect {
+                runner.cast(strike).target_object(myr).resolve();
+            }
+            assert!(runner.state().objects[&myr].has_keyword(&Keyword::Indestructible));
+            assert_eq!(
+                runner.state().objects[&myr].has_keyword(&Keyword::Infect),
+                infect
+            );
+
+            let asmo_index = runner.state().objects[&asmo]
+                .abilities
+                .iter()
+                .position(|ability| ability.kind == engine::types::ability::AbilityKind::Activated)
+                .expect("Asmo's activated ability");
+            runner
+                .act(GameAction::ActivateAbility {
+                    source_id: asmo,
+                    ability_index: asmo_index,
+                    payment_mode: CastPaymentMode::Auto,
+                })
+                .expect("announce Asmo's ability");
+            let mut paid_foods = false;
+            for _ in 0..4 {
+                let action = match &runner.state().waiting_for {
+                    WaitingFor::TargetSelection { .. } => GameAction::ChooseTarget {
+                        target: Some(TargetRef::Object(myr)),
+                    },
+                    WaitingFor::PayCost {
+                        player: P0,
+                        kind: PayCostKind::Sacrifice,
+                        count: 2,
+                        choices,
+                        ..
+                    } => {
+                        assert!(foods.iter().all(|food| choices.contains(food)));
+                        paid_foods = true;
+                        GameAction::SelectCards {
+                            cards: foods.to_vec(),
+                        }
+                    }
+                    WaitingFor::Priority { .. } => break,
+                    other => panic!("Asmo activation stopped at {other:?}"),
+                };
+                runner.act(action).expect("complete Asmo's activation");
+            }
+            assert_eq!(runner.state().stack.len(), 1);
+            assert_eq!(runner.state().stack[0].source_id, asmo);
+            assert!(paid_foods, "Asmo must reach the two-Food payment");
+            assert!(matches!(
+                runner.state().waiting_for,
+                WaitingFor::Priority { .. }
+            ));
+            assert!(foods
+                .iter()
+                .all(|food| runner.state().objects[food].zone == Zone::Graveyard));
+
+            let unprotected_damage_node = protected.then(|| {
+                let state = runner.state();
+                let hit = stack_entry_node_reach(state, &state.stack[0])
+                    .into_iter()
+                    .find(|step| {
+                        acts_on(step, myr) && matches!(step.node.effect, Effect::DealDamage { .. })
+                    })
+                    .expect("self-damage reaches the Myr before protection");
+                assert_eq!(hit.damage_source.map(|source| source.source_id), Some(myr));
+                (hit.node.clone(), hit.damage_source, hit.damage_shares)
+            });
+            if protected {
+                if matches!(
+                    runner.state().waiting_for,
+                    WaitingFor::Priority { player: P0 }
+                ) {
+                    runner
+                        .act(GameAction::PassPriority)
+                        .expect("pass to the Tower's controller");
+                }
+                runner
+                    .act(GameAction::ActivateAbility {
+                        source_id: tower,
+                        ability_index: 1,
+                        payment_mode: CastPaymentMode::Auto,
+                    })
+                    .expect("announce Tower's protection ability");
+                runner
+                    .act(GameAction::ChooseTarget {
+                        target: Some(TargetRef::Object(myr)),
+                    })
+                    .expect("target the Myr with Tower");
+                if matches!(runner.state().waiting_for, WaitingFor::ManaPayment { .. }) {
+                    runner
+                        .act(GameAction::PassPriority)
+                        .expect("pay Tower's generic mana cost");
+                }
+                assert_eq!(runner.state().stack.len(), 2);
+                assert_eq!(runner.state().stack[1].source_id, tower);
+                runner.resolve_top();
+                assert!(
+                    runner.state().objects[&myr].has_keyword(&Keyword::Protection(
+                        engine::types::keywords::ProtectionTarget::CardType("artifacts".into())
+                    ))
+                );
+            }
+
+            let state = runner.state();
+            assert_eq!(state.stack.len(), 1);
+            let reach = stack_entry_node_reach(state, &state.stack[0]);
+            let hit = reach.iter().find(|step| {
+                acts_on(step, myr) && matches!(step.node.effect, Effect::DealDamage { .. })
+            });
+            let predicted_counters = if protected && !torment {
+                assert!(
+                    hit.is_none(),
+                    "fresh reach must exclude prevented self-damage"
+                );
+                // Fresh reach filters prevented hits before node_damage can check the dealer.
+                let (node, damage_source, damage_shares) =
+                    unprotected_damage_node.expect("captured damage node");
+                let probe = NodeReach {
+                    node: &node,
+                    acted_on: vec![TargetRef::Object(myr)],
+                    damage_source,
+                    damage_shares,
+                };
+                let target = &state.objects[&myr];
+                let outcome = node_damage(
+                    &mut StackForecast::new(state),
+                    state.stack[0].id,
+                    &probe,
+                    target,
+                )
+                .expect("fixed self-damage");
+                assert_eq!(outcome.minus_counters, 0);
+                assert!(!outcome_is_lethal(target, &outcome));
+                0
+            } else {
+                let hit = hit.expect("unprevented self-damage reaches the Myr");
+                assert_eq!(hit.damage_source.map(|source| source.source_id), Some(myr));
+                node_damage(
+                    &mut StackForecast::new(state),
+                    state.stack[0].id,
+                    hit,
+                    &state.objects[&myr],
+                )
+                .expect("fixed self-damage prediction")
+                .minus_counters
+            };
+            let predicted_death = will_target_die_from_stack(state, myr);
+            assert_eq!(
+                stack_damage_would_result_in_counters(state, None, &TargetRef::Object(myr)),
+                torment,
+            );
+
+            runner.resolve_top();
+            let state = runner.state();
+            assert!(state.stack.is_empty());
+            assert!(matches!(state.waiting_for, WaitingFor::Priority { .. }));
+            let counters: u32 = state
+                .counter_added_this_turn
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    entry.record.object_id == myr
+                        && entry.record.counter_type == CounterType::Minus1Minus1
+                })
+                .map(|entry| entry.counters_placed())
+                .sum();
+            let expected_death = expected_counters > 0;
+            let died = state.objects[&myr].zone == Zone::Graveyard;
+            assert_eq!(
+                (counters, died),
+                (expected_counters, expected_death),
+                "Torment: {torment}, infect: {infect}, protection: {protected}",
+            );
+            assert_eq!(
+                state.objects[&myr].zone,
+                if expected_death {
+                    Zone::Graveyard
+                } else {
+                    Zone::Battlefield
+                }
+            );
+            assert_eq!((predicted_counters, predicted_death), (counters, died));
+        }
+    }
+
+    #[test]
     fn damage_another_object_deals_is_not_read_from_the_nodes_source() {
         let (mut state, victim) = ping_at(Some(Keyword::Deathtouch), 5, &[]);
         let dealer = add_creature(&mut state, PlayerId(1), 1, 1);
@@ -1727,13 +3046,13 @@ mod tests {
                     .any(|reach| acts_on(reach, spell)),
                 "reach guard: the counter acts on the spell"
             );
-            let worth = foreign_counter_target_of_ai(state, entry, P0);
+            let worth = counter_worth(state, entry.id, P0);
             if uncounterable {
                 assert!(!will_target_die_from_stack(state, spell));
-                assert_eq!(worth, Some(0.0));
+                assert_eq!(worth, CounterWorth::Nothing);
             } else {
                 assert!(will_target_die_from_stack(state, spell), "control");
-                assert!(worth.is_some_and(|worth| worth > 0.0), "control");
+                assert!(protects(worth), "control");
             }
         }
     }
@@ -1760,7 +3079,7 @@ mod tests {
             cast_facts: None,
             search_depth: crate::policies::context::SearchDepth::Root,
         };
-        score_pump_response(&ctx, target)
+        score_pump_response(&ctx, 0, target, &mut StackForecast::new(state))
     }
 
     #[test]
@@ -1835,5 +3154,1078 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A predicate the stack readers pass to [`chain_has_effect`], with its name.
+    type NamedJudge = (&'static str, fn(&Effect) -> bool);
+
+    /// The predicates the stack readers pass to [`chain_has_effect`], named.
+    const JUDGED: [NamedJudge; 5] = [
+        ("is_harmful", is_harmful),
+        ("removes_or_damages", removes_or_damages),
+        ("is_pump", is_pump),
+        ("is_counter", is_counter),
+        ("is_damage", is_damage),
+    ];
+
+    #[test]
+    fn chain_has_effect_finds_a_judged_effect_on_any_node_reach_answers() {
+        use crate::test_support::with_landfall_triggers;
+        let mut state = make_state();
+        let victim = add_creature(&mut state, PlayerId(0), 2, 2);
+        let countered = spell_object(&mut state, PlayerId(0), 2);
+        // A root that does nothing, with damage below it.
+        let damage_source = spell_object(&mut state, PlayerId(1), 1);
+        let mut damage_root =
+            ResolvedAbility::new(Effect::NoOp, Vec::new(), damage_source, PlayerId(1));
+        damage_root.sub_ability = Some(Box::new(ResolvedAbility::new(
+            Effect::DealDamage {
+                amount: QuantityExpr::Fixed { value: 2 },
+                target: TargetFilter::Any,
+                damage_source: None,
+                excess: None,
+            },
+            vec![TargetRef::Object(victim)],
+            damage_source,
+            PlayerId(1),
+        )));
+        let damage = push_chain(&mut state, PlayerId(1), damage_root);
+        // A root that does nothing, with a counter in its else leg.
+        let counter_source = spell_object(&mut state, PlayerId(1), 1);
+        let mut counter_root =
+            ResolvedAbility::new(Effect::NoOp, Vec::new(), counter_source, PlayerId(1));
+        counter_root.else_ability = Some(Box::new(ResolvedAbility::new(
+            counter_effect(),
+            vec![TargetRef::Object(countered)],
+            counter_source,
+            PlayerId(1),
+        )));
+        let counter = push_chain(&mut state, PlayerId(1), counter_root);
+        // A permanent spell, which has no ability.
+        let permanent = spell_object(&mut state, PlayerId(1), 2);
+        state.stack.push_back(StackEntry {
+            id: permanent,
+            source_id: permanent,
+            controller: PlayerId(1),
+            kind: StackEntryKind::Spell {
+                ability: None,
+                card_id: CardId(permanent.0),
+                casting_variant: Default::default(),
+                actual_mana_spent: 0,
+            },
+        });
+        let state = with_landfall_triggers(&state, PlayerId(0));
+        let landfall = state.stack[0].id;
+        assert!(
+            matches!(state.stack[0].kind, StackEntryKind::TriggeredAbility { .. }),
+            "reach guard: a landfall trigger is at the bottom"
+        );
+
+        // Per entry, what each of `JUDGED` answers.
+        for (id, expected) in [
+            (landfall, [false, false, false, false, false]),
+            (damage, [true, true, false, false, true]),
+            (counter, [true, true, false, true, false]),
+            (permanent, [false, false, false, false, false]),
+        ] {
+            let entry = state.stack.iter().find(|e| e.id == id).expect("entry");
+            let reaches = stack_entry_node_reach(&state, entry);
+            for ((name, judged), expected) in JUDGED.into_iter().zip(expected) {
+                // The reach answers for the judged node too: a chain answer
+                // of false would drop a node a reader reads.
+                assert_eq!(
+                    reaches.iter().any(|reach| judged(&reach.node.effect)),
+                    expected,
+                    "reach guard: {name} on the reach of entry {id:?}"
+                );
+                assert_eq!(
+                    chain_has_effect(entry, judged),
+                    expected,
+                    "{name} on the chain of entry {id:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pending_removal_is_found_among_landfall_triggers_without_reading_their_reach() {
+        use crate::test_support::{reading_with_reach_count, with_landfall_triggers};
+        use engine::game::scenario::P0;
+        let mut state = make_state();
+        let creature = add_creature(&mut state, PlayerId(0), 3, 3);
+        let other = add_creature(&mut state, PlayerId(0), 2, 2);
+        push_stack_entry(
+            &mut state,
+            Effect::Destroy {
+                target: TargetFilter::Any,
+                cant_regenerate: false,
+            },
+            vec![TargetRef::Object(creature)],
+        );
+        let landfall = with_landfall_triggers(&state, PlayerId(0));
+        assert_eq!(
+            landfall.stack.len(),
+            3,
+            "reach guard: a landfall trigger below and above the removal"
+        );
+        for (object, removed) in [(creature, true), (other, false)] {
+            let (found, builds) = reading_with_reach_count(|| has_pending_removal(&state, object));
+            assert_eq!(found, removed);
+            assert!(builds > 0, "reach guard: the removal's reach is read");
+            assert_eq!(
+                reading_with_reach_count(|| has_pending_removal(&landfall, object)),
+                (removed, builds),
+                "the same answer, without reading the triggers' reach"
+            );
+        }
+
+        // The production entry: the AI's destroy spell choosing P1's creature
+        // that P0's Shock damages without killing.
+        let (runner, victim) = shock_at(3, &[]);
+        assert!(
+            has_pending_removal(runner.state(), victim)
+                && !will_target_die_from_stack(runner.state(), victim),
+            "reach guard: pending removal that does not kill"
+        );
+        let expected = AiConfig::default()
+            .policy_penalties
+            .redundant_damage_penalty
+            * 0.5;
+        assert!(expected < 0.0, "reach guard: a penalty");
+        for board in [
+            runner.state().clone(),
+            with_landfall_triggers(runner.state(), P0),
+        ] {
+            let (decision, candidate) = make_target_ctx(
+                &board,
+                victim,
+                Effect::Destroy {
+                    target: TargetFilter::Any,
+                    cant_regenerate: false,
+                },
+            );
+            assert_eq!(score_policy(&board, &decision, &candidate), expected);
+        }
+    }
+
+    #[test]
+    fn stack_damage_is_judged_among_landfall_triggers_without_reading_their_reach() {
+        use crate::test_support::{reading_with_reach_count, with_landfall_triggers};
+        use engine::game::scenario::P0;
+        for (toughness, dies) in [(2, true), (3, false)] {
+            let (runner, victim) = shock_at(toughness, &[]);
+            let plain = runner.state();
+            let landfall = with_landfall_triggers(plain, P0);
+            let (answer, builds) =
+                reading_with_reach_count(|| will_target_die_from_stack(plain, victim));
+            assert_eq!(answer, dies, "2 damage to toughness {toughness}");
+            assert!(builds > 0, "reach guard: the Shock's reach is read");
+            assert_eq!(
+                reading_with_reach_count(|| will_target_die_from_stack(&landfall, victim)),
+                (dies, builds),
+                "the same answer, without reading the triggers' reach"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pump_response_is_found_among_landfall_triggers_without_reading_their_reach() {
+        use crate::test_support::{reading_with_reach_count, with_landfall_triggers};
+        use engine::game::scenario::P0;
+        use engine::types::ability::{DoublePTMode, PtValue};
+        for pump in [
+            Effect::Pump {
+                power: PtValue::Fixed(3),
+                toughness: PtValue::Fixed(3),
+                target: TargetFilter::Any,
+            },
+            Effect::DoublePT {
+                mode: DoublePTMode::PowerAndToughness,
+                target: TargetFilter::Any,
+                factor: 2,
+            },
+        ] {
+            // The AI's ping at P0's creature, answered by P0's pump.
+            let (mut state, victim) = ping_at(None, 5, &[]);
+            let pump_source = spell_object(&mut state, P0, 1);
+            push_chain(
+                &mut state,
+                P0,
+                ResolvedAbility::new(pump, vec![TargetRef::Object(victim)], pump_source, P0),
+            );
+            let landfall = with_landfall_triggers(&state, P0);
+            let (score, builds) = reading_with_reach_count(|| pump_response(&state, victim));
+            assert!(
+                score > 0.0,
+                "reach guard: the pump earns the response, got {score}"
+            );
+            assert_eq!(
+                reading_with_reach_count(|| pump_response(&landfall, victim)),
+                (score, builds),
+                "the same answer, without reading the triggers' reach"
+            );
+        }
+    }
+
+    #[test]
+    fn a_foreign_counter_is_valued_among_landfall_triggers_without_reading_their_reach() {
+        use crate::test_support::{reading_with_reach_count, with_landfall_triggers};
+        let mut state = make_state();
+        let ai_spell = spell_object(&mut state, PlayerId(1), 4);
+        push_chain(
+            &mut state,
+            PlayerId(1),
+            ResolvedAbility::new(Effect::NoOp, Vec::new(), ai_spell, PlayerId(1)),
+        );
+        let counter_source = spell_object(&mut state, PlayerId(0), 2);
+        let counter = push_chain(
+            &mut state,
+            PlayerId(0),
+            ResolvedAbility::new(
+                counter_effect(),
+                vec![TargetRef::Object(ai_spell)],
+                counter_source,
+                PlayerId(0),
+            ),
+        );
+        let landfall = with_landfall_triggers(&state, PlayerId(0));
+        let (worth, builds) =
+            reading_with_reach_count(|| counter_worth(&state, counter, PlayerId(1)));
+        assert!(
+            protects(worth),
+            "reach guard: the counter is aimed at the AI's spell"
+        );
+        assert_eq!(builds, 1);
+        assert_eq!(
+            reading_with_reach_count(|| counter_worth(&landfall, counter, PlayerId(1))),
+            (worth, 1),
+            "one build for the counter and none for the triggers"
+        );
+        assert_eq!(
+            landfall
+                .stack
+                .iter()
+                .filter(|e| matches!(e.kind, StackEntryKind::TriggeredAbility { .. }))
+                .count(),
+            3,
+            "reach guard: three landfall triggers"
+        );
+    }
+
+    /// P1 casts a pump with damage below it, both aimed at P0's 2/2 creature.
+    /// Returns the creature and the chain's stack entry id.
+    fn pump_with_damage_below(state: &mut GameState) -> (ObjectId, ObjectId) {
+        use engine::types::ability::PtValue;
+        let victim = add_creature(state, PlayerId(0), 2, 2);
+        let source = spell_object(state, PlayerId(1), 1);
+        // A pump with damage below it, both aimed at the creature.
+        let mut root = ResolvedAbility::new(
+            Effect::Pump {
+                power: PtValue::Fixed(1),
+                toughness: PtValue::Fixed(1),
+                target: TargetFilter::Any,
+            },
+            vec![TargetRef::Object(victim)],
+            source,
+            PlayerId(1),
+        );
+        root.sub_ability = Some(Box::new(ResolvedAbility::new(
+            Effect::DealDamage {
+                amount: QuantityExpr::Fixed { value: 2 },
+                target: TargetFilter::Any,
+                damage_source: None,
+                excess: None,
+            },
+            vec![TargetRef::Object(victim)],
+            source,
+            PlayerId(1),
+        )));
+        let chain = push_chain(state, PlayerId(1), root);
+        (victim, chain)
+    }
+
+    #[test]
+    fn nodes_acting_on_reads_only_the_judged_nodes_that_act_on_the_object() {
+        let mut state = make_state();
+        let (victim, chain) = pump_with_damage_below(&mut state);
+        let entry = state.stack.iter().find(|e| e.id == chain).expect("chain");
+        let reaches = stack_entry_node_reach(&state, entry);
+        assert!(
+            reaches.len() == 2
+                && reaches
+                    .iter()
+                    .all(|reach| reach.acted_on == vec![TargetRef::Object(victim)]),
+            "reach guard: both nodes act on the creature"
+        );
+
+        let kinds = |judged: fn(&Effect) -> bool| -> Vec<EffectKind> {
+            nodes_acting_on(&mut StackForecast::new(&state), victim, judged)
+                .iter()
+                .map(|(_, reach)| EffectKind::from(&reach.node.effect))
+                .collect()
+        };
+        assert_eq!(kinds(is_damage), vec![EffectKind::DealDamage]);
+        assert_eq!(kinds(is_pump), vec![EffectKind::Pump]);
+    }
+
+    #[test]
+    fn judged_reaches_reads_only_the_judged_nodes_of_an_entry_whose_chain_has_one() {
+        use crate::test_support::reading_with_reach_count;
+        let mut state = make_state();
+        let (_, chain) = pump_with_damage_below(&mut state);
+        let entry = state.stack.iter().find(|e| e.id == chain).expect("chain");
+        assert_eq!(
+            stack_entry_node_reach(&state, entry).len(),
+            2,
+            "reach guard: the reach has the pump and the damage"
+        );
+        let kinds = |judged: fn(&Effect) -> bool| {
+            reading_with_reach_count(|| {
+                judged_reaches(&state, entry, judged)
+                    .iter()
+                    .map(|reach| EffectKind::from(&reach.node.effect))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(kinds(is_damage), (vec![EffectKind::DealDamage], 1));
+        assert_eq!(kinds(is_pump), (vec![EffectKind::Pump], 1));
+        // No counter in the chain: nothing, and the reach is not built.
+        assert_eq!(kinds(is_counter), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn removal_step_names_what_each_effect_the_walks_read_does() {
+        use engine::parser::oracle::parse_oracle_text;
+        for (name, text, card_type, step) in [
+            (
+                "Murder",
+                "Destroy target creature.",
+                "Instant",
+                Some(RemovalStep::Destroy),
+            ),
+            ("Cancel", CANCEL, "Instant", Some(RemovalStep::Counter)),
+            (
+                "Unsummon",
+                "Return target creature to its owner's hand.",
+                "Instant",
+                Some(RemovalStep::Bounce),
+            ),
+            (
+                "Cremate",
+                "Exile target card from a graveyard.\nDraw a card.",
+                "Instant",
+                Some(RemovalStep::ChangeZone {
+                    destination: Zone::Exile,
+                }),
+            ),
+            (
+                "Zombify",
+                "Return target creature card from your graveyard to the battlefield.",
+                "Sorcery",
+                Some(RemovalStep::ChangeZone {
+                    destination: Zone::Battlefield,
+                }),
+            ),
+            ("Shock", SHOCK, "Instant", Some(RemovalStep::Damage)),
+            ("Giant Growth", GIANT_GROWTH, "Instant", None),
+        ] {
+            let parsed = parse_oracle_text(text, name, &[], &[card_type.to_string()], &[]);
+            let effect = &parsed.abilities[0].effect;
+            assert_eq!(removal_step(effect), step, "{name}");
+            assert_eq!(removes_or_damages(effect), step.is_some(), "{name}");
+        }
+    }
+
+    const COUNTERSPELL: &str = CANCEL;
+    const REMAND: &str = "Counter target spell. If that spell is countered this way, put it into its owner's hand instead of into that player's graveyard.\nDraw a card.";
+    const DISMISS: &str = "Counter target spell.\nDraw a card.";
+    const NEGATE: &str = "Counter target noncreature spell.";
+    const ESSENCE_SCATTER: &str = "Counter target creature spell.";
+    const MANA_LEAK: &str = "Counter target spell unless its controller pays {3}.";
+    const TOLARIAN_TERROR: &str = "This spell costs {1} less to cast for each instant and sorcery card in your graveyard.\nWard {2} (Whenever this creature becomes the target of a spell or ability an opponent controls, counter it unless that player pays {2}.)";
+    const MENTAL_MISSTEP: &str =
+        "({U/P} can be paid with either {U} or 2 life.)\nCounter target spell with mana value 1.";
+    const FORCE_OF_WILL: &str = "You may pay 1 life and exile a blue card from your hand rather than pay this spell's mana cost.\nCounter target spell.";
+    const VEIL_OF_SUMMER: &str = "Draw a card if an opponent has cast a blue or black spell this turn. Spells you control can't be countered this turn. You and permanents you control gain hexproof from blue and from black until end of turn. (You and they can't be the targets of blue or black spells or abilities your opponents control.)";
+    const MURDER: &str = "Destroy target creature.";
+    const CRATERHOOF_BEHEMOTH: &str = "Haste\nWhen this creature enters, creatures you control gain trample and get +X/+X until end of turn, where X is the number of creatures you control.";
+    const BRIARPACK_ALPHA: &str = "Flash (You may cast this spell any time you could cast an instant.)\nWhen this creature enters, target creature gets +2/+2 until end of turn.";
+    const LLANOWAR_ELVES: &str = "{T}: Add {G}.";
+    const LEYLINE_OF_THE_VOID: &str = "If this card is in your opening hand, you may begin the game with it on the battlefield.\nIf a card would be put into an opponent's graveyard from anywhere, exile it instead.";
+
+    const P2: PlayerId = PlayerId(2);
+    const P3: PlayerId = PlayerId(3);
+
+    /// P0's main phase, with lands for every seat to cast whatever it holds.
+    fn stack_fight(
+        format: engine::types::format::FormatConfig,
+        seats: u8,
+    ) -> engine::game::scenario::GameScenario {
+        use engine::types::mana::ManaColor;
+        let mut scenario = GameScenario::new_with_format(format, seats, 42);
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        for seat in 0..seats {
+            for (color, count) in [
+                (ManaColor::Blue, 12),
+                (ManaColor::Black, 3),
+                (ManaColor::Green, 6),
+            ] {
+                for _ in 0..count {
+                    scenario.add_basic_land(PlayerId(seat), color);
+                }
+            }
+            scenario.with_library_top(PlayerId(seat), &["Plains"; 5]);
+        }
+        scenario
+    }
+
+    fn free_for_all(seats: u8) -> engine::game::scenario::GameScenario {
+        stack_fight(engine::types::format::FormatConfig::free_for_all(), seats)
+    }
+
+    fn instant(
+        scenario: &mut GameScenario,
+        player: PlayerId,
+        name: &str,
+        cost: &str,
+        text: &str,
+    ) -> ObjectId {
+        scenario
+            .add_spell_to_hand_from_oracle(player, name, true, text)
+            .with_mana_cost(engine::types::mana::parse_mtgjson_mana_cost(cost))
+            .id()
+    }
+
+    fn creature_card(
+        scenario: &mut GameScenario,
+        player: PlayerId,
+        (name, cost, power, toughness, text): (&str, &str, i32, i32, &str),
+    ) -> ObjectId {
+        scenario
+            .add_creature_to_hand_from_oracle(player, name, power, toughness, text)
+            .with_mana_cost(engine::types::mana::parse_mtgjson_mana_cost(cost))
+            .id()
+    }
+
+    const CRATERHOOF: (&str, &str, i32, i32, &str) = (
+        "Craterhoof Behemoth",
+        "{5}{G}{G}{G}",
+        5,
+        5,
+        CRATERHOOF_BEHEMOTH,
+    );
+    const CRAW_WURM: (&str, &str, i32, i32, &str) = ("Craw Wurm", "{4}{G}{G}", 6, 4, "");
+    const ELVES: (&str, &str, i32, i32, &str) = ("Llanowar Elves", "{G}", 1, 1, LLANOWAR_ELVES);
+
+    /// A runner on turn 5, where the turn-phase activation is 1.0.
+    fn fight_runner(scenario: GameScenario) -> engine::game::scenario::GameRunner {
+        let mut runner = scenario.build();
+        runner.state_mut().turn_number = 5;
+        runner
+    }
+
+    fn pass_to(runner: &mut engine::game::scenario::GameRunner, player: PlayerId) {
+        let depth = runner.state().stack.len();
+        for _ in 0..8 {
+            if runner.state().waiting_for == (WaitingFor::Priority { player }) {
+                break;
+            }
+            runner.act(GameAction::PassPriority).expect("pass priority");
+        }
+        assert_eq!(
+            (
+                runner.state().waiting_for.clone(),
+                runner.state().stack.len()
+            ),
+            (WaitingFor::Priority { player }, depth),
+            "reach guard: {player:?} has priority over the same stack"
+        );
+    }
+
+    /// `player` gets priority by the other seats passing and casts `spell`.
+    fn cast_onto(
+        runner: &mut engine::game::scenario::GameRunner,
+        player: PlayerId,
+        spell: ObjectId,
+        target: Option<ObjectId>,
+    ) {
+        pass_to(runner, player);
+        let cast = runner.cast(spell).decline_optional();
+        match target {
+            Some(target) => cast.target_object(target).commit(),
+            None => cast.commit(),
+        };
+        assert_eq!(
+            runner.state().stack.back().map(|entry| entry.id),
+            Some(spell),
+            "reach guard: the spell is on top of the stack"
+        );
+    }
+
+    /// [`cast_onto`] for Mental Misstep, whose Phyrexian mana the cast driver
+    /// does not pay.
+    fn cast_misstep(
+        runner: &mut engine::game::scenario::GameRunner,
+        player: PlayerId,
+        misstep: ObjectId,
+        target: ObjectId,
+    ) {
+        pass_to(runner, player);
+        let card_id = runner.state().objects[&misstep].card_id;
+        runner
+            .act(GameAction::CastSpell {
+                object_id: misstep,
+                card_id,
+                targets: Vec::new(),
+                payment_mode: engine::types::game_state::CastPaymentMode::Auto,
+            })
+            .expect("announce Mental Misstep");
+        if matches!(
+            runner.state().waiting_for,
+            WaitingFor::TargetSelection { .. }
+        ) {
+            runner
+                .act(GameAction::ChooseTarget {
+                    target: Some(TargetRef::Object(target)),
+                })
+                .expect("target the spell");
+        }
+        runner
+            .act(GameAction::SubmitPhyrexianChoices {
+                choices: vec![engine::types::game_state::ShardChoice::PayMana],
+            })
+            .expect("pay {U}");
+        let top = runner.state().stack.back().expect("Mental Misstep");
+        assert_eq!(top.id, misstep, "reach guard: it is on top of the stack");
+        assert_eq!(
+            top.ability().map(|root| root.targets.clone()),
+            Some(vec![TargetRef::Object(target)]),
+            "reach guard: it is aimed at the spell"
+        );
+    }
+
+    /// The registry's `policy` delta for `candidate`.
+    fn registry_delta(
+        state: &GameState,
+        ai: PlayerId,
+        decision: &AiDecisionContext,
+        candidate: &CandidateAction,
+        policy: PolicyId,
+    ) -> f64 {
+        let config = AiConfig::default();
+        let verdict = crate::policies::registry::PolicyRegistry::shared()
+            .verdicts(&PolicyContext {
+                state,
+                decision,
+                candidate,
+                ai_player: ai,
+                config: &config,
+                context: &crate::context::AiContext::empty(&config.weights),
+                cast_facts: None,
+                search_depth: crate::policies::context::SearchDepth::Root,
+            })
+            .into_iter()
+            .find_map(|(id, verdict)| (id == policy).then_some(verdict));
+        match verdict {
+            Some(PolicyVerdict::Score { delta, .. }) => delta,
+            _ => panic!("{policy:?} must score {:?}", candidate.action),
+        }
+    }
+
+    /// The timing score of `ai` casting `counter` now, from the engine's own
+    /// candidate.
+    fn counter_cast_score(
+        runner: &mut engine::game::scenario::GameRunner,
+        ai: PlayerId,
+        counter: ObjectId,
+    ) -> f64 {
+        pass_to(runner, ai);
+        let state = runner.state();
+        let decision = engine::ai_support::build_decision_context(state);
+        let candidate = decision
+            .candidates
+            .iter()
+            .find(|c| {
+                matches!(c.action, GameAction::CastSpell { object_id, .. } if object_id == counter)
+            })
+            .expect("reach guard: the engine offers the counter");
+        registry_delta(state, ai, &decision, candidate, PolicyId::EffectTiming)
+    }
+
+    /// [`counter_cast_score`] on a copy of the game, which leaves priority where
+    /// it is.
+    fn score_if_cast_now(
+        runner: &engine::game::scenario::GameRunner,
+        ai: PlayerId,
+        counter: ObjectId,
+    ) -> f64 {
+        let mut copy = engine::game::scenario::GameRunner::from_state(runner.state().clone());
+        counter_cast_score(&mut copy, ai, counter)
+    }
+
+    /// The stack score of each target the engine offers `ai` for `counter`.
+    fn counter_target_scores(
+        runner: &mut engine::game::scenario::GameRunner,
+        ai: PlayerId,
+        counter: ObjectId,
+    ) -> HashMap<ObjectId, f64> {
+        pass_to(runner, ai);
+        let card_id = runner.state().objects[&counter].card_id;
+        runner
+            .act(GameAction::CastSpell {
+                object_id: counter,
+                card_id,
+                targets: Vec::new(),
+                payment_mode: engine::types::game_state::CastPaymentMode::Auto,
+            })
+            .expect("announce the counter");
+        let state = runner.state();
+        assert!(
+            matches!(state.waiting_for, WaitingFor::TargetSelection { player, .. } if player == ai),
+            "reach guard: the counter chooses its target"
+        );
+        let decision = engine::ai_support::build_decision_context(state);
+        decision
+            .candidates
+            .iter()
+            .filter_map(|candidate| match candidate.action {
+                GameAction::ChooseTarget {
+                    target: Some(TargetRef::Object(id)),
+                } => Some((
+                    id,
+                    registry_delta(state, ai, &decision, candidate, PolicyId::StackAwareness),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The timing score of holding a counter that has nothing worth hitting.
+    fn hold_value() -> f64 {
+        -0.6 * AiConfig::default().profile.interaction_patience
+    }
+
+    #[test]
+    fn a_doomed_spell_draws_no_second_counter() {
+        for answered in [true, false] {
+            let mut scenario = free_for_all(4);
+            let elves = creature_card(&mut scenario, P0, ELVES);
+            let misstep = instant(&mut scenario, P1, "Mental Misstep", "{U/P}", MENTAL_MISSTEP);
+            let counter = instant(&mut scenario, P2, "Counterspell", "{U}{U}", COUNTERSPELL);
+            let mut runner = fight_runner(scenario);
+            cast_onto(&mut runner, P0, elves, None);
+            if answered {
+                cast_misstep(&mut runner, P1, misstep, elves);
+            }
+            let score = counter_cast_score(&mut runner, P2, counter);
+            if answered {
+                assert_eq!(score, hold_value());
+                let targets = counter_target_scores(&mut runner, P2, counter);
+                assert_eq!(targets, HashMap::from([(elves, -10.0), (misstep, -10.0)]));
+            } else {
+                assert!(score > 0.0, "control: uncontested Elves, got {score}");
+                assert!(
+                    (assess_spell_impact(runner.state(), &runner.state().stack[0]) - 1.05).abs()
+                        < 1e-9,
+                    "0.3 mana value and 0.75 body"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn countering_the_counter_that_saves_a_threat_is_worth_the_threat() {
+        let mut scenario = free_for_all(4);
+        let craterhoof = creature_card(&mut scenario, P0, CRATERHOOF);
+        let counterspell = instant(&mut scenario, P1, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let force = instant(
+            &mut scenario,
+            P0,
+            "Force of Will",
+            "{3}{U}{U}",
+            FORCE_OF_WILL,
+        );
+        let negate = instant(&mut scenario, P2, "Negate", "{1}{U}", NEGATE);
+        let mut runner = fight_runner(scenario);
+        cast_onto(&mut runner, P0, craterhoof, None);
+        cast_onto(&mut runner, P1, counterspell, Some(craterhoof));
+        cast_onto(&mut runner, P0, force, Some(counterspell));
+        let score = counter_cast_score(&mut runner, P2, negate);
+        assert!(score > 0.0, "got {score}");
+        let targets = counter_target_scores(&mut runner, P2, negate);
+        assert_eq!(targets.len(), 2, "reach guard: both counters are offered");
+        assert!(targets[&force] > 0.0, "{targets:?}");
+        assert_eq!(targets[&counterspell], -10.0);
+    }
+
+    #[test]
+    fn a_teammates_threatened_spell_is_protected() {
+        let mut scenario = stack_fight(engine::types::format::FormatConfig::two_headed_giant(), 4);
+        let craterhoof = creature_card(&mut scenario, P0, CRATERHOOF);
+        let rival = instant(&mut scenario, P2, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let counter = instant(&mut scenario, P1, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let mut runner = fight_runner(scenario);
+        cast_onto(&mut runner, P0, craterhoof, None);
+        cast_onto(&mut runner, P2, rival, Some(craterhoof));
+        let targets = counter_target_scores(&mut runner, P1, counter);
+        assert_eq!(targets.len(), 2, "reach guard: both spells are offered");
+        assert!(targets[&rival] > 0.0, "{targets:?}");
+        assert_eq!(targets[&craterhoof], -10.0);
+    }
+
+    #[test]
+    fn neither_side_of_two_rivals_fight_draws_a_counter() {
+        let mut scenario = free_for_all(3);
+        // Before combat the timing score also adds a flat bonus for clearing a
+        // blocker, which is not the counter's price.
+        scenario.at_phase(engine::types::phase::Phase::PostCombatMain);
+        let bears = scenario.add_creature(P2, "Grizzly Bears", 2, 2).id();
+        let murder = instant(&mut scenario, P0, "Murder", "{1}{B}{B}", MURDER);
+        let counterspell = instant(&mut scenario, P2, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let negate = instant(&mut scenario, P1, "Negate", "{1}{U}", NEGATE);
+        let mut runner = fight_runner(scenario);
+        cast_onto(&mut runner, P0, murder, Some(bears));
+        cast_onto(&mut runner, P2, counterspell, Some(murder));
+        assert_eq!(counter_cast_score(&mut runner, P1, negate), hold_value());
+        assert_eq!(
+            counter_target_scores(&mut runner, P1, negate),
+            HashMap::from([(murder, -10.0), (counterspell, -10.0)])
+        );
+    }
+
+    #[test]
+    fn the_unanswered_spell_is_the_one_countered() {
+        let mut scenario = free_for_all(4);
+        let elves = creature_card(&mut scenario, P0, ELVES);
+        let alpha = scenario
+            .add_creature_to_hand_from_oracle(P3, "Briarpack Alpha", 3, 3, BRIARPACK_ALPHA)
+            .flash()
+            .with_mana_cost(engine::types::mana::parse_mtgjson_mana_cost("{3}{G}"))
+            .id();
+        let misstep = instant(&mut scenario, P1, "Mental Misstep", "{U/P}", MENTAL_MISSTEP);
+        let counter = instant(&mut scenario, P2, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let mut runner = fight_runner(scenario);
+        cast_onto(&mut runner, P0, elves, None);
+        cast_onto(&mut runner, P3, alpha, None);
+        cast_misstep(&mut runner, P1, misstep, elves);
+        let targets = counter_target_scores(&mut runner, P2, counter);
+        assert_eq!(targets.len(), 3, "reach guard: every spell is offered");
+        assert!(targets[&alpha] > 0.0, "{targets:?}");
+        assert_eq!(targets[&elves], -10.0);
+        assert_eq!(targets[&misstep], -10.0);
+    }
+
+    #[test]
+    fn remand_can_take_back_the_ais_own_doomed_spell() {
+        let mut scenario = free_for_all(2);
+        let wurm = creature_card(&mut scenario, P0, CRAW_WURM);
+        let rival = instant(&mut scenario, P1, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let remand = instant(&mut scenario, P0, "Remand", "{1}{U}", REMAND);
+        let mut runner = fight_runner(scenario);
+        cast_onto(&mut runner, P0, wurm, None);
+        cast_onto(&mut runner, P1, rival, Some(wurm));
+        let targets = counter_target_scores(&mut runner, P0, remand);
+        assert!(targets[&wurm] > 0.0, "{targets:?}");
+        assert!(
+            targets[&rival] > targets[&wurm],
+            "resolving the Wurm beats taking it back: {targets:?}"
+        );
+    }
+
+    #[test]
+    fn the_ais_own_counter_already_answers_a_threat() {
+        for answered_back in [false, true] {
+            let mut scenario = free_for_all(2);
+            let wurm = creature_card(&mut scenario, P0, CRAW_WURM);
+            let force = instant(
+                &mut scenario,
+                P0,
+                "Force of Will",
+                "{3}{U}{U}",
+                FORCE_OF_WILL,
+            );
+            let first = instant(&mut scenario, P1, "Counterspell", "{U}{U}", COUNTERSPELL);
+            let second = instant(&mut scenario, P1, "Counterspell", "{U}{U}", COUNTERSPELL);
+            let mut runner = fight_runner(scenario);
+            cast_onto(&mut runner, P0, wurm, None);
+            cast_onto(&mut runner, P1, first, Some(wurm));
+            if answered_back {
+                cast_onto(&mut runner, P0, force, Some(first));
+            }
+            let score = counter_cast_score(&mut runner, P1, second);
+            if answered_back {
+                assert!(score > 0.0, "control: the Wurm resolves, got {score}");
+            } else {
+                assert_eq!(score, hold_value());
+            }
+        }
+    }
+
+    #[test]
+    fn one_counter_cannot_save_a_spell_from_two() {
+        for rivals in [1, 2] {
+            let mut scenario = free_for_all(2);
+            let wurm = creature_card(&mut scenario, P0, CRAW_WURM);
+            let hostile: Vec<_> = (0..rivals)
+                .map(|_| instant(&mut scenario, P1, "Counterspell", "{U}{U}", COUNTERSPELL))
+                .collect();
+            let counter = instant(&mut scenario, P0, "Counterspell", "{U}{U}", COUNTERSPELL);
+            let mut runner = fight_runner(scenario);
+            cast_onto(&mut runner, P0, wurm, None);
+            for rival in hostile {
+                cast_onto(&mut runner, P1, rival, Some(wurm));
+            }
+            let score = counter_cast_score(&mut runner, P0, counter);
+            if rivals == 1 {
+                assert!(score > 0.0, "control: one counter saves it, got {score}");
+            } else {
+                assert_eq!(score, hold_value());
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_later_counter_adds_depends_on_the_first_one() {
+        // (counters on the Craterhoof in cast order, whether another is worth it)
+        let counterspell = ("Counterspell", "{U}{U}", COUNTERSPELL);
+        let remand = ("Remand", "{1}{U}", REMAND);
+        let dismiss = ("Dismiss", "{2}{U}{U}", DISMISS);
+        for (first_counters, worth_it) in [
+            (vec![dismiss], false),
+            (vec![remand], true),
+            (vec![counterspell, remand], true),
+        ] {
+            let mut scenario = free_for_all(3);
+            let craterhoof = creature_card(&mut scenario, P0, CRATERHOOF);
+            let hostile: Vec<_> = first_counters
+                .iter()
+                .map(|(name, cost, text)| instant(&mut scenario, P1, name, cost, text))
+                .collect();
+            let scatter = instant(
+                &mut scenario,
+                P2,
+                "Essence Scatter",
+                "{1}{U}",
+                ESSENCE_SCATTER,
+            );
+            let mut runner = fight_runner(scenario);
+            cast_onto(&mut runner, P0, craterhoof, None);
+            let unanswered = score_if_cast_now(&runner, P2, scatter);
+            assert!(unanswered > 0.0, "reach guard: a threat, got {unanswered}");
+            for counter in hostile {
+                cast_onto(&mut runner, P1, counter, Some(craterhoof));
+            }
+            let state = runner.state();
+            let top = state.stack.back().expect("the topmost counter");
+            assert!(
+                judged_reaches(state, top, is_counter)
+                    .iter()
+                    .any(|reach| acts_on(reach, craterhoof)),
+                "reach guard: the engine answers what the counter is aimed at"
+            );
+            let score = counter_cast_score(&mut runner, P2, scatter);
+            if worth_it {
+                assert_eq!(score, unanswered, "{first_counters:?}");
+            } else {
+                assert_eq!(score, hold_value(), "{first_counters:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_doomed_spell_is_still_a_target_when_the_answer_may_fail() {
+        let mut scenario = free_for_all(2);
+        let craterhoof = creature_card(&mut scenario, P0, CRATERHOOF);
+        let veil = instant(&mut scenario, P0, "Veil of Summer", "{G}", VEIL_OF_SUMMER);
+        let first = instant(&mut scenario, P1, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let scatter = instant(
+            &mut scenario,
+            P1,
+            "Essence Scatter",
+            "{1}{U}",
+            ESSENCE_SCATTER,
+        );
+        let mut runner = fight_runner(scenario);
+        cast_onto(&mut runner, P0, craterhoof, None);
+        let unanswered = score_if_cast_now(&runner, P1, scatter);
+        assert!(unanswered > 0.0, "reach guard: a threat, got {unanswered}");
+        cast_onto(&mut runner, P1, first, Some(craterhoof));
+        cast_onto(&mut runner, P0, veil, None);
+        assert_eq!(counter_cast_score(&mut runner, P1, scatter), unanswered);
+    }
+
+    #[test]
+    fn a_cantrip_counter_is_not_stopped_when_that_frees_a_bigger_threat() {
+        let mut scenario = free_for_all(3);
+        let craterhoof = creature_card(&mut scenario, P0, CRATERHOOF);
+        let dismiss = instant(&mut scenario, P1, "Dismiss", "{2}{U}{U}", DISMISS);
+        let counter = instant(&mut scenario, P2, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let mut runner = fight_runner(scenario);
+        cast_onto(&mut runner, P0, craterhoof, None);
+        cast_onto(&mut runner, P1, dismiss, Some(craterhoof));
+        let targets = counter_target_scores(&mut runner, P2, counter);
+        assert_eq!(targets[&dismiss], -10.0);
+    }
+
+    #[test]
+    fn a_ward_the_ai_can_pay_does_not_doom_its_spell() {
+        let mut scenario = free_for_all(2);
+        scenario.at_phase(engine::types::phase::Phase::PostCombatMain);
+        let terror = scenario
+            .add_creature_from_oracle(P1, "Tolarian Terror", 5, 5, TOLARIAN_TERROR)
+            .id();
+        let murder = instant(&mut scenario, P0, "Murder", "{1}{B}{B}", MURDER);
+        let rival = instant(&mut scenario, P1, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let counter = instant(&mut scenario, P0, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let mut runner = fight_runner(scenario);
+        runner.cast(murder).target_object(terror).commit();
+        let ward = runner.state().stack.back().expect("the ward trigger").id;
+        assert!(
+            ward != murder
+                && judged_reaches(
+                    runner.state(),
+                    runner.state().stack.back().expect("the ward trigger"),
+                    is_counter
+                )
+                .iter()
+                .any(|reach| acts_on(reach, murder)),
+            "reach guard: ward is above Murder and aimed at it"
+        );
+        cast_onto(&mut runner, P1, rival, Some(murder));
+        assert_eq!(runner.state().stack.len(), 3, "reach guard");
+        let score = counter_cast_score(&mut runner, P0, counter);
+        let targets = counter_target_scores(&mut runner, P0, counter);
+        assert!(
+            score > 0.0 && targets[&rival] > 0.0,
+            "cast {score}, targets {targets:?}"
+        );
+    }
+
+    #[test]
+    fn a_payable_counter_beside_a_hard_one_does_not_doom_the_ais_spell() {
+        for leak_first in [true, false] {
+            let mut scenario = free_for_all(2);
+            let wurm = creature_card(&mut scenario, P0, CRAW_WURM);
+            let leak = instant(&mut scenario, P1, "Mana Leak", "{1}{U}", MANA_LEAK);
+            let hard = instant(&mut scenario, P1, "Counterspell", "{U}{U}", COUNTERSPELL);
+            let counter = instant(&mut scenario, P0, "Counterspell", "{U}{U}", COUNTERSPELL);
+            let mut runner = fight_runner(scenario);
+            cast_onto(&mut runner, P0, wurm, None);
+            for rival in if leak_first {
+                [leak, hard]
+            } else {
+                [hard, leak]
+            } {
+                cast_onto(&mut runner, P1, rival, Some(wurm));
+            }
+            let score = counter_cast_score(&mut runner, P0, counter);
+            let targets = counter_target_scores(&mut runner, P0, counter);
+            assert!(
+                score > 0.0 && targets[&hard] > 0.0,
+                "leak first {leak_first}: cast {score}, targets {targets:?}"
+            );
+            assert_eq!(targets[&leak], -10.0, "the hard counter remains");
+        }
+    }
+
+    /// Paying for Mana Leak saves the Wurm whatever becomes of the rivals' fight.
+    #[test]
+    fn a_payable_counter_gives_no_credit_to_an_unrelated_one() {
+        let mut scenario = free_for_all(3);
+        let bears = scenario.add_creature(P1, "Grizzly Bears", 2, 2).id();
+        let wurm = creature_card(&mut scenario, P0, CRAW_WURM);
+        let leak = instant(&mut scenario, P1, "Mana Leak", "{1}{U}", MANA_LEAK);
+        let murder = instant(&mut scenario, P2, "Murder", "{1}{B}{B}", MURDER);
+        let rival = instant(&mut scenario, P1, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let counter = instant(&mut scenario, P0, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let mut runner = fight_runner(scenario);
+        cast_onto(&mut runner, P0, wurm, None);
+        cast_onto(&mut runner, P1, leak, Some(wurm));
+        cast_onto(&mut runner, P2, murder, Some(bears));
+        cast_onto(&mut runner, P1, rival, Some(murder));
+        let targets = counter_target_scores(&mut runner, P0, counter);
+        assert_eq!(targets[&rival], -10.0, "{targets:?}");
+        assert!(targets[&leak] > 0.0, "{targets:?}");
+    }
+
+    #[test]
+    fn a_rival_counters_card_is_no_reason_to_counter_it() {
+        // Sol Ring under Dismiss.
+        let mut scenario = free_for_all(3);
+        let ring = scenario
+            .add_artifact_to_hand_from_oracle(P0, "Sol Ring", "{T}: Add {C}{C}.")
+            .with_mana_cost(engine::types::mana::parse_mtgjson_mana_cost("{1}"))
+            .id();
+        let dismiss = instant(&mut scenario, P1, "Dismiss", "{2}{U}{U}", DISMISS);
+        let counter = instant(&mut scenario, P2, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let mut runner = fight_runner(scenario);
+        cast_onto(&mut runner, P0, ring, None);
+        cast_onto(&mut runner, P1, dismiss, Some(ring));
+        assert_eq!(counter_cast_score(&mut runner, P2, counter), hold_value());
+        assert_eq!(
+            counter_target_scores(&mut runner, P2, counter),
+            HashMap::from([(ring, -10.0), (dismiss, -10.0)])
+        );
+    }
+
+    #[test]
+    fn a_rival_counters_card_does_not_price_a_counter_that_cannot_reach_it() {
+        let mut scenario = free_for_all(3);
+        let birds = creature_card(
+            &mut scenario,
+            P0,
+            (
+                "Birds of Paradise",
+                "{G}",
+                0,
+                1,
+                "Flying\n{T}: Add one mana of any color.",
+            ),
+        );
+        let first = instant(&mut scenario, P1, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let dismiss = instant(&mut scenario, P1, "Dismiss", "{2}{U}{U}", DISMISS);
+        let scatter = instant(
+            &mut scenario,
+            P2,
+            "Essence Scatter",
+            "{1}{U}",
+            ESSENCE_SCATTER,
+        );
+        let mut runner = fight_runner(scenario);
+        cast_onto(&mut runner, P0, birds, None);
+        cast_onto(&mut runner, P1, first, Some(birds));
+        cast_onto(&mut runner, P1, dismiss, Some(birds));
+        assert_eq!(counter_cast_score(&mut runner, P2, scatter), hold_value());
+    }
+
+    /// Leyline of the Void replaces where the Wurm would go, so the engine does
+    /// not answer what the AI's first counter acts on.
+    #[test]
+    fn an_own_counter_with_unread_aims_keeps_its_own_price() {
+        let mut scenario = free_for_all(2);
+        scenario.add_enchantment_from_oracle(P1, "Leyline of the Void", LEYLINE_OF_THE_VOID);
+        let wurm = creature_card(&mut scenario, P0, CRAW_WURM);
+        let rival = instant(&mut scenario, P0, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let first = instant(&mut scenario, P1, "Counterspell", "{U}{U}", COUNTERSPELL);
+        let second = instant(&mut scenario, P1, "Negate", "{1}{U}", NEGATE);
+        let mut runner = fight_runner(scenario);
+        cast_onto(&mut runner, P0, wurm, None);
+        cast_onto(&mut runner, P1, first, Some(wurm));
+        cast_onto(&mut runner, P0, rival, Some(first));
+        let state = runner.state();
+        let aims = |id: ObjectId| {
+            let entry = state.stack.iter().find(|e| e.id == id).expect("a counter");
+            judged_reaches(state, entry, is_counter)
+                .into_iter()
+                .flat_map(|reach| reach.acted_on)
+                .count()
+        };
+        assert_eq!(
+            (aims(first), aims(rival)),
+            (0, 1),
+            "reach guard: only the AI's own counter is unread"
+        );
+        let targets = counter_target_scores(&mut runner, P1, second);
+        assert!(targets[&rival] > 0.0, "{targets:?}");
     }
 }

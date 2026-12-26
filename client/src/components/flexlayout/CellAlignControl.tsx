@@ -1,3 +1,4 @@
+import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -9,7 +10,7 @@ import {
 
 /** The three alignment choices, with a glyph that reads as left / center / right
  *  and the settings i18n key for its accessible label. */
-const ALIGNMENTS: ReadonlyArray<{ value: CellAlign; glyph: string; labelKey: string }> = [
+const ALIGNMENTS: ReadonlyArray<{ value: CellAlign; glyph: string; labelKey: ParseKeys<"settings"> }> = [
   { value: "start", glyph: "⇤", labelKey: "flexLayout.align.left" },
   { value: "center", glyph: "↔", labelKey: "flexLayout.align.center" },
   { value: "end", glyph: "⇥", labelKey: "flexLayout.align.right" },
@@ -29,6 +30,8 @@ export function CellAlignControl({ cell }: { cell: MiddleCell }) {
 
   return (
     <div
+      // An edit control, not a card: a first-run tip need not yield to it.
+      data-layout-control
       onPointerDown={(e) => e.stopPropagation()}
       className="pointer-events-auto absolute -top-2.5 right-1 z-20 flex items-center gap-0.5 rounded bg-slate-900/90 p-0.5 shadow ring-1 ring-white/15"
     >

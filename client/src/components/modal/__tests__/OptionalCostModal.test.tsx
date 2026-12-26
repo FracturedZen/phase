@@ -37,12 +37,61 @@ afterEach(() => {
 });
 
 describe("OptionalCostModalContent (issue #454)", () => {
+  it("keeps only the decline for a restored replicate offer without a mana cost", () => {
+    const wait = kickerWaitingFor(0);
+    wait.data.origin = "Replicate";
+    wait.data.cost = {
+      type: "Optional",
+      data: { cost: { type: "Mana", cost: { type: "NoCost" } }, repeatable: true },
+    };
+    const dispatch = renderModal(wait);
+    expect(screen.queryByRole("button", { name: /^Pay/ })).toBeNull();
+    expect(screen.queryByText(/\{0\}/)).toBeNull();
+    expect(screen.queryByRole("img", { name: "0" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(dispatch.mock.calls).toEqual([[{ type: "DecideOptionalCost", data: { index: 1 } }]]);
+  });
+
+  it.each([
+    {
+      times: 0,
+      cost: {
+        type: "TapCreatures",
+        tap_display: { type: "ControlledSubtype" as const, subtype: "Dalek" },
+      },
+      title: "Pay the replicate cost?",
+      pay: "Tap an untapped Dalek you control",
+    },
+    {
+      times: 1,
+      cost: { type: "PayEnergy", amount: { type: "Fixed", value: 3 } },
+      title: "Pay the replicate cost again? (Paid 1×)",
+      pay: "Pay 3 energy",
+    },
+  ])("routes the $cost.type replicate payment through the option indices", ({ times, cost, title, pay }) => {
+    const dispatch = renderModal({
+      ...kickerWaitingFor(times),
+      data: {
+        ...kickerWaitingFor(times).data,
+        origin: "Replicate",
+        cost: { type: "Optional", data: { cost, repeatable: true } },
+      },
+    });
+    expect(screen.getByText(title)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: pay }));
+    expect(dispatch).toHaveBeenLastCalledWith({ type: "DecideOptionalCost", data: { index: 0 } });
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(dispatch).toHaveBeenLastCalledWith({ type: "DecideOptionalCost", data: { index: 1 } });
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(dispatch).toHaveBeenLastCalledWith({ type: "CancelCast" });
+  });
+
   it("first prompt exposes three distinct affordances with the right actions", () => {
     const dispatch = renderModal(kickerWaitingFor(0));
 
-    // Pay → DecideOptionalCost { pay: true }
+    // Pay → DecideOptionalCost { index: 0 }
     const payButton = screen.getByRole("button", { name: /kick it/i });
-    // Decline → DecideOptionalCost { pay: false } — an explicit primary button.
+    // Decline → DecideOptionalCost { index: 1 } — an explicit primary button.
     const declineButton = screen.getByRole("button", { name: /cast without kicking/i });
     // Abort → CancelCast — the separate close affordance.
     const closeButton = screen.getByRole("button", { name: "Close" });
@@ -52,14 +101,14 @@ describe("OptionalCostModalContent (issue #454)", () => {
     fireEvent.click(declineButton);
     expect(dispatch).toHaveBeenCalledWith({
       type: "DecideOptionalCost",
-      data: { pay: false },
+      data: { index: 1 },
     });
 
     dispatch.mockClear();
     fireEvent.click(payButton);
     expect(dispatch).toHaveBeenCalledWith({
       type: "DecideOptionalCost",
-      data: { pay: true },
+      data: { index: 0 },
     });
 
     dispatch.mockClear();
@@ -78,7 +127,7 @@ describe("OptionalCostModalContent (issue #454)", () => {
     fireEvent.click(declineButton);
     expect(dispatch).toHaveBeenCalledWith({
       type: "DecideOptionalCost",
-      data: { pay: false },
+      data: { index: 1 },
     });
   });
 
@@ -110,13 +159,13 @@ describe("OptionalCostModalContent (issue #454)", () => {
     fireEvent.click(payButton);
     expect(dispatch).toHaveBeenCalledWith({
       type: "DecideOptionalCost",
-      data: { pay: true },
+      data: { index: 0 },
     });
     dispatch.mockClear();
     fireEvent.click(declineButton);
     expect(dispatch).toHaveBeenCalledWith({
       type: "DecideOptionalCost",
-      data: { pay: false },
+      data: { index: 1 },
     });
   });
 

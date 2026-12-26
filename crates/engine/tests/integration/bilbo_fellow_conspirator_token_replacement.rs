@@ -48,6 +48,9 @@ fn scenario_with_parsed_bilbo() -> GameRunner {
 
 fn artifact_token_spec(subtype: &str, controller: PlayerId) -> TokenSpec {
     TokenSpec {
+        blocking_attacker: None,
+        blocking_attacker_incarnation: None,
+        blocking_choice: Default::default(),
         characteristics: TokenCharacteristics {
             display_name: subtype.to_string(),
             power: None,
@@ -64,20 +67,24 @@ fn artifact_token_spec(subtype: &str, controller: PlayerId) -> TokenSpec {
         enter_with_counters: Vec::new(),
         tapped: false,
         enters_attacking: false,
+        attack_request: engine::types::proposed_event::TokenAttackRequest::Unspecified,
         sacrifice_at: None,
         source_id: engine::types::identifiers::ObjectId(0),
         controller,
         attach_to: TokenHostRequest::NotRequested,
+        copied_face: None,
     }
 }
 
 fn create_token_batch(runner: &mut GameRunner, owner: PlayerId, subtype: &str, count: u32) {
     let proposed = ProposedEvent::CreateToken {
+        redirected_to: None,
         owner,
         spec: Box::new(artifact_token_spec(subtype, owner)),
         copy: None,
         enter_tapped: EtbTapState::Unspecified,
         count,
+        appended: Vec::new(),
         applied: HashSet::new(),
     };
     let mut events: Vec<GameEvent> = Vec::new();

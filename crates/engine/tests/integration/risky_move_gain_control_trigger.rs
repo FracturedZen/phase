@@ -45,6 +45,8 @@ use super::choose_creature_and_opponent_flip::{
     change_controller_effect_count, seed_for_flip, seed_for_mixed_pair,
 };
 
+use crate::support::only_coin_set;
+
 const P2: PlayerId = PlayerId(2);
 
 const RISKY_MOVE: &str = "At the beginning of each player's upkeep, that player gains control of this enchantment.\nWhen you gain control of this enchantment from another player, choose a creature you control and an opponent. Flip a coin. If you lose the flip, that opponent gains control of that creature.";
@@ -322,7 +324,7 @@ impl Board {
         self.events
             .iter()
             .filter_map(|event| match event {
-                GameEvent::CoinFlipped { player_id, won } => Some((*player_id, *won)),
+                GameEvent::CoinFlipped { player_id, won, .. } => Some((*player_id, *won)),
                 _ => None,
             })
             .collect()
@@ -336,6 +338,7 @@ impl Board {
                     object_id,
                     old_controller,
                     new_controller,
+                    ..
                 } => Some((*object_id, *old_controller, *new_controller)),
                 _ => None,
             })
@@ -363,17 +366,12 @@ impl Board {
         };
         let state = self.runner.state_mut();
         state.rng_seed = seed;
-        state.rng_word_pos = 0;
         state.rng = GameRng::seed_from_u64(seed);
         self.act(GameAction::ChooseOption {
             choice: opponent.0.to_string(),
         });
         if keep_prompt {
-            let WaitingFor::CoinFlipKeepChoice {
-                player,
-                results,
-                keep_count,
-            } = &self.state().waiting_for
+            let WaitingFor::CoinFlipKeepChoice { player, sets, .. } = &self.state().waiting_for
             else {
                 panic!("required Krark keep choice: {:?}", self.state().waiting_for);
             };
@@ -381,7 +379,7 @@ impl Board {
                 *player, chooser,
                 "the flipper keeps, not the old controller"
             );
-            assert_eq!(*keep_count, 1);
+            let results = only_coin_set(sets);
             assert_eq!(results.len(), 2);
             assert_ne!(results[0], results[1], "reach: the forced pair is mixed");
             let index = results.iter().position(|&result| result == won).unwrap();
@@ -840,10 +838,10 @@ fn r10_zero_creatures_on_the_trigger_route_changes_nothing() {
     }
 }
 
-/// R12 (attribution only): the cleanup reversion of Word of Seizing's "until end
-/// of turn" control is a gain from another player, and its trigger is the
-/// gainer's (CR 514.2, CR 603.3a). No claim is made about the cleanup step's
-/// own trigger timing (CR 514.3a).
+/// R12 (attribution + timing): the cleanup reversion of Word of Seizing's
+/// "until end of turn" control is a gain from another player, and its trigger is
+/// the gainer's (CR 514.2, CR 603.3a). CR 514.3a: the reversion's trigger is put
+/// on the stack, and resolves, in that turn's cleanup step.
 #[test]
 fn r12_cleanup_reversion_gain_trigger_belongs_to_the_gainer() {
     let mut board = Board::new(Opts::on_battlefield(P0).hand(HandCard {
@@ -884,7 +882,15 @@ fn r12_cleanup_reversion_gain_trigger_belongs_to_the_gainer() {
 
     // Keep going: the until-end-of-turn effect ends and Risky Move reverts to P1.
     let changes_before_reversion = board.controller_changes().len();
+    let turn_before = board.state().turn_number;
     board.drive_to_prompt();
+    assert_eq!(
+        board.state().phase,
+        Phase::Cleanup,
+        "CR 514.3a: the trigger is placed in the cleanup step"
+    );
+    assert_eq!(board.state().active_player, P1);
+    assert_eq!(board.state().turn_number, turn_before);
     let reversion = board.controller_changes()[changes_before_reversion..].to_vec();
     assert!(
         reversion.contains(&(risky, P2, P1)),
@@ -934,6 +940,10 @@ fn c1_attribution_reads_event_endpoints_in_apnap_order() {
         "reach: the live controller is the last gainer, not the first"
     );
     assert_eq!(state.active_player, P0);
+    // Each event carries evidence captured from this board, as a control-change
+    // instruction records it before its change (the latch includes Risky Move).
+    let first = state.control_change_evidence_for_test(risky);
+    let second = state.control_change_evidence_for_test(risky);
     process_triggers(
         state,
         &[
@@ -941,11 +951,13 @@ fn c1_attribution_reads_event_endpoints_in_apnap_order() {
                 object_id: risky,
                 old_controller: P0,
                 new_controller: P1,
+                evidence: first,
             },
             GameEvent::ControllerChanged {
                 object_id: risky,
                 old_controller: P1,
                 new_controller: P2,
+                evidence: second,
             },
         ],
     );

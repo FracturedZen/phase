@@ -1,7 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { isMissingApiKey, isProfileUsable, useLlmStore } from "../../stores/llmStore";
+import {
+  isMissingApiKey,
+  isProfileUsable,
+  MAX_OUTPUT_TOKENS,
+  normalizeMaxOutputTokens,
+  useLlmStore,
+} from "../../stores/llmStore";
 import { useLlmProviderCatalog } from "../../hooks/useLlmProviderCatalog";
 import {
   useLlmConnectionTest,
@@ -56,7 +62,10 @@ export function LlmOpponentsSection() {
   const catalog = useLlmProviderCatalog();
 
   const usableProfiles = profiles.filter((profile) => isProfileUsable(profile, catalog));
-  const defaultOpponent = usableProfiles.find((profile) => profile.id === defaultOpponentProfileId);
+  const defaultOpponent = profiles.find((profile) => profile.id === defaultOpponentProfileId);
+  const opponentOptions = defaultOpponent && !usableProfiles.some((p) => p.id === defaultOpponent.id)
+    ? [defaultOpponent, ...usableProfiles]
+    : usableProfiles;
 
   return (
     <div className="flex flex-col gap-4">
@@ -107,7 +116,7 @@ export function LlmOpponentsSection() {
           selectedValue={defaultOpponent?.id ?? DEFAULT_OPPONENT_ENGINE}
           items={[
             { value: DEFAULT_OPPONENT_ENGINE, label: t("llm.defaultOpponent.engine") },
-            ...usableProfiles.map((profile) => ({
+            ...opponentOptions.map((profile) => ({
               value: profile.id,
               label: profileLabel(profile, t("llm.unnamed")),
             })),
@@ -174,6 +183,13 @@ function profileLabel(profile: LlmProfile, fallback: string): string {
   return profile.name.trim() || profile.model.trim() || fallback;
 }
 
+/** Keep an invalid edit distinct from clearing the field to use the default. */
+function parseOutputLimit(raw: string): number | null | undefined {
+  if (raw === "") return null;
+  if (/\D/.test(raw)) return undefined;
+  return normalizeMaxOutputTokens(Number(raw)) ?? undefined;
+}
+
 function ProfileCard({
   profile,
   catalog,
@@ -209,7 +225,26 @@ function ProfileCard({
   // list it — including every model for a provider with no suggestions.
   const isCustomModel =
     !profile.model || !suggestedModels.some((model) => model.id === profile.model);
-  const runTest = useLlmConnectionTest(profile, setTest);
+  const limitHintId = useId();
+  const [limitDraft, setLimitDraft] = useState(String(profile.maxOutputTokens ?? ""));
+  useEffect(() => {
+    setLimitDraft(String(profile.maxOutputTokens ?? ""));
+  }, [profile.maxOutputTokens, profile.provider]);
+  const maxOutputTokens = entry?.defaultMaxOutputTokens == null
+    ? profile.maxOutputTokens
+    : parseOutputLimit(limitDraft);
+  const commitLimit = () => {
+    if (maxOutputTokens === undefined) return;
+    setLimitDraft(String(maxOutputTokens ?? ""));
+    if (maxOutputTokens !== profile.maxOutputTokens) onChange({ maxOutputTokens });
+  };
+  // A click can start the probe before blur commits the field to the store.
+  const runTest = useLlmConnectionTest(
+    maxOutputTokens === undefined ? null : { ...profile, maxOutputTokens },
+    setTest,
+  );
+  const threadSwitchId = useId();
+  const usesMessageThreads = profile.decisionContext === "messageThread";
 
   const onProviderChange = (value: string) => {
     const next = value as LlmProviderId;
@@ -218,12 +253,15 @@ function ProfileCard({
     // together. A model id is vendor-specific, and a key is issued by one
     // vendor -- carrying it over would send an OpenAI key to Anthropic at the
     // first decision. The store enforces this too; clearing it here keeps the
-    // field visibly empty rather than showing a stale masked value.
+    // field visibly empty rather than showing a stale masked value. The
+    // message-thread choice goes too: only one protocol honours it, so a new
+    // vendor starts from the default.
     onChange({
       provider: next,
       model: nextEntry?.defaultModel ?? "",
       baseUrl: null,
       apiKey: "",
+      decisionContext: "selfContained",
     });
   };
 
@@ -310,6 +348,34 @@ function ProfileCard({
         )}
       </Field>
 
+      {entry?.defaultMaxOutputTokens != null && (
+        <Field label={t("llm.maxOutputTokens.label")}>
+          <input
+            type="text"
+            inputMode="numeric"
+            aria-label={t("llm.maxOutputTokens.label")}
+            aria-describedby={limitHintId}
+            aria-invalid={maxOutputTokens === undefined}
+            value={limitDraft}
+            onChange={(e) => setLimitDraft(e.target.value)}
+            onBlur={commitLimit}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") commitLimit();
+            }}
+            className={FIELD_CLASS}
+          />
+          <div id={limitHintId} className="mt-1 space-y-1 text-xs leading-relaxed text-slate-400">
+            {maxOutputTokens === undefined && (
+              <p role="alert" className="text-amber-300">
+                {t("llm.maxOutputTokens.invalid", { max: MAX_OUTPUT_TOKENS })}
+              </p>
+            )}
+            <p>{t("llm.maxOutputTokens.defaultHint", { limit: entry.defaultMaxOutputTokens })}</p>
+            <p>{t("llm.maxOutputTokens.hint")}</p>
+          </div>
+        </Field>
+      )}
+
       <Field label={t("llm.endpoint")}>
         <input
           type="url"
@@ -341,44 +407,90 @@ function ProfileCard({
       </Field>
 
       <Field label={t("llm.apiKey")}>
-        <input
-          type="password"
-          autoComplete="off"
-          spellCheck={false}
-          value={profile.apiKey}
-          placeholder={entry?.requiresApiKey ? t("llm.apiKeyPlaceholder") : t("llm.apiKeyOptional")}
-          aria-label={t("llm.apiKey")}
-          onChange={(e) => onChange({ apiKey: e.target.value })}
-          className={FIELD_CLASS}
-        />
-        {profile.enabled && isMissingApiKey(profile, catalog) ? (
-          <p role="status" className="mt-1 text-[11px] leading-relaxed text-amber-300">
-            {t("llm.apiKeyMissing")}
-          </p>
-        ) : null}
-        <p className="mt-1 text-[10px] leading-relaxed text-slate-500">
-          {t("llm.apiKeyStorage")}
-          {entry?.apiKeyUrl ? (
-            <>
-              {" "}
-              <a
-                href={entry.apiKeyUrl}
-                target="_blank"
-                rel="noreferrer noopener"
-                className="text-sky-300 underline"
-              >
-                {t("llm.apiKeyGet")}
-              </a>
-            </>
+        <div className="flex flex-col gap-2">
+          <input
+            type="password"
+            autoComplete="off"
+            spellCheck={false}
+            value={profile.apiKey}
+            placeholder={entry?.requiresApiKey ? t("llm.apiKeyPlaceholder") : t("llm.apiKeyOptional")}
+            aria-label={t("llm.apiKey")}
+            onChange={(e) => onChange({ apiKey: e.target.value })}
+            className={FIELD_CLASS}
+          />
+          <label className={`${TOUCH_TARGET} flex cursor-pointer items-center gap-2 text-sm text-slate-300`}>
+            <input
+              type="checkbox"
+              checked={profile.rememberApiKey}
+              onChange={(e) => onChange({ rememberApiKey: e.target.checked })}
+              className="h-4 w-4 rounded border-white/20 bg-black/30 text-sky-500 focus:ring-sky-400 focus:ring-2"
+            />
+            <span>{t("llm.rememberApiKey")}</span>
+          </label>
+          {profile.enabled && isMissingApiKey(profile, catalog) ? (
+            <p role="status" className="mt-1 text-[11px] leading-relaxed text-amber-300">
+              {t("llm.apiKeyMissing")}
+            </p>
           ) : null}
-        </p>
+          <p className="mt-1 text-[10px] leading-relaxed text-slate-500">
+            {t("llm.apiKeyStorage")}
+            {entry?.apiKeyUrl ? (
+              <>
+                {" "}
+                <a
+                  href={entry.apiKeyUrl}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className="text-sky-300 underline"
+                >
+                  {t("llm.apiKeyGet")}
+                </a>
+              </>
+            ) : null}
+          </p>
+        </div>
       </Field>
+
+      {/* Offered only where the engine's catalog says the protocol has message
+          threads; the label is part of the click target, like the switch. */}
+      {entry?.decisionContexts.includes("messageThread") ? (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-white/8 bg-black/20 px-3 py-2.5">
+          <label htmlFor={threadSwitchId} className="flex min-w-0 cursor-pointer flex-col">
+            <span className="text-xs font-semibold text-slate-200">{t("llm.messageThreads.label")}</span>
+            <span className="text-[10px] leading-relaxed text-slate-400">
+              {t("llm.messageThreads.hint")}
+            </span>
+          </label>
+          <button
+            id={threadSwitchId}
+            type="button"
+            role="switch"
+            aria-checked={usesMessageThreads}
+            aria-label={t("llm.messageThreads.label")}
+            onClick={() =>
+              onChange({ decisionContext: usesMessageThreads ? "selfContained" : "messageThread" })
+            }
+            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+              usesMessageThreads ? "bg-sky-500" : "bg-white/15"
+            }`}
+          >
+            <span
+              className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                usesMessageThreads ? "translate-x-5" : "translate-x-0.5"
+              }`}
+            />
+          </button>
+        </div>
+      ) : null}
 
       <div className="flex items-center gap-2">
         <button
           type="button"
-          onClick={runTest}
-          disabled={test.status === "running" || !profile.model.trim()}
+          onClick={() => {
+            commitLimit();
+            runTest();
+          }}
+          disabled={test.status === "running" || !profile.model.trim() || maxOutputTokens === undefined}
           className={`${TOUCH_TARGET} rounded-lg border border-white/12 bg-white/5 px-3 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 disabled:opacity-40`}
         >
           {test.status === "running" ? t("llm.testing") : t("llm.test")}
@@ -400,13 +512,19 @@ function ProfileCard({
         )}
       </div>
 
-      {isProfileUsable(profile, catalog) && (
+      {isDefaultOpponent ? (
         <DefaultOpponentPrompt
           connected={test.status === "ok"}
-          isDefault={isDefaultOpponent}
+          isDefault={true}
           onMakeDefault={onMakeDefaultOpponent}
         />
-      )}
+      ) : isProfileUsable(profile, catalog) ? (
+        <DefaultOpponentPrompt
+          connected={test.status === "ok"}
+          isDefault={false}
+          onMakeDefault={onMakeDefaultOpponent}
+        />
+      ) : null}
     </div>
   );
 }

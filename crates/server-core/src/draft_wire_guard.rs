@@ -11,6 +11,9 @@ use lobby_broker::validation::{
     MAX_DRAFT_SET_CODE_LEN, MAX_GAME_CODE_LEN, MAX_PASSWORD_LEN, MAX_TIMER_SECONDS, MAX_TOKEN_LEN,
 };
 
+use crate::draft_session::native_create_policy;
+use crate::protocol::NativeFifoPolicyIntent;
+
 /// Validate `CreateDraftWithSettings` wire fields before pool lookup and lobby
 /// registration.
 pub fn guard_create_draft_with_settings(
@@ -96,6 +99,17 @@ pub fn guard_draft_action(draft_code: &str) -> Result<(), String> {
     validate_token("draft_code", draft_code, MAX_GAME_CODE_LEN)
 }
 
+/// Refuse a native create's FIFO policy intent before dispatch unless the
+/// create's own policy authority admits it: a pick-and-pass kind takes an
+/// intent whose clock core's bounds admit; every other kind refuses one.
+pub fn guard_native_fifo_policy(
+    kind: DraftKind,
+    timer_seconds: Option<u32>,
+    fifo_policy: Option<&NativeFifoPolicyIntent>,
+) -> Result<(), String> {
+    native_create_policy(kind, timer_seconds, fifo_policy).map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use draft_core::types::{DraftKind, TournamentFormat, MAX_PACK_COUNT};
@@ -103,8 +117,65 @@ mod tests {
 
     use super::{
         guard_chaos_layout_for_kind, guard_create_draft_with_settings, guard_draft_action,
-        guard_join_draft_with_password, guard_reconnect_draft,
+        guard_join_draft_with_password, guard_native_fifo_policy, guard_reconnect_draft,
     };
+    use crate::protocol::NativeFifoPolicyIntent;
+
+    #[test]
+    fn a_fifo_policy_intent_is_admitted_only_for_pick_and_pass() {
+        use crate::draft_session::{
+            FIFO_POLICY_NOT_PICK_AND_PASS, NATIVE_BURNS_UNSUBMITTABLE, NATIVE_LAUNCH_UNSERVED,
+        };
+        // A procedure the native server cannot launch is refused before
+        // anything else; every other kind is admitted with no intent.
+        for kind in DraftKind::ALL {
+            let expected = match kind.procedure().launch_capability() {
+                draft_core::types::DraftLaunchCapability::None => Ok(()),
+                draft_core::types::DraftLaunchCapability::CommanderMultiplayer => {
+                    Err(NATIVE_LAUNCH_UNSERVED.to_string())
+                }
+            };
+            assert_eq!(
+                guard_native_fifo_policy(kind, None, None),
+                expected,
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            guard_native_fifo_policy(DraftKind::CommanderDraft, None, None),
+            Err(NATIVE_LAUNCH_UNSERVED.to_string())
+        );
+        let explicit_default = NativeFifoPolicyIntent {
+            selection: draft_core::types::DraftSelectionPolicy::default(),
+            review_seconds: 0,
+        };
+        let burning = NativeFifoPolicyIntent {
+            selection: draft_core::types::DraftSelectionPolicy {
+                burns_per_pick: 1,
+                discard_threshold: 0,
+            },
+            review_seconds: 30,
+        };
+        assert_eq!(
+            guard_native_fifo_policy(DraftKind::Premier, None, Some(&explicit_default)),
+            Ok(())
+        );
+        // A native seat submits no burns, so an intent that burns with each
+        // pick is refused on the pick-and-pass arm.
+        assert_eq!(
+            guard_native_fifo_policy(DraftKind::Premier, None, Some(&burning)),
+            Err(NATIVE_BURNS_UNSUBMITTABLE.to_string())
+        );
+        for intent in [explicit_default, burning] {
+            for kind in [DraftKind::Winston, DraftKind::Sealed] {
+                assert_eq!(
+                    guard_native_fifo_policy(kind, None, Some(&intent)),
+                    Err(FIFO_POLICY_NOT_PICK_AND_PASS.to_string()),
+                    "{kind:?} {intent:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn create_draft_accepts_valid_fields() {

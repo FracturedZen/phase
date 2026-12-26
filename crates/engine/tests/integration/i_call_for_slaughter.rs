@@ -49,7 +49,7 @@ fn install(state: &mut GameState, controller: PlayerId) {
     let mut ability = ResolvedAbility::new(
         Effect::AddTargetReplacement {
             replacement: Box::new(slaughter_replacement()),
-            target: TargetFilter::None,
+            target: TargetFilter::None.into(),
         },
         Vec::new(),
         ObjectId(7),
@@ -66,6 +66,8 @@ fn damage(source: ObjectId, victim: ObjectId, amount: u32) -> ProposedEvent {
         target: TargetRef::Object(victim),
         amount,
         is_combat: false,
+        source_name: None,
+        source_incarnation: None,
         applied: Default::default(),
     }
 }

@@ -15,6 +15,7 @@ use crate::game::engine::{
     apply_actionless_priority_pass_for_prospective, apply_interaction_for_prospective_simulation,
     apply_interaction_for_simulation, ProspectiveSimulationOutcome,
 };
+use crate::game::game_object::ObjectIncarnationRefExt;
 use crate::game::turn_control::authorized_submitter_for_player;
 use crate::types::ability::{
     AbilityCondition, AbilityCost, AbilityDefinition, AbilityKind, DelayedTriggerCondition, Effect,
@@ -892,11 +893,13 @@ fn prospect_fetch_then_cast(
 ///
 /// The result is intentionally a draft rather than a continuation: callers
 /// may use its action and score to rank the current public decision, but they
-/// cannot resume the simulated route or reset its private budget.
+/// cannot resume the simulated route or reset its private budget. A bound cast
+/// `admit` refuses on the post-fetch state ends no route.
 pub fn certify_fetch_then_cast(
     state: &GameState,
     fetch: &CandidateAction,
     casts: &[ObjectIdentityBinding],
+    mut admit: impl FnMut(&GameState, Vec<CandidateAction>) -> Vec<CandidateAction>,
     mut score_terminal: impl FnMut(&GameState, &ObjectIdentityBinding) -> f64,
 ) -> Option<(CertifiedFetchPrompt, f64)> {
     let mut decision = ProspectiveManaDecision::default();
@@ -951,9 +954,13 @@ pub fn certify_fetch_then_cast(
             else {
                 continue;
             };
-            let Some(terminal) =
-                cast_bound_card_terminal(&mut clone, continuation.owner, cast, &mut branch_budget)
-            else {
+            let Some(terminal) = cast_bound_card_terminal(
+                &mut clone,
+                continuation.owner,
+                cast,
+                &mut branch_budget,
+                &mut admit,
+            ) else {
                 continue;
             };
             let score = score_terminal(&terminal, &cast);
@@ -1175,6 +1182,7 @@ fn cast_bound_card_terminal(
     owner: PlayerId,
     cast: ObjectIdentityBinding,
     budget: &mut ProspectiveBudget,
+    admit: &mut impl FnMut(&GameState, Vec<CandidateAction>) -> Vec<CandidateAction>,
 ) -> Option<GameState> {
     if budget.strategic_actions_remaining == 0 || !binding_matches(state, cast) {
         return None;
@@ -1183,6 +1191,7 @@ fn cast_bound_card_terminal(
         matches!(candidate.action, GameAction::CastSpell { object_id, .. } if object_id == cast.reference.object_id)
             && candidate.metadata.tactical_class == TacticalClass::Spell
     })?;
+    let candidate = admit(state, vec![candidate]).pop()?;
     let frozen = FrozenCandidate::capture(state, &candidate)?;
     budget.strategic_actions_remaining -= 1;
     let events = frozen.apply(state).ok()?;
@@ -1192,6 +1201,10 @@ fn cast_bound_card_terminal(
     finish_payment_terminal(state, owner, cast, budget)
 }
 
+/// Depth-first search over the payer's mana candidates until the bound cast
+/// commits. `budget.payment_applications_remaining` is shared by the whole
+/// tree: each application (successful or not) spends one unit, and once it is
+/// spent the search returns `None` rather than certifying an unexplored route.
 fn finish_payment_terminal(
     state: &mut GameState,
     owner: PlayerId,
@@ -1206,6 +1219,12 @@ fn finish_payment_terminal(
         .filter(|candidate| candidate.metadata.tactical_class == TacticalClass::Mana)
         .collect();
     for candidate in mana {
+        // The allowance is one hard bound for this whole search tree: every
+        // application takes a unit only while one remains, and a subtree that
+        // spent the last unit ends the search here (fail closed).
+        if budget.payment_applications_remaining == 0 {
+            return None;
+        }
         let frozen = FrozenCandidate::capture(state, &candidate)?;
         let mut next = state.clone();
         budget.payment_applications_remaining -= 1;
@@ -1518,6 +1537,8 @@ mod tests {
         ability.sub_ability = Some(Box::new(AbilityDefinition::new(
             AbilityKind::Spell,
             Effect::ChangeZone {
+                actor: crate::types::ability::LibraryInstructionActor::Controller,
+                library_shuffle: Default::default(),
                 origin: Some(Zone::Library),
                 destination: Zone::Battlefield,
                 target: TargetFilter::Typed(TypedFilter::land()),

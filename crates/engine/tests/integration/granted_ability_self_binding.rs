@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use engine::game::game_object::AttachTarget;
+use engine::game::game_object::ObjectIncarnationRefExt;
 use engine::game::layers::evaluate_layers;
 use engine::game::scenario::{GameScenario, P0, P1};
 use engine::parser::oracle::parse_oracle_text;
@@ -26,6 +27,8 @@ use engine::types::mana::{ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::zones::Zone;
 use engine::types::TargetRef;
+
+use super::support::assert_damage_dealt;
 
 fn equipment_types() -> (Vec<String>, Vec<String>) {
     (vec!["Artifact".to_string()], vec!["Equipment".to_string()])
@@ -74,10 +77,10 @@ fn equip_and_layer(
         obj.card_types.core_types = vec![CoreType::Artifact];
         obj.card_types.subtypes = vec!["Equipment".to_string()];
         obj.base_card_types = obj.card_types.clone();
-        obj.power = None;
-        obj.toughness = None;
-        obj.base_power = None;
-        obj.base_toughness = None;
+        obj.set_power(None);
+        obj.set_toughness(None);
+        obj.set_copiable_base_power(None);
+        obj.set_copiable_base_toughness(None);
         obj.attached_to = Some(AttachTarget::Object(host));
         obj.static_definitions.push(grant_static.clone());
         Arc::make_mut(&mut obj.base_static_definitions).push(grant_static);
@@ -144,10 +147,10 @@ fn deconstruction_hammer_sacrifice_hits_the_equipment_not_the_host() {
             let v = runner.state_mut().objects.get_mut(&victim).unwrap();
             v.card_types.core_types = vec![CoreType::Artifact];
             v.base_card_types = v.card_types.clone();
-            v.power = None;
-            v.toughness = None;
-            v.base_power = None;
-            v.base_toughness = None;
+            v.set_power(None);
+            v.set_toughness(None);
+            v.set_copiable_base_power(None);
+            v.set_copiable_base_toughness(None);
         }
         runner
     };
@@ -249,7 +252,8 @@ fn the_dominion_bracelet_exile_hits_the_bracelet_reduction_reads_the_host() {
         reduction.count,
         QuantityExpr::Ref {
             qty: QuantityRef::Power {
-                scope: ObjectScope::Source
+                scope: ObjectScope::Source,
+                target_slot: engine::types::ability::PowerTargetSlot::Derived,
             }
         },
         "the reduction reads the equipped creature's power (host) — untouched third channel"
@@ -508,6 +512,9 @@ const PLACEHOLDER: char = '\u{E0004}';
 // `game::effects::token::catalog_rules_text_abilities`; its arm of this corpus
 // property lives in
 // `game::effects::token::tests::catalog_rules_text_abilities_never_leaks_the_placeholder`.
+// The Rock that Toggo, Goblin Weaponsmith creates reaches it through the token
+// entry point (`parser::oracle_effect::token::push_parsed_statics`) inside
+// Toggo's own parse, so Toggo is a member below.
 // ---------------------------------------------------------------------------
 
 const BLAZING_TORCH: &str =
@@ -575,6 +582,13 @@ const SHIFTING_SHADOW: &str = "Enchant creature\nEnchanted creature has haste an
 beginning of your upkeep, destroy this creature. Reveal cards from the top of your library until \
 you reveal a creature card. Put that card onto the battlefield and attach Shifting Shadow to it, \
 then put all other cards revealed this way on the bottom of your library in a random order.\"";
+
+/// Toggo, Goblin Weaponsmith (verbatim, Partner reminder included). The Rock's
+/// nested grant names the token, not Toggo (CR 201.5a).
+const TOGGO: &str = "Landfall \u{2014} Whenever a land you control enters, create a colorless \
+Equipment artifact token named Rock with \"Equipped creature has '{1}, {T}, Sacrifice Rock: This \
+creature deals 2 damage to any target'\" and equip {1}.\nPartner (You can have two commanders if \
+both have partner.)";
 
 const HELLISH_REBUKE: &str = "Until end of turn, permanents your opponents control gain \"When \
 this permanent deals damage to the player who cast Hellish Rebuke, sacrifice this permanent. You \
@@ -673,6 +687,12 @@ const CLASS_CORPUS: &[(&str, &str, &[&str], &[&str])] = &[
         &["Aura"],
     ),
     (HELLISH_REBUKE, "Hellish Rebuke", &["Instant"], &[]),
+    (
+        TOGGO,
+        "Toggo, Goblin Weaponsmith",
+        &["Creature"],
+        &["Goblin"],
+    ),
 ];
 
 const HEARTSEEKER: &str = "Equipped creature gets +2/+1 and has \"{T}, Unattach Heartseeker: \
@@ -1447,7 +1467,9 @@ fn torrent_of_lava_damage_source_channel_not_masked() {
 /// object incarnation; the unbound `ObjectScope::GrantingObject` reads as `Source` in
 /// counter reads.
 mod object_scope_reads {
+    use engine::game::game_object::ObjectIncarnationRefExt;
     use engine::game::layers::evaluate_layers;
+    use engine::game::object_reads::Reader;
     use engine::game::quantity::{resolve_quantity, resolve_quantity_with_targets};
     use engine::game::scenario::{GameScenario, P0};
     use engine::game::zones::move_to_zone;
@@ -1542,7 +1564,7 @@ mod object_scope_reads {
 
     fn host_pt(state: &GameState, host: ObjectId) -> (Option<i32>, Option<i32>) {
         let obj = &state.objects[&host];
-        (obj.power, obj.toughness)
+        (obj.power(Reader::Outside), obj.toughness(Reader::Outside))
     }
 
     fn current(state: &GameState, id: ObjectId) -> ObjectScope {
@@ -1556,7 +1578,13 @@ mod object_scope_reads {
 
         assert_eq!(host_pt(&state, host), (Some(3), Some(3)));
         let read = |q| resolve_quantity(&state, &qty(q), P0, host);
-        assert_eq!(read(QuantityRef::Power { scope: g0 }), 2);
+        assert_eq!(
+            read(QuantityRef::Power {
+                scope: g0,
+                target_slot: engine::types::ability::PowerTargetSlot::Derived,
+            }),
+            2
+        );
         assert_eq!(read(QuantityRef::ObjectManaValue { scope: g0 }), 4);
         assert_eq!(read(QuantityRef::ObjectColorCount { scope: g0 }), 2);
         assert_eq!(
@@ -1584,13 +1612,28 @@ mod object_scope_reads {
             3
         );
         assert_eq!(
-            resolve_quantity_with_targets(&state, &qty(QuantityRef::Power { scope: g0 }), &ability),
+            resolve_quantity_with_targets(
+                &state,
+                &qty(QuantityRef::Power {
+                    scope: g0,
+                    target_slot: engine::types::ability::PowerTargetSlot::Derived,
+                }),
+                &ability
+            ),
             2
         );
 
         let g_gy = current(&state, granter);
         assert_eq!(
-            resolve_quantity(&state, &qty(QuantityRef::Power { scope: g_gy }), P0, host),
+            resolve_quantity(
+                &state,
+                &qty(QuantityRef::Power {
+                    scope: g_gy,
+                    target_slot: engine::types::ability::PowerTargetSlot::Derived,
+                }),
+                P0,
+                host
+            ),
             2
         );
     }
@@ -1605,7 +1648,7 @@ mod object_scope_reads {
             .objects
             .get_mut(&granter)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(slime(), 5);
         recompute(&mut state);
         let returned = current(&state, granter);
@@ -1671,6 +1714,8 @@ mod object_scope_reads {
 // ---------------------------------------------------------------------------
 
 mod concretizer_seams {
+    use engine::game::game_object::ObjectIncarnationRefExt;
+    use engine::game::object_reads::Reader;
     use std::sync::Arc;
 
     use engine::game::combat::{can_block_pair, AttackTarget};
@@ -1701,9 +1746,9 @@ mod concretizer_seams {
     use engine::types::zones::Zone;
 
     use super::{
-        ARCHERY_TRAINING, DIRE_BLUNDERBUSS, FISHING_POLE, GROTHAMA, GUTTER_GRIME, HANKYU,
-        HELIODS_PUNISHMENT, KROVIKAN_PLAGUE, NETTLEVINE_BLIGHT, SPARE_DAGGER, THE_AETHERSPARK,
-        TRUSTY_BOOMERANG,
+        assert_damage_dealt, ARCHERY_TRAINING, DIRE_BLUNDERBUSS, FISHING_POLE, GROTHAMA,
+        GUTTER_GRIME, HANKYU, HELIODS_PUNISHMENT, KROVIKAN_PLAGUE, NETTLEVINE_BLIGHT, SPARE_DAGGER,
+        THE_AETHERSPARK, TRUSTY_BOOMERANG,
     };
 
     fn counter(kind: &str) -> CounterType {
@@ -1792,10 +1837,10 @@ mod concretizer_seams {
         obj.card_types.core_types = vec![core];
         obj.card_types.subtypes = vec![subtype.to_string()];
         obj.base_card_types = obj.card_types.clone();
-        obj.power = None;
-        obj.toughness = None;
-        obj.base_power = None;
-        obj.base_toughness = None;
+        obj.set_power(None);
+        obj.set_toughness(None);
+        obj.set_copiable_base_power(None);
+        obj.set_copiable_base_toughness(None);
         obj.static_definitions.push(grant.clone());
         Arc::make_mut(&mut obj.base_static_definitions).push(grant);
         attach_to(st, granter, host);
@@ -1806,10 +1851,10 @@ mod concretizer_seams {
         let obj = state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types = vec![CoreType::Artifact];
         obj.base_card_types = obj.card_types.clone();
-        obj.power = None;
-        obj.toughness = None;
-        obj.base_power = None;
-        obj.base_toughness = None;
+        obj.set_power(None);
+        obj.set_toughness(None);
+        obj.set_copiable_base_power(None);
+        obj.set_copiable_base_toughness(None);
     }
 
     fn pass_to_declare_attackers(runner: &mut GameRunner) {
@@ -1838,6 +1883,14 @@ mod concretizer_seams {
     /// Drives priority, "you may" prompts and trigger ordering until the engine asks
     /// for anything else, answering a trigger target with `target`.
     fn drive(runner: &mut GameRunner, target: Option<TargetRef>) {
+        let _ = drive_and_collect_events(runner, target);
+    }
+
+    fn drive_and_collect_events(
+        runner: &mut GameRunner,
+        target: Option<TargetRef>,
+    ) -> Vec<GameEvent> {
+        let mut events = Vec::new();
         for _ in 0..40 {
             let action = match &runner.state().waiting_for {
                 WaitingFor::Priority { .. } if !runner.state().stack.is_empty() => {
@@ -1854,9 +1907,9 @@ mod concretizer_seams {
                         target: target.clone(),
                     }
                 }
-                _ => return,
+                _ => return events,
             };
-            runner.act(action).unwrap();
+            events.extend(runner.act(action).unwrap().events);
         }
         panic!("drive did not settle: {:?}", runner.state().waiting_for);
     }
@@ -1972,7 +2025,10 @@ mod concretizer_seams {
         assert_ne!(trainings[0], host);
         activate(&mut runner, host, idx[0], Some(raider));
         runner.advance_until_stack_empty();
-        assert_eq!(runner.state().objects[&raider].damage_marked, 2);
+        assert_eq!(
+            runner.state().objects[&raider].damage_marked(Reader::Outside),
+            2
+        );
     }
 
     #[test]
@@ -1982,11 +2038,11 @@ mod concretizer_seams {
         assert_eq!(idx.len(), 2, "one granted ability per granter");
         let mut dealt = Vec::new();
         for i in idx {
-            let before = runner.state().objects[&raider].damage_marked;
+            let before = runner.state().objects[&raider].damage_marked(Reader::Outside);
             runner.state_mut().objects.get_mut(&host).unwrap().tapped = false;
             activate(&mut runner, host, i, Some(raider));
             runner.advance_until_stack_empty();
-            dealt.push(runner.state().objects[&raider].damage_marked - before);
+            dealt.push(runner.state().objects[&raider].damage_marked(Reader::Outside) - before);
         }
         dealt.sort_unstable();
         assert_eq!(dealt, vec![2, 3]);
@@ -2005,7 +2061,10 @@ mod concretizer_seams {
             &mut Vec::new(),
         );
         runner.advance_until_stack_empty();
-        assert_eq!(runner.state().objects[&raider].damage_marked, 2);
+        assert_eq!(
+            runner.state().objects[&raider].damage_marked(Reader::Outside),
+            2
+        );
     }
 
     fn add_gutter_grime(scenario: &mut GameScenario, slime: u32) -> ObjectId {
@@ -2105,7 +2164,13 @@ mod concretizer_seams {
         let tokens = oozes(runner.state());
         assert_eq!(tokens.len(), 1);
         let token = &runner.state().objects[&tokens[0]];
-        assert_eq!((token.power, token.toughness), (Some(3), Some(3)));
+        assert_eq!(
+            (
+                token.power(Reader::Outside),
+                token.toughness(Reader::Outside)
+            ),
+            (Some(3), Some(3))
+        );
         assert_ne!(tokens[0], gg);
     }
 
@@ -2129,7 +2194,10 @@ mod concretizer_seams {
         for &t in &tokens {
             let st = runner.state();
             assert_eq!(
-                (st.objects[&t].power, st.objects[&t].toughness),
+                (
+                    st.objects[&t].power(Reader::Outside),
+                    st.objects[&t].toughness(Reader::Outside)
+                ),
                 (Some(3), Some(3))
             );
             assert!(st.objects[&t]
@@ -2143,11 +2211,11 @@ mod concretizer_seams {
             .objects
             .get_mut(&gg)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(counter("slime"), 4);
         relayer(runner.state_mut());
         for &t in &tokens {
-            assert_eq!(runner.state().objects[&t].power, Some(4));
+            assert_eq!(runner.state().objects[&t].power(Reader::Outside), Some(4));
         }
     }
 
@@ -2163,7 +2231,7 @@ mod concretizer_seams {
         runner.advance_until_stack_empty();
         let mut sizes: Vec<_> = oozes(runner.state())
             .iter()
-            .map(|id| runner.state().objects[id].power)
+            .map(|id| runner.state().objects[id].power(Reader::Outside))
             .collect();
         sizes.sort();
         assert_eq!(sizes, vec![Some(3), Some(6)]);
@@ -2184,7 +2252,7 @@ mod concretizer_seams {
             st.objects
                 .get_mut(&gg)
                 .unwrap()
-                .counters
+                .counters_mut(Reader::Outside)
                 .insert(counter("slime"), 4);
         }
         let events = resolve_stack(&mut runner);
@@ -2217,17 +2285,29 @@ mod concretizer_seams {
         assert_eq!(tokens.len(), 1);
         assert_ne!(tokens[0], gg);
         let token = &runner.state().objects[&tokens[0]];
-        assert_eq!((token.power, token.toughness), (Some(3), Some(3)));
+        assert_eq!(
+            (
+                token.power(Reader::Outside),
+                token.toughness(Reader::Outside)
+            ),
+            (Some(3), Some(3))
+        );
         runner
             .state_mut()
             .objects
             .get_mut(&gg)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(counter("slime"), 4);
         relayer(runner.state_mut());
         let token = &runner.state().objects[&tokens[0]];
-        assert_eq!((token.power, token.toughness), (Some(4), Some(4)));
+        assert_eq!(
+            (
+                token.power(Reader::Outside),
+                token.toughness(Reader::Outside)
+            ),
+            (Some(4), Some(4))
+        );
     }
 
     #[test]
@@ -2240,7 +2320,10 @@ mod concretizer_seams {
         let mut runner = kill_victim_to_triggers(scenario, victim, bolt);
         runner.advance_until_stack_empty();
         let token = oozes(runner.state())[0];
-        assert_eq!(runner.state().objects[&token].power, Some(3));
+        assert_eq!(
+            runner.state().objects[&token].power(Reader::Outside),
+            Some(3)
+        );
         {
             let st = runner.state_mut();
             move_to_zone(st, gg, Zone::Exile, &mut Vec::new());
@@ -2248,11 +2331,14 @@ mod concretizer_seams {
             st.objects
                 .get_mut(&gg)
                 .unwrap()
-                .counters
+                .counters_mut(Reader::Outside)
                 .insert(counter("slime"), 4);
         }
         relayer(runner.state_mut());
-        assert_eq!(runner.state().objects[&token].power, Some(0));
+        assert_eq!(
+            runner.state().objects[&token].power(Reader::Outside),
+            Some(0)
+        );
     }
 
     #[test]
@@ -2265,10 +2351,16 @@ mod concretizer_seams {
         let mut runner = kill_victim_to_triggers(scenario, victim, bolt);
         runner.advance_until_stack_empty();
         let token = oozes(runner.state())[0];
-        assert_eq!(runner.state().objects[&token].power, Some(3));
+        assert_eq!(
+            runner.state().objects[&token].power(Reader::Outside),
+            Some(3)
+        );
         move_to_zone(runner.state_mut(), gg, Zone::Graveyard, &mut Vec::new());
         relayer(runner.state_mut());
-        assert_eq!(runner.state().objects[&token].power, Some(0));
+        assert_eq!(
+            runner.state().objects[&token].power(Reader::Outside),
+            Some(0)
+        );
     }
 
     fn charge_power_grant() -> StaticDefinition {
@@ -2314,8 +2406,8 @@ mod concretizer_seams {
             charge_power_grant(),
         );
         let st = runner.state();
-        assert_eq!(st.objects[&host].power, Some(3));
-        assert_eq!(st.objects[&other_host].power, Some(5));
+        assert_eq!(st.objects[&host].power(Reader::Outside), Some(3));
+        assert_eq!(st.objects[&other_host].power(Reader::Outside), Some(5));
         let (installed, stamp) = st.objects[&host]
             .static_definitions
             .as_slice()
@@ -2535,8 +2627,18 @@ mod concretizer_seams {
         activate(&mut runner, host, index, None);
         runner.advance_until_stack_empty();
         let st = runner.state();
-        assert_eq!(st.objects[&hp].counters.get(&counter("task")), Some(&1));
-        assert_eq!(st.objects[&host].counters.get(&counter("task")), Some(&1));
+        assert_eq!(
+            st.objects[&hp]
+                .counters(Reader::Outside)
+                .get(&counter("task")),
+            Some(&1)
+        );
+        assert_eq!(
+            st.objects[&host]
+                .counters(Reader::Outside)
+                .get(&counter("task")),
+            Some(&1)
+        );
         assert_eq!(st.objects[&hp].zone, Zone::Battlefield);
 
         runner.state_mut().objects.get_mut(&host).unwrap().tapped = false;
@@ -3018,7 +3120,12 @@ mod concretizer_seams {
             st.objects[&hp].attached_to,
             Some(AttachTarget::Object(host))
         );
-        assert_eq!(st.objects[&hp].counters.get(&counter("task")), Some(&4));
+        assert_eq!(
+            st.objects[&hp]
+                .counters(Reader::Outside)
+                .get(&counter("task")),
+            Some(&4)
+        );
         for remaining in [3, 2, 1] {
             runner.state_mut().objects.get_mut(&host).unwrap().tapped = false;
             let index = runner.state().objects[&host].abilities.len() - 1;
@@ -3026,7 +3133,9 @@ mod concretizer_seams {
             runner.advance_until_stack_empty();
             let st = runner.state();
             assert_eq!(
-                st.objects[&hp].counters.get(&counter("task")),
+                st.objects[&hp]
+                    .counters(Reader::Outside)
+                    .get(&counter("task")),
                 Some(&remaining)
             );
             assert_eq!(st.objects[&hp].zone, Zone::Battlefield);
@@ -3081,8 +3190,18 @@ mod concretizer_seams {
         );
         runner.advance_until_stack_empty();
         let st = runner.state();
-        assert_eq!(st.objects[&hk].counters.get(&counter("aim")), None);
-        assert_eq!(st.objects[&host].counters.get(&counter("aim")), Some(&1));
+        assert_eq!(
+            st.objects[&hk]
+                .counters(Reader::Outside)
+                .get(&counter("aim")),
+            None
+        );
+        assert_eq!(
+            st.objects[&host]
+                .counters(Reader::Outside)
+                .get(&counter("aim")),
+            Some(&1)
+        );
         assert!(st.objects[&host].tapped);
         assert!(st.stack.is_empty());
     }
@@ -3127,8 +3246,18 @@ mod concretizer_seams {
             let st = runner.state();
             assert!(st.objects[&pole].tapped);
             assert!(st.objects[&host].tapped);
-            assert_eq!(st.objects[&pole].counters.get(&counter("bait")), Some(&1));
-            assert_eq!(st.objects[&host].counters.get(&counter("bait")), None);
+            assert_eq!(
+                st.objects[&pole]
+                    .counters(Reader::Outside)
+                    .get(&counter("bait")),
+                Some(&1)
+            );
+            assert_eq!(
+                st.objects[&host]
+                    .counters(Reader::Outside)
+                    .get(&counter("bait")),
+                None
+            );
         }
     }
 
@@ -3215,10 +3344,17 @@ mod concretizer_seams {
         let st = runner.state();
         assert_eq!(st.players[1].life, life - 2);
         assert_eq!(
-            st.objects[&sp].counters.get(&CounterType::Loyalty),
+            st.objects[&sp]
+                .counters(Reader::Outside)
+                .get(&CounterType::Loyalty),
             Some(&3)
         );
-        assert_eq!(st.objects[&host].counters.get(&CounterType::Loyalty), None);
+        assert_eq!(
+            st.objects[&host]
+                .counters(Reader::Outside)
+                .get(&CounterType::Loyalty),
+            None
+        );
     }
 
     #[test]
@@ -3233,11 +3369,13 @@ mod concretizer_seams {
         let mut runner = scenario.build();
         relayer(runner.state_mut());
         attack_with(&mut runner, attacker);
-        drive(&mut runner, None);
+        let events = drive_and_collect_events(&mut runner, None);
         let st = runner.state();
         assert_ne!(grothama, attacker);
-        assert_eq!(st.objects[&grothama].damage_marked, 3);
-        assert_eq!(st.objects[&attacker].damage_marked, 10);
+        assert_damage_dealt(&events, attacker, TargetRef::Object(grothama), 3, false);
+        assert_damage_dealt(&events, grothama, TargetRef::Object(attacker), 10, false);
+        assert_eq!(st.objects[&grothama].zone, Zone::Battlefield);
+        assert_eq!(st.objects[&grothama].damage_marked(Reader::Outside), 3);
         assert_eq!(st.objects[&attacker].zone, Zone::Graveyard);
     }
 
@@ -3481,8 +3619,10 @@ mod granter_stamp {
     use engine::game::effects::attach::attach_to;
     use engine::game::effects::resolve_ability_chain;
     use engine::game::filter::{matches_target_filter, FilterContext};
+    use engine::game::game_object::ObjectIncarnationRefExt;
     use engine::game::layers::evaluate_layers;
     use engine::game::mana_abilities::can_activate_mana_ability_now;
+    use engine::game::object_reads::Reader;
     use engine::game::quantity::resolve_quantity_with_targets;
     use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
     use engine::game::targeting::resolved_targets;
@@ -3579,7 +3719,7 @@ mod granter_stamp {
         st.objects
             .get_mut(&host)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Plus1Plus1, 1);
         for &fb in &granters {
             attach_to(st, fb, host);
@@ -3618,14 +3758,16 @@ mod granter_stamp {
 
     fn p1p1(b: &Board, id: ObjectId) -> u32 {
         b.runner.state().objects[&id]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or(0)
     }
 
     fn power(b: &Board) -> i32 {
-        b.runner.state().objects[&b.host].power.unwrap()
+        b.runner.state().objects[&b.host]
+            .power(Reader::Outside)
+            .unwrap()
     }
 
     fn hand(b: &Board) -> usize {
@@ -3844,6 +3986,7 @@ mod granter_stamp {
         });
         let power = q(QuantityRef::Power {
             scope: ObjectScope::GrantingObject,
+            target_slot: engine::types::ability::PowerTargetSlot::Derived,
         });
         let mana_value = q(QuantityRef::ObjectManaValue {
             scope: ObjectScope::GrantingObject,
@@ -4330,7 +4473,10 @@ mod granter_stamp {
 
     fn token_pt(runner: &GameRunner, ooze: ObjectId) -> (Option<i32>, Option<i32>) {
         let token = &runner.state().objects[&ooze];
-        (token.power, token.toughness)
+        (
+            token.power(Reader::Outside),
+            token.toughness(Reader::Outside),
+        )
     }
 
     fn token_stamps(runner: &GameRunner, ooze: ObjectId) -> Vec<Option<ObjectIncarnationRef>> {
@@ -4374,7 +4520,7 @@ mod granter_stamp {
         st.objects
             .get_mut(&id)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Generic("charge".to_string()), n);
         relayer(st);
     }
@@ -4413,6 +4559,64 @@ mod granter_stamp {
         move_to_zone(st, fb, Zone::Battlefield, &mut Vec::new());
         set_charge(&mut runner, fb, 3);
         assert_eq!(token_pt(&runner, ooze), (Some(2), Some(2)));
+    }
+
+    const TOKEN_OWN_SACRIFICE: &str =
+        "a 1/1 green Ooze creature token with \"Sacrifice Foo Bar: You gain 2 life.\"";
+
+    /// CR 111.3 + CR 201.5a: the token's own quoted ability is the token's text, written by
+    /// Foo Bar's ability, so "Sacrifice Foo Bar" names the creator: activating it
+    /// sacrifices Foo Bar, not the token.
+    #[test]
+    fn token_own_ability_naming_its_creator_sacrifices_the_creator() {
+        let (mut runner, fb, ooze) = create_token(TOKEN_OWN_SACRIFICE, 0);
+        let creator = ObjectIncarnationRef::from_object(&runner.state().objects[&fb]);
+        let idx = runner.state().objects[&ooze]
+            .abilities
+            .iter()
+            .position(|a| a.cost.as_ref().and_then(super::sacrifice_target).is_some())
+            .expect("reach-guard: the token carries its own sacrifice ability");
+        let own = &runner.state().objects[&ooze].abilities[idx];
+        assert_eq!(
+            own.cost.as_ref().and_then(super::sacrifice_target),
+            Some(&TargetFilter::GrantingObject {
+                bound: Some(creator)
+            })
+        );
+        assert_eq!(own.granting_object, Some(creator));
+        let out = runner.activate(ooze, idx).pay_with(&[fb]).resolve();
+        // CR 701.21a: Foo Bar, a nontoken permanent, goes to its owner's graveyard.
+        assert_eq!(out.zone_of(fb), Zone::Graveyard);
+        assert_eq!(out.zone_of(ooze), Zone::Battlefield);
+        assert_eq!(out.life_delta(P0), 2);
+        assert!(out.state().stack.is_empty());
+        assert!(matches!(
+            out.final_waiting_for(),
+            WaitingFor::Priority { .. }
+        ));
+    }
+
+    const TOKEN_ANTHEM_OTHERS: &str = "a 2/2 green Ooze creature token with \"Creatures you control get +2/+2 as long as you control two or more artifacts other than Foo Bar.\"";
+
+    /// CR 201.5a + CR 611.3a: a token static that affects other objects still reads its
+    /// creator in its own fields — "other than Foo Bar" excludes the creating Foo Bar.
+    #[test]
+    fn token_anthem_condition_excludes_its_creator() {
+        let power = [1, 2].map(|others| {
+            let (runner, fb, ooze) = create_token(TOKEN_ANTHEM_OTHERS, others);
+            let creator = ObjectIncarnationRef::from_object(&runner.state().objects[&fb]);
+            assert_eq!(
+                runner.state().objects[&ooze].base_static_definitions[0].affected,
+                Some(TargetFilter::Typed(
+                    engine::types::ability::TypedFilter::creature()
+                        .controller(engine::types::ability::ControllerRef::You)
+                )),
+                "reach-guard: the static affects other objects, not only the token"
+            );
+            assert_eq!(token_stamps(&runner, ooze), vec![Some(creator)]);
+            token_pt(&runner, ooze).0
+        });
+        assert_eq!(power, [Some(2), Some(4)]);
     }
 
     /// `create_token`, then a new permanent "Mimic" becomes a copy of the Ooze (CR 707.2).
@@ -4584,6 +4788,7 @@ mod granter_stamp {
     /// A creature token named `name` with power and toughness `pt`.
     fn creature_token(name: &str, pt: PtValue) -> Effect {
         Effect::Token {
+            enters_blocking: None,
             name: name.to_string(),
             power: pt.clone(),
             toughness: pt,
@@ -4595,9 +4800,11 @@ mod granter_stamp {
             owner: TargetFilter::Controller,
             attach_to: None,
             enters_attacking: false,
+            attack_destination: engine::types::ability::TokenAttackDestination::ControllerChooses,
             supertypes: Vec::new(),
             static_abilities: Vec::new(),
             enter_with_counters: Vec::new(),
+            additional_members: Vec::new(),
         }
     }
 
@@ -4633,7 +4840,13 @@ mod granter_stamp {
             .iter()
             .map(|id| &st.objects[id])
             .filter(|o| o.name == "Angel" || o.name == "Spirit")
-            .map(|o| (o.name.clone(), o.power, o.toughness))
+            .map(|o| {
+                (
+                    o.name.clone(),
+                    o.power(Reader::Outside),
+                    o.toughness(Reader::Outside),
+                )
+            })
             .collect();
         assert_eq!(tokens, vec![("Angel".to_string(), Some(3), Some(3))]);
     }
@@ -4826,6 +5039,7 @@ mod granter_stamp {
             .unwrap()
             .casting_permissions
             .push(CastingPermission::PlayFromExile {
+                graveyard_replacement: None,
                 provenance: PlayFromExileProvenance::Impulse,
                 duration: Duration::UntilEndOfTurn,
                 granted_to: P0,
@@ -4833,6 +5047,7 @@ mod granter_stamp {
                 frequency: CastFrequency::Unlimited,
                 source_id: None,
                 invalidation: None,
+                source_name: None,
                 exiled_by_ability_controller: None,
                 mana_spend_permission: None,
                 card_filter: None,
@@ -4842,6 +5057,7 @@ mod granter_stamp {
                 alt_ability_cost: None,
                 without_paying_mana_cost: false,
                 land_enter_tapped: EtbTapState::Unspecified,
+                play_window: None,
             });
         let card_id = runner.state().objects[&fumes].card_id;
         runner
@@ -5085,7 +5301,10 @@ mod granter_stamp {
         let after = blink(&mut b, fb);
         assert_ne!(before, after);
         assert_eq!(installed_stamps(&b), vec![Some(after)]);
-        assert_eq!(b.runner.state().objects[&b.host].power, Some(2));
+        assert_eq!(
+            b.runner.state().objects[&b.host].power(Reader::Outside),
+            Some(2)
+        );
     }
 
     #[test]
@@ -5330,12 +5549,12 @@ mod granter_stamp {
         st.objects
             .get_mut(&b.granters[0])
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Generic("charge".to_string()), granter);
         st.objects
             .get_mut(&b.host)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Generic("charge".to_string()), host);
         relayer(st);
         b
@@ -5408,7 +5627,7 @@ mod granter_stamp {
         st.objects
             .get_mut(&fb)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Generic("charge".to_string()), 3);
         relayer(st);
         assert_eq!(power(&b), 3);
@@ -5484,6 +5703,8 @@ mod granter_stamp {
 
     mod bound_granter {
         use super::*;
+        use engine::game::game_object::ObjectIncarnationRefExt;
+        use engine::game::object_reads::Reader;
         use engine::types::game_state::{AutoMayChoice, MayTriggerAutoChoiceScope};
         use engine::types::keywords::KeywordKind;
 
@@ -5666,7 +5887,7 @@ mod granter_stamp {
             st.objects
                 .get_mut(&id)
                 .unwrap()
-                .counters
+                .counters_mut(Reader::Outside)
                 .insert(charge(), n);
             relayer(st);
         }
@@ -5674,9 +5895,15 @@ mod granter_stamp {
         #[test]
         fn printed_static_grant_does_not_follow_a_blinked_source() {
             let (mut runner, src, host) = printed_grant_board(PRINTED_PT_GRANT);
-            assert_eq!(runner.state().objects[&host].power, Some(3));
+            assert_eq!(
+                runner.state().objects[&host].power(Reader::Outside),
+                Some(3)
+            );
             blink_with_charge(&mut runner, src, 5);
-            assert_eq!(runner.state().objects[&host].power, Some(0));
+            assert_eq!(
+                runner.state().objects[&host].power(Reader::Outside),
+                Some(0)
+            );
         }
 
         #[test]
@@ -5858,7 +6085,7 @@ mod granter_stamp {
 
         fn keyword_counters(b: &Board, id: ObjectId, kind: KeywordKind) -> u32 {
             b.runner.state().objects[&id]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Keyword(kind))
                 .copied()
                 .unwrap_or(0)
@@ -6051,8 +6278,8 @@ mod granter_stamp {
                 let st = runner.state();
                 assert_eq!(
                     (
-                        st.objects[&fb].damage_marked,
-                        st.objects[&host].damage_marked
+                        st.objects[&fb].damage_marked(Reader::Outside),
+                        st.objects[&host].damage_marked(Reader::Outside)
                     ),
                     damage,
                     "prompted={prompted}"
@@ -6220,6 +6447,13 @@ mod granted_caster_reference {
     fn foo_bar_gaps(oracle: &str, card_type: &str) -> (Vec<String>, String) {
         let parsed = parse_oracle_text(oracle, "Foo Bar", &[], &[card_type.to_string()], &[]);
         let json = serde_json::to_string(&parsed).expect("ParsedAbilities serializes");
+        // Merge MTGJSON keywords (empty for synthetic cards) with parser-extracted keywords,
+        // mirroring `merge_extracted_keywords` in synthesis.
+        let mut keywords: Vec<engine::types::keywords::Keyword> = Vec::new();
+        engine::database::synthesis::merge_extracted_keywords(
+            &mut keywords,
+            parsed.extracted_keywords,
+        );
         let gaps = engine::game::coverage::card_face_gaps(&engine::types::card::CardFace {
             name: "Foo Bar".to_string(),
             oracle_text: Some(oracle.to_string()),
@@ -6227,6 +6461,9 @@ mod granted_caster_reference {
             triggers: parsed.triggers,
             static_abilities: parsed.statics,
             replacements: parsed.replacements,
+            keywords,
+            additional_cost: parsed.additional_cost,
+            parse_warnings: parsed.parse_warnings,
             ..Default::default()
         });
         (gaps, json)
@@ -6484,4 +6721,529 @@ fn emblem_linked_exile_name_is_not_refused() {
         json.contains("\"CreateEmblem\"") && json.contains("ExileCastPermission"),
         "{json}"
     );
+}
+
+/// CR 201.5a: Toggo's full parse lowers its Rock token with the nested grant naming the
+/// Rock — `GrantingObject` in the typed channel and "Sacrifice Rock" in the display
+/// channel — never the creator ("Sacrifice Toggo") or the host ("Sacrifice ~").
+#[test]
+fn toggo_full_parse_names_rock_not_toggo() {
+    let parsed = parse_oracle_text(
+        TOGGO,
+        "Toggo, Goblin Weaponsmith",
+        &[],
+        &["Creature".to_string()],
+        &["Goblin".to_string()],
+    );
+    let json = serde_json::to_string(&parsed).expect("ParsedAbilities serializes");
+    // Reach-guard: the token lowered and its nested grant carries the granter symbol.
+    assert!(json.contains("\"type\":\"Token\""), "{json}");
+    assert!(json.contains("\"type\":\"GrantingObject"), "{json}");
+    assert!(json.contains("Sacrifice Rock"), "{json}");
+    assert!(!json.contains("Sacrifice Toggo"), "{json}");
+    assert!(!json.contains("Sacrifice ~"), "{json}");
+    assert!(!json.contains("granter_reference_unreached"), "{json}");
+    assert!(!json.contains("\"type\":\"Unimplemented\""), "{json}");
+}
+
+/// CR 201.5a: a granter reference in a token static's own fields names the creator, so
+/// the token pass leaves the Ooze's description for the card-level render, which names
+/// Gutter Grime. Rendering every token static with the token's name would print "Ooze".
+#[test]
+fn gutter_grime_token_static_description_names_the_creator() {
+    let trigger = parse_oracle_text(
+        GUTTER_GRIME,
+        "Gutter Grime",
+        &[],
+        &["Enchantment".to_string()],
+        &[],
+    )
+    .triggers
+    .remove(0);
+    let execute = trigger.execute.as_deref().expect("the trigger executes");
+    let Some(Effect::Token {
+        static_abilities, ..
+    }) = find_effect(execute, |e| matches!(e, Effect::Token { .. }))
+    else {
+        panic!("expected a Token effect in {execute:#?}");
+    };
+    let description = static_abilities[0]
+        .description
+        .as_deref()
+        .expect("the Ooze's static carries a description");
+    assert!(
+        description.contains("slime counters on Gutter Grime."),
+        "{description}"
+    );
+    assert!(!description.contains("Ooze"), "{description}");
+}
+
+/// Toggo, Goblin Weaponsmith's Rock through the real pipeline: landfall creates the
+/// token, equip attaches it, and the granted ability is activated and resolved.
+mod toggo_rock {
+    use super::{find_effect, sacrifice_target, GUTTER_GRIME, PLACEHOLDER, TOGGO};
+    use engine::game::filter::{matches_target_filter, FilterContext};
+    use engine::game::game_object::AttachTarget;
+    use engine::game::game_object::ObjectIncarnationRefExt;
+    use engine::game::layers::evaluate_layers;
+    use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
+    use engine::parser::oracle::{parse_oracle_text, ParsedAbilities};
+    use engine::types::ability::{Effect, TargetFilter};
+    use engine::types::actions::GameAction;
+    use engine::types::game_state::WaitingFor;
+    use engine::types::identifiers::{ObjectId, ObjectIncarnationRef};
+    use engine::types::mana::{ManaType, ManaUnit};
+    use engine::types::phase::Phase;
+    use engine::types::statics::StaticMode;
+    use engine::types::zones::Zone;
+
+    const TOGGO_NAME: &str = "Toggo, Goblin Weaponsmith";
+
+    const TOGGO_GRANT: &str = "\"Equipped creature has '{1}, {T}, Sacrifice Rock: This creature deals 2 damage to any target'\"";
+
+    fn colorless(n: usize) -> Vec<ManaUnit> {
+        (0..n)
+            .map(|_| ManaUnit::new(ManaType::Colorless, ObjectId(0), false, vec![]))
+            .collect()
+    }
+
+    /// CR 305.1 + CR 603.2: plays the Forest from hand and resolves every landfall trigger.
+    fn play_forest(runner: &mut GameRunner, forest: ObjectId) {
+        let card_id = runner.state().objects[&forest].card_id;
+        runner
+            .act(GameAction::PlayLand {
+                object_id: forest,
+                card_id,
+            })
+            .expect("the Forest is playable");
+        runner.advance_until_stack_empty();
+    }
+
+    fn rocks(runner: &GameRunner) -> Vec<ObjectId> {
+        let state = runner.state();
+        state
+            .battlefield
+            .iter()
+            .copied()
+            .filter(|id| state.objects[id].name == "Rock")
+            .collect()
+    }
+
+    /// CR 702.6a + CR 301.5a: activates `rock`'s equip ability targeting `host`.
+    fn equip(runner: &mut GameRunner, rock: ObjectId, host: ObjectId) {
+        let idx = runner.state().objects[&rock]
+            .abilities
+            .iter()
+            .position(|a| matches!(*a.effect, Effect::Attach { .. }))
+            .expect("the Rock has equip");
+        let _ = runner.activate(rock, idx).target_object(host).resolve();
+        assert_eq!(
+            runner.state().objects[&rock].attached_to,
+            Some(AttachTarget::Object(host)),
+            "reach-guard: the Rock is attached"
+        );
+        evaluate_layers(runner.state_mut());
+    }
+
+    /// The index of the Rock-granted sacrifice ability on `host`.
+    fn granted_index(runner: &GameRunner, host: ObjectId) -> usize {
+        runner.state().objects[&host]
+            .abilities
+            .iter()
+            .position(|a| a.cost.as_ref().and_then(sacrifice_target).is_some())
+            .expect("the host carries the Rock's granted ability")
+    }
+
+    fn rock_ref(runner: &GameRunner, rock: ObjectId) -> ObjectIncarnationRef {
+        ObjectIncarnationRef::from_object(&runner.state().objects[&rock])
+    }
+
+    fn assert_resolved(waiting_for: &WaitingFor, stack_empty: bool) {
+        assert!(stack_empty, "the stack is empty after resolution");
+        assert!(
+            matches!(waiting_for, WaitingFor::Priority { .. }),
+            "resolution completed; got {waiting_for:?}"
+        );
+    }
+
+    fn parse_creator(oracle: &str, name: &str) -> ParsedAbilities {
+        parse_oracle_text(
+            oracle,
+            name,
+            &[],
+            &["Creature".to_string()],
+            &["Goblin".to_string()],
+        )
+    }
+
+    /// Whether the card's first trigger lowers a token-creation effect.
+    fn trigger_lowers_token(parsed: &ParsedAbilities) -> bool {
+        parsed.triggers[0]
+            .execute
+            .as_deref()
+            .and_then(|execute| find_effect(execute, |e| matches!(e, Effect::Token { .. })))
+            .is_some()
+    }
+
+    /// CR 201.5a + CR 701.21a: the equipped creature activates the Rock's granted
+    /// ability; "Sacrifice Rock" sacrifices the Rock (the granting object), and the
+    /// equipped creature stays on the battlefield while the 2 damage is dealt.
+    #[test]
+    fn toggo_rock_sacrifices_only_the_rock() {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.with_mana_pool(P0, colorless(4));
+        let toggo = scenario
+            .add_creature_from_oracle(P0, TOGGO_NAME, 2, 2, TOGGO)
+            .id();
+        let bearer = scenario.add_creature(P0, "Bearer", 2, 2).id();
+        let forest = scenario.add_land_to_hand(P0, "Forest").id();
+        let mut runner = scenario.build();
+
+        play_forest(&mut runner, forest);
+        let created = rocks(&runner);
+        assert_eq!(created.len(), 1, "reach-guard: landfall created one Rock");
+        let rock = created[0];
+        equip(&mut runner, rock, bearer);
+
+        let idx = granted_index(&runner, bearer);
+        let granted = &runner.state().objects[&bearer].abilities[idx];
+        // CR 201.5a: "Sacrifice Rock" names the Rock that granted the ability — not the
+        // host (`SelfRef`) and not the token's creator.
+        assert_eq!(
+            granted.cost.as_ref().and_then(sacrifice_target),
+            Some(&TargetFilter::GrantingObject {
+                bound: Some(rock_ref(&runner, rock))
+            })
+        );
+        assert_eq!(granted.granting_object, Some(rock_ref(&runner, rock)));
+        // Display: these must run before activation, which ends the grant.
+        let desc = granted
+            .description
+            .clone()
+            .expect("the granted ability carries a description");
+        assert_eq!(
+            desc, "{1}, {T}, Sacrifice Rock: ~ deals 2 damage to any target",
+            "CR 201.5a: the cost names Rock; CR 201.5b: the damage source stays the host"
+        );
+        assert!(!desc.contains(PLACEHOLDER));
+        // CLIENT PARITY: `renderDescription(desc, host.name)`.
+        let rendered = desc.replace('~', "Bearer");
+        assert_eq!(
+            rendered,
+            "{1}, {T}, Sacrifice Rock: Bearer deals 2 damage to any target"
+        );
+        assert!(!rendered.contains("Sacrifice Bearer") && !rendered.contains("Sacrifice Toggo"));
+
+        let out = runner
+            .activate(bearer, idx)
+            .target_player(P1)
+            .pay_with(&[rock])
+            .resolve();
+        let state = out.state();
+        // CR 701.21a + CR 111.7 + CR 704.5d: the sacrificed Rock token ceases to exist.
+        assert!(!state.objects.contains_key(&rock), "the Rock is sacrificed");
+        assert_eq!(
+            out.zone_of(bearer),
+            Zone::Battlefield,
+            "the equipped creature is not sacrificed"
+        );
+        assert_eq!(out.zone_of(toggo), Zone::Battlefield);
+        // CR 120.3a: 2 damage to a player causes that much life loss.
+        assert_eq!(out.life_delta(P1), -2);
+        assert_resolved(out.final_waiting_for(), state.stack.is_empty());
+    }
+
+    /// CR 201.5a: with the Rock on Toggo itself — host and creator are the same object —
+    /// the granted ability still sacrifices the Rock, not Toggo.
+    #[test]
+    fn rock_equipped_to_toggo_sacrifices_the_rock_not_toggo() {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.with_mana_pool(P0, colorless(4));
+        let toggo = scenario
+            .add_creature_from_oracle(P0, TOGGO_NAME, 2, 2, TOGGO)
+            .id();
+        let forest = scenario.add_land_to_hand(P0, "Forest").id();
+        let mut runner = scenario.build();
+
+        play_forest(&mut runner, forest);
+        let created = rocks(&runner);
+        assert_eq!(created.len(), 1, "reach-guard: landfall created one Rock");
+        let rock = created[0];
+        equip(&mut runner, rock, toggo);
+
+        let idx = granted_index(&runner, toggo);
+        assert_eq!(
+            runner.state().objects[&toggo].abilities[idx]
+                .cost
+                .as_ref()
+                .and_then(sacrifice_target),
+            Some(&TargetFilter::GrantingObject {
+                bound: Some(rock_ref(&runner, rock))
+            })
+        );
+
+        let out = runner
+            .activate(toggo, idx)
+            .target_player(P1)
+            .pay_with(&[rock])
+            .resolve();
+        let state = out.state();
+        assert!(!state.objects.contains_key(&rock), "the Rock is sacrificed");
+        assert_eq!(
+            out.zone_of(toggo),
+            Zone::Battlefield,
+            "Toggo is not sacrificed"
+        );
+        assert_eq!(out.life_delta(P1), -2);
+        assert_resolved(out.final_waiting_for(), state.stack.is_empty());
+    }
+
+    /// CR 201.5: a name refers to that particular object, not any other object with that
+    /// name. Two creators make two Rocks; each Rock's grant binds that Rock.
+    #[test]
+    fn each_rock_grant_binds_its_own_rock() {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.with_mana_pool(P0, colorless(6));
+        let toggo = scenario
+            .add_creature_from_oracle(P0, TOGGO_NAME, 2, 2, TOGGO)
+            .id();
+        let echo = scenario
+            .add_creature_from_oracle(P0, "Toggo Echo", 2, 2, TOGGO)
+            .id();
+        let bearer = scenario.add_creature(P0, "Bearer", 2, 2).id();
+        let forest = scenario.add_land_to_hand(P0, "Forest").id();
+        let mut runner = scenario.build();
+
+        // CR 603.3b: `advance_until_stack_empty` answers any trigger-ordering prompt.
+        play_forest(&mut runner, forest);
+        let created = rocks(&runner);
+        assert_eq!(
+            created.len(),
+            2,
+            "reach-guard: each landfall created a Rock"
+        );
+        let (rock_a, rock_b) = (created[0], created[1]);
+        equip(&mut runner, rock_a, bearer);
+        equip(&mut runner, rock_b, toggo);
+
+        let bearer_idx = granted_index(&runner, bearer);
+        let toggo_idx = granted_index(&runner, toggo);
+        assert_eq!(
+            runner.state().objects[&bearer].abilities[bearer_idx]
+                .cost
+                .as_ref()
+                .and_then(sacrifice_target),
+            Some(&TargetFilter::GrantingObject {
+                bound: Some(rock_ref(&runner, rock_a))
+            })
+        );
+        assert_eq!(
+            runner.state().objects[&toggo].abilities[toggo_idx]
+                .cost
+                .as_ref()
+                .and_then(sacrifice_target),
+            Some(&TargetFilter::GrantingObject {
+                bound: Some(rock_ref(&runner, rock_b))
+            })
+        );
+        let rock_a_ref = rock_ref(&runner, rock_a);
+
+        let out = runner
+            .activate(toggo, toggo_idx)
+            .target_player(P1)
+            .pay_with(&[rock_b])
+            .resolve();
+        let state = out.state();
+        assert!(!state.objects.contains_key(&rock_b), "Rock B is sacrificed");
+        assert_eq!(
+            state.objects[&rock_a].attached_to,
+            Some(AttachTarget::Object(bearer)),
+            "Rock A is untouched"
+        );
+        let bearer_grant = state.objects[&bearer]
+            .abilities
+            .iter()
+            .find_map(|a| a.cost.as_ref().and_then(sacrifice_target))
+            .expect("Bearer keeps Rock A's grant");
+        assert_eq!(
+            bearer_grant,
+            &TargetFilter::GrantingObject {
+                bound: Some(rock_a_ref)
+            }
+        );
+        for creature in [toggo, echo, bearer] {
+            assert_eq!(out.zone_of(creature), Zone::Battlefield);
+        }
+        assert_eq!(out.life_delta(P1), -2);
+        assert_resolved(out.final_waiting_for(), state.stack.is_empty());
+    }
+
+    /// CR 201.5a: "Unattach Rock" is a position the granter masker refuses, so the name
+    /// would read the host; the token clause does not lower (honest red).
+    #[test]
+    fn token_body_refused_granter_name_does_not_lower() {
+        let refused = TOGGO.replace("{1}, {T}, Sacrifice Rock", "{T}, Unattach Rock");
+        let parsed = parse_creator(&refused, "Foo Smith");
+        assert!(!trigger_lowers_token(&parsed), "{parsed:#?}");
+        let json = serde_json::to_string(&parsed).expect("ParsedAbilities serializes");
+        assert!(json.contains("\"type\":\"Unimplemented\""), "{json}");
+
+        // Paired positive: the same frame with "Sacrifice Rock" lowers with the granter.
+        let accepted = TOGGO.replace("{1}, {T}, Sacrifice Rock", "{T}, Sacrifice Rock");
+        let parsed = parse_creator(&accepted, "Foo Smith");
+        assert!(trigger_lowers_token(&parsed), "{parsed:#?}");
+        let json = serde_json::to_string(&parsed).expect("ParsedAbilities serializes");
+        assert!(json.contains("\"type\":\"GrantingObject"), "{json}");
+    }
+
+    /// CR 201.5a: a creator-name reference inside the token's grant to another object would
+    /// bind to the token at layer 6, so the token clause does not lower (honest red).
+    #[test]
+    fn token_nested_grant_naming_its_creator_does_not_lower() {
+        let creator_named = TOGGO.replace("Sacrifice Rock", "Sacrifice Foo Smith");
+        let parsed = parse_creator(&creator_named, "Foo Smith");
+        assert!(!trigger_lowers_token(&parsed), "{parsed:#?}");
+        let json = serde_json::to_string(&parsed).expect("ParsedAbilities serializes");
+        assert!(json.contains("\"type\":\"Unimplemented\""), "{json}");
+
+        // Paired positive: a creator reference in the token static's own fields (Gutter
+        // Grime) still lowers.
+        let gutter_grime = parse_oracle_text(
+            GUTTER_GRIME,
+            "Gutter Grime",
+            &[],
+            &["Enchantment".to_string()],
+            &[],
+        );
+        assert!(trigger_lowers_token(&gutter_grime), "{gutter_grime:#?}");
+    }
+
+    /// CR 111.3 + CR 201.5a: inside a grant made by the token's own quoted ability, the
+    /// token's name names the token, but the creation stamp binds the token's own text to
+    /// its creator; the token clause does not lower (honest red).
+    #[test]
+    fn token_own_ability_grant_naming_the_token_does_not_lower() {
+        let own_ability_grant = TOGGO.replace(
+            TOGGO_GRANT,
+            "\"{T}: Target creature gains '{1}, Sacrifice Rock: This creature deals 2 damage to any target' until end of turn.\"",
+        );
+        let own_static_grant = TOGGO.replace(
+            TOGGO_GRANT,
+            "\"This artifact has '{T}, Sacrifice Rock: This artifact deals 2 damage to any target.'\"",
+        );
+        for oracle in [&own_ability_grant, &own_static_grant] {
+            assert_ne!(
+                oracle.as_str(),
+                TOGGO,
+                "reach-guard: the fixture replaced the grant"
+            );
+            let parsed = parse_creator(oracle, "Foo Smith");
+            assert!(!trigger_lowers_token(&parsed), "{parsed:#?}");
+            let json = serde_json::to_string(&parsed).expect("ParsedAbilities serializes");
+            assert!(json.contains("\"type\":\"Unimplemented\""), "{json}");
+        }
+
+        // Paired positives: each frame naming the creator lowers, bound at creation.
+        for oracle in [&own_ability_grant, &own_static_grant] {
+            let creator_named = oracle.replace("Sacrifice Rock", "Sacrifice Foo Smith");
+            let parsed = parse_creator(&creator_named, "Foo Smith");
+            assert!(trigger_lowers_token(&parsed), "{parsed:#?}");
+            let json = serde_json::to_string(&parsed).expect("ParsedAbilities serializes");
+            assert!(json.contains("\"type\":\"GrantingObject"), "{json}");
+        }
+    }
+
+    /// CR 111.3 + CR 201.5a: a direct quoted-static grant that is a simple restriction
+    /// keeps the creator's frame (`token_static_creator_grant`), so a token-name
+    /// reference there would be bound to the creator and the token clause does not
+    /// lower (honest red).
+    #[test]
+    fn token_static_own_field_naming_the_token_does_not_lower() {
+        let grant_to_another = TOGGO.replace(
+            TOGGO_GRANT,
+            "\"Equipped creature has 'This creature can't be blocked by artifacts other than Rock.'\"",
+        );
+        let grant_to_itself = TOGGO.replace(
+            TOGGO_GRANT,
+            "\"This artifact has 'This artifact can't be blocked by artifacts other than Rock.'\"",
+        );
+        for oracle in [&grant_to_another, &grant_to_itself] {
+            assert_ne!(
+                oracle.as_str(),
+                TOGGO,
+                "reach-guard: the fixture replaced the grant"
+            );
+            let parsed = parse_creator(oracle, "Foo Smith");
+            assert!(!trigger_lowers_token(&parsed), "{parsed:#?}");
+            let json = serde_json::to_string(&parsed).expect("ParsedAbilities serializes");
+            assert!(json.contains("\"type\":\"Unimplemented\""), "{json}");
+
+            // Paired positive: the same frame naming the creator lowers, bound at creation.
+            let creator_named = oracle.replace("other than Rock", "other than Foo Smith");
+            let parsed = parse_creator(&creator_named, "Foo Smith");
+            assert!(trigger_lowers_token(&parsed), "{parsed:#?}");
+            let json = serde_json::to_string(&parsed).expect("ParsedAbilities serializes");
+            assert!(json.contains("\"type\":\"GrantingObject"), "{json}");
+        }
+
+        // Paired positive: the same creator and frame with "Sacrifice Rock" in a nested
+        // grant lowers with the granter.
+        let parsed = parse_creator(TOGGO, "Foo Smith");
+        assert!(trigger_lowers_token(&parsed), "{parsed:#?}");
+        let json = serde_json::to_string(&parsed).expect("ParsedAbilities serializes");
+        assert!(json.contains("\"type\":\"GrantingObject"), "{json}");
+    }
+
+    /// CR 111.3 + CR 201.5a: the creator-named restriction binds to the creator at token
+    /// creation, so the equipped creature can be blocked by the creator but not the Rock.
+    /// No printed card has this quoted restriction pattern; Toggo, Goblin Weaponsmith is
+    /// the closest printed example. The test keeps the creator binding the token static
+    /// had before quoted statics kept their full definition.
+    #[test]
+    fn equipped_creatures_quoted_restriction_names_the_token_creator() {
+        let oracle = TOGGO.replace(
+            TOGGO_GRANT,
+            "\"Equipped creature has 'This creature can't be blocked by artifacts other than Foo Smith.'\"",
+        );
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.with_mana_pool(P0, colorless(4));
+        let creator = scenario
+            .add_creature_from_oracle(P0, "Foo Smith", 2, 2, &oracle)
+            .as_artifact_creature()
+            .id();
+        let bearer = scenario.add_creature(P0, "Bearer", 2, 2).id();
+        let forest = scenario.add_land_to_hand(P0, "Forest").id();
+        let mut runner = scenario.build();
+
+        play_forest(&mut runner, forest);
+        let created = rocks(&runner);
+        assert_eq!(created.len(), 1, "reach-guard: landfall created one Rock");
+        let rock = created[0];
+        equip(&mut runner, rock, bearer);
+
+        let state = runner.state();
+        assert_resolved(&state.waiting_for, state.stack.is_empty());
+        let (restriction, filter) = state.objects[&bearer]
+            .static_definitions
+            .iter_all()
+            .find_map(|definition| {
+                let StaticMode::CantBeBlockedBy { filter } = &definition.mode else {
+                    return None;
+                };
+                Some((definition, filter))
+            })
+            .expect("the equipped creature has the granted blocking restriction");
+        assert_eq!(
+            restriction.granting_object,
+            Some(ObjectIncarnationRef::from_object(&state.objects[&creator])),
+            "the restriction names the creator's incarnation"
+        );
+        let context = FilterContext::from_source(state, bearer);
+        assert!(!matches_target_filter(state, creator, filter, &context));
+        assert!(matches_target_filter(state, rock, filter, &context));
+    }
 }

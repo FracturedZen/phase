@@ -18,6 +18,7 @@
 //! verbatim from data/card-data.json.
 
 use engine::game::layers::evaluate_layers;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameScenario, P0};
 use engine::types::actions::GameAction;
 use engine::types::counter::CounterType;
@@ -206,8 +207,29 @@ const KATHRIL: &str = "When Kathril enters, put a flying counter on any creature
 // false gate). Reverting the `attach_repeat_process_keywords` marker OR the
 // `resolve_chain_body` disjunct collapses the chain at flying's false gate, and
 // both the trample and the +1/+1 assertions flip.
+//
+// Runs on its own explicitly sized stack because this is the deepest printed
+// chain the engine resolves: `Repeat this process for …` re-enters
+// `resolve_chain_body` once per keyword, so peak stack is a multiple of the
+// per-link frame rather than a single link's. Measured under libtest on x86_64
+// linux: the corpus without the CR 115.1 declared-player-slot carrier needs
+// 16,777,216 bytes and fails at 16,711,680 — i.e. EXACTLY the `[env]
+// RUST_MIN_STACK = 16 MiB` contract, with no headroom. Any struct growth that
+// lands in a chain frame tips it, and `RUST_MIN_STACK` is a request libtest
+// honors per spawned test thread, so a bigger request here is the honest fix.
+// 32 MiB keeps ~2x margin without touching the shipped-WASM stack contract the
+// `.cargo/config.toml` comment ties that 16 MiB to.
 #[test]
 fn kathril_reaches_matching_counter_and_tail_past_false_earlier_gates() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(kathril_reaches_matching_counter_and_tail_past_false_earlier_gates_body)
+        .expect("spawn the deep-chain test on its own stack")
+        .join()
+        .expect("the deep-chain test must not panic");
+}
+
+fn kathril_reaches_matching_counter_and_tail_past_false_earlier_gates_body() {
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain);
     // A creature card with ONLY trample (explicitly NOT flying) in P0's graveyard.
@@ -235,7 +257,13 @@ fn kathril_reaches_matching_counter_and_tail_past_false_earlier_gates() {
     outcome.assert_zone(&[kathril], Zone::Battlefield);
 
     let kathril_obj = &outcome.state().objects[&kathril];
-    let count = |ct: CounterType| kathril_obj.counters.get(&ct).copied().unwrap_or(0);
+    let count = |ct: CounterType| {
+        kathril_obj
+            .counters(Reader::Outside)
+            .get(&ct)
+            .copied()
+            .unwrap_or(0)
+    };
 
     // The trample gate is true → a trample counter is placed (chain reached it).
     assert_eq!(
@@ -326,8 +354,13 @@ fn kathril_offers_each_matching_counter_its_own_independent_recipient() {
     );
 
     let state = runner.state();
-    let count_on =
-        |id: ObjectId, ct: CounterType| state.objects[&id].counters.get(&ct).copied().unwrap_or(0);
+    let count_on = |id: ObjectId, ct: CounterType| {
+        state.objects[&id]
+            .counters(Reader::Outside)
+            .get(&ct)
+            .copied()
+            .unwrap_or(0)
+    };
     let flying_ct = CounterType::Keyword(Keyword::Flying.kind());
     let trample_ct = CounterType::Keyword(Keyword::Trample.kind());
 

@@ -38,6 +38,7 @@
 //! before it resolves.
 
 use engine::game::layers::evaluate_layers;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0};
 use engine::game::triggers::drain_order_triggers_with_identity;
 use engine::types::actions::GameAction;
@@ -354,7 +355,7 @@ fn runadi_binds_floating_replacement_to_the_specific_triggering_spell() {
         .objects
         .get(&entered_a)
         .unwrap()
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Plus1Plus1)
         .copied()
         .unwrap_or(0);
@@ -362,7 +363,7 @@ fn runadi_binds_floating_replacement_to_the_specific_triggering_spell() {
         .objects
         .get(&entered_b)
         .unwrap()
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Plus1Plus1)
         .copied()
         .unwrap_or(0);
@@ -374,5 +375,14 @@ fn runadi_binds_floating_replacement_to_the_specific_triggering_spell() {
          floating replacement was stolen by (or applied to) the wrong spell — \
          (0, 8) or (8, 0) means B's earlier entry consumed the replacement \
          meant for A"
+    );
+    assert!(
+        state.stack.is_empty(),
+        "both entrants must finish resolving"
+    );
+    assert!(
+        matches!(state.waiting_for, WaitingFor::Priority { .. }),
+        "entry resolution must finish at Priority, got {:?}",
+        state.waiting_for
     );
 }

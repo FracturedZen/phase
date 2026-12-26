@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next";
 
 import type { CoreType, GameAction, WaitingFor } from "../../adapter/types.ts";
+import { useGameDispatch } from "../../hooks/useGameDispatch.ts";
 import { useCanActForWaitingState } from "../../hooks/usePlayerId.ts";
 import { useGameStore } from "../../stores/gameStore.ts";
 import { CardTextboxPreview } from "./CardTextboxPreview.tsx";
@@ -11,7 +12,7 @@ type SlotChoice = Extract<WaitingFor, { type: "ChoosePermanentTypeSlot" }>;
 export function PermanentTypeSlotModal() {
   const canActForWaitingState = useCanActForWaitingState();
   const waitingFor = useGameStore((s) => s.waitingFor);
-  const dispatch = useGameStore((s) => s.dispatch);
+  const dispatch = useGameDispatch();
 
   if (waitingFor?.type !== "ChoosePermanentTypeSlot") return null;
   if (!canActForWaitingState) return null;
@@ -51,7 +52,7 @@ function SlotChoiceContent({
       previewObjectId={objectId}
     >
       <div className="px-3 pt-3 lg:px-5 lg:pt-4">
-        <CardTextboxPreview cardName={cardName} />
+        <CardTextboxPreview cardName={cardName} ownerPrinting={obj.printing} ownerPrintedRef={obj.printed_ref} />
       </div>
       <div className="flex flex-col gap-2 px-3 py-3 lg:px-5 lg:py-5">
         {availableSlots.map((slot) => (

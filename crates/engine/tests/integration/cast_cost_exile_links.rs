@@ -7,6 +7,7 @@
 //! named in a comment where a test uses them.
 
 use engine::game::combat::AttackTarget;
+use engine::game::object_reads::Reader;
 use engine::game::players::linked_exile_cards_for_source;
 use engine::game::scenario::{CastCommit, GameRunner, GameScenario, P0, P1};
 use engine::game::triggers::drain_order_triggers_with_identity;
@@ -88,7 +89,7 @@ fn zone(runner: &GameRunner, object: ObjectId) -> Zone {
 
 fn plus_counters(runner: &GameRunner, object: ObjectId) -> u32 {
     runner.state().objects[&object]
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Plus1Plus1)
         .copied()
         .unwrap_or(0)
@@ -525,6 +526,7 @@ fn kept_tracked_pile_does_not_join_the_new_cast_cost_pile() {
         exiled_id: x,
         source_id: keeper,
         kind: ExileLinkKind::TrackedBySource,
+        supplier: None,
     });
     runner.cast(release).target_objects(&[keeper]).resolve();
     // Reach guard: the seeded pile is kept across the exit to exile (Mechtitan
@@ -911,7 +913,7 @@ fn cancelled_gorex_cast_pile_does_not_reach_the_next_cast() {
         })
         .expect("begin casting Gorex");
     runner
-        .act(GameAction::DecideOptionalCost { pay: true })
+        .act(GameAction::DecideOptionalCost { index: 0 })
         .expect("pay the optional exile cost");
     runner
         .act(GameAction::SelectCards { cards: vec![a] })

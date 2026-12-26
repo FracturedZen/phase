@@ -42,18 +42,54 @@ vi.mock("../../adapter/p2p-draft-guest", () => ({
 }));
 
 const hostAd = vi.hoisted(() => ({ ctor: vi.fn(), dispose: vi.fn(async () => {}) }));
-vi.mock("../../adapter/draftPodHostAdapter", () => ({
-  DraftPodHostAdapter: vi.fn().mockImplementation(function () {
+vi.mock("../../adapter/draftPodHostAdapter", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../adapter/draftPodHostAdapter")>();
+  return {
+    preflightDraftPodHostRecovery: actual.preflightDraftPodHostRecovery,
+    UnreadableSavedDraftError: actual.UnreadableSavedDraftError,
+    DraftPodHostAdapter: vi.fn().mockImplementation(function () {
     hostAd.ctor();
     return {
       onEvent: () => () => {},
-      initialize: vi.fn(async () => {}),
+      initialize: vi.fn(async (
+        config: { preferredRoomCode?: string },
+        installation: {
+          enter(): Promise<() => void>;
+          isPreparingCurrent(): boolean;
+          prepare(pub: { roomCode: string; status: string; view: null; workspaceState: null }): {
+            locator: import("../../services/draftPersistence").DraftHostLocatorPublication | null;
+            commit(): () => void;
+          };
+          isPublishedCurrent(locator: import("../../services/draftPersistence").DraftHostLocatorPublication | null): boolean;
+        },
+      ) => {
+        const { publishDraftHostLocator, restoreDraftHostLocator } = await import("../../services/draftPersistence");
+        const release = await installation.enter();
+        try {
+          if (!installation.isPreparingCurrent()) throw new Error("superseded");
+          const prepared = installation.prepare({
+            roomCode: config.preferredRoomCode ?? "HOSTD",
+            status: "lobby",
+            view: null,
+            workspaceState: null,
+          });
+          if (prepared.locator) publishDraftHostLocator(prepared.locator);
+          if (!installation.isPublishedCurrent(prepared.locator)) {
+            if (prepared.locator) restoreDraftHostLocator(prepared.locator);
+            throw new Error("superseded");
+          }
+          prepared.commit()();
+        } finally {
+          release();
+        }
+      }),
       dispose: hostAd.dispose,
       status: "lobby",
       roomCode: "HOSTD",
     };
   }),
-}));
+  };
+});
 
 const persist = vi.hoisted(() => ({
   inspectActiveDraftGuest: vi.fn(),
@@ -90,6 +126,7 @@ vi.mock("../../components/draft/HostControls", () => {
 vi.mock("../../components/draft/SetSelector", () => ({ SetSelector: () => null }));
 
 import { DraftPodPage } from "../DraftPodPage";
+import { useDraftPodStore } from "../../stores/draftPodStore";
 import { useMultiplayerDraftStore } from "../../stores/multiplayerDraftStore";
 
 const guestLocator = { roomCode: "ABCDE", displayName: "Alice", hostPeerId: "phase2-ABCDE", timestamp: Date.now() };
@@ -128,7 +165,7 @@ function presentHostRecord() {
     meta: hostMeta,
     capture: { id: hostMeta.id, roomCode: hostMeta.roomCode, updatedAt: hostMeta.updatedAt },
   });
-  persist.loadDraftHostSession.mockResolvedValue(hostSession);
+  persist.loadDraftHostSession.mockResolvedValue({ type: "admitted", session: hostSession });
 }
 
 async function arrive(path: string) {
@@ -189,6 +226,11 @@ describe("DraftPodPage entry with a held session", () => {
 
   it("with no held session, auto entry resumes the saved host record", async () => {
     presentHostRecord();
+    // The stored locator leads to the saved hosted pod the reader shows (under
+    // a canonical room code: the fixture's own code is not one, so a locator
+    // carrying it would not be readable).
+    const { saveActiveDraftPod } = await import("../../services/draftPersistence");
+    saveActiveDraftPod({ ...hostMeta, roomCode: "HSTDA" } as Parameters<typeof saveActiveDraftPod>[0]);
     await arrive("/draft-pod");
 
     expect(hostAd.ctor).toHaveBeenCalledTimes(1);
@@ -209,11 +251,36 @@ describe("DraftPodPage entry with a held session", () => {
 
   it("explicit host entry with a held guest switches to the saved hosted pod", async () => {
     presentHostRecord();
+    // The stored locator leads to the saved hosted pod the reader shows (under
+    // a canonical room code: the fixture's own code is not one, so a locator
+    // carrying it would not be readable).
+    const { saveActiveDraftPod } = await import("../../services/draftPersistence");
+    saveActiveDraftPod({ ...hostMeta, roomCode: "HSTDA" } as Parameters<typeof saveActiveDraftPod>[0]);
     await useMultiplayerDraftStore.getState().joinDraft({ kind: "new", roomCode: "ABCDE", displayName: "Alice" });
     await arrive("/draft-pod?entry=host");
 
     const s = useMultiplayerDraftStore.getState();
     expect(hostAd.ctor).toHaveBeenCalledTimes(1);
     expect(s.role).toBe("host");
+  });
+
+  it("explicit host entry with a held guest publishes the saved hosted pod's configuration", async () => {
+    useDraftPodStore.getState().reset();
+    expect(useDraftPodStore.getState().config).toMatchObject({ setCode: "", packs: [] });
+    presentHostRecord();
+    // The stored locator leads to the saved hosted pod the reader shows (under
+    // a canonical room code: the fixture's own code is not one, so a locator
+    // carrying it would not be readable).
+    const { saveActiveDraftPod } = await import("../../services/draftPersistence");
+    saveActiveDraftPod({ ...hostMeta, roomCode: "HSTDA" } as Parameters<typeof saveActiveDraftPod>[0]);
+    await useMultiplayerDraftStore.getState().joinDraft({ kind: "new", roomCode: "ABCDE", displayName: "Alice" });
+    await arrive("/draft-pod?entry=host");
+
+    expect(hostAd.ctor).toHaveBeenCalledTimes(1);
+    expect(useMultiplayerDraftStore.getState().role).toBe("host");
+    expect(useDraftPodStore.getState().config).toMatchObject({
+      setCode: "TST",
+      packs: [{ code: "TST", name: "TST" }],
+    });
   });
 });

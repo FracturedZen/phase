@@ -26,7 +26,8 @@
   "home": {
     "resume": {
       "title": "Spiel fortsetzen",
-      "description": "Setze die zuletzt gespeicherte Partie mit ihrem aktuellen Zug und Spielzustand fort."
+      "description": "Setze die zuletzt gespeicherte Partie mit ihrem aktuellen Zug und Spielzustand fort.",
+      "viewResult": "Ergebnis ansehen"
     },
     "setup": {
       "title": "Gegen KI spielen",
@@ -157,6 +158,7 @@
     "subscribe": "Abonnieren",
     "unsubscribe": "Abbestellen",
     "lastRefreshed": "Zuletzt aktualisiert: {{date}}",
+    "dataProvidedBy": "Daten bereitgestellt von",
     "addCustomFeed": "Eigenen Feed hinzufügen",
     "add": "Hinzufügen",
     "offlineUnavailable": "Feed-Aktualisierungen sind offline nicht verfügbar.",
@@ -181,6 +183,11 @@
     "chooseSignatureSpell": "Wähle einen Signaturzauber",
     "confirmOathbreakerImport": "Oathbreaker-Deck importieren",
     "backToImport": "Zurück zum Import",
+    "importAndPlay": "Importieren & spielen",
+    "playWithoutSaving": "Ohne Speichern spielen",
+    "launchSetupTitle": "Gegen KI spielen",
+    "launchSummary": "{{format}} · {{difficulty}}",
+    "startGame": "Spiel starten",
     "errorInvalidUrl": "Gib eine gültige Moxfield- oder Archidekt-Deck-URL ein.",
     "errorOffline": "URL-Importe sind offline nicht verfügbar. Nutze Text einfügen oder Aus Datei.",
     "errorNetworkFailure": "Der Deck-Import-Dienst ist nicht erreichbar. Prüfe deine Verbindung und versuche es erneut.",

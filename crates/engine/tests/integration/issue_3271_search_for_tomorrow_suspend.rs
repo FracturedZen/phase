@@ -7,6 +7,7 @@
 //! accepting does nothing — the sorcery never reaches the stack.
 
 use engine::ai_support::legal_actions;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameScenario, P0};
 use engine::types::ability::Effect;
 use engine::types::actions::GameAction;
@@ -38,7 +39,7 @@ fn time_counters(state: &engine::types::game_state::GameState, card: ObjectId) -
     state
         .objects
         .get(&card)
-        .and_then(|o| o.counters.get(&CounterType::Time).copied())
+        .and_then(|o| o.counters(Reader::Outside).get(&CounterType::Time).copied())
         .unwrap_or(0)
 }
 
@@ -151,9 +152,12 @@ fn search_for_tomorrow_last_counter_accept_casts_onto_stack() {
 
     let suspend_idx = suspend_ability_index(runner.state(), search);
     runner
-        .activate(search, suspend_idx)
-        .target_object(search)
-        .resolve();
+        .act(GameAction::ActivateAbility {
+            source_id: search,
+            ability_index: suspend_idx,
+            payment_mode: engine::types::game_state::CastPaymentMode::Auto,
+        })
+        .expect("take the indexed Suspend action");
 
     assert_eq!(runner.state().objects[&search].zone, Zone::Exile);
     assert_eq!(time_counters(runner.state(), search), 2);
@@ -162,7 +166,8 @@ fn search_for_tomorrow_last_counter_accept_casts_onto_stack() {
     // last counter is removed and the CounterRemoved cast trigger fires.
     {
         let obj = runner.state_mut().objects.get_mut(&search).unwrap();
-        obj.counters.insert(CounterType::Time, 1);
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Time, 1);
     }
     runner.state_mut().turn_number = 2;
     runner.state_mut().phase = Phase::Untap;

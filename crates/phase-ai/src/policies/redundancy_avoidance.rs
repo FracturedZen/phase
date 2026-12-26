@@ -13,7 +13,8 @@
 //! a typed negative `delta`.
 //!
 //! Design.
-//! - The policy fires on `CastSpell` and `ActivateAbility`.
+//! - The policy fires on `CastSpell` and `ActivateAbility`, and on `ChooseTarget`
+//!   for grants of a color or card type.
 //! - `verdict()` walks the candidate's effect chain via `ctx.effects()`,
 //!   dispatches per `Effect` variant in an exhaustive `match`, and sums the
 //!   redundancy contribution from each arm.
@@ -39,6 +40,14 @@
 //! - `Regenerate` — every candidate target already carries an unconsumed
 //!   regeneration shield.
 //!
+//! Rejected outright (see `held_characteristic_reject`), when an ability's whole
+//! effect is `GenericEffect` grants of colors and card types:
+//! - activating it when every recipient already has them all;
+//! - aiming it at a permanent that has them all, when another offered permanent of
+//!   the AI's would change.
+//!
+//! A permanent that triggers on becoming a target never counts as unchanged.
+//!
 //! TODOs for follow-up shipments (exhaustive-match arms intentionally
 //! return `None` for these categories today):
 //! - `AddCounter` — the strictly-redundant zero-count sub-case ships above
@@ -63,11 +72,13 @@
 //!   to short-circuit casts. Tracked separately as an oracle-parser issue.
 
 use engine::game::filter::{matches_target_filter, FilterContext};
+use engine::game::game_object::GameObject;
 use engine::game::keywords::{has_flash, has_keyword};
+use engine::game::object_reads::Reader;
 use engine::game::quantity::resolve_quantity;
 use engine::types::ability::{
     ContinuousModification, Duration, Effect, EffectScope, QuantityExpr, ShieldKind,
-    StaticDefinition, TapStateChange, TargetFilter,
+    StaticDefinition, TapStateChange, TargetFilter, TargetRef,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -77,10 +88,12 @@ use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
 use engine::types::player::PlayerId;
 use engine::types::statics::StaticMode;
+use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
 
 use super::activation::turn_only;
 use super::context::PolicyContext;
+use super::effect_legs::slot_targets;
 use super::registry::{DecisionKind, PolicyId, PolicyReason, PolicyVerdict, TacticalPolicy};
 use crate::ability_chain::AbilityWalk;
 use crate::cast_facts::collect_definition_effects;
@@ -184,7 +197,11 @@ impl TacticalPolicy for RedundancyAvoidancePolicy {
     }
 
     fn decision_kinds(&self) -> &'static [DecisionKind] {
-        &[DecisionKind::CastSpell, DecisionKind::ActivateAbility]
+        &[
+            DecisionKind::CastSpell,
+            DecisionKind::ActivateAbility,
+            DecisionKind::SelectTarget,
+        ]
     }
 
     fn activation(
@@ -197,6 +214,10 @@ impl TacticalPolicy for RedundancyAvoidancePolicy {
     }
 
     fn verdict(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
+        if let Some(reason) = held_characteristic_reject(ctx) {
+            return PolicyVerdict::reject(reason);
+        }
+
         let source_id = match &ctx.candidate.action {
             GameAction::CastSpell { object_id, .. } => *object_id,
             GameAction::ActivateAbility { source_id, .. } => *source_id,
@@ -346,6 +367,7 @@ fn redundancy_delta(
             /* delta= */ -3.0,
         ),
         Effect::ApplyPostReplacementDamage { .. } => None,
+        Effect::ResumeDamageBatch { .. } => None,
         Effect::CombineHost { .. } | Effect::ChooseAugmentAndCombineWithHost { .. } => None,
         Effect::Draw { count, .. } => zero_quantity_redundancy(
             state,
@@ -435,6 +457,7 @@ fn redundancy_delta(
         | Effect::DiscardCard { .. }
         | Effect::Mill { .. }
         | Effect::Scry { .. }
+        | Effect::ArrangeLibraryTop { .. }
         | Effect::ArrangePlanarDeckTop { .. }
         | Effect::PumpAll { .. }
         | Effect::DamageAll { .. }
@@ -564,6 +587,14 @@ fn redundancy_delta(
         // CR 311.7: ChaosEnsues fires the current plane's "whenever chaos ensues"
         // triggered ability — it has no target and no static redundancy signal.
         | Effect::ChaosEnsues
+        // CR 701.33: AbandonScheme turns a face-up ongoing scheme face down
+        // onto the bottom of its owner's scheme deck — no target and no
+        // static redundancy signal.
+        | Effect::AbandonScheme
+        // CR 701.32b: SetSchemeInMotion re-fires a face-up scheme's abilities —
+        // no static redundancy signal (whether it is redundant depends on the
+        // scheme's own text).
+        | Effect::SetSchemeInMotion { .. }
         // CR 119.7 + CR 119.8: RedistributeLifeTotals is a one-time interactive life
         // permutation — no target and no static redundancy signal.
         | Effect::RedistributeLifeTotals
@@ -624,6 +655,7 @@ fn redundancy_delta(
         | Effect::GiveControl { .. }
         | Effect::RemoveFromCombat { .. }
         | Effect::Conjure { .. }
+        | Effect::CreateCardCopyByName { .. }
         | Effect::Intensify { .. }
         | Effect::ApplyPerpetual { .. }
         | Effect::DraftFromSpellbook { .. }
@@ -648,6 +680,9 @@ fn redundancy_delta(
         // CR 509.1h: "becomes blocked" has no static redundancy signal (the
         // target's blocked state is combat-scoped) — leave it to the resolver.
         | Effect::BecomeBlocked { .. }
+        // CR 508.7: a reselection's destinations depend on live combat; no
+        // static redundancy signal — leave it to the resolver.
+        | Effect::ReselectAttackTarget { .. }
         // CR 702.95c-d: PairWith mutates the source/target pair relationship;
         // redundancy depends on trigger timing and revalidation, so this policy
         // leaves it to the resolver.
@@ -735,7 +770,10 @@ fn redundancy_delta(
         // static redundancy signal (the value depends on the runtime choice).
         | Effect::ChooseCounterKind { .. }
         | Effect::PutChosenCounter { .. }
-        | Effect::HeistExile => None,
+        | Effect::HeistExile
+        // Turtle Team-Up (no CR section — casual product): "the bosses play
+        // a card" — value depends on the revealed card; no static signal.
+        | Effect::HordePlayCard { .. } => None,
     }
 }
 
@@ -888,7 +926,7 @@ fn adapt_redundancy(state: &GameState, source_id: ObjectId) -> Option<(f64, i64,
     let counters = state
         .objects
         .get(&source_id)
-        .and_then(|obj| obj.counters.get(&CounterType::Plus1Plus1))
+        .and_then(|obj| obj.counters(Reader::Outside).get(&CounterType::Plus1Plus1))
         .copied()
         .unwrap_or(0);
     if counters == 0 {
@@ -940,7 +978,7 @@ fn regenerate_redundancy(
 /// True iff the object carries a regeneration shield that has not been used up.
 /// Mirrors the engine's own read (`combat_damage.rs::combatant_has_regeneration_shield`)
 /// and adds the CR 701.19a "the NEXT time" lifetime check via `is_consumed`.
-fn object_has_live_regen_shield(obj: &engine::game::game_object::GameObject) -> bool {
+pub(super) fn object_has_live_regen_shield(obj: &engine::game::game_object::GameObject) -> bool {
     obj.replacement_definitions
         .iter_unchecked()
         .any(|replacement| {
@@ -1216,9 +1254,10 @@ fn grant_already_active(state: &GameState, obj_id: ObjectId, grant: &Grant) -> b
 fn object_has_active_static_mode(state: &GameState, obj_id: ObjectId, mode: &StaticMode) -> bool {
     state.transient_continuous_effects.iter().any(|tce| {
         matches!(tce.duration, Duration::UntilEndOfTurn)
-            && tce.modifications.iter().any(|m| {
-                matches!(m, ContinuousModification::AddStaticMode { mode: granted } if granted == mode)
-            })
+            && tce
+                .modifications
+                .iter()
+                .any(|m| redundancy_static_mode(m) == Some(mode))
             && matches_target_filter(
                 state,
                 obj_id,
@@ -1243,11 +1282,8 @@ fn resolve_affected_candidates(
     let mut out = Vec::new();
     for stat in static_abilities {
         let grants = stat.modifications.iter().any(|m| {
-            matches!(
-                m,
-                ContinuousModification::AddKeyword { .. }
-                    | ContinuousModification::AddStaticMode { .. }
-            )
+            matches!(m, ContinuousModification::AddKeyword { .. })
+                || redundancy_static_mode(m).is_some()
         });
         if !grants {
             continue;
@@ -1320,6 +1356,216 @@ fn generic_effect_flash_cast_permission_redundancy(
     }
 }
 
+/// Modes for which grant redundancy is independent of the full definition.
+fn redundancy_static_mode(modification: &ContinuousModification) -> Option<&StaticMode> {
+    match modification {
+        ContinuousModification::AddStaticMode { mode } => Some(mode),
+        ContinuousModification::GrantStaticAbility { definition } => (definition
+            .has_legacy_static_mode_shape()
+            && quoted_static_mode_supports_redundancy(&definition.mode))
+        .then_some(&definition.mode),
+        // Exhaustive: the remaining modifications supply no static mode for redundancy.
+        ContinuousModification::CopyValues { .. }
+        | ContinuousModification::CopyChosen
+        | ContinuousModification::SetName { .. }
+        | ContinuousModification::SetTextName { .. }
+        | ContinuousModification::SubstituteTextWord { .. }
+        | ContinuousModification::AddPower { .. }
+        | ContinuousModification::AddToughness { .. }
+        | ContinuousModification::SetPower { .. }
+        | ContinuousModification::SetToughness { .. }
+        | ContinuousModification::AddKeyword { .. }
+        | ContinuousModification::RemoveKeyword { .. }
+        | ContinuousModification::GrantAbility { .. }
+        | ContinuousModification::GrantAllActivatedAbilitiesOf { .. }
+        | ContinuousModification::GrantAllTriggeredAbilitiesOf { .. }
+        | ContinuousModification::GrantTrigger { .. }
+        | ContinuousModification::GrantReplacement { .. }
+        | ContinuousModification::RemoveAllAbilities
+        | ContinuousModification::AddType { .. }
+        | ContinuousModification::RemoveType { .. }
+        | ContinuousModification::AddSubtype { .. }
+        | ContinuousModification::RemoveSubtype { .. }
+        | ContinuousModification::SetCardTypes { .. }
+        | ContinuousModification::RemoveAllSubtypes { .. }
+        | ContinuousModification::SetDynamicPower { .. }
+        | ContinuousModification::SetDynamicToughness { .. }
+        | ContinuousModification::SetPowerDynamic { .. }
+        | ContinuousModification::SetToughnessDynamic { .. }
+        | ContinuousModification::AddDynamicPower { .. }
+        | ContinuousModification::AddDynamicToughness { .. }
+        | ContinuousModification::AddDynamicKeyword { .. }
+        | ContinuousModification::AddKeywordWithDerivedCost { .. }
+        | ContinuousModification::AddAllCreatureTypes
+        | ContinuousModification::AddAllBasicLandTypes
+        | ContinuousModification::AddAllLandTypes
+        | ContinuousModification::AddChosenSubtype { .. }
+        | ContinuousModification::AddChosenColor { .. }
+        | ContinuousModification::RemoveChosenKeyword
+        | ContinuousModification::AddChosenKeyword
+        | ContinuousModification::SetColor { .. }
+        | ContinuousModification::AddColor { .. }
+        | ContinuousModification::SwitchPowerToughness
+        | ContinuousModification::AssignDamageFrom { .. }
+        | ContinuousModification::AssignDamageAsThoughUnblocked
+        | ContinuousModification::AssignNoCombatDamage
+        | ContinuousModification::ChangeController
+        | ContinuousModification::ChangeControllerToDesignation { .. }
+        | ContinuousModification::SetBasicLandType { .. }
+        | ContinuousModification::SetChosenBasicLandType
+        | ContinuousModification::SetChosenName
+        | ContinuousModification::RetainPrintedTriggerFromSource { .. }
+        | ContinuousModification::RetainPrintedAbilityFromSource { .. }
+        | ContinuousModification::RetainAllOtherAbilitiesFromSource
+        | ContinuousModification::AddSupertype { .. }
+        | ContinuousModification::RemoveSupertype { .. }
+        | ContinuousModification::AddCounterOnEnter { .. }
+        | ContinuousModification::SetStartingLoyalty { .. }
+        | ContinuousModification::RemoveManaCost => None,
+    }
+}
+
+/// Whether redundancy for a quoted static grant can be determined from its mode alone.
+fn quoted_static_mode_supports_redundancy(mode: &StaticMode) -> bool {
+    match mode {
+        StaticMode::CantBlock
+        | StaticMode::MustAttack
+        | StaticMode::BlockRestriction { .. }
+        | StaticMode::CantBeBlocked
+        | StaticMode::CantBeBlockedByMoreThan { .. }
+        | StaticMode::CanAttackWithDefender => true,
+        StaticMode::Other(name) => name == "CantBeSacrificed",
+        // Exhaustive: classify each new StaticMode explicitly here to decide
+        // whether it supports redundancy.
+        StaticMode::Continuous
+        | StaticMode::DamagePreventionDisabled { combat_scope: _ }
+        | StaticMode::DamageNotRemovedDuringCleanup
+        | StaticMode::LethalDamageDeterminedByPower
+        | StaticMode::DamageAsThoughSourceHad { .. }
+        | StaticMode::CantAttack
+        | StaticMode::CantAttackOrBlock
+        | StaticMode::AttackOnlyNeighbor
+        | StaticMode::CantBecomeSuspected
+        | StaticMode::CantBeAttacked
+        | StaticMode::MaxAttackersEachCombat { .. }
+        | StaticMode::MaxBlockersEachCombat { .. }
+        | StaticMode::CantBeTargeted { .. }
+        | StaticMode::CantBeCast { .. }
+        | StaticMode::CantBeActivated { .. }
+        // A sacrifice prohibition is not decided as attackers or blockers are
+        // declared (CR 508.1), so a quoted grant of it has no combat redundancy.
+        | StaticMode::CantSacrifice { .. }
+        | StaticMode::CantSearchLibrary { .. }
+        | StaticMode::RestrictLibrarySearchToTop { .. }
+        | StaticMode::ControlPlayersDuringOwnLibrarySearch { .. }
+        | StaticMode::CantCauseSacrificeOrExile { .. }
+        | StaticMode::CantCauseForcedAction { .. }
+        | StaticMode::CastWithFlash
+        | StaticMode::GrantsExtraVote
+        | StaticMode::GrantsExtraVillainousChoice
+        | StaticMode::CastWithKeyword { .. }
+        | StaticMode::CastWithAlternativeCost { .. }
+        | StaticMode::AlternativeKeywordCost { .. }
+        | StaticMode::ModifyCost { .. }
+        | StaticMode::ImposeAdditionalCost { .. }
+        | StaticMode::ReduceAbilityCost { .. }
+        | StaticMode::ReduceActionCost { .. }
+        | StaticMode::ModifyActivationLimit { .. }
+        | StaticMode::ActivateAsInstant { .. }
+        | StaticMode::CantPayCost { .. }
+        | StaticMode::CantGainLife
+        | StaticMode::CantLoseLife
+        | StaticMode::PlayerProtection(..)
+        | StaticMode::MustAttackDefender { .. }
+        | StaticMode::MustBlock
+        | StaticMode::MustBlockAttacker { .. }
+        | StaticMode::CantDraw { .. }
+        | StaticMode::DrawFromBottom { .. }
+        | StaticMode::DoubleTriggers { .. }
+        | StaticMode::IgnoreHexproof
+        | StaticMode::ExtraBlockers { .. }
+        | StaticMode::RevealTopOfLibrary { .. }
+        | StaticMode::RevealHand { .. }
+        | StaticMode::GraveyardCastPermission { .. }
+        | StaticMode::TopOfLibraryCastPermission { .. }
+        | StaticMode::TopOfLibraryHasPlot
+        | StaticMode::TopOfLibraryPlotPermission
+        | StaticMode::CastFromHandFree { .. }
+        | StaticMode::ExileCastPermission { .. }
+        | StaticMode::LinkedCollectionCounterPlayPermission
+        | StaticMode::CountersPersistAcrossZones { .. }
+        | StaticMode::CantBeCountered
+        | StaticMode::CantBeCopied
+        | StaticMode::CantEnterBattlefieldFrom
+        | StaticMode::CantCastFrom { .. }
+        | StaticMode::CantCastDuring { .. }
+        | StaticMode::CantActivateDuring { .. }
+        | StaticMode::PerTurnCastLimit { .. }
+        | StaticMode::PerTurnDrawLimit { .. }
+        | StaticMode::SuppressTriggers { .. }
+        | StaticMode::CantBeBlockedExceptBy { .. }
+        | StaticMode::CantBeBlockedBy { .. }
+        | StaticMode::CantBeBlockedUnlessAllBlock
+        | StaticMode::AttachmentRestriction { .. }
+        | StaticMode::Protection
+        | StaticMode::Indestructible
+        | StaticMode::CantBeDestroyed
+        | StaticMode::CantBeRegenerated
+        | StaticMode::FlashBack
+        | StaticMode::Shroud
+        | StaticMode::Hexproof
+        | StaticMode::Vigilance
+        | StaticMode::Menace
+        | StaticMode::Reach
+        | StaticMode::Flying
+        | StaticMode::Trample
+        | StaticMode::Deathtouch
+        | StaticMode::Lifelink
+        | StaticMode::CantTap
+        | StaticMode::CantUntap
+        | StaticMode::MustBeBlocked { .. }
+        | StaticMode::MustBeBlockedByAll { .. }
+        | StaticMode::Goaded
+        | StaticMode::MustAttackAwayFromSource
+        | StaticMode::CombatAlone { .. }
+        | StaticMode::CantCrew
+        | StaticMode::CantPhaseIn
+        | StaticMode::CrewContribution { .. }
+        | StaticMode::MayLookAtTopOfLibrary { .. }
+        | StaticMode::MayLookAtFaceDown
+        | StaticMode::CantBeTurnedFaceUp
+        | StaticMode::MayChooseNotToUntap
+        | StaticMode::AdditionalLandDrop { .. }
+        | StaticMode::EmblemStatic
+        | StaticMode::NoMaximumHandSize
+        | StaticMode::MaximumHandSize { .. }
+        | StaticMode::MayPlayAdditionalLand
+        | StaticMode::CantHaveKeyword { .. }
+        | StaticMode::CantWinTheGame
+        | StaticMode::CantLoseTheGame
+        | StaticMode::RuleModExemption { .. }
+        | StaticMode::SpeedCanIncreaseBeyondFour
+        | StaticMode::DefilerCostReduction { .. }
+        | StaticMode::SkipStep { .. }
+        | StaticMode::SpendManaAsAnyColor { .. }
+        | StaticMode::PayLifeAsColoredMana { .. }
+        | StaticMode::StepEndUnspentMana { .. }
+        | StaticMode::UnspentManaLossCausesLifeLoss
+        | StaticMode::WinFirstCoinFlipSetEachTurn
+        | StaticMode::IgnoreLandwalkForBlocking { .. }
+        | StaticMode::CanActivateAbilitiesAsThoughHaste
+        | StaticMode::CanBlockShadow
+        | StaticMode::AssignNoCombatDamage
+        | StaticMode::UntapsDuringEachOtherPlayersUntapStep
+        | StaticMode::DrawsDuringEachOtherPlayersDrawStep
+        | StaticMode::MaxUntapPerType { .. }
+        | StaticMode::EntersWithAdditionalCounters { .. }
+        | StaticMode::CountersCantBeRemoved { .. }
+        | StaticMode::CountsAsNamed { .. }
+        | StaticMode::CantSetSchemeInMotion => false,
+    }
+}
+
 /// Walk `StaticDefinition.modifications` and collect every grant delivered —
 /// keywords (`AddKeyword`) and rule-modifying static modes (`AddStaticMode`).
 /// Other modification kinds (AddPower, GrantAbility, etc.) are ignored here:
@@ -1329,18 +1575,112 @@ fn collect_grants(static_abilities: &[StaticDefinition]) -> Vec<Grant> {
     let mut out = Vec::new();
     for stat in static_abilities {
         for modification in &stat.modifications {
-            match modification {
-                ContinuousModification::AddKeyword { keyword } => {
-                    out.push(Grant::Keyword(keyword.clone()));
-                }
-                ContinuousModification::AddStaticMode { mode } => {
-                    out.push(Grant::StaticMode(mode.clone()));
-                }
-                _ => {}
+            if let ContinuousModification::AddKeyword { keyword } = modification {
+                out.push(Grant::Keyword(keyword.clone()));
+            } else if let Some(mode) = redundancy_static_mode(modification) {
+                out.push(Grant::StaticMode(mode.clone()));
             }
         }
     }
     out
+}
+
+/// CR 105.3 + CR 205.1b: whether giving `object` this color or card type leaves it
+/// as it is.
+fn characteristic_already_held(object: &GameObject, modification: &ContinuousModification) -> bool {
+    match modification {
+        ContinuousModification::AddColor { color } => object.color.contains(color),
+        ContinuousModification::SetColor { colors } => {
+            object.color.len() == colors.len() && colors.iter().all(|c| object.color.contains(c))
+        }
+        ContinuousModification::AddType { core_type } => {
+            object.card_types.core_types.contains(core_type)
+        }
+        _ => false,
+    }
+}
+
+/// Whether every one of `effects` only gives colors and card types `id` has.
+fn effects_leave_unchanged(state: &GameState, effects: &[&Effect], id: ObjectId) -> bool {
+    state.objects.get(&id).is_some_and(|object| {
+        effects.iter().all(|effect| match effect {
+            Effect::GenericEffect {
+                static_abilities, ..
+            } => static_abilities.iter().all(|granted| {
+                !granted.modifications.is_empty()
+                    && granted
+                        .modifications
+                        .iter()
+                        .all(|m| characteristic_already_held(object, m))
+            }),
+            _ => false,
+        })
+    })
+}
+
+/// Being targeted can be the point (Cephalid Illusionist).
+fn triggers_on_being_targeted(state: &GameState, id: ObjectId) -> bool {
+    state.objects.get(&id).is_some_and(|object| {
+        object.trigger_definitions.iter_unchecked().any(|trigger| {
+            matches!(
+                trigger.definition.mode,
+                TriggerMode::BecomesTarget | TriggerMode::BecomesTargetOnce
+            )
+        })
+    })
+}
+
+/// Rejects an ability that only gives colors and card types its recipients have.
+/// At the target prompt another target must gain something, so one always stays.
+fn held_characteristic_reject(ctx: &PolicyContext<'_>) -> Option<PolicyReason> {
+    let effects = ctx.effects();
+    let [Effect::GenericEffect {
+        static_abilities,
+        target,
+        ..
+    }] = effects.as_slice()
+    else {
+        return None;
+    };
+    if static_abilities.is_empty() {
+        return None;
+    }
+    let unchanged = |id: ObjectId| {
+        effects_leave_unchanged(ctx.state, &effects, id)
+            && !triggers_on_being_targeted(ctx.state, id)
+    };
+    match &ctx.candidate.action {
+        GameAction::ActivateAbility { source_id, .. } => {
+            let recipients = match target {
+                Some(target) => resolved_candidate_targets(ctx.state, *source_id, target),
+                None => static_abilities
+                    .iter()
+                    .filter_map(|granted| granted.affected.as_ref())
+                    .flat_map(|affected| {
+                        resolved_candidate_targets(ctx.state, *source_id, affected)
+                    })
+                    .collect(),
+            };
+            (!recipients.is_empty() && recipients.into_iter().all(unchanged))
+                .then(|| PolicyReason::new("redundancy_avoidance_nothing_changes"))
+        }
+        GameAction::ChooseTarget {
+            target: Some(TargetRef::Object(id)),
+        } if unchanged(*id) => slot_targets(ctx, 0)
+            .iter()
+            .any(|offered| match offered {
+                TargetRef::Object(other) => {
+                    ctx.state
+                        .objects
+                        .get(other)
+                        .is_some_and(|object| object.controller == ctx.ai_player)
+                        && !unchanged(*other)
+                }
+                TargetRef::Player(_) => false,
+            })
+            .then(|| PolicyReason::new("redundancy_avoidance_target_unchanged")),
+        _ => None,
+    }
 }
 
 /// `Animate` redundancy: every candidate target already has each of the
@@ -2185,7 +2525,7 @@ mod tests {
             .objects
             .get_mut(&obj_id)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Plus1Plus1, 1);
 
         assert_eq!(
@@ -2352,6 +2692,220 @@ mod tests {
             -2.0,
             "a cross-source static-mode grant already in force is still redundant"
         );
+    }
+
+    #[test]
+    fn repeated_surge_activation_is_redundant_only_for_the_affected_creature() {
+        use engine::game::scenario::{GameRunner, GameScenario, P0};
+        use engine::types::mana::ManaColor;
+        use engine::types::phase::Phase;
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_basic_land(P0, ManaColor::Blue);
+        scenario.add_basic_land(P0, ManaColor::Blue);
+        let add_surge = |scenario: &mut GameScenario| {
+            scenario.add_creature_from_oracle(P0, "Surge Engine", 3, 2, r#"Defender
+{U}: This creature loses defender and gains "This creature can't be blocked."
+{2}{U}: This creature becomes blue and has base power and toughness 5/4. Activate only if this creature doesn't have defender.
+{4}{U}{U}: Draw three cards. Activate only if this creature is blue and only once."#).as_artifact_creature().id()
+        };
+        let source = add_surge(&mut scenario);
+        let other = add_surge(&mut scenario);
+        let mut runner = scenario.build();
+        assert_eq!(activation_delta(runner.state(), source), 0.0);
+        runner.activate(source, 0).resolve();
+        assert!(engine::ai_support::legal_actions(runner.state()).iter().any(|action| matches!(
+            action,
+            GameAction::ActivateAbility { source_id, ability_index: 0, .. } if *source_id == source
+        )));
+        assert_eq!(activation_delta(runner.state(), source), -2.0);
+        let Effect::GenericEffect {
+            static_abilities,
+            target,
+            ..
+        } = runner.state().objects[&source].abilities[0].effect.as_ref()
+        else {
+            panic!("expected Surge Engine's first activation");
+        };
+        assert_eq!(
+            generic_effect_grant_redundancy(
+                runner.state(),
+                source,
+                static_abilities,
+                target.as_ref()
+            ),
+            Some((-2.0, KIND_GENERIC_STATIC_MODE, 1)),
+        );
+        let empty = TargetFilter::SpecificObject {
+            id: ObjectId(u64::MAX - 1),
+        };
+        assert!(resolved_candidate_targets(runner.state(), source, &empty).is_empty());
+        assert_eq!(
+            generic_effect_grant_redundancy(runner.state(), source, static_abilities, Some(&empty)),
+            None,
+        );
+
+        assert_eq!(activation_delta(runner.state(), other), 0.0);
+
+        let mut different_source = GameRunner::from_state(runner.state().clone());
+        for effect in different_source
+            .state_mut()
+            .transient_continuous_effects
+            .iter_mut()
+        {
+            if effect.source_id == source {
+                effect.source_id = other;
+            }
+        }
+        assert_eq!(activation_delta(different_source.state(), source), -2.0);
+    }
+
+    #[test]
+    fn full_steam_ahead_redundancy_resets_at_cleanup() {
+        use engine::game::scenario::{GameScenario, P0, P1};
+        use engine::types::mana::{parse_mtgjson_mana_cost, ManaColor};
+        use engine::types::phase::Phase;
+        use engine::types::zones::Zone;
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.with_library_top(P1, &["Forest"]);
+        for _ in 0..5 {
+            scenario.add_basic_land(P0, ManaColor::Green);
+        }
+        let source = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Full Steam Ahead",
+                false,
+                r#"Until end of turn, each creature you control gets +2/+2 and gains trample and "This creature can't be blocked by more than one creature.""#,
+            )
+            .with_mana_cost(parse_mtgjson_mana_cost("{3}{G}{G}"))
+            .id();
+        // Intrinsic trample makes the score depend solely on the quoted restriction.
+        scenario
+            .add_creature(P0, "Attacker", 2, 2)
+            .with_keyword(Keyword::Trample);
+        let mut runner = scenario.build();
+        let Effect::GenericEffect {
+            static_abilities,
+            target,
+            ..
+        } = runner.state().objects[&source].abilities[0]
+            .effect
+            .as_ref()
+            .clone()
+        else {
+            panic!("expected Full Steam Ahead's quoted grant");
+        };
+        let redundancy = |state: &GameState| {
+            generic_effect_grant_redundancy(state, source, &static_abilities, target.as_ref())
+        };
+        assert_eq!(redundancy(runner.state()), None);
+        runner
+            .cast(source)
+            .resolve()
+            .assert_zone(&[source], Zone::Graveyard);
+        assert_eq!(
+            redundancy(runner.state()),
+            Some((-2.0, KIND_GENERIC_STATIC_MODE, 2))
+        );
+
+        runner.advance_to_combat();
+        runner.declare_attackers(&[]).unwrap();
+        runner.advance_to_end_step();
+        runner.advance_to_phase(Phase::PreCombatMain);
+        assert_eq!(runner.state().active_player, P1);
+        assert_eq!(redundancy(runner.state()), None);
+    }
+
+    #[test]
+    fn backup_chaos_and_vow_grants_stay_outside_generic_redundancy() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::parser::oracle::parse_oracle_text;
+        use engine::types::mana::{ManaColor, ManaCost, ManaCostShard};
+        use engine::types::phase::Phase;
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..4 {
+            scenario.add_basic_land(P0, ManaColor::Green);
+        }
+        let recipient = scenario.add_creature(P0, "Backup recipient", 2, 2).id();
+        let kavu = scenario.add_creature_to_hand_from_oracle(P0, "Chomping Kavu", 3, 3, r#"Backup 1 (When this creature enters, put a +1/+1 counter on target creature. If that's another creature, it gains the following ability until end of turn.)
+This creature can't be blocked by creatures with power 2 or less."#)
+            .with_mana_cost(ManaCost::Cost { generic: 3, shards: vec![ManaCostShard::Green] }).id();
+        let mut runner = scenario.build();
+        runner.cast(kavu).target_object(recipient).resolve();
+        assert_eq!(runner.state().objects[&kavu].zone, Zone::Battlefield);
+        let active_grant = runner
+            .state()
+            .transient_continuous_effects
+            .iter()
+            .find(|effect| {
+                effect.source_id == kavu
+                    && effect.affected == TargetFilter::SpecificObject { id: recipient }
+            })
+            .expect("Backup resolved onto another creature");
+        assert_eq!(active_grant.duration, Duration::UntilEndOfTurn);
+        let [ContinuousModification::GrantStaticAbility { definition }] =
+            active_grant.modifications.as_slice()
+        else {
+            panic!("expected Backup's complete static grant");
+        };
+        assert!(matches!(
+            definition.mode,
+            StaticMode::CantBeBlockedBy { .. }
+        ));
+        assert!(!object_has_active_static_mode(
+            runner.state(),
+            recipient,
+            &definition.mode
+        ));
+
+        for (name, oracle, card_type, mode) in [
+            (
+                "Ood Sphere",
+                r#"Song of the Ood — Noncreature spells have convoke. (A player's creatures can help cast those spells. Each creature they tap while casting a noncreature spell pays for {1} or one mana of that creature's color.)
+Red-Eye — Whenever chaos ensues, for each opponent, goad up to one target creature that opponent controls. Until your next turn, those creatures can't become tapped unless they're being declared as attackers."#,
+                "Plane",
+                StaticMode::CantTap,
+            ),
+            (
+                "Promise of Loyalty",
+                r#"Each player puts a vow counter on a creature they control and sacrifices the rest. Each of those creatures can't attack you or planeswalkers you control for as long as it has a vow counter on it."#,
+                "Sorcery",
+                StaticMode::CantAttack,
+            ),
+        ] {
+            let parsed = parse_oracle_text(oracle, name, &[], &[card_type.into()], &[]);
+            let root = parsed
+                .abilities
+                .first()
+                .or_else(|| parsed.triggers.first().and_then(|t| t.execute.as_deref()))
+                .expect("printed producer");
+            let rider = root.sub_ability.as_deref().expect("printed chained grant");
+            let Effect::GenericEffect {
+                static_abilities,
+                duration,
+                ..
+            } = rider.effect.as_ref()
+            else {
+                panic!("expected {name} grant");
+            };
+            let [outer] = static_abilities.as_slice() else {
+                panic!("expected one grant")
+            };
+            assert!(matches!(outer.modifications.as_slice(),
+                [ContinuousModification::GrantStaticAbility { definition }] if definition.mode == mode));
+            if mode == StaticMode::CantTap {
+                assert!(matches!(duration, Some(Duration::UntilNextTurnOf { .. })));
+            } else {
+                assert!(matches!(duration, Some(Duration::ForAsLongAs { .. })));
+            }
+            assert!(collect_grants(static_abilities).is_empty());
+        }
     }
 
     #[test]
@@ -2715,6 +3269,59 @@ mod tests {
                 .map(|(id, v)| (id, format!("{v:?}")))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// CR 105.3 + CR 205.1b: aiming a grant at a creature that has it all is waste,
+    /// unless being targeted is what the creature wants.
+    #[test]
+    fn a_held_characteristic_is_rejected_unless_the_target_triggers() {
+        use engine::game::scenario::{GameScenario, P0};
+        use engine::types::mana::ManaColor;
+        use engine::types::phase::Phase;
+
+        let unctus = "Other blue creatures you control have \"Whenever this creature becomes tapped, draw a card, then discard a card.\"\nOther artifact creatures you control get +1/+1.\n{U/P}: Until end of turn, target creature you control becomes a blue artifact in addition to its other colors and types. Activate only as a sorcery. ({U/P} can be paid with either {U} or 2 life.)";
+        let illusionist = "Whenever this creature becomes the target of a spell or ability, mill three cards.\n{2}{U}, {T}: Prevent all combat damage that would be dealt to and dealt by target creature you control this turn.";
+        let sculptor = "Artifact spells you cast cost {1} less to cast.";
+        for (name, toughness, text, rejected) in [
+            ("Cephalid Illusionist", 1, illusionist, false),
+            ("Etherium Sculptor", 2, sculptor, true),
+        ] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_basic_land(P0, ManaColor::Blue);
+            let source = scenario
+                .add_creature_from_oracle(P0, "Unctus, Grand Metatect", 2, 4, unctus)
+                .as_artifact_creature()
+                .with_color(vec![ManaColor::Blue])
+                .id();
+            let other = scenario
+                .add_creature_from_oracle(P0, name, 1, toughness, text)
+                .as_artifact_creature()
+                .with_color(vec![ManaColor::Blue])
+                .id();
+            let runner = scenario.build();
+            let state = runner.state();
+            assert!(state.objects[&other].color.contains(&ManaColor::Blue));
+            assert!(state.objects[&other]
+                .card_types
+                .core_types
+                .contains(&CoreType::Artifact));
+
+            let config = AiConfig::default();
+            let ai_ctx = AiContext::empty(&config.weights);
+            let decision = priority_decision();
+            let candidate = activate_candidate(source);
+            let ctx = mk_ctx(state, &decision, &candidate, &config, &ai_ctx);
+            let verdicts = PolicyRegistry::default().verdicts(&ctx);
+            assert_eq!(
+                verdicts.iter().any(|(id, verdict)| {
+                    matches!(id, PolicyId::RedundancyAvoidance)
+                        && matches!(verdict, PolicyVerdict::Reject { .. })
+                }),
+                rejected,
+                "{name}"
+            );
+        }
     }
 
     // ─── created-token placements (CR 608.2c + CR 608.2h) ────────────────────

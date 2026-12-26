@@ -1,13 +1,16 @@
+import { CustomSleevesSection } from "./CustomSleevesSection";
+import { SleevePicker } from "../card/SleevePicker.tsx";
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
   type RefObject,
 } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import type { TFunction } from "i18next";
+import type { ParseKeys, TFunction } from "i18next";
 
 import { audioManager } from "../../audio/AudioManager.ts";
 import { cacheThemeManifest, clearThemeCache } from "../../audio/audioCache.ts";
@@ -19,6 +22,10 @@ import {
   CARD_PREVIEW_HOVER_DELAY_STEP,
   usePreferencesStore,
 } from "../../stores/preferencesStore.ts";
+import {
+  selectPriorityMode,
+  useEffectivePriorityPassingMode,
+} from "../../stores/effectivePriorityPassingMode.ts";
 import { ESCALATE_AFTER_MS } from "../../game/priorityAttention.ts";
 import { useMultiplayerStore } from "../../stores/multiplayerStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
@@ -62,10 +69,11 @@ import { DiscordIcon, GoogleIcon } from "../ui/ProviderIcons";
 import { VisualPackManager } from "./visual-packs/VisualPackManager.tsx";
 import { OfflinePreparationSection } from "./OfflinePreparationSection.tsx";
 import { LlmOpponentsSection } from "./LlmOpponentsSection.tsx";
+import { DeckBuilderLayoutSection } from "./DeckBuilderLayoutSection.tsx";
 
 import { TroubleshootingDialog } from "../help/TroubleshootingDialog";
 
-export type SettingsHighlight = "board-background";
+export type SettingsHighlight = "board-background" | "deck-builder";
 
 interface PreferencesModalProps {
   onClose: () => void;
@@ -124,8 +132,8 @@ export type SettingsTabId = (typeof SETTINGS_TABS)[number]["id"];
  *  for the frontend-authored group/option labels; battlefield and plain
  *  background labels come from engine/asset modules and stay raw. */
 type BoardBackgroundGroup = {
-  labelKey: string;
-  options: { value: string; labelKey?: string; label?: string }[];
+  labelKey: ParseKeys<"settings">;
+  options: { value: string; labelKey?: ParseKeys<"settings">; label?: string }[];
 };
 const BOARD_BACKGROUND_GROUPS: BoardBackgroundGroup[] = [
   {
@@ -153,6 +161,9 @@ const BOARD_BACKGROUND_GROUPS: BoardBackgroundGroup[] = [
   },
 ];
 
+/** The ring a highlighted section flashes when the popup opens at it. */
+const HIGHLIGHT_RING_CLASS = "shadow-[0_0_0_2px_rgba(56,189,248,0.8),0_0_24px_rgba(56,189,248,0.35)]";
+
 const SETTINGS_MENU_CLASS =
   "min-h-[44px] rounded-[14px] py-2 text-base sm:min-h-0 sm:text-sm";
 
@@ -162,19 +173,22 @@ export function PreferencesModal({
   highlight,
   returnFocusRef,
 }: PreferencesModalProps) {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation(["settings", "common"]);
   const [troubleshootingOpen, setTroubleshootingOpen] = useState(false);
   const troubleshootingButtonRef = useRef<HTMLButtonElement>(null);
   const setFlexEditMode = useUiStore((s) => s.setFlexEditMode);
   const boardBackgroundRef = useRef<HTMLDivElement | null>(null);
+  const deckBuilderRef = useRef<HTMLDivElement | null>(null);
   const visualTabRef = useRef<HTMLButtonElement>(null);
-  const [highlightFlash, setHighlightFlash] = useState(highlight === "board-background");
+  const dataTabRef = useRef<HTMLButtonElement>(null);
+  const [highlightFlash, setHighlightFlash] = useState(highlight !== undefined);
 
   useEffect(() => {
-    if (highlight !== "board-background") return;
+    if (highlight === undefined) return;
     // Scroll the highlighted section into view and flash a ring outline briefly.
     const frame = requestAnimationFrame(() => {
-      boardBackgroundRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      const target = highlight === "deck-builder" ? deckBuilderRef : boardBackgroundRef;
+      target.current?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
     const timer = window.setTimeout(() => setHighlightFlash(false), 1800);
     return () => {
@@ -191,13 +205,17 @@ export function PreferencesModal({
   const collapseSupport = usePreferencesStore((s) => s.collapseSupport);
   const multiplayerBoardLayout = usePreferencesStore((s) => s.multiplayerBoardLayout);
   const spellPaymentMode = usePreferencesStore((s) => s.spellPaymentMode);
-  const priorityPassingMode = usePreferencesStore((s) => s.priorityPassingMode);
+  const priorityPassingMode = useEffectivePriorityPassingMode();
   const priorityAlertVisual = usePreferencesStore((s) => s.priorityAlertVisual);
   const priorityAlertSound = usePreferencesStore((s) => s.priorityAlertSound);
   const priorityAlertTitle = usePreferencesStore((s) => s.priorityAlertTitle);
   const setPriorityAlertVisual = usePreferencesStore((s) => s.setPriorityAlertVisual);
   const setPriorityAlertSound = usePreferencesStore((s) => s.setPriorityAlertSound);
   const setPriorityAlertTitle = usePreferencesStore((s) => s.setPriorityAlertTitle);
+  const unCardActionsEnabled = usePreferencesStore((s) => s.unCardActionsEnabled);
+  const setUnCardActionsEnabled = usePreferencesStore((s) => s.setUnCardActionsEnabled);
+  const confirmActivations = usePreferencesStore((s) => s.confirmActivations);
+  const setConfirmActivations = usePreferencesStore((s) => s.setConfirmActivations);
   const experimentalTournamentsEnabled = usePreferencesStore((s) => s.experimentalTournamentsEnabled);
   const boardBackground = usePreferencesStore((s) => s.boardBackground);
   const vfxQuality = usePreferencesStore((s) => s.vfxQuality);
@@ -210,7 +228,6 @@ export function PreferencesModal({
   const setCollapseSupport = usePreferencesStore((s) => s.setCollapseSupport);
   const setMultiplayerBoardLayout = usePreferencesStore((s) => s.setMultiplayerBoardLayout);
   const setSpellPaymentMode = usePreferencesStore((s) => s.setSpellPaymentMode);
-  const setPriorityPassingMode = usePreferencesStore((s) => s.setPriorityPassingMode);
   const setExperimentalTournamentsEnabled = usePreferencesStore((s) => s.setExperimentalTournamentsEnabled);
   const setBoardBackground = usePreferencesStore((s) => s.setBoardBackground);
   const customBackgroundUrl = usePreferencesStore((s) => s.customBackgroundUrl);
@@ -245,6 +262,15 @@ export function PreferencesModal({
   const setCardPreviewHoverDelayMs = usePreferencesStore((s) => s.setCardPreviewHoverDelayMs);
   const showCardPreviewFooter = usePreferencesStore((s) => s.showCardPreviewFooter) ?? true;
   const setShowCardPreviewFooter = usePreferencesStore((s) => s.setShowCardPreviewFooter);
+  const defaultSleeve = usePreferencesStore((s) => s.defaultSleeve);
+  const setDefaultSleeve = usePreferencesStore((s) => s.setDefaultSleeve);
+  const showOpponentsSleeves = usePreferencesStore((s) => s.showOpponentsSleeves);
+  const setShowOpponentsSleeves = usePreferencesStore((s) => s.setShowOpponentsSleeves);
+  const foilEffectsHintId = useId();
+  const showFoilEffects = usePreferencesStore((s) => s.showFoilEffects);
+  const setShowFoilEffects = usePreferencesStore((s) => s.setShowFoilEffects);
+  const showOwnerPrintings = usePreferencesStore((s) => s.showOwnerPrintings);
+  const setShowOwnerPrintings = usePreferencesStore((s) => s.setShowOwnerPrintings);
   const artChain = usePreferencesStore((s) => s.artChain);
   const addArtChainEntry = usePreferencesStore((s) => s.addArtChainEntry);
   const removeArtChainEntry = usePreferencesStore((s) => s.removeArtChainEntry);
@@ -361,7 +387,7 @@ export function PreferencesModal({
                 {SETTINGS_TABS.map((tab) => (
                   <button
                     key={tab.id}
-                    ref={tab.id === "visual" ? visualTabRef : undefined}
+                    ref={tab.id === "visual" ? visualTabRef : tab.id === "data" ? dataTabRef : undefined}
                     onClick={() => setActiveTab(tab.id)}
                     className={`min-h-11 shrink-0 snap-start rounded-[16px] border px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-[0.16em] transition-colors md:w-full md:px-4 md:text-xs md:tracking-[0.18em] ${
                       activeTab === tab.id
@@ -422,7 +448,7 @@ export function PreferencesModal({
                         type="checkbox"
                         checked={priorityPassingMode === "SkipLowUseWindows"}
                         onChange={(event) => {
-                          setPriorityPassingMode(
+                          selectPriorityMode(
                             event.target.checked ? "SkipLowUseWindows" : "Standard",
                           );
                         }}
@@ -463,6 +489,28 @@ export function PreferencesModal({
                       {t("gameplay.priorityAlertsDescription", {
                         seconds: ESCALATE_AFTER_MS / 1000,
                       })}
+                    </p>
+                  </SettingGroup>
+
+                  <SettingGroup label={t("gameplay.unCardActions")}>
+                    <ToggleChip
+                      pressed={unCardActionsEnabled}
+                      onToggle={setUnCardActionsEnabled}
+                      label={t("gameplay.unCardActionsToggle")}
+                    />
+                    <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                      {t("gameplay.unCardActionsDescription")}
+                    </p>
+                  </SettingGroup>
+
+                  <SettingGroup label={t("gameplay.confirmActivations")}>
+                    <ToggleChip
+                      pressed={confirmActivations}
+                      onToggle={setConfirmActivations}
+                      label={t("gameplay.confirmActivationsToggle")}
+                    />
+                    <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                      {t("gameplay.confirmActivationsDescription")}
                     </p>
                   </SettingGroup>
 
@@ -522,9 +570,7 @@ export function PreferencesModal({
                   <div
                     ref={boardBackgroundRef}
                     className={`-m-1 rounded-[16px] p-1 transition-shadow duration-500 ${
-                      highlightFlash
-                        ? "shadow-[0_0_0_2px_rgba(56,189,248,0.8),0_0_24px_rgba(56,189,248,0.35)]"
-                        : ""
+                      highlightFlash && highlight === "board-background" ? HIGHLIGHT_RING_CLASS : ""
                     }`}
                   >
                     <SettingGroup label={t("gameplay.boardBackground")}>
@@ -707,6 +753,59 @@ export function PreferencesModal({
                     </p>
                   </SettingGroup>
 
+                  <SettingGroup label={t("sleeves.title", { ns: "common" })}>
+                    <SleevePicker
+                      value={defaultSleeve}
+                      onChange={setDefaultSleeve}
+                      onManageImages={() => {
+                        setActiveTab("data");
+                        dataTabRef.current?.focus();
+                      }}
+                    />
+                    <label className="flex min-h-11 items-center gap-2 text-sm text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={showOpponentsSleeves}
+                        onChange={(event) => setShowOpponentsSleeves(event.target.checked)}
+                        className="accent-cyan-500"
+                      />
+                      {t("sleeves.showOpponents", { ns: "common" })}
+                    </label>
+                  </SettingGroup>
+
+                  <SettingGroup label={t("visual.foilCards")}>
+                    <label className="flex min-h-11 items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={showFoilEffects}
+                        onChange={(e) => setShowFoilEffects(e.target.checked)}
+                        aria-describedby={foilEffectsHintId}
+                        className="accent-cyan-500"
+                      />
+                      <span className="text-sm text-slate-200">{t("visual.showFoilEffects")}</span>
+                    </label>
+                    <p id={foilEffectsHintId} className="mt-1.5 text-xs text-slate-400">
+                      {t("visual.foilEffectsHint")}
+                    </p>
+                  </SettingGroup>
+
+                  <SettingGroup label={t("visual.ownerCardArt")}>
+                    <label className="flex min-h-11 items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={showOwnerPrintings}
+                        onChange={(e) => setShowOwnerPrintings(e.target.checked)}
+                        className="accent-cyan-500"
+                      />
+                      <span className="text-sm text-slate-200">
+                        {t("visual.showOwnerPrintings")}
+                      </span>
+                    </label>
+                    <p className="mt-1.5 text-xs text-slate-400">
+                      {t("visual.ownerPrintingsHint")}
+                    </p>
+                  </SettingGroup>
+
                   <SettingGroup label={t("visual.cardArtPreferences")}>
                     <ArtChainEditor
                       chain={artChain}
@@ -741,6 +840,21 @@ export function PreferencesModal({
                     </button>
                   </SettingGroup>
                 </SettingsSection>
+              )}
+
+              {/* Beside the draft preview settings: how the Limited deck builder lays out. */}
+              {activeTab === "visual" && (
+                <div
+                  ref={deckBuilderRef}
+                  data-settings-section="deck-builder"
+                  className={`-m-1 rounded-[22px] p-1 transition-shadow duration-500 ${
+                    highlightFlash && highlight === "deck-builder" ? HIGHLIGHT_RING_CLASS : ""
+                  }`}
+                >
+                  <SettingsSection title={t("deckBuilder.title")}>
+                    <DeckBuilderLayoutSection />
+                  </SettingsSection>
+                </div>
               )}
 
               {activeTab === "combat" && (
@@ -974,6 +1088,9 @@ function ResetAllFooter({
 
   const onConfirm = useCallback(() => {
     resetAllPreferences();
+    // Auto-pass is not a saved preference: a live or pending one is turned off the way
+    // picking Normal does, so Reset All still returns the priority mode to Normal.
+    selectPriorityMode("Standard");
     setConfirmOpen(false);
   }, [resetAllPreferences]);
 
@@ -1326,6 +1443,7 @@ function DataSection() {
           <span className="mt-0.5 block text-xs text-slate-400">{t("data.telemetryDescription")}</span>
         </span>
       </label>
+      <CustomSleevesSection />
     </SettingsSection>
   );
 }
@@ -1550,7 +1668,7 @@ function PacingSection({
   );
 }
 
-const ART_CHAIN_RULE_OPTIONS: { type: ArtChainEntry["type"]; labelKey: string }[] = [
+const ART_CHAIN_RULE_OPTIONS: { type: ArtChainEntry["type"]; labelKey: ParseKeys<"settings"> }[] = [
   { type: "source_printing", labelKey: "artChain.rules.sourcePrinting" },
   { type: "newest", labelKey: "artChain.rules.newest" },
   { type: "oldest", labelKey: "artChain.rules.oldest" },

@@ -5,8 +5,13 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DraftPodPage } from "../DraftPodPage";
+import { classifyDraft27Compatibility } from "../../adapter/draft-compatibility";
+import { DRAFT_OFFLINE_ERROR } from "../../stores/multiplayerDraftStore";
 
-const { draftState } = vi.hoisted(() => ({
+const { draftState, podState } = vi.hoisted(() => ({
+  podState: {
+    retireHostedPodRecoveryFailure: vi.fn(),
+  },
   draftState: {
     phase: "pairing",
     sideboardPrompt: null,
@@ -49,10 +54,16 @@ vi.mock("../../stores/multiplayerDraftStore", async (importOriginal) => ({
 // literal here would be a second copy of the same fact.
 vi.mock("../../stores/draftPodStore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../stores/draftPodStore")>()),
-  useDraftPodStore: (selector: (state: { reset: () => void; resumeHostedPod: () => void; enterKind: () => void }) => unknown) => selector({
+  useDraftPodStore: (selector: (state: {
+    reset: () => void;
+    resumeHostedPod: () => void;
+    enterKind: () => void;
+    retireHostedPodRecoveryFailure: () => void;
+  }) => unknown) => selector({
     reset: vi.fn(),
     resumeHostedPod: vi.fn(),
     enterKind: vi.fn(),
+    retireHostedPodRecoveryFailure: podState.retireHostedPodRecoveryFailure,
   }),
 }));
 
@@ -65,7 +76,11 @@ vi.mock("../../components/draft/HostControls", () => {
     useHostDraftTopActions: (_options: { enabled: boolean }) => emptyTopActions,
   };
 });
-vi.mock("../../components/draft/LimitedDeckBuilder", () => ({ LimitedDeckBuilder: () => <div data-testid="limited-deck-builder" /> }));
+vi.mock("../../components/draft/LimitedDeckBuilder", () => ({
+  LimitedDeckBuilder: ({ submissionError }: { submissionError?: string | null }) => (
+    <div data-testid="limited-deck-builder">{submissionError}</div>
+  ),
+}));
 vi.mock("../../components/draft/ScoreBadge", () => ({ ScoreBadge: () => <div data-testid="score-badge" /> }));
 
 function renderPage() {
@@ -73,6 +88,7 @@ function renderPage() {
 }
 
 const ERROR_TEXT = "Failed to advance round: pairing generation failed";
+const OFFLINE_TEXT = "Starting a multiplayer draft is unavailable while offline. Reconnect or turn off Offline Mode to continue.";
 
 describe("DraftPodPage pod error banner", () => {
   afterEach(cleanup);
@@ -83,6 +99,7 @@ describe("DraftPodPage pod error banner", () => {
     draftState.clearError.mockClear();
     draftState.resumeDraft.mockClear();
     draftState.leave.mockClear();
+    podState.retireHostedPodRecoveryFailure.mockClear();
   });
 
   it("surfaces the store error in the pairing phase", () => {
@@ -137,6 +154,20 @@ describe("DraftPodPage pod error banner", () => {
     expect(screen.queryByTestId("pod-error-banner")).toBeNull();
   });
 
+  it.each([
+    ["pairing", "pod-error-banner"],
+    ["deckbuilding", "limited-deck-builder"],
+  ] as const)("shows a stored error key in the reader's words in %s", (phase, surface) => {
+    draftState.phase = phase;
+    draftState.error = DRAFT_OFFLINE_ERROR;
+    renderPage();
+
+    // Reach: the surface that shows the phase's error mounted.
+    const shown = screen.getByTestId(surface);
+    expect(shown).toHaveTextContent(OFFLINE_TEXT);
+    expect(screen.queryByText(DRAFT_OFFLINE_ERROR)).toBeNull();
+  });
+
   it("clears the error through the store when dismissed", async () => {
     const user = userEvent.setup();
     draftState.phase = "pairing";
@@ -161,6 +192,10 @@ describe("DraftPodPage pod error banner", () => {
     expect(screen.getByText("Host is still coming back online")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Try Reconnecting" }));
     expect(draftState.resumeDraft).toHaveBeenCalledOnce();
+    // The retry retires the pod store's own pending entry attempt before it resumes.
+    expect(podState.retireHostedPodRecoveryFailure).toHaveBeenCalledOnce();
+    expect(podState.retireHostedPodRecoveryFailure.mock.invocationCallOrder[0])
+      .toBeLessThan(draftState.resumeDraft.mock.invocationCallOrder[0]!);
   });
 
   it("does not offer retry for an incompatible recovery failure", () => {
@@ -172,6 +207,23 @@ describe("DraftPodPage pod error banner", () => {
     renderPage();
 
     expect(screen.getByText("Refresh both windows")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Try Reconnecting" })).toBeNull();
+  });
+
+  it("shows the translated incompatibility message for a guest's compatibility refusal", () => {
+    const refusal = classifyDraft27Compatibility({ flow: "FifoAsync" });
+    if (refusal.ok) throw new Error("Expected the FIFO-flow refusal");
+    const failure = { kind: "incompatible" as const, message: refusal.error.message, code: refusal.error.code };
+    // The real store sets both from the guest's reconnectFailed event.
+    draftState.phase = "error";
+    draftState.guestRecoveryFailure = failure;
+    draftState.error = failure.message;
+    renderPage();
+
+    // Reach: the error view itself mounted.
+    expect(screen.getByRole("button", { name: "Return to Menu" })).toBeInTheDocument();
+    expect(screen.getByText("This draft is incompatible with your protocol version.")).toBeInTheDocument();
+    expect(screen.queryByText(failure.message)).toBeNull();
     expect(screen.queryByRole("button", { name: "Try Reconnecting" })).toBeNull();
   });
 

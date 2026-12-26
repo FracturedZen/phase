@@ -18,7 +18,8 @@ use crate::types::identifiers::ObjectId;
 use crate::types::mana::ManaColor;
 use crate::types::player::PlayerId;
 use crate::types::proposed_event::{
-    EtbTapState, ProposedEvent, TokenCharacteristics, TokenHostRequest, TokenSpec,
+    CounterCause, EtbTapState, ProposedEvent, TokenAttackRequest, TokenCharacteristics,
+    TokenHostRequest, TokenSpec,
 };
 use std::collections::HashSet;
 
@@ -50,11 +51,13 @@ pub fn resolve(
     // CR 701.71a + CR 111.2 + CR 614.1: the controller creates the Jace token,
     // and token-creation replacement effects apply to that event.
     let proposed = ProposedEvent::CreateToken {
+        redirected_to: None,
         owner: controller,
         spec: Box::new(jace_token_spec(controller, source_id)),
         copy: None,
         enter_tapped: EtbTapState::Unspecified,
         count: 1,
+        appended: Vec::new(),
         applied: HashSet::new(),
     };
     let owed = || PendingCounterPostAction::ContinueEmpowerJaceAfterTokenCreation {
@@ -89,7 +92,7 @@ pub fn resolve(
                 source_id,
                 vec![owed()],
             );
-            state.waiting_for = replacement::replacement_choice_waiting_for(player, state);
+            state.set_waiting_for(replacement::replacement_choice_waiting_for(player, state));
         }
     }
     Ok(())
@@ -116,10 +119,15 @@ fn jace_token_spec(controller: PlayerId, source_id: ObjectId) -> TokenSpec {
         enter_with_counters: vec![],
         tapped: false,
         enters_attacking: false,
+        attack_request: TokenAttackRequest::Unspecified,
         attach_to: TokenHostRequest::NotRequested,
         sacrifice_at: None,
         source_id,
         controller,
+        blocking_attacker: None,
+        blocking_attacker_incarnation: None,
+        copied_face: None,
+        blocking_choice: Default::default(),
     }
 }
 
@@ -171,12 +179,12 @@ pub(crate) fn continue_after_creation(
         [only] => place_loyalty_counters(state, controller, source_id, *only, count, events),
         _ => {
             // CR 608.2d: the controller chooses while applying the effect.
-            state.waiting_for = WaitingFor::EmpowerJaceChoice {
+            state.set_waiting_for(WaitingFor::EmpowerJaceChoice {
                 player: controller,
                 source_id,
                 choices,
                 count,
-            };
+            });
             false
         }
     }
@@ -204,6 +212,8 @@ pub(crate) fn place_loyalty_counters(
         target,
         CounterType::Loyalty,
         count,
+        // CR 614.16: Jace's emblem loyalty is placed by a resolving ability.
+        CounterCause::ResolvingEffect,
         events,
     ) {
         stash_pending_counter_completion(state, EffectKind::EmpowerJace, source_id);

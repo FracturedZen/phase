@@ -4,7 +4,8 @@
 //! Validates the reusable coin-flip replacement seam:
 //! `ProposedEvent::CoinFlip` -> CR 614 replacement pipeline -> RNG, mirroring
 //! Draw/Scry/Mill. Per the card's 2019-01-25 ruling, each individual flip is
-//! replaced separately (an N-coin effect = N independent flip-2-keep-1 choices).
+//! replaced separately (an N-coin effect = N pairs, one coin kept of each), with
+//! every coin on the table before the player keeps any (CR 705.1).
 //!
 //! CR references (verified against docs/MagicCompRules.txt):
 //!   - CR 614.1a: "instead" is a replacement effect.
@@ -36,6 +37,8 @@ use engine::types::proposed_event::ProposedEvent;
 use engine::types::replacements::ReplacementEvent;
 use engine::types::resolution::{ResolutionStateWire, RESOLUTION_STATE_WIRE_VERSION};
 use std::collections::HashSet;
+
+use crate::support::{coin_sets, only_coin_set};
 
 /// Krark's Thumb printed Oracle text — byte-identical to card-data.json.
 const KRARK: &str = "If you would flip a coin, instead flip two coins and ignore one.";
@@ -73,6 +76,7 @@ fn parses_krark_coin_flip_replacement() {
             flips:
                 CoinFlipRun::Exactly {
                     count: QuantityExpr::Multiply { factor, .. },
+                    ..
                 },
             ..
         } => assert_eq!(*factor, 2, "Krark doubles the flip count"),
@@ -214,6 +218,7 @@ fn setup_single_flip(seed: u64) -> (engine::game::scenario::GameRunner, ObjectId
         },
     );
     let mut runner = scenario.build();
+    runner.state_mut().rng_seed = seed;
     runner.state_mut().rng = GameRng::seed_from_u64(seed);
     (runner, spell)
 }
@@ -306,11 +311,12 @@ fn cast_and_collect(
 
 /// One answered keep prompt, with the markers its own action reported.
 struct KeepStep {
-    kept_won: bool,
+    /// The kept result of each flip on the table.
+    kept_won: Vec<bool>,
     markers: usize,
 }
 
-/// Keep index 0 at every `CoinFlipKeepChoice` until the run leaves the prompts,
+/// Keep coin 0 of every flip at every `CoinFlipKeepChoice` until the run leaves the prompts,
 /// passing priority for any stack that still has to resolve.
 fn keep_first_until_done(
     runner: &mut engine::game::scenario::GameRunner,
@@ -320,14 +326,14 @@ fn keep_first_until_done(
     let mut steps = Vec::new();
     for _ in 0..60 {
         match result.waiting_for.clone() {
-            WaitingFor::CoinFlipKeepChoice { results, .. } => {
+            WaitingFor::CoinFlipKeepChoice { sets, .. } => {
                 result = runner
                     .act(GameAction::SelectCoinFlips {
-                        keep_indices: vec![0],
+                        keep_indices: vec![0; sets.len()],
                     })
                     .expect("SelectCoinFlips must succeed");
                 steps.push(KeepStep {
-                    kept_won: results[0],
+                    kept_won: coin_sets(&sets).iter().map(|coins| coins[0]).collect(),
                     markers: coin_run_markers(&result.events, source),
                 });
             }
@@ -343,7 +349,7 @@ fn keep_first_until_done(
 
 /// B1 (objectless replacement not skipped) + G-NEW-1 (zero CoinFlipped while
 /// suspended): with Krark on the battlefield, P0's FlipCoins suspends on a
-/// `CoinFlipKeepChoice` carrying two results, keep_count 1, and emits NO
+/// `CoinFlipKeepChoice` carrying one set of two coins, and emits NO
 /// `CoinFlipped` event yet (CR 614.6: the ignored flips never happen).
 #[test]
 fn single_flip_suspends_for_keep_choice_with_no_coin_flipped() {
@@ -351,14 +357,13 @@ fn single_flip_suspends_for_keep_choice_with_no_coin_flipped() {
     let result = cast_and_resolve(&mut runner, spell);
 
     match &result.waiting_for {
-        WaitingFor::CoinFlipKeepChoice {
-            player,
-            results,
-            keep_count,
-        } => {
+        WaitingFor::CoinFlipKeepChoice { player, sets, .. } => {
             assert_eq!(*player, P0);
-            assert_eq!(results.len(), 2, "Krark doubled the single flip");
-            assert_eq!(*keep_count, 1, "keep exactly one (ignore one)");
+            assert_eq!(
+                only_coin_set(sets).len(),
+                2,
+                "Krark doubled the single flip"
+            );
         }
         other => panic!("expected CoinFlipKeepChoice, got {other:?}"),
     }
@@ -383,9 +388,7 @@ fn keeping_a_flip_emits_exactly_one_coin_flipped_and_returns_to_priority() {
     let result = cast_and_resolve(&mut runner, spell);
 
     let (player, results) = match result.waiting_for {
-        WaitingFor::CoinFlipKeepChoice {
-            player, results, ..
-        } => (player, results),
+        WaitingFor::CoinFlipKeepChoice { player, sets, .. } => (player, only_coin_set(&sets)),
         other => panic!("expected CoinFlipKeepChoice, got {other:?}"),
     };
 
@@ -445,11 +448,12 @@ fn keeping_a_flip_emits_exactly_one_coin_flipped_and_returns_to_priority() {
     );
 }
 
-/// B3: `FlipCoins { flips: Exactly { count: 3 } }` with Krark produces THREE sequential
-/// `CoinFlipKeepChoice` prompts (each individual flip is replaced separately per
-/// the 2019-01-25 ruling), and exactly three `CoinFlipped` events total.
+/// B3: `FlipCoins { flips: Exactly { count: 3 } }` with Krark produces ONE
+/// `CoinFlipKeepChoice` prompt with three pairs (2019-01-25 rulings: each individual
+/// flip is replaced separately, and all results are known before the choice), and
+/// exactly three `CoinFlipped` events total.
 #[test]
-fn flip_coins_three_with_krark_prompts_three_times() {
+fn flip_coins_three_with_krark_asks_once_for_all_three_pairs() {
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain);
     add_krark(&mut scenario, P0);
@@ -458,6 +462,7 @@ fn flip_coins_three_with_krark_prompts_three_times() {
         Effect::FlipCoins {
             flips: CoinFlipRun::Exactly {
                 count: QuantityExpr::Fixed { value: 3 },
+                call: Default::default(),
             },
             win_effect: None,
             lose_effect: None,
@@ -473,12 +478,16 @@ fn flip_coins_three_with_krark_prompts_three_times() {
     let mut total_coin_flips = 0;
     for _ in 0..30 {
         match result.waiting_for.clone() {
-            WaitingFor::CoinFlipKeepChoice { results, .. } => {
+            WaitingFor::CoinFlipKeepChoice { sets, .. } => {
                 prompts += 1;
-                assert_eq!(results.len(), 2, "each individual flip is doubled");
+                assert_eq!(
+                    sets.iter().map(Vec::len).collect::<Vec<_>>(),
+                    [2, 2, 2],
+                    "each individual flip is doubled"
+                );
                 result = runner
                     .act(GameAction::SelectCoinFlips {
-                        keep_indices: vec![0],
+                        keep_indices: vec![0; sets.len()],
                     })
                     .expect("SelectCoinFlips must succeed");
                 total_coin_flips += result
@@ -495,7 +504,7 @@ fn flip_coins_three_with_krark_prompts_three_times() {
         }
     }
 
-    assert_eq!(prompts, 3, "three independent flips => three keep prompts");
+    assert_eq!(prompts, 1, "three simultaneous flips => one keep prompt");
     assert_eq!(
         total_coin_flips, 3,
         "exactly one CoinFlipped per kept flip (three total)"
@@ -539,8 +548,9 @@ fn flip_until_lose_with_krark_resolves_via_per_flip_keep_choices() {
     let mut prompts = 0;
     for _ in 0..60 {
         match result.waiting_for.clone() {
-            WaitingFor::CoinFlipKeepChoice { results, .. } => {
+            WaitingFor::CoinFlipKeepChoice { sets, .. } => {
                 prompts += 1;
+                let results = only_coin_set(&sets);
                 assert_eq!(results.len(), 2);
                 // Keep the first flip; track whether it was a loss.
                 if results[0] {
@@ -603,6 +613,7 @@ fn flip_run_runner(
     }
     let spell = add_flip_spell(&mut scenario, effect);
     let mut runner = scenario.build();
+    runner.state_mut().rng_seed = seed;
     runner.state_mut().rng = GameRng::seed_from_u64(seed);
     (runner, spell)
 }
@@ -618,7 +629,7 @@ fn until_loss_rewards_wait_for_the_kept_loss() {
         let (mut runner, spell) = flip_run_runner(until_loss_gain_life(), Some(P0), seed);
         let start_life = life_of(&runner, P0);
         let (first, mut events) = cast_and_collect(&mut runner, spell);
-        let WaitingFor::CoinFlipKeepChoice { results, .. } = first.waiting_for.clone() else {
+        let WaitingFor::CoinFlipKeepChoice { sets, .. } = first.waiting_for.clone() else {
             panic!(
                 "expected the first keep prompt, got {:?}",
                 first.waiting_for
@@ -626,7 +637,7 @@ fn until_loss_rewards_wait_for_the_kept_loss() {
         };
         // Reach guard: keep a win at the first prompt, which needs a seed whose
         // first pair of flips holds one.
-        let Some(win_index) = results.iter().position(|won| *won) else {
+        let Some(win_index) = only_coin_set(&sets).iter().position(|won| *won) else {
             continue;
         };
         reached = true;
@@ -653,9 +664,9 @@ fn until_loss_rewards_wait_for_the_kept_loss() {
         let mut prompts = 1;
         for _ in 0..60 {
             match result.waiting_for.clone() {
-                WaitingFor::CoinFlipKeepChoice { results, .. } => {
+                WaitingFor::CoinFlipKeepChoice { sets, .. } => {
                     prompts += 1;
-                    let (index, won) = match results.iter().position(|won| !*won) {
+                    let (index, won) = match only_coin_set(&sets).iter().position(|won| !*won) {
                         Some(index) => (index, false),
                         None => (0, true),
                     };
@@ -738,7 +749,7 @@ fn opponents_thumb_does_not_double_an_until_loss_run() {
         let flips: Vec<(PlayerId, bool)> = events
             .iter()
             .filter_map(|e| match e {
-                GameEvent::CoinFlipped { player_id, won } => Some((*player_id, *won)),
+                GameEvent::CoinFlipped { player_id, won, .. } => Some((*player_id, *won)),
                 _ => None,
             })
             .collect();
@@ -893,11 +904,12 @@ fn every_kept_completion_reports_resolved_once() {
         WaitingFor::Priority { .. }
     ));
 
-    // (b) Three flips: only the final kept flip reports.
+    // (b) Three flips, one prompt: the run reports once.
     let (mut runner, spell) = flip_run_runner(
         Effect::FlipCoins {
             flips: CoinFlipRun::Exactly {
                 count: QuantityExpr::Fixed { value: 3 },
+                call: Default::default(),
             },
             win_effect: None,
             lose_effect: None,
@@ -909,9 +921,12 @@ fn every_kept_completion_reports_resolved_once() {
     let prompt = cast_and_resolve(&mut runner, spell);
     let steps = keep_first_until_done(&mut runner, spell, prompt);
     assert_eq!(
-        steps.iter().map(|step| step.markers).collect::<Vec<_>>(),
-        vec![0, 0, 1],
-        "three prompts; the marker comes with the third kept flip"
+        steps
+            .iter()
+            .map(|step| (step.kept_won.len(), step.markers))
+            .collect::<Vec<_>>(),
+        [(3, 1)],
+        "one prompt for three flips, and one marker"
     );
     assert!(matches!(
         runner.state().waiting_for,
@@ -927,7 +942,7 @@ fn every_kept_completion_reports_resolved_once() {
     for (index, step) in steps.iter().enumerate() {
         assert_eq!(
             step.kept_won,
-            index != last,
+            [index != last],
             "only the final kept flip is the loss (step {index})"
         );
         assert_eq!(
@@ -958,6 +973,8 @@ struct DowngradeCount {
     flip_coin_until_lose: usize,
     /// A coin-flip frame `kind` became `Single`, `FlipN` or `UntilLose`.
     frames: usize,
+    /// Flips beyond the first on the table, which an old build had not flipped yet.
+    unflipped: u64,
 }
 
 /// Test-local inverse of the persisted-boundary migration: rewrites a current-wire
@@ -1008,7 +1025,10 @@ fn downgrade_coin_flips_to_v7(wire: &mut serde_json::Value) -> DowngradeCount {
             return;
         };
         let legacy = if let Some(exactly) = kind.get("Exactly") {
-            match exactly["remaining"].as_u64() {
+            match exactly["remaining"]
+                .as_u64()
+                .map(|remaining| remaining + count.unflipped)
+            {
                 Some(0) => json!("Single"),
                 Some(remaining) => json!({ "FlipN": { "remaining": remaining } }),
                 None => return,
@@ -1019,6 +1039,8 @@ fn downgrade_coin_flips_to_v7(wire: &mut serde_json::Value) -> DowngradeCount {
             return;
         };
         *kind = legacy;
+        object.remove("bound_branches");
+        object.remove("branch_context");
         count.frames += 1;
     }
 
@@ -1030,13 +1052,18 @@ fn downgrade_coin_flips_to_v7(wire: &mut serde_json::Value) -> DowngradeCount {
                 }
             }
             Value::Object(object) => {
+                object.remove("coin_branches");
                 for key in ["effect", "replacement_effect"] {
                     if let Some(effect) = object.get_mut(key) {
                         downgrade_effect(effect, count);
                     }
                 }
                 downgrade_frame(object, count);
-                for child in object.values_mut() {
+                // A v7 journal held no frame commands, so its copies have no legacy shape.
+                for (_, child) in object
+                    .iter_mut()
+                    .filter(|(key, _)| *key != "resolved_rules_journal")
+                {
                     walk(child, count);
                 }
             }
@@ -1044,7 +1071,29 @@ fn downgrade_coin_flips_to_v7(wire: &mut serde_json::Value) -> DowngradeCount {
         }
     }
 
-    let mut count = DowngradeCount::default();
+    /// The old prompt held the coins of one flip as booleans.
+    fn downgrade_prompt(prompt: &mut Value) -> u64 {
+        if prompt["type"] != "CoinFlipKeepChoice" {
+            return 0;
+        }
+        let data = prompt["data"].as_object_mut().expect("the prompt has data");
+        let sets = data.remove("sets").expect("the current prompt has sets");
+        let sets = sets.as_array().expect("sets are a list");
+        let results = sets[0]
+            .as_array()
+            .expect("a set is a list")
+            .iter()
+            .map(|coin| json!(*coin == "Won"))
+            .collect();
+        data.insert("results".to_string(), Value::Array(results));
+        data.insert("keep_count".to_string(), json!(1));
+        sets.len() as u64 - 1
+    }
+
+    let mut count = DowngradeCount {
+        unflipped: downgrade_prompt(&mut wire["waiting_for"]),
+        ..DowngradeCount::default()
+    };
     walk(wire, &mut count);
     let object = wire
         .as_object_mut()
@@ -1070,8 +1119,19 @@ fn restore_wire(runner: &mut GameRunner, wire: serde_json::Value) {
     *runner.state_mut() = restored.into_game_state();
 }
 
+fn assert_legacy_coin_refused(wire: serde_json::Value) {
+    let error = serde_json::from_value::<ResolutionStateWire>(wire)
+        .expect_err("unbound legacy coin state must be refused")
+        .to_string();
+    assert!(
+        error.contains("RESTORE_INCOMPATIBLE_COIN_BRANCH_BINDINGS:"),
+        "{error}"
+    );
+}
+
 /// Cast `effect` under P0's Krark's Thumb, scanning seeds for a first keep prompt whose
-/// results satisfy `accept`. Returns the runner paused at that prompt.
+/// first flip satisfies `accept`. Returns the runner paused at that prompt, and that
+/// flip's coins.
 fn pause_at_first_keep(
     effect: &Effect,
     accept: impl Fn(&[bool]) -> bool,
@@ -1079,7 +1139,8 @@ fn pause_at_first_keep(
     for seed in 0..64u64 {
         let (mut runner, spell) = flip_run_runner(effect.clone(), Some(P0), seed);
         let result = cast_and_resolve(&mut runner, spell);
-        if let WaitingFor::CoinFlipKeepChoice { results, .. } = result.waiting_for {
+        if let WaitingFor::CoinFlipKeepChoice { sets, .. } = result.waiting_for {
+            let results = coin_sets(&sets).swap_remove(0);
             if accept(&results) {
                 return (runner, spell, results);
             }
@@ -1088,7 +1149,7 @@ fn pause_at_first_keep(
     panic!("some seed in 0..64 must open with an acceptable keep prompt");
 }
 
-/// Answer keep prompts with `keep` and pass priority until the stack is empty, starting
+/// Answer keep prompts, `keep` choosing the coin of each flip, and pass priority until the stack is empty, starting
 /// from the runner's current state. Returns every event and every kept result.
 fn drive_keeps(
     runner: &mut GameRunner,
@@ -1098,13 +1159,17 @@ fn drive_keeps(
     let mut kept = Vec::new();
     for _ in 0..60 {
         match runner.state().waiting_for.clone() {
-            WaitingFor::CoinFlipKeepChoice { results, .. } => {
-                let index = keep(&results);
-                kept.push(results[index]);
-                let result = runner
-                    .act(GameAction::SelectCoinFlips {
-                        keep_indices: vec![index],
+            WaitingFor::CoinFlipKeepChoice { sets, .. } => {
+                let keep_indices = coin_sets(&sets)
+                    .iter()
+                    .map(|coins| {
+                        let index = keep(coins);
+                        kept.push(coins[index]);
+                        index
                     })
+                    .collect();
+                let result = runner
+                    .act(GameAction::SelectCoinFlips { keep_indices })
                     .expect("SelectCoinFlips must succeed");
                 events.extend(result.events);
             }
@@ -1148,11 +1213,15 @@ fn assert_resting_at_priority(runner: &GameRunner) {
     assert!(runner.state().active_coin_flip_frame().is_none());
 }
 
-/// CR 705.1 + CR 614.1a: a save written before the coin-flip variants merged (a `FlipCoin`
-/// spell, Krark's `FlipCoins { count }` replacement and a `Single` frame) restores at the
-/// persisted boundary and finishes the paused flip.
+// Real cards: wire/persistence test (it asserts how saved state restores, not card behavior). A
+// 'flip a coin, if you win gain 2 life' spell paused at Krark's Thumb's first keep prompt refuses a
+// v7 Single-frame save; the current save completes paying once. Krark's Thumb ("If you would flip a
+// coin, instead flip two coins and ignore one.") is the printed card in play; the coin ability it
+// persists is made up (an Effect literal that gains 2 life on a win). Nearest printed card: Tavern
+// Swindler ("{T}, Pay 3 life: Flip a coin. If you win the flip, you gain 6 life."). An old Single
+// frame is refused; the current binding resumes and pays once.
 #[test]
-fn legacy_v7_single_flip_save_restores_and_completes() {
+fn legacy_v7_single_flip_save_is_refused_current_completes() {
     let effect = single_flip_with_win_life(2);
     let (mut runner, spell, results) =
         pause_at_first_keep(&effect, |results| results.contains(&true));
@@ -1207,25 +1276,32 @@ fn legacy_v7_single_flip_save_restores_and_completes() {
         "Krark's replacement count is rewritten: {rewrites:?}"
     );
     assert_eq!(rewrites.frames, 1, "the one coin-flip frame is rewritten");
+    let mut carriers = legacy.clone();
+    carriers
+        .as_object_mut()
+        .expect("the resolution wire is a JSON object")
+        .remove("resolved_rules_journal");
     assert!(
-        !legacy.to_string().contains("\"flips\""),
+        !carriers.to_string().contains("\"flips\""),
         "no current-shape run survives the downgrade"
     );
-    restore_wire(&mut runner, legacy);
-    assert!(
-        runner.state().active_coin_flip_frame().is_some(),
-        "the legacy `Single` frame restores as the prompt-owning frame"
-    );
-    keep_win(&mut runner);
+    assert_legacy_coin_refused(legacy);
 }
 
-/// CR 705.1 + CR 614.1a: a legacy `FlipN` frame with a `FlipCoins { count }` effect, paused at
-/// the first of three keeps, restores and drives the remaining two flips.
+// Real cards: wire/persistence test (it asserts how saved state restores, not card behavior). A
+// 'flip three coins' spell with no branches paused at Krark's Thumb's first keep prompt refuses a
+// v7 FlipN save; the current save completes three kept flips. Krark's Thumb ("If you would flip a
+// coin, instead flip two coins and ignore one.") is the printed card in play; the coin ability it
+// persists is made up (an Effect literal that flips three coins with no branches). Nearest printed
+// card: Flock of Rabid Sheep ("Flip X coins. For each flip you win, create a 2/2 green Sheep
+// creature token named Rabid Sheep."). An old bare FlipN frame is refused, while its current
+// payload completes.
 #[test]
-fn legacy_v7_flip_n_save_restores_and_completes() {
+fn legacy_v7_flip_n_save_is_refused_current_completes() {
     let effect = Effect::FlipCoins {
         flips: CoinFlipRun::Exactly {
             count: QuantityExpr::Fixed { value: 3 },
+            call: Default::default(),
         },
         win_effect: None,
         lose_effect: None,
@@ -1246,10 +1322,12 @@ fn legacy_v7_flip_n_save_restores_and_completes() {
         "the paused frame is a legacy `FlipN`"
     );
 
-    for (label, wire) in [("current", current), ("legacy", legacy)] {
+    assert_legacy_coin_refused(legacy);
+    {
+        let (label, wire) = ("current", current);
         restore_wire(&mut runner, wire);
         let (events, kept) = drive_keeps(&mut runner, |_| 0);
-        assert_eq!(kept.len(), 3, "{label}: three prompts in total");
+        assert_eq!(kept.len(), 3, "{label}: three kept flips");
         assert_eq!(
             count_coin_flipped(&events),
             3,
@@ -1260,10 +1338,16 @@ fn legacy_v7_flip_n_save_restores_and_completes() {
     }
 }
 
-/// CR 705.2: a legacy `UntilLose { wins_so_far: 0 }` frame with a `FlipCoinUntilLose` effect
-/// restores and runs to the kept loss.
+// Real cards: wire/persistence test (it asserts how saved state restores, not card behavior). A
+// 'flip until you lose, gain 1 life per win' spell paused at Krark's Thumb's first prompt (no wins
+// yet) refuses a v7 UntilLose save; the current save completes. Krark's Thumb ("If you would flip a
+// coin, instead flip two coins and ignore one.") is the printed card in play; the coin ability it
+// persists is made up (an Effect literal that flips until a loss and gains 1 life per win). Nearest
+// printed card: Crazed Firecat ("When this creature enters, flip a coin until you lose a flip. Put
+// a +1/+1 counter on this creature for each flip you won."). An old UntilLose frame is refused even
+// before any rewards are owed.
 #[test]
-fn legacy_v7_until_lose_frame_without_wins_restores() {
+fn legacy_v7_until_lose_frame_without_wins_is_refused() {
     let (mut runner, spell, _) = pause_at_first_keep(&until_loss_gain_life(), |_| true);
     let start_life = life_of(&runner, P0);
     let current = wire_json(&runner);
@@ -1280,7 +1364,9 @@ fn legacy_v7_until_lose_frame_without_wins_restores() {
         "the paused frame is a legacy `UntilLose` with no wins"
     );
 
-    for (label, wire) in [("current", current), ("legacy", legacy)] {
+    assert_legacy_coin_refused(legacy);
+    {
+        let (label, wire) = ("current", current);
         restore_wire(&mut runner, wire);
         let (events, kept) = drive_keeps(&mut runner, |_| 0);
         let kept_wins = kept.iter().filter(|won| **won).count() as i32;
@@ -1299,10 +1385,16 @@ fn legacy_v7_until_lose_frame_without_wins_restores() {
     }
 }
 
-/// CR 705.2 + CR 608.2c: a legacy `UntilLose { wins_so_far: n > 0 }` frame restores
-/// losslessly, so the rewards already owed are still paid after the kept loss.
+// Real cards: wire/persistence test (it asserts how saved state restores, not card behavior). The
+// until-lose life spell paused under Krark's Thumb after one kept win (reward owed) refuses a v7
+// save; the current save pays the owed and later rewards after the final loss. Krark's Thumb ("If
+// you would flip a coin, instead flip two coins and ignore one.") is the printed card in play; the
+// coin ability it persists is made up (an Effect literal that flips until a loss and gains 1 life
+// per win). Nearest printed card: Crazed Firecat ("When this creature enters, flip a coin until you
+// lose a flip. Put a +1/+1 counter on this creature for each flip you won."). An old UntilLose
+// frame with owed rewards is refused; current rewards survive.
 #[test]
-fn legacy_v7_until_lose_frame_with_owed_rewards_pays_them() {
+fn legacy_v7_until_lose_frame_with_owed_rewards_is_refused() {
     let (mut runner, spell, results) =
         pause_at_first_keep(&until_loss_gain_life(), |results| results.contains(&true));
     let start_life = life_of(&runner, P0);
@@ -1337,8 +1429,9 @@ fn legacy_v7_until_lose_frame_with_owed_rewards_pays_them() {
         "the paused frame is a legacy `UntilLose` owing one reward"
     );
 
-    let mut totals = Vec::new();
-    for (label, wire) in [("current", current), ("legacy", legacy)] {
+    assert_legacy_coin_refused(legacy);
+    {
+        let (label, wire) = ("current", current);
         restore_wire(&mut runner, wire);
         let (events, kept) = drive_keeps(&mut runner, |_| 0);
         let wins_after_restore = kept.iter().filter(|won| **won).count() as i32;
@@ -1370,12 +1463,7 @@ fn legacy_v7_until_lose_frame_with_owed_rewards_pays_them() {
         );
         assert_eq!(coin_run_markers(&events, spell), 1, "{label}");
         assert_resting_at_priority(&runner);
-        totals.push(delta);
     }
-    assert_eq!(
-        totals[0], totals[1],
-        "legacy and current saves pay the same total"
-    );
 }
 
 /// CR 705.2 + CR 707.2: a pre-merge save with no coin-flip frame at all (Mirror March's
@@ -1396,6 +1484,7 @@ fn legacy_v7_definitions_restore_and_play() {
             .with_subtypes(vec!["Bear"])
             .id();
         let mut runner = scenario.build();
+        runner.state_mut().rng_seed = seed;
         runner.state_mut().rng = GameRng::seed_from_u64(seed);
 
         let fresh_trigger = runner.state().objects[&march].trigger_definitions[0]

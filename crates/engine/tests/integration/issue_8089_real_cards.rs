@@ -1,6 +1,7 @@
 //! Production-path regressions for #8089's two reported copy cards.
 
 use engine::game::layers::flush_layers;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0};
 use engine::game::turns::execute_cleanup;
 use engine::game::zone_pipeline::{move_object_for_test, ZoneMoveRequest};
@@ -72,16 +73,16 @@ fn cephalid_facetaker_copy_expires_at_cleanup() {
     // the copy source is a 5/5, so 1/4 can only come from the exception.
     assert_eq!(
         (
-            runner.state().objects[&target].power,
-            runner.state().objects[&target].toughness
+            runner.state().objects[&target].power(Reader::Outside),
+            runner.state().objects[&target].toughness(Reader::Outside)
         ),
         (Some(5), Some(5)),
         "reach guard: the copied creature must really be a 5/5"
     );
     assert_eq!(
         (
-            runner.state().objects[&facetaker].power,
-            runner.state().objects[&facetaker].toughness
+            runner.state().objects[&facetaker].power(Reader::Outside),
+            runner.state().objects[&facetaker].toughness(Reader::Outside)
         ),
         (Some(1), Some(4)),
         "the live copy must take the exception's overridden 1/4, not the copied 5/5"
@@ -191,19 +192,19 @@ fn glasspool_mimic_copy_target_choice_does_not_survive_a_return_to_hand() {
     // copied Merfolk, missing both Shapeshifter and Rogue.
     let live_subtypes = &runner.state().objects[&mimic].card_types.subtypes;
     assert!(
-        live_subtypes.contains(&"Shapeshifter".to_string()),
+        live_subtypes.iter().any(|i| i == "Shapeshifter"),
         "expected Shapeshifter as its own subtype, got {live_subtypes:?}"
     );
     assert!(
-        live_subtypes.contains(&"Rogue".to_string()),
+        live_subtypes.iter().any(|i| i == "Rogue"),
         "expected Rogue as its own subtype, got {live_subtypes:?}"
     );
     assert!(
-        !live_subtypes.contains(&"Shapeshifter Rogue".to_string()),
+        !live_subtypes.iter().any(|i| i == "Shapeshifter Rogue"),
         "must not fabricate a single \"Shapeshifter Rogue\" subtype, got {live_subtypes:?}"
     );
     assert!(
-        live_subtypes.contains(&"Merfolk".to_string()),
+        live_subtypes.iter().any(|i| i == "Merfolk"),
         "CR 205.1b: the copy must retain the copied creature's own subtypes, got {live_subtypes:?}"
     );
 

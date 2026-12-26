@@ -1,6 +1,7 @@
-use crate::game::effects::add_target_replacement::ReplacementDurationExpiry;
 use crate::game::effects::choose_damage_source;
-use crate::game::quantity::resolve_quantity;
+use crate::game::game_object::ObjectIncarnationRefExt;
+use crate::game::quantity::resolve_quantity_with_targets;
+use crate::types::ability::{prevention_shield_is_refused, ReplacementDurationExpiry};
 use crate::types::ability::{
     CombatDamageScope, DamageTargetFilter, DamageTargetPlayerScope, Effect, EffectError,
     EffectKind, EffectScope, FilterProp, PreventionAmount, PreventionScope, ReplacementDefinition,
@@ -105,10 +106,14 @@ pub(crate) fn resolve_source_filter(
             }
         }
         TargetFilter::Typed(tf) => {
-            let has_chosen_ref = tf
-                .properties
-                .iter()
-                .any(|p| matches!(p, FilterProp::IsChosenColor));
+            let has_chosen_ref = tf.properties.iter().any(|p| {
+                matches!(
+                    p,
+                    FilterProp::IsChosenColor {
+                        chosen_by: crate::types::ability::ChosenColorBy::Source
+                    }
+                )
+            });
             if !has_chosen_ref {
                 return filter.clone();
             }
@@ -122,9 +127,14 @@ pub(crate) fn resolve_source_filter(
                 .get(&source_id)
                 .and_then(|obj| obj.current_chosen_color());
             let mut resolved = tf.clone();
-            resolved
-                .properties
-                .retain(|p| !matches!(p, FilterProp::IsChosenColor));
+            resolved.properties.retain(|p| {
+                !matches!(
+                    p,
+                    FilterProp::IsChosenColor {
+                        chosen_by: crate::types::ability::ChosenColorBy::Source
+                    }
+                )
+            });
             if let Some(color) = chosen_color {
                 resolved.properties.push(FilterProp::HasColor { color });
             }
@@ -235,6 +245,13 @@ fn untargeted_damage_filter(
         // the generic `is_context_ref()` catch-all (same ordering contract as
         // the `TrackedSet` carve-out above).
         TargetFilter::SelfRef => None,
+        // CR 608.2k + CR 120.1: an event-context recipient (e.g. `EventTarget`
+        // from a passive damage trigger) is an OBJECT referent, not a player.
+        // The generic `is_context_ref()` classification below would misroute it
+        // through `resolve_player_for_context_ref` to the object's controller;
+        // this arm must precede `is_context_ref()` (same ordering contract as
+        // `TrackedSet` and `SelfRef` above).
+        TargetFilter::EventTarget => None,
         filter if filter.is_context_ref() => {
             super::resolve_player_for_context_ref(state, ability, filter).map(player_damage_filter)
         }
@@ -274,6 +291,80 @@ fn typed_recipient_valid_card_filter(target: &TargetFilter) -> Option<TargetFilt
         filter if filter.is_context_ref() => None,
         filter => Some(filter.clone()),
     }
+}
+
+/// CR 615.5 + CR 614.16 + CR 700.1: simultaneous counters of one kind on
+/// one bound permanent form one placement for “one or more” replacements.
+/// Keep the amount dynamic so each prevention application supplies its own count.
+fn combine_simultaneous_counter_placement(rider: &mut ResolvedAbility) {
+    use crate::types::ability::{QuantityExpr, QuantityRef, RepeatForTiming};
+
+    if rider.repeat_timing != RepeatForTiming::SimultaneousInstances
+        || rider.child_links().next().is_some()
+        || rider.condition.is_some()
+        || rider.optional
+        || rider.optional_targeting
+        || rider.optional_for.is_some()
+        || rider.optional_player.is_some()
+        || rider.unless_pay.is_some()
+        || rider.modal.is_some()
+        || rider.repeat_until.is_some()
+        || rider.player_scope.is_some()
+        || rider.multi_target.is_some()
+        || rider.distribute.is_some()
+        || rider.distribution.is_some()
+    {
+        return;
+    }
+    let ([TargetRef::Object(id)], [pin]) = (
+        rider.targets.as_slice(),
+        rider.target_incarnations.as_slice(),
+    ) else {
+        return;
+    };
+    let Effect::PutCounter {
+        target: TargetFilter::ParentTarget,
+        count,
+        ..
+    } = &mut rider.effect
+    else {
+        return;
+    };
+    if pin.object_id != *id || !matches!(count, QuantityExpr::Fixed { value: 1 }) {
+        return;
+    }
+    if let Some(amount) = rider.repeat_for.take_if(|expr| {
+        matches!(
+            expr,
+            QuantityExpr::Ref {
+                qty: QuantityRef::EventContextAmount
+            }
+        )
+    }) {
+        *count = amount;
+    }
+}
+
+/// CR 616.1 + CR 615.5: shields of equal size on one host can have different riders.
+/// CR 400.2 + CR 400.7: capture the face-up resolving spell's name at installation,
+/// before its storage id can refer to a different object or a hidden card.
+fn prevention_shield_description(state: &GameState, ability: &ResolvedAbility) -> String {
+    ability
+        .source_ref(state)
+        .filter(|source| {
+            state.resolving_stack_object == Some(*source)
+                && source.is_current(state)
+                && crate::game::stack::resolving_spell_is_still_on_the_stack(
+                    state,
+                    source.object_id,
+                )
+        })
+        .and_then(|source| state.objects.get(&source.object_id))
+        .filter(|spell| !spell.face_down && !spell.name.is_empty())
+        .map_or_else(
+            || "Prevent damage".to_string(),
+            |spell| format!("Prevent damage with {}", spell.name),
+        )
 }
 
 /// CR 615 + CR 611.2a: Prevent damage — creates a prevention shield.
@@ -341,7 +432,7 @@ pub fn resolve(
     // `extract_target_filter_from_effect` (the same predicate that mints the
     // target slot), so this can never disagree with targeting.
     let declared_recipient =
-        crate::game::triggers::extract_target_filter_from_effect(&ability.effect).is_some();
+        crate::types::ability::extract_target_filter_from_effect(&ability.effect).is_some();
 
     // CR 608.2c + CR 611.2c + CR 615.11 (issue #6682): resolve any
     // `TrackedSet` sentinel in the recipient/source filters to a CONCRETE
@@ -410,22 +501,24 @@ pub fn resolve(
         )
     );
 
-    // CR 615.11: A dynamic prevention amount is resolved to a concrete depletion
-    // count at effect-resolution time; the Next(n) shield itself is always static.
+    // CR 615.7 + CR 107.3a + CR 602.2b + CR 107.3i: the shield size is the
+    // announced value of X, snapshotted at effect resolution. `chosen_x` is the
+    // object's single X channel (`ability_utils::publish_announced_x`);
+    // `resolve_quantity_with_targets` is the resolver that reads it — the bare
+    // `resolve_quantity` passes `chosen_x = None` and would resolve "X" to 0.
     let amount = match amount_dynamic {
         Some(expr) => {
-            let n = resolve_quantity(state, &expr, ability.controller, ability.source_id);
+            let n = resolve_quantity_with_targets(state, &expr, ability);
             PreventionAmount::Next(u32::try_from(n.max(0)).unwrap_or(0))
         }
         None => amount,
     };
 
-    // Build the prevention shield replacement definition.
     // Note: valid_card is NOT set here — targeted shields scope via placement on the target
     // object, and global shields (pending_damage_replacements) must match any damage event.
     let mut shield = ReplacementDefinition::new(ReplacementEvent::DamageDone)
         .prevention_shield(amount)
-        .description("Prevent damage".to_string());
+        .description(prevention_shield_description(state, ability));
 
     // CR 615.1a + CR 615.3 + CR 614.1a: A one-shot "the next time [target
     // creature] would deal damage this turn, prevent that damage" shield (Awe
@@ -487,13 +580,9 @@ pub fn resolve(
             prevention_duration.as_ref().or(ability.duration.as_ref())
         )));
     }
-    let expiry = match crate::game::effects::add_target_replacement::expiry_from_duration(
-        prevention_duration.as_ref(),
-    ) {
+    let expiry = match crate::types::ability::expiry_from_duration(prevention_duration.as_ref()) {
         ReplacementDurationExpiry::Unstated => {
-            crate::game::effects::add_target_replacement::expiry_from_duration(
-                ability.duration.as_ref(),
-            )
+            crate::types::ability::expiry_from_duration(ability.duration.as_ref())
         }
         expiry => expiry,
     };
@@ -546,11 +635,11 @@ pub fn resolve(
                         Box::new(ability.clone()),
                         state,
                     ));
-                    state.waiting_for = WaitingFor::DamageSourceChoice {
+                    state.set_waiting_for(WaitingFor::DamageSourceChoice {
                         player: ability.controller,
                         source_filter: prompt_filter,
                         options,
-                    };
+                    });
                     events.push(GameEvent::EffectResolved {
                         kind: EffectKind::PreventDamage,
                         source_id: ability.source_id,
@@ -584,22 +673,37 @@ pub fn resolve(
         shield = shield.combat_scope(CombatDamageScope::CombatOnly);
     }
 
-    // CR 608.2c: When the shield is bound to a parent's chosen object target
-    // (Gatta and Luzzu's `ParentTarget` referencing the chosen creature), we
-    // host on the object itself and scope via `valid_card: SelfRef` — the
-    // player-scoped `untargeted_damage_filter` below resolves `ParentTarget`
-    // to the controller, which would mis-scope an object-shield as a
-    // player-shield. Skip the player-filter inference in that case.
-    let host_on_parent_target_object = matches!(target, TargetFilter::ParentTarget)
+    // CR 608.2c + CR 608.2k + CR 120.1: When the shield is bound to a parent's
+    // chosen object target (Gatta and Luzzu's `ParentTarget` referencing the chosen
+    // creature) or an event-context recipient (`EventTarget` referencing the damaged
+    // creature in a passive damage trigger), resolve the concrete target now while
+    // the event context is live, host on the object itself, and scope via
+    // `valid_card: SelfRef` — the player-scoped `untargeted_damage_filter` below
+    // resolves context refs to their controller, which would mis-scope an
+    // object-shield as a player-shield. Skip the player-filter inference in those cases.
+    let event_context_target = if matches!(target, TargetFilter::EventTarget) {
+        crate::game::targeting::resolve_event_referent_permanents_for(state, ability, &target)
+            .into_iter()
+            .next()
+            .map(TargetRef::Object)
+    } else {
+        None
+    };
+    let host_on_context_target_object = (matches!(target, TargetFilter::ParentTarget)
         && ability
             .targets
             .iter()
-            .any(|t| matches!(t, TargetRef::Object(_)));
+            .any(|t| matches!(t, TargetRef::Object(_))))
+        || (matches!(target, TargetFilter::EventTarget)
+            && matches!(event_context_target, Some(TargetRef::Object(_))));
 
     // CR 115.1: a declared recipient is scoped by where the shield is installed
     // (the chosen object's host, or the chosen player's filter below), never by
     // the recipient's type filter, which would shield every matching object.
-    if !host_on_parent_target_object && !declared_recipient {
+    if !host_on_context_target_object
+        && !declared_recipient
+        && !matches!(target, TargetFilter::EventTarget)
+    {
         if let Some(filter) = untargeted_damage_filter(state, ability, &target) {
             shield = shield.damage_target_filter(filter);
         } else if let Some(recipient_filter) = typed_recipient_valid_card_filter(&target) {
@@ -649,12 +753,11 @@ pub fn resolve(
     // capture an independent chosen mode.
     //
     // The rider is installed via the SAME `runtime_execute` slot as every other
-    // prevention rider — the resolution-time `ResolvedAbility` payload. The
+    // prevention rider — a handle naming the resolution-time `ResolvedAbility`
+    // payload in `GameState::replacement_continuations`. The
     // applier resolves `EventContextAmount` in the rider against
     // `last_effect_count` (stamped with the prevented amount at apply time), so
-    // no parse-time template reconstruction is needed; the whole sub-ability is
-    // cloned verbatim, preserving every field the canonical
-    // `build_resolved_from_def` converter round-trips.
+    // no parse-time template reconstruction is needed.
     if let Some(sub_ability) = &ability.sub_ability {
         if sub_ability.sub_link == SubAbilityLink::ContinuationStep {
             let mut rider = sub_ability.as_ref().clone();
@@ -666,7 +769,12 @@ pub fn resolve(
             // to a concrete object when the shield is created so the shield does not depend on
             // a live SOURCE — the same independence, applied here to the parent's referent).
             crate::game::effects::bind_detached_continuation_to_parent(state, ability, &mut rider);
-            shield = shield.runtime_execute(rider);
+            combine_simultaneous_counter_placement(&mut rider);
+            // CR 615.5: install once, before any hosting branch, so every hosted clone of the
+            // shield names the same continuation; a path that hosts nothing leaves the entry
+            // unnamed.
+            let id = state.install_replacement_continuation(rider);
+            shield = shield.runtime_execute(id);
         }
     }
 
@@ -689,14 +797,31 @@ pub fn resolve(
     //
     // CR 115.10a: a mass (`All`) shield never hosts on inherited targets — its
     // population is matched as each damage event happens, not chosen.
+    // CR 608.2k + CR 120.1: concrete recipient targets to host on — declared targets,
+    // inherited parent targets, or the active event's referent.
+    let targets_to_host: Vec<TargetRef> = if matches!(target, TargetFilter::EventTarget) {
+        event_context_target.into_iter().collect()
+    } else if !ability.targets.is_empty() {
+        ability.live_object_targets(state)
+    } else {
+        Vec::new()
+    };
+
     let host_on_targets = !source_scoped_prevent
-        && !ability.targets.is_empty()
-        && (!target.is_context_ref() || matches!(target, TargetFilter::ParentTarget))
+        && !targets_to_host.is_empty()
+        && (!target.is_context_ref()
+            || matches!(
+                target,
+                TargetFilter::ParentTarget | TargetFilter::EventTarget
+            ))
         && recipient_scope == EffectScope::Single;
     if host_on_targets {
-        for selected_target in &ability.targets {
+        for selected_target in &targets_to_host {
             match selected_target {
                 TargetRef::Object(obj_id) => {
+                    if !ability.target_pin_is_current(*obj_id, state) {
+                        continue;
+                    }
                     // CR 614.1a: When the shield is hosted on a specific object,
                     // scope it via `valid_card: SelfRef` so it only fires on
                     // damage to its host — not damage to any object on the
@@ -708,6 +833,14 @@ pub fn resolve(
                         object_shield.valid_card = Some(TargetFilter::SelfRef);
                     }
                     if let Some(obj) = state.objects.get_mut(obj_id) {
+                        // CR 400.7 + CR 615.1: the object keeps its id across a
+                        // zone change but bumps its incarnation, so a blinked
+                        // creature is a new object with no memory of the
+                        // departed one's shield. Stamp the host's incarnation on
+                        // the shield at install time so the match-time gate in
+                        // `game::replacement::object_replacement_candidate_applies`
+                        // refuses to apply this shield to a later incarnation.
+                        object_shield.target_recipient_incarnation = Some(obj.incarnation);
                         // CR 611.2c + CR 613.1: install through the one
                         // resolution-install authority so the CR 613.1 layer reseed
                         // CARRIES this shield instead of wiping it. A prevention
@@ -733,8 +866,9 @@ pub fn resolve(
                 }
             }
         }
-    } else if declared_recipient {
-        // CR 115.6: "up to" a number of targets with zero chosen leaves nothing to
+    } else if declared_recipient || matches!(target, TargetFilter::EventTarget) {
+        // CR 115.6 + CR 608.2b: "up to" a number of targets with zero chosen or
+        // an event-context recipient with no legal referent leaves nothing to
         // affect, so no shield is installed (an untargeted shield here would
         // prevent damage to every matching object).
     } else if ability.self_ref_binding(state).is_none()
@@ -792,49 +926,10 @@ pub fn resolve(
     Ok(())
 }
 
-/// CR 611.2a + CR 615: does the prevention-shield seam refuse this stated
-/// lifetime? THE authority for that question, shared by two consumers:
-///
-/// * `resolve` above, which turns a refusal into a hard `EffectError` rather
-///   than a successful no-op; and
-/// * `parser::oracle::demote_unenforceable_replacement_lifetimes`, the
-///   post-lowering honesty net, which demotes a refused line to
-///   `Effect::Unimplemented` so no card reports the shape as supported.
-///
-/// The fallback order mirrors `resolve`'s exactly — the clause's own
-/// `prevention_duration` first, the resolving ability's duration only when the
-/// clause states none — so the net and the install seam cannot disagree about
-/// which shape is supported.
-///
-/// Both refused classes are genuinely unenforceable HERE, for different
-/// reasons: `Unsupported` has no expiry stamp at all, and `GateControlled`
-/// promises a runtime applicability gate that only the bare untap-prevention
-/// rider carries (`add_target_replacement::stamp_for_as_long_as_controlled_gate`)
-/// — a prevention shield has no such gate, so it would install with no lifetime
-/// the engine can end.
-///
-/// Reachable, measured over the parsed corpus: Old Fat Spider Can't See Me
-/// chapter II states "for as long as this Saga remains on the battlefield" on a
-/// prevention clause, which lands in the refused set. Before this guard it
-/// resolved successfully and installed nothing.
-pub(crate) fn prevention_shield_is_refused(
-    prevention_duration: Option<&crate::types::ability::Duration>,
-    ability_duration: Option<&crate::types::ability::Duration>,
-) -> bool {
-    use crate::game::effects::add_target_replacement::expiry_from_duration;
-    let effective = match expiry_from_duration(prevention_duration) {
-        ReplacementDurationExpiry::Unstated => expiry_from_duration(ability_duration),
-        stated => stated,
-    };
-    matches!(
-        effective,
-        ReplacementDurationExpiry::GateControlled | ReplacementDurationExpiry::Unsupported
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::object_reads::Reader;
     use crate::game::{effects::deal_damage, zones::create_object};
     use crate::types::ability::{
         PreventionAmount, PtValue, QuantityExpr, QuantityRef, ShieldKind, TypedFilter,
@@ -853,12 +948,17 @@ mod tests {
         scope: PreventionScope,
         targets: Vec<TargetRef>,
     ) -> ResolvedAbility {
+        let recipient_scope = if targets.is_empty() {
+            EffectScope::All
+        } else {
+            EffectScope::Single
+        };
         ResolvedAbility::new(
             Effect::PreventDamage {
                 amount,
                 amount_dynamic: None,
                 target: TargetFilter::Any,
-                recipient_scope: EffectScope::Single,
+                recipient_scope,
                 scope,
                 damage_source_filter: None,
                 prevention_duration: None,
@@ -867,6 +967,50 @@ mod tests {
             source,
             PlayerId(0),
         )
+    }
+
+    #[test]
+    fn shield_description_only_names_the_public_resolving_spell() {
+        use crate::game::scenario::{GameScenario, P0, P1};
+        use crate::types::phase::Phase;
+
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_creature(P1, "Grizzly Bears", 2, 2);
+        let spell = scenario.add_spell_to_hand_from_oracle(P0, "New Way Forward", true,
+            "The next time a source of your choice would deal damage to you this turn, prevent that damage. When damage is prevented this way, New Way Forward deals that much damage to that source's controller and you draw that many cards.").id();
+        let mut runner = scenario.build();
+        runner.cast(spell).resolve();
+        let state = runner.state();
+        assert!(matches!(
+            state.waiting_for,
+            WaitingFor::DamageSourceChoice { player: P0, .. }
+        ));
+        let ability = state
+            .resolving_stack_entry
+            .as_ref()
+            .unwrap()
+            .ability()
+            .unwrap();
+        assert_eq!(
+            prevention_shield_description(state, ability),
+            "Prevent damage with New Way Forward"
+        );
+
+        // CR 400.2 + CR 400.7: neither a hidden face nor a later incarnation
+        // can supply the name, even with the same storage id and zone.
+        let mut hidden = state.clone();
+        hidden.objects.get_mut(&spell).unwrap().face_down = true;
+        assert_eq!(
+            prevention_shield_description(&hidden, ability),
+            "Prevent damage"
+        );
+        let mut later = state.clone();
+        later.objects.get_mut(&spell).unwrap().bump_incarnation();
+        assert_eq!(
+            prevention_shield_description(&later, ability),
+            "Prevent damage"
+        );
     }
 
     /// CR 113.7a + CR 611.2a (issue #8485): an UNTARGETED (source-scoped)
@@ -1006,7 +1150,7 @@ mod tests {
                 amount: PreventionAmount::Next(1),
                 amount_dynamic: Some(QuantityExpr::Fixed { value: 4 }),
                 target: TargetFilter::Any,
-                recipient_scope: EffectScope::Single,
+                recipient_scope: EffectScope::All,
                 scope: PreventionScope::AllDamage,
                 damage_source_filter: None,
                 prevention_duration: None,
@@ -1034,6 +1178,64 @@ mod tests {
             state.pending_damage_replacements[0].source_object,
             Some(source)
         );
+    }
+
+    #[test]
+    fn dynamic_variable_x_amount_uses_announced_chosen_x() {
+        // CR 107.3a + CR 615.7: the announced X of a counted prevention clause
+        // must size the shield. `resolve_quantity_with_targets` reads the
+        // resolving ability's `chosen_x`; the bare `resolve_quantity` passed
+        // `chosen_x = None` and resolved "X" to 0.
+        for (chosen_x, expected) in [(3u32, 3u32), (0u32, 0u32)] {
+            let mut state = GameState::new_two_player(42);
+            let source = create_object(
+                &mut state,
+                CardId(1),
+                PlayerId(0),
+                "Alabaster Potion".to_string(),
+                Zone::Battlefield,
+            );
+
+            let mut ability = ResolvedAbility::new(
+                Effect::PreventDamage {
+                    amount: PreventionAmount::Next(1),
+                    amount_dynamic: Some(QuantityExpr::Ref {
+                        qty: QuantityRef::Variable {
+                            name: "X".to_string(),
+                        },
+                    }),
+                    target: TargetFilter::Any,
+                    recipient_scope: EffectScope::All,
+                    scope: PreventionScope::AllDamage,
+                    damage_source_filter: None,
+                    prevention_duration: None,
+                },
+                vec![],
+                source,
+                PlayerId(0),
+            );
+            ability.chosen_x = Some(chosen_x);
+            let mut events = Vec::new();
+            resolve(&mut state, &ability, &mut events).unwrap();
+
+            // Reach guard: the dynamic branch installed exactly one shield,
+            // anchored to the resolving source.
+            assert_eq!(state.pending_damage_replacements.len(), 1);
+            assert_eq!(
+                state.pending_damage_replacements[0].source_object,
+                Some(source)
+            );
+            assert!(
+                matches!(
+                    state.pending_damage_replacements[0].shield_kind,
+                    ShieldKind::Prevention {
+                        amount: PreventionAmount::Next(n)
+                    } if n == expected
+                ),
+                "chosen_x {chosen_x} should install a Next({expected}) shield, got {:?}",
+                state.pending_damage_replacements[0].shield_kind
+            );
+        }
     }
 
     #[test]
@@ -1595,6 +1797,7 @@ mod tests {
 
         let mut token = ResolvedAbility::new(
             Effect::Token {
+                enters_blocking: None,
                 name: "Inkling".to_string(),
                 power: PtValue::Fixed(2),
                 toughness: PtValue::Fixed(1),
@@ -1606,9 +1809,12 @@ mod tests {
                 owner: TargetFilter::Controller,
                 attach_to: None,
                 enters_attacking: false,
+                attack_destination:
+                    crate::types::ability::TokenAttackDestination::ControllerChooses,
                 supertypes: vec![],
                 static_abilities: vec![],
                 enter_with_counters: vec![],
+                additional_members: Vec::new(),
             },
             vec![],
             shield_source,
@@ -1636,25 +1842,51 @@ mod tests {
             target: TargetRef::Player(PlayerId(0)),
             amount: 3,
             is_combat: true,
+            source_name: None,
+            source_incarnation: None,
             applied: std::collections::HashSet::new(),
         };
-        let (survivors, tally) = crate::game::replacement::replace_combat_damage_batch(
+        let mut pass =
+            crate::game::replacement::CombatDamageReplacementPass::new(&state, [proposed]);
+        let outcome = crate::game::replacement::replace_combat_damage_batch(
             &mut state,
             &mut events,
-            vec![proposed],
+            &mut pass,
+            None,
         );
-        assert_eq!(survivors, vec![None], "all 3 combat damage prevented");
+        assert!(matches!(
+            outcome,
+            crate::game::replacement::CombatDamageReplacementOutcome::Complete
+        ));
+        let tally = pass.tally;
+        assert_eq!(
+            crate::game::replacement::settled_survivors(pass.resolved),
+            vec![None],
+            "all 3 combat damage prevented"
+        );
         // CR 615.7: the shield aggregated 3 prevented damage.
-        let total: i32 = tally.values().sum();
+        let total: i32 = tally.values().map(|prevented| prevented.amount).sum();
         assert_eq!(total, 3);
 
+        // CR 615.13: the aggregate is keyed by (shield, recipient), and this
+        // batch has exactly one of each, so it is a single entry. Pin that
+        // structurally: the tally is a `HashMap`, so were a regression ever to
+        // split this across several entries, the `.next()` below would silently
+        // pick a nondeterministic one instead of failing.
+        assert_eq!(tally.len(), 1, "one shield, one recipient, one entry");
         // CR 615.5: fire the rider once against the aggregate prevented amount.
-        let (rid, &prevented) = tally.iter().next().unwrap();
-        let runtime = state.pending_damage_replacements[rid.index()]
-            .runtime_execute
-            .clone()
+        let ((rid, recipient), prevented) = tally.iter().next().unwrap();
+        // CR 120.3: the aggregate names the recipient it was prevented for.
+        assert_eq!(*recipient, TargetRef::Player(PlayerId(0)));
+        let runtime = state
+            .replacement_rider(
+                &state.pending_damage_replacements
+                    [usize::try_from(rid.index()).expect("test shield index fits usize")],
+            )
+            .cloned()
+            .map(Box::new)
             .unwrap();
-        state.last_effect_count = Some(prevented);
+        state.last_effect_count = Some(prevented.amount);
         state.install_ready_continuation(
             crate::types::ability::PostReplacementContinuation::Resolved(runtime),
         );
@@ -1790,8 +2022,8 @@ mod tests {
         for id in [gideon, bystander] {
             let obj = state.objects.get_mut(&id).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.power = Some(6);
-            obj.toughness = Some(6);
+            obj.set_power(Some(6));
+            obj.set_toughness(Some(6));
         }
 
         let ability = ResolvedAbility::new(
@@ -1976,7 +2208,14 @@ mod tests {
             creature_result,
             deal_damage::DamageResult::Applied(2)
         ));
-        assert_eq!(state.objects.get(&creature).unwrap().damage_marked, 2);
+        assert_eq!(
+            state
+                .objects
+                .get(&creature)
+                .unwrap()
+                .damage_marked(Reader::Outside),
+            2
+        );
     }
 
     #[test]
@@ -2112,7 +2351,14 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(bear_result, deal_damage::DamageResult::Applied(2)));
-        assert_eq!(state.objects.get(&bear).unwrap().damage_marked, 2);
+        assert_eq!(
+            state
+                .objects
+                .get(&bear)
+                .unwrap()
+                .damage_marked(Reader::Outside),
+            2
+        );
     }
 
     /// CR 608.2c + CR 611.2c + CR 615.11 (issue #6682): A `TrackedSet(0)`
@@ -2279,7 +2525,8 @@ mod tests {
         {
             let obj = state.objects.get_mut(&countered).unwrap();
             obj.card_types.core_types = vec![CoreType::Creature];
-            obj.counters.insert(CounterType::Plus1Plus1, 1);
+            obj.counters_mut(Reader::Outside)
+                .insert(CounterType::Plus1Plus1, 1);
         }
         let uncountered = create_object(
             &mut state,
@@ -2334,13 +2581,13 @@ mod tests {
             .objects
             .get_mut(&uncountered)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Plus1Plus1, 1);
         state
             .objects
             .get_mut(&countered)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .remove(&CounterType::Plus1Plus1);
 
         let attacker = create_object(
@@ -2636,7 +2883,11 @@ mod tests {
         // Shield must still exist and still be unconsumed — every fire was
         // absorbed without depleting the host's replacement_definitions.
         let host = state.objects.get(&target_creature).unwrap();
-        assert_eq!(host.damage_marked, 0, "no damage should have been marked");
+        assert_eq!(
+            host.damage_marked(Reader::Outside),
+            0,
+            "no damage should have been marked"
+        );
         assert_eq!(
             host.replacement_definitions.len(),
             1,
@@ -3228,9 +3479,8 @@ mod tests {
             resolve(&mut state, &ability, &mut events).unwrap();
 
             let shield = &state.objects[&a].replacement_definitions[0];
-            let rider = shield
-                .runtime_execute
-                .as_ref()
+            let rider = state
+                .replacement_rider(shield)
                 .expect("the rider must install as runtime_execute");
             assert_eq!(
                 rider.targets,
@@ -3287,9 +3537,8 @@ mod tests {
             resolve(&mut state, &ability, &mut events).unwrap();
 
             let shield = &state.objects[&a].replacement_definitions[0];
-            let rider = shield
-                .runtime_execute
-                .as_ref()
+            let rider = state
+                .replacement_rider(shield)
                 .expect("the rider must install as runtime_execute");
             assert_eq!(
                 rider.targets,
@@ -3297,6 +3546,73 @@ mod tests {
                 "a two-target parent binds the rider to the WHOLE selected snapshot"
             );
         }
+    }
+
+    /// CR 615.5: a two-target prevention installs its `ContinuationStep` rider once,
+    /// before any hosting branch, so both hosted shields name the same continuation
+    /// and the arena grows by exactly one entry.
+    #[test]
+    fn continuation_rider_installs_once_for_every_hosted_shield() {
+        let mut state = GameState::new_two_player(42);
+        let source = create_object(
+            &mut state,
+            CardId(1),
+            PlayerId(0),
+            "Test Source".into(),
+            Zone::Battlefield,
+        );
+        let a = create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(0),
+            "Bear A".into(),
+            Zone::Battlefield,
+        );
+        let b = create_object(
+            &mut state,
+            CardId(3),
+            PlayerId(0),
+            "Bear B".into(),
+            Zone::Battlefield,
+        );
+        let ability = ResolvedAbility::new(
+            Effect::PreventDamage {
+                amount: PreventionAmount::All,
+                amount_dynamic: None,
+                target: TargetFilter::ParentTarget,
+                recipient_scope: EffectScope::Single,
+                scope: PreventionScope::AllDamage,
+                damage_source_filter: None,
+                prevention_duration: None,
+            },
+            vec![TargetRef::Object(a), TargetRef::Object(b)],
+            source,
+            PlayerId(0),
+        )
+        .sub_ability(put_counter_parent_target_rider(source));
+        let arena_before = state.replacement_continuations.len();
+        let mut events = Vec::new();
+        resolve(&mut state, &ability, &mut events).unwrap();
+
+        let handle_of = |id: ObjectId| {
+            let defs = &state.objects[&id].replacement_definitions;
+            assert_eq!(defs.len(), 1, "reach guard: {id:?} hosts one shield");
+            defs[0].runtime_execute
+        };
+        let (handle_a, handle_b) = (handle_of(a), handle_of(b));
+        assert!(
+            handle_a.is_some(),
+            "reach guard: the hosted shield names its rider"
+        );
+        assert_eq!(
+            handle_a, handle_b,
+            "both hosted clones of the shield name the one installed continuation"
+        );
+        assert_eq!(
+            state.replacement_continuations.len(),
+            arena_before + 1,
+            "the rider is installed once per resolution, not once per host"
+        );
     }
 
     /// #8777 (H-4b, MG2): the gate and the binding fire identically across the
@@ -3353,9 +3669,8 @@ mod tests {
         resolve(&mut state, &ability, &mut events).unwrap();
 
         let shield = &state.objects[&a].replacement_definitions[0];
-        let rider = shield
-            .runtime_execute
-            .as_ref()
+        let rider = state
+            .replacement_rider(shield)
             .expect("the ParentTargetSlot rider must install as runtime_execute");
         assert_eq!(
             rider.targets,
@@ -3420,9 +3735,9 @@ mod tests {
             "reach guard: the rider must still install as runtime_execute"
         );
         assert!(
-            shield.runtime_execute.as_ref().unwrap().targets.is_empty(),
+            state.replacement_rider(shield).unwrap().targets.is_empty(),
             "a rider with no parent anaphor must keep an EMPTY targets vector, got {:?}",
-            shield.runtime_execute.as_ref().unwrap().targets
+            state.replacement_rider(shield).unwrap().targets
         );
     }
 
@@ -3466,9 +3781,9 @@ mod tests {
         let mut events = Vec::new();
         resolve(&mut state, &ability, &mut events).unwrap();
 
-        let rider = state.objects[&a].replacement_definitions[0]
-            .runtime_execute
-            .clone()
+        let rider = state
+            .replacement_rider(&state.objects[&a].replacement_definitions[0])
+            .cloned()
             .expect("the rider must install as runtime_execute");
         assert!(
             !rider.pinned_object_targets_all_stale(&state),
@@ -3519,7 +3834,7 @@ mod tests {
         let sacrifice_rider = ResolvedAbility::new(
             Effect::Sacrifice {
                 target: TargetFilter::ParentTarget,
-                count: crate::types::ability::QuantityExpr::Fixed { value: 1 },
+                count: crate::types::ability::QuantityExpr::Fixed { value: 1 }.into(),
                 min_count: 0,
             },
             vec![],
@@ -3571,9 +3886,8 @@ mod tests {
             .pending_damage_replacements
             .last()
             .expect("reach guard 1: the shield must be installed");
-        let rider = shield
-            .runtime_execute
-            .as_ref()
+        let rider = state
+            .replacement_rider(shield)
             .expect("reach guard 1: the rider must install as runtime_execute");
 
         // Reach guard 2: the gate DID fire — the empty result below is the
@@ -3635,9 +3949,8 @@ mod tests {
             .sub_ability(put_counter_parent_target_rider(source2));
             let mut events2 = Vec::new();
             resolve(&mut state2, &ability2, &mut events2).unwrap();
-            let rider2 = state2.objects[&a].replacement_definitions[0]
-                .runtime_execute
-                .as_ref()
+            let rider2 = state2
+                .replacement_rider(&state2.objects[&a].replacement_definitions[0])
                 .unwrap();
             assert_eq!(
                 rider2.targets,
@@ -4133,8 +4446,8 @@ mod tests {
         {
             let obj = state.objects.get_mut(&host).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.power = Some(2);
-            obj.toughness = Some(2);
+            obj.set_power(Some(2));
+            obj.set_toughness(Some(2));
         }
         let source = create_object(
             &mut state,
@@ -4178,7 +4491,7 @@ mod tests {
             source,
             PlayerId(0),
             TargetFilter::Any,
-            EffectScope::Single,
+            EffectScope::All,
             None,
             PreventionAmount::Next(1),
         );
@@ -4231,7 +4544,8 @@ mod tests {
         .expect("submit the CR 616.1 replacement choice");
 
         assert_eq!(
-            state.objects[&host].damage_marked, 0,
+            state.objects[&host].damage_marked(Reader::Outside),
+            0,
             "the damage is prevented"
         );
         // CR 614.5: exactly ONE of the two shields absorbs the event — compared by
@@ -4295,8 +4609,8 @@ mod tests {
             {
                 let obj = state.objects.get_mut(&host).unwrap();
                 obj.card_types.core_types.push(CoreType::Creature);
-                obj.power = Some(2);
-                obj.toughness = Some(2);
+                obj.set_power(Some(2));
+                obj.set_toughness(Some(2));
             }
             let shield_source = create_object(
                 &mut state,
@@ -4335,7 +4649,7 @@ mod tests {
                 shield_source,
                 PlayerId(0),
                 TargetFilter::Any,
-                EffectScope::Single,
+                EffectScope::All,
                 None,
                 PreventionAmount::Next(1),
             );

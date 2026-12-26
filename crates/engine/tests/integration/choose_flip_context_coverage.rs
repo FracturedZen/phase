@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::parser::parse_oracle_text;
 use engine::types::ability::{
-    ChoiceType, CoinFlipRun, Effect, ForwardedResultContext, QuantityExpr,
+    ChoiceType, CoinFlipRun, Effect, ForwardedResultContext, QuantityExpr, TargetRef,
 };
 use engine::types::actions::GameAction;
 use engine::types::events::GameEvent;
@@ -17,6 +17,8 @@ use engine::types::player::PlayerId;
 use engine::types::resolution::{FlipBranchContext, PendingCoinFlipKind, ResolutionStateWire};
 use engine::types::zones::Zone;
 use rand::Rng;
+
+use crate::support::coin_sets;
 
 const P2: PlayerId = PlayerId(2);
 const KRARK: &str = "If you would flip a coin, instead flip two coins and ignore one.";
@@ -161,16 +163,16 @@ impl Game {
         let seed = seed_for(outcomes);
         let state = self.runner.state_mut();
         state.rng_seed = seed;
-        state.rng_word_pos = 0;
         state.rng = GameRng::seed_from_u64(seed);
     }
 
     fn keep(&mut self, won: bool, kind: PendingCoinFlipKind, chosen: &[PlayerId]) {
-        let WaitingFor::CoinFlipKeepChoice {
-            player,
-            results,
-            keep_count,
-        } = &self.runner.state().waiting_for
+        self.keep_each(&[won], kind, chosen);
+    }
+
+    /// Answer one keep prompt that offers a mixed pair for each flip in `won`.
+    fn keep_each(&mut self, won: &[bool], kind: PendingCoinFlipKind, chosen: &[PlayerId]) {
+        let WaitingFor::CoinFlipKeepChoice { player, sets, .. } = &self.runner.state().waiting_for
         else {
             panic!(
                 "required Krark prompt: {:?}",
@@ -178,10 +180,17 @@ impl Game {
             );
         };
         assert_eq!(*player, P1);
-        assert_eq!(*keep_count, 1);
-        assert_eq!(results.len(), 2);
-        assert_ne!(results[0], results[1], "reach: the pinned pair is mixed");
-        let index = results.iter().position(|&result| result == won).unwrap();
+        let sets = coin_sets(sets);
+        assert_eq!(sets.len(), won.len(), "one set of coins per flip");
+        let keep_indices = sets
+            .iter()
+            .zip(won)
+            .map(|(coins, want)| {
+                assert_eq!(coins.len(), 2);
+                assert_ne!(coins[0], coins[1], "reach: the pinned pair is mixed");
+                coins.iter().position(|coin| coin == want).unwrap()
+            })
+            .collect();
         let frame = self
             .runner
             .state()
@@ -190,9 +199,7 @@ impl Game {
         assert_eq!(frame.kind, kind);
         assert_eq!(frame.source_id, self.spell);
         assert_eq!(frame.branch_context.chosen_players, chosen);
-        self.act(GameAction::SelectCoinFlips {
-            keep_indices: vec![index],
-        });
+        self.act(GameAction::SelectCoinFlips { keep_indices });
     }
 
     fn finish(&mut self, outcomes: &[bool], recipient: PlayerId) {
@@ -211,7 +218,7 @@ impl Game {
             .events
             .iter()
             .filter_map(|event| match event {
-                GameEvent::CoinFlipped { player_id, won } => Some((*player_id, *won)),
+                GameEvent::CoinFlipped { player_id, won, .. } => Some((*player_id, *won)),
                 _ => None,
             })
             .collect();
@@ -227,7 +234,7 @@ impl Game {
         assert_eq!(self.runner.state().objects[&self.unpicked].controller, P1);
         assert_eq!(self.runner.state().objects[&self.spell].controller, P1);
         assert!(self.events.iter().any(|event| matches!(event,
-            GameEvent::ControllerChanged { object_id, old_controller, new_controller }
+            GameEvent::ControllerChanged { object_id, old_controller, new_controller, .. }
                 if *object_id == self.picked && *old_controller == P1 && *new_controller == recipient)),
             "reach: the selected creature was actually handed off");
         assert!(self.runner.state().stack.is_empty());
@@ -294,6 +301,8 @@ fn round_trip_isolated_context(empty_result_only: bool) {
         // This is a wire fixture, not a claim that changing the live choice is legal.
         FlipBranchContext {
             chosen_players: vec![],
+            parent_occurrences: Default::default(),
+            parent_target_missing_reason: None,
             forwarded_result_context: Some(Box::new(ForwardedResultContext::from_object_ids(
                 game.runner.state(),
                 &[],
@@ -308,10 +317,14 @@ fn round_trip_isolated_context(empty_result_only: bool) {
             .clone()
     };
     assert_eq!(original.chosen_players.is_empty(), empty_result_only);
-    assert_eq!(
-        original.forwarded_result_context.is_some(),
-        empty_result_only
-    );
+    if empty_result_only {
+        assert!(original
+            .forwarded_result_context
+            .as_deref()
+            .unwrap()
+            .targets
+            .is_empty());
+    }
     game.runner
         .state_mut()
         .active_coin_flip_frame_mut()
@@ -368,9 +381,36 @@ fn second_chosen_player_receives_the_creature_inline() {
 
 #[test]
 fn second_chosen_player_receives_the_creature_after_krark() {
-    // REVERT: FlipRun::park frame capture / resume_after_keep context forwarding,
+    // REVERT: FlipRun::frame capture / resume_after_keep context forwarding,
     // or the parser's enclosing scope, loses or misindexes the second answer.
     let mut game = two_choices(true);
+    let context = game
+        .runner
+        .state()
+        .active_coin_flip_frame()
+        .unwrap()
+        .branch_context
+        .clone();
+    assert_eq!(
+        context.parent_occurrences.targets,
+        vec![engine::types::ability::TargetRef::Object(game.picked)]
+    );
+    game.runner.state_mut().capture_rng_word_pos();
+    let wire = serde_json::to_value(ResolutionStateWire::from_game_state(
+        game.runner.state().clone(),
+    ))
+    .unwrap();
+    *game.runner.state_mut() = serde_json::from_value::<ResolutionStateWire>(wire)
+        .unwrap()
+        .into_game_state();
+    assert_eq!(
+        game.runner
+            .state()
+            .active_coin_flip_frame()
+            .unwrap()
+            .branch_context,
+        context
+    );
     game.keep(
         false,
         PendingCoinFlipKind::Exactly { remaining: 0 },
@@ -404,6 +444,7 @@ fn multi_flip(until_lose: bool, thumb: bool) {
             flips:
                 CoinFlipRun::Exactly {
                     count: QuantityExpr::Fixed { value: 2 },
+                    ..
                 },
             win_effect: Some(branch),
             lose_effect: None,
@@ -439,19 +480,20 @@ fn multi_flip(until_lose: bool, thumb: bool) {
     };
     game.pin(&draws);
     game.choose_player(ChoiceType::opponent(), &["0", "2"], P2);
-    if thumb {
+    if thumb && until_lose {
         for (index, &won) in outcomes.iter().enumerate() {
-            let kind = if until_lose {
-                PendingCoinFlipKind::UntilLoss {
-                    wins_so_far: index as u32,
-                }
-            } else {
-                PendingCoinFlipKind::Exactly {
-                    remaining: (outcomes.len() - index - 1) as u32,
-                }
+            let kind = PendingCoinFlipKind::UntilLoss {
+                wins_so_far: index as u32,
             };
             game.keep(won, kind, &[P2]);
         }
+    } else if thumb {
+        // CR 705.1: both flips are on the table at the one prompt.
+        game.keep_each(
+            outcomes,
+            PendingCoinFlipKind::Exactly { remaining: 0 },
+            &[P2],
+        );
     }
     game.finish(outcomes, P2);
 }
@@ -463,15 +505,15 @@ fn n_flip_branch_reads_chosen_player_inline() {
 }
 
 #[test]
-fn n_flip_branch_reads_chosen_player_after_second_krark_prompt() {
-    // REVERT: flip_coin.rs FlipRun::park capture of an Exactly run,
-    // resume_after_keep or re-park context.
+fn n_flip_branch_reads_chosen_player_after_the_krark_prompt() {
+    // REVERT: flip_coin.rs FlipRun::frame capture of an Exactly run or
+    // resume_after_keep context.
     multi_flip(false, true);
 }
 
 #[test]
 fn until_lose_branch_reads_chosen_player_inline() {
-    // REVERT: flip_coin.rs resolve -> complete_run reward branch context.
+    // REVERT: flip_coin.rs resolve -> drive_flip_run reward branch context.
     multi_flip(true, false);
 }
 
@@ -559,4 +601,157 @@ fn branch_local_player_choice_follows_the_enclosing_choice_inline() {
 #[test]
 fn branch_local_player_choice_follows_the_enclosing_choice_after_krark() {
     branch_local_player_choice(true);
+}
+
+// Real cards: Krark's Thumb ("If you would flip a coin, instead flip two coins and ignore one.") is
+// the printed card in play. The spell is made up (Context Gamble: "Choose a creature you control
+// and an opponent. Choose a player. Flip a coin. If you lose the flip, that player gains control of
+// that creature."): the test pins the handoff recipient as the second, separately chosen player
+// (chosen-player index 1), and no printed card has two player choices before a coin. Shape: a
+// chosen-creature/chosen-player coin spell parked at Krark's Thumb's prompt restores its incoming
+// references without repinning; missing, wrong or null pins are refused; a stale pin makes the
+// handoff fizzle. Nearest printed card: Risky Move ("At the beginning of each player's upkeep, that
+// player gains control of this enchantment. / When you gain control of this enchantment from
+// another player, choose a creature you control and an opponent. Flip a coin. If you lose the flip,
+// that opponent gains control of that creature.") -- one chosen creature and one chosen opponent,
+// then a flip whose loss hands the creature to that opponent.
+#[test]
+fn thumb_incoming_references_restore_without_repinning_and_reject_missing_pins() {
+    for forwarded in [false, true] {
+        for stale in [false, true] {
+            let mut game = two_choices(true);
+            if forwarded {
+                let context =
+                    ForwardedResultContext::from_object_ids(game.runner.state(), &[game.picked]);
+                game.runner
+                    .state_mut()
+                    .active_coin_flip_frame_mut()
+                    .unwrap()
+                    .branch_context
+                    .forwarded_result_context = Some(Box::new(context));
+            }
+            let original = game
+                .runner
+                .state()
+                .active_coin_flip_frame()
+                .unwrap()
+                .branch_context
+                .clone();
+            assert_eq!(
+                original.parent_occurrences.targets,
+                vec![TargetRef::Object(game.picked)]
+            );
+            assert!(
+                original.parent_occurrences.pins[0].is_some(),
+                "production choice captured its identity"
+            );
+            game.runner.state_mut().capture_rng_word_pos();
+            let wire = serde_json::to_value(ResolutionStateWire::from_game_state(
+                game.runner.state().clone(),
+            ))
+            .unwrap();
+            for corrupt in 0..3 {
+                let mut malformed = wire.clone();
+                let frame = malformed["resolution_frames"]["frames"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|frame| frame["type"] == "CoinFlip")
+                    .unwrap();
+                let incoming = &mut frame["data"]["branch_context"]["parent_occurrences"];
+                match corrupt {
+                    0 => {
+                        incoming
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("parent_target_pins");
+                    }
+                    1 => {
+                        incoming["parent_target_pins"][0]["object_id"] =
+                            serde_json::to_value(game.unpicked).unwrap();
+                    }
+                    2 => {
+                        incoming["parent_target_pins"] = serde_json::json!([null]);
+                    }
+                    _ => unreachable!(),
+                }
+                let error = serde_json::from_value::<ResolutionStateWire>(malformed)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("pin"), "{error}");
+            }
+            if forwarded {
+                let mut malformed = wire.clone();
+                let frame = malformed["resolution_frames"]["frames"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|frame| frame["type"] == "CoinFlip")
+                    .unwrap();
+                frame["data"]["branch_context"]["forwarded_result_context"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("object_incarnations");
+                let error = serde_json::from_value::<ResolutionStateWire>(malformed)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("forwarded object pins"), "{error}");
+            }
+            *game.runner.state_mut() = serde_json::from_value::<ResolutionStateWire>(wire)
+                .unwrap()
+                .into_game_state();
+            assert_eq!(
+                game.runner
+                    .state()
+                    .active_coin_flip_frame()
+                    .unwrap()
+                    .branch_context,
+                original
+            );
+            if stale {
+                game.runner
+                    .state_mut()
+                    .objects
+                    .get_mut(&game.picked)
+                    .unwrap()
+                    .incarnation += 1;
+            }
+            game.keep(
+                false,
+                PendingCoinFlipKind::Exactly { remaining: 0 },
+                &[P0, P2],
+            );
+            if stale {
+                for _ in 0..12 {
+                    if game.runner.state().stack.is_empty() {
+                        break;
+                    }
+                    game.act(GameAction::PassPriority);
+                }
+                let kept: Vec<_> = game
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        GameEvent::CoinFlipped { player_id, won, .. } => Some((*player_id, *won)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(kept, vec![(P1, false)]);
+                assert_eq!(game.runner.state().objects[&game.picked].controller, P1);
+                assert_eq!(game.runner.state().objects[&game.unpicked].controller, P1);
+                assert!(!game
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, GameEvent::ControllerChanged { .. })));
+                assert!(game.runner.state().stack.is_empty());
+                assert!(game.runner.state().resolution_stack.is_empty());
+                assert!(matches!(
+                    game.runner.state().waiting_for,
+                    WaitingFor::Priority { .. }
+                ));
+            } else {
+                game.finish(&[false], P2);
+            }
+        }
+    }
 }

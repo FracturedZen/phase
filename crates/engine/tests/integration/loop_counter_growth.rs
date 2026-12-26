@@ -1,91 +1,83 @@
-//! PR-7 — live preserved-`Generic` counter-growth loop detection (Path C).
+//! PR-7 — live preserved-`Generic` counter-growth loop detection.
 //!
-//! Companion to `loop_shortcut.rs`'s B5 revocable-∞ tests. Covers the live
-//! `interactive_loop_bridge` Path-C arm for a self-refilling OPTIONAL cascade that
-//! grows a `Generic` charge counter each cycle (CR 122.1) — the axis
-//! `loop_states_cover_modulo_counter_growth` was built for. Because the growing charge
-//! is a PRESERVED counter, the constant-depth `loop_states_equal_modulo_resources`
-//! disjunct FAILS on this fixture, so the Path-C mark can only land via the new
-//! counter-growth disjunct: reverting that disjunct makes `drive_until_marked` time out
-//! (the revert-failing assertion).
+//! Covers an OPTIONAL loop that grows a `Generic` charge counter each cycle
+//! (CR 122.1) — the axis `loop_states_cover_modulo_counter_growth` was built for. Because the
+//! growing charge is a PRESERVED counter, the constant-depth
+//! `loop_states_equal_modulo_resources` disjunct FAILS on this fixture.
 //!
-//! The live proliferate loop (Pentad Prism cast + Kilo/Freed/Relic) is NOT sampled by
-//! construction — a `ProliferateChoice` beat every cycle hits the sampler's ring-CLEAR
-//! arm (see `loop_shortcut.rs` docs). That acceptance path is covered OFFLINE by
-//! `drive_offline_pentad_prism` in `corpus_tests.rs`. This file uses the sampler-visible
-//! shape: a self-refilling trigger cascade whose per-cycle charge-put resolves with no
-//! prompt.
+//! The live proliferate loop (Pentad Prism cast + Kilo/Freed/Relic) is covered OFFLINE by
+//! `drive_offline_pentad_prism` in `corpus_tests.rs`. This file loops Worldgorger Dragon and
+//! Animate Dead beside Black Market, which gains a charge counter at each Dragon death.
 
-use engine::analysis::resource::{CounterClass, ResourceAxis};
-use engine::game::derived_views::{CounterMagnitude, CounterRowView, ObjectCounterDisplay};
+use engine::game::derived_views::{CounterRowView, DisplayMagnitude, ObjectCounterDisplay};
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario};
+use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::ability::AbilityKind;
 use engine::types::actions::GameAction;
 use engine::types::counter::CounterType;
 use engine::types::events::GameEvent;
 use engine::types::game_state::{GameState, LoopDetectionMode, WaitingFor};
 use engine::types::identifiers::ObjectId;
-use engine::types::mana::ManaColor;
+use engine::types::interaction::{
+    InteractionPresentationSurface, InteractionShortcutObjectChangeKind,
+    InteractionShortcutPreviewEntry, InteractionShortcutPreviewFamily,
+};
+use engine::types::mana::{ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::zones::Zone;
 
 const P0: PlayerId = PlayerId(0);
-
-/// A SINGLE self-refilling trigger that both grows a `Generic` charge counter and
-/// re-gains life in ONE resolution. The trailing "You gain 1 life." re-triggers the
-/// same ability (like `SELF_LIFE_ENGINE`), so the stack stays NON-SHRINKING across the
-/// resolution — the shape the live loop-detect sampler records. A separate leaf
-/// charge-put trigger would shrink the stack on resolution and hit the sampler's
-/// ring-CLEAR arm, so the counter-put must ride the self-refilling resolution itself.
-const CHARGE_LIFE_ENGINE: &str =
-    "Whenever you gain life, put a charge counter on this creature. You gain 1 life.";
-const KICKOFF: &str = "You gain 1 life.";
 
 fn charge_of(runner: &GameRunner, id: ObjectId) -> u32 {
     runner
         .state()
         .objects
         .get(&id)
-        .and_then(|o| o.counters.get(&CounterType::Generic("charge".to_string())))
+        .and_then(|o| {
+            o.counters(Reader::Outside)
+                .get(&CounterType::Generic("charge".to_string()))
+        })
         .copied()
         .unwrap_or(0)
 }
 
-/// 2-player OPTIONAL beneficial cascade controlled by P0 that grows a `Generic` charge
-/// counter each cycle. One creature carries `CHARGE_LIFE_ENGINE` (a single self-refilling
-/// trigger that puts a charge counter AND re-gains life in one resolution — the
-/// sampler-visible non-shrinking shape). P1 holds a castable Bolt off an untapped Mountain
-/// (a meaningful priority action) so the loop is OPTIONAL (`mandatory == false`) ⇒ Path C,
-/// not the Path-B draw. Nobody loses life ⇒ Path A finds no faller. Returns runner +
-/// (kickoff sorcery id, engine creature id — the charge-counter bearer).
-fn setup_2p_optional_charge_growth(mode: LoopDetectionMode) -> (GameRunner, ObjectId, ObjectId) {
+/// Worldgorger Dragon in P0's graveyard and Animate Dead in P0's hand with {B}{B} floating; P1
+/// controls Black Market, which gains a charge counter at each Dragon death, and holds Lightning
+/// Bolt off a Mountain, so the loop is optional. Returns the runner, Animate Dead, the Dragon and
+/// Black Market.
+fn setup_2p_optional_charge_growth(
+    mode: LoopDetectionMode,
+) -> (GameRunner, ObjectId, ObjectId, ObjectId) {
+    let db = crate::support::shared_card_db().expect("the committed card fixture loads");
     let mut scenario = GameScenario::new_n_player(2, 7);
     scenario.at_phase(Phase::PreCombatMain);
-    scenario.with_life(P0, 20);
-    scenario.with_life(PlayerId(1), 20);
-    let engine_creature = scenario
-        .add_creature_from_oracle(P0, "Test Charge Life Engine", 2, 2, CHARGE_LIFE_ENGINE)
-        .id();
-    scenario.add_basic_land(PlayerId(1), ManaColor::Red);
-    scenario.add_bolt_to_hand(PlayerId(1));
-    let kickoff = scenario
-        .add_spell_to_hand_from_oracle(P0, "Test Lifegain Kickoff", false, KICKOFF)
-        .id();
+    let dragon = scenario.add_real_card(P0, "Worldgorger Dragon", Zone::Graveyard, db);
+    let animate = scenario.add_real_card(P0, "Animate Dead", Zone::Hand, db);
+    let market = scenario.add_real_card(PlayerId(1), "Black Market", Zone::Battlefield, db);
+    scenario.add_real_card(PlayerId(1), "Mountain", Zone::Battlefield, db);
+    scenario.add_real_card(PlayerId(1), "Lightning Bolt", Zone::Hand, db);
+    scenario.with_mana_pool(
+        P0,
+        (0..2)
+            .map(|_| ManaUnit::new(ManaType::Black, ObjectId(0), false, vec![]))
+            .collect(),
+    );
     let mut runner = scenario.build();
     runner.state_mut().loop_detection = mode;
-    (runner, kickoff, engine_creature)
+    (runner, animate, dragon, market)
 }
 
 /// Beats driven before this fixture is taken to be non-marking. The floor is the beat at
-/// which the Interactive sibling marks; the same fixture is driven to this same cap there
-/// and asserted to mark, so that test passing is what holds this bound. Beyond one full
+/// which the Interactive sibling is offered the loop; the same fixture is driven to this same
+/// cap there and asserted to reach the offer, so that test passing is what holds this bound. Beyond one full
 /// loop period the cascade repeats, so extra beats observe nothing new.
 const MARK_SEARCH_BEATS: usize = 200;
 
 /// Drive `PassPriority`/`OrderTriggers` beats, collecting every emitted event, until
-/// `controller`'s revocable-∞ capability is marked (Path C is a SILENT mark — it never
-/// changes `waiting_for`, so callers poll `unbounded_resources` directly). Returns the
-/// accumulated events and whether the mark landed.
+/// `controller` holds an unbounded mark or another prompt opens. Returns the accumulated
+/// events and whether the mark landed.
 fn drive_until_marked_collecting(
     runner: &mut GameRunner,
     controller: PlayerId,
@@ -112,81 +104,108 @@ fn drive_until_marked_collecting(
     (events, marked(runner.state()))
 }
 
-/// PR-7 #6 (live Path-C, revert-failing): an OPTIONAL self-refilling cascade that grows a
-/// `Generic` charge counter each cycle is marked as a revocable-∞ capability naming the
-/// charge counter axis — and NEVER produces a `GameOver` (CR 104.4b: an optional loop is
-/// not a draw; Path C is a silent mark).
-///
-/// REVERT-FAILING assertion (`marked`): the growing charge is a PRESERVED counter, so the
-/// constant-depth `loop_states_equal_modulo_resources` Path-C disjunct FAILS on this
-/// fixture (contrast `b5_optional_beneficial_marks_revocable_unbounded`, whose pure-life
-/// loop marks via that equality disjunct). The mark can land ONLY via the new
-/// `loop_states_cover_modulo_counter_growth` disjunct; reverting it makes the recurrence
-/// gate fail and `drive_until_marked_collecting` returns `false`.
+/// CR 732.5 + CR 732.2a: P1's Bolt is an out outside the charge-growth loop, so P0 is offered a
+/// draw without end instead of being marked, and every player accepting it draws the game
+/// (CR 732.4).
 #[test]
-fn live_optional_charge_growth_marks_counter_advantage_no_gameover() {
-    let (mut runner, kickoff, rider) =
+fn an_out_only_charge_growth_loop_is_offered_not_marked() {
+    use engine::analysis::decision_template::IterationCount;
+    use engine::analysis::loop_check::ShortcutResponse;
+
+    let (mut runner, animate, dragon, rider) =
         setup_2p_optional_charge_growth(LoopDetectionMode::Interactive);
-    let _ = runner.cast(kickoff).resolve();
+    let _ = runner.cast(animate).target_object(dragon).resolve();
 
     let (events, marked) = drive_until_marked_collecting(&mut runner, P0, MARK_SEARCH_BEATS);
+    assert!(!marked, "an out-only loop is never marked");
     assert!(
-        marked,
-        "the optional charge-growth cascade must reach the Path-C revocable-∞ mark \
-         (only reachable via loop_states_cover_modulo_counter_growth — the growing charge \
-         breaks the constant-depth equality disjunct)"
+        runner.state().unbounded_resources.is_empty(),
+        "{:?}",
+        runner.state().unbounded_resources
+    );
+    match &runner.state().waiting_for {
+        WaitingFor::LoopShortcut {
+            proposer,
+            predicted_winner,
+            schema,
+            ..
+        } => {
+            assert_eq!(*proposer, P0);
+            assert_eq!(*predicted_winner, None);
+            assert_eq!(schema.iteration_count, IterationCount::WithoutEnd);
+        }
+        other => panic!("no offer: {other:?}"),
+    }
+    assert!(
+        charge_of(&runner, rider) >= 1,
+        "reach: the charge counter grew, charge {}",
+        charge_of(&runner, rider)
+    );
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, GameEvent::GameOver { .. })));
+    // CR 122.1: P1's Black Market outlasts each repetition and gains one charge counter in it,
+    // while the Dragon and Animate Dead each come back a new object (CR 400.7).
+    let period = crate::loop_period_remade_token_source::p0_period(runner.state())
+        .expect("the offer states its period");
+    assert_eq!(
+        period.entries,
+        Some(vec![InteractionShortcutPreviewEntry {
+            family: InteractionShortcutPreviewFamily::Counters,
+            player: None,
+            amount: 1,
+        }])
+    );
+    assert_eq!(
+        crate::loop_period_remade_token_source::names(&period.sources),
+        ["Worldgorger Dragon", "Animate Dead", "Black Market"]
+    );
+    let [changed] = &period.changes[..] else {
+        panic!("one change: {period:?}")
+    };
+    assert_eq!(
+        changed.change,
+        InteractionShortcutObjectChangeKind::Counters {
+            counter_type: "charge".to_string(),
+            amount: 1,
+        }
+    );
+    assert!(
+        matches!(
+            &changed.object,
+            InteractionPresentationSurface::Object {
+                reference,
+                name: Some(name),
+                controller: Some(1),
+                ..
+            } if *reference == rider.0.to_string() && name == "Black Market"
+        ),
+        "{changed:?}"
     );
 
-    // Non-vacuity reach-guard: the charge counter genuinely grew (≥2 ⇒ the CHARGE_RIDER
-    // trigger parsed AND the loop ran multiple cycles), so the mark is not a degenerate
-    // empty capability.
-    let charge = charge_of(&runner, rider);
-    assert!(
-        charge >= 2,
-        "reach-guard: the rider must have accrued ≥2 charge counters (loop actually ran); got {charge}"
-    );
-
-    // The marked capability names the charge counter axis (CounterClass::Other = a Generic
-    // charge counter). This axis appears ONLY because the counter-growth disjunct fired.
-    let axes = runner
-        .state()
-        .unbounded_resources
-        .get(&P0)
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        axes.iter()
-            .any(|a| matches!(a, ResourceAxis::Counter(CounterClass::Other, _))),
-        "P0's revocable-∞ capability must include the Generic charge counter axis; got {axes:?}"
-    );
-
-    // Revocability bound: Path C is a silent mark — the game continues at live priority,
-    // never a GameOver (neither waiting_for nor an emitted event).
-    assert!(
-        matches!(runner.state().waiting_for, WaitingFor::Priority { .. }),
-        "an optional beneficial loop must fall through to live priority, not GameOver; got {:?}",
-        runner.state().waiting_for
-    );
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, GameEvent::GameOver { .. })),
-        "no GameOver event may be emitted for a revocable optional beneficial loop"
-    );
-    assert!(
-        runner.state().players.iter().all(|p| !p.is_eliminated),
-        "a no-loss beneficial loop eliminates no player"
+    runner
+        .act(GameAction::DeclareShortcut {
+            count: IterationCount::WithoutEnd,
+            template: None,
+        })
+        .expect("declare");
+    runner
+        .act(GameAction::RespondToShortcut {
+            response: ShortcutResponse::Accept,
+        })
+        .expect("accept");
+    assert_eq!(
+        runner.state().waiting_for,
+        WaitingFor::GameOver { winner: None }
     );
 }
 
-/// PR-7 #7 (#4603 OFF gate): under `LoopDetectionMode::Off` the SAME charge-growth
-/// fixture never marks a revocable capability — the detector is fully dormant (the
-/// sampler never records under Off), restoring exact pre-feature behavior. Paired with
-/// #6 (Interactive marks), this proves the user-controllable toggle gates the feature.
+/// Under `LoopDetectionMode::Off` the charge-growth fixture is neither marked nor offered and never ends, because the play trace records nothing under Off.
 #[test]
 fn live_charge_growth_off_never_marks() {
-    let (mut runner, kickoff, rider) = setup_2p_optional_charge_growth(LoopDetectionMode::Off);
-    let _ = runner.cast(kickoff).resolve();
+    let (mut runner, animate, dragon, rider) =
+        setup_2p_optional_charge_growth(LoopDetectionMode::Off);
+    let _ = runner.cast(animate).target_object(dragon).resolve();
 
     // Drive a bounded number of beats; Off must never mark, and (being a beneficial
     // no-loss loop) must never reach a GameOver.
@@ -226,7 +245,7 @@ fn plus1_of(runner: &GameRunner, id: ObjectId) -> u32 {
         .state()
         .objects
         .get(&id)
-        .and_then(|o| o.counters.get(&CounterType::Plus1Plus1))
+        .and_then(|o| o.counters(Reader::Outside).get(&CounterType::Plus1Plus1))
         .copied()
         .unwrap_or(0)
 }
@@ -318,7 +337,7 @@ fn drive_plus1_token_engine_to_declared_offer() -> (GameRunner, ObjectId) {
     // target set below means "the registration missed the class" and not "no loop happened".
     //
     // THRESHOLD IS ONE, deliberately, and not the `>= 2` the charge cascades above use. Those
-    // fixtures need the BOARD to iterate because they are witnessing a Path-C mark that only
+    // fixtures need the BOARD to iterate because they are witnessing a Path-C offer that only
     // recurrence can produce. This one witnesses an OFFER, and the offer fires as soon as a single
     // period is recorded and the clone-drive confirms it recurs — the real board never iterates
     // twice. Measured: with `>= 2` this guard failed at `got 1 counters after 1 activation(s)`
@@ -333,7 +352,7 @@ fn drive_plus1_token_engine_to_declared_offer() -> (GameRunner, ObjectId) {
     );
 
     // (2) REACH-GUARD: a real offer surfaced, so the accept below drives production's
-    // `materialize_object_growth_shortcut` rather than a grafted stash.
+    // `write_unbounded_display` rather than a grafted stash.
     assert!(
         offered,
         "reach-guard: the +1/+1 growth loop must raise a natural CR 732.2a offer, got {:?}",
@@ -376,10 +395,10 @@ fn drive_plus1_token_engine_to_declared_offer() -> (GameRunner, ObjectId) {
 /// ::is_monotone_loop_resource()` is `true`, so `project_out_resources` strips it and the frames
 /// read EQUAL under `loop_states_equal_modulo_resources`. (A charge loop cannot do that —
 /// `Generic` is preserved, which is exactly why `loop_states_cover_modulo_counter_growth` exists.)
-/// So this loop arrives through the base equality disjunct, is offered, and its `+1/+1` growth is
-/// materialized at the boundary by `counter_is_beneficial_materializable` — while the DISPLAY
-/// registration, when it was partitioned by the `Generic`-only ω-cover rule, saw nothing. That
-/// gap is the defect: a real loop whose collapse lands and whose pills never render `∞`.
+/// So this loop arrives through the base equality disjunct, is offered, and its take grows `+1/+1`
+/// counters — while the DISPLAY registration, when it was partitioned by the `Generic`-only ω-cover
+/// rule, saw nothing. That gap is the defect: a real loop whose collapse lands and whose pills
+/// never render `∞`.
 ///
 /// THE REVERT-PROBE (the evidence, run and recorded): restore the display registration to the
 /// `Generic`-only derivation — i.e. re-point it at a `grown_generic_counter_targets`-shaped
@@ -445,7 +464,7 @@ fn plus_one_counter_growth_registers_its_infinity_display_target() {
             pills: vec![CounterRowView {
                 counter: CounterType::Plus1Plus1,
                 count: live,
-                magnitude: CounterMagnitude::Unbounded,
+                magnitude: DisplayMagnitude::Unbounded,
             }],
             loyalty: None,
         }),
@@ -455,67 +474,19 @@ fn plus_one_counter_growth_registers_its_infinity_display_target() {
     );
 }
 
-/// THE `0 -> 1` HALF OF THE PAIR — a registered pair the live object carries NONE of still
+/// THE `count: 0` HALF OF THE PAIR — a registered pair the live object carries NONE of still
 /// renders (CR 122.1 + CR 732.2a).
 ///
-/// THE DEFECT THIS PINS. `unbounded_counter_targets` is derived by diffing a SIMULATED one-period
-/// frame against a clone of the LIVE state (`game::engine::drive_one_period_frames` feeding
-/// `analysis::resource::grown_beneficial_counter_deltas`, which admits a pair on `a > b` with
-/// `b = counters.get(ct).unwrap_or(0)`). So a counter growing `0 -> 1` across that period is
-/// registered while the live bearer carries none of it. While the channel published bare counter
-/// TYPES, the display could only draw such a mark by finding a matching row in the object's own
-/// `counters` map — there was none — so a real, accepted, registered `∞` rendered NOWHERE. That
-/// is the subsystem's own polarity violated: it may leave an `∞` standing one boundary too long,
-/// never hide a real one.
-///
-/// HOW THE `0` IS REACHED, and what is production vs. harness — stated rather than blurred.
-/// The MATERIALIZATION is entirely production: a real offer, a real `DeclareShortcut`, a real
-/// `RespondToShortcut::Accept` driving `materialize_object_growth_shortcut` ->
-/// `current_period_counter_growth` -> `register_unbounded_counter_targets`. The PRECONDITION —
-/// the bearer sitting at zero — is harness-injected, and deliberately so: this pump is
-/// `PutCounter{this creature}`, so the only object it can ever reach is the rider itself, and the
-/// rider was necessarily present for the period that recorded it. The state is nonetheless a real
-/// one the engine can reach (`AbilityCost::RemoveCounter` and CR 122.3's `+1/+1`/`-1/-1`
-/// annihilation both decrease a battlefield permanent's counters), and it is legal on its own
-/// terms: a 2/2 base creature with no `+1/+1` counters is a 2/2, so no state-based action fires.
-/// It is injected as a faithful stand-in for that class, not smuggled in as production shape.
-///
-/// WHY THE CLEAR CANNOT BE UNDONE BY THE ACCEPT. The accept consumes the proposal already latched
-/// in `WaitingFor::RespondToShortcut` and re-derives against LIVE state, which is the point: with
-/// the rider cleared, `before` has no `Plus1Plus1` entry and `after` has one, so the `a > b`
-/// admission is reached by production code. And `materialize_object_growth_shortcut` only STASHES
-/// the concrete finite growth (`register_pending_materialization`) — it is applied at the next
-/// phase/step boundary — so the rider's live count is still `0` at `derive_views`. RG-1 and the
-/// post-accept re-check below assert both halves rather than assuming them.
+/// The take registers the rider's `+1/+1` pair; its counters are then removed by the harness, a
+/// stand-in for the reachable class that lowers a permanent's counters (`AbilityCost::RemoveCounter`,
+/// CR 122.3's annihilation). A 2/2 base creature with no counters is a 2/2, so no state-based action
+/// fires. The badge stays registered until the step ends, so the row must render with `count: 0`.
 #[test]
 fn plus_one_counter_growth_registers_a_target_the_bearer_does_not_yet_carry() {
     use engine::analysis::loop_check::ShortcutResponse;
     use engine::game::derived_views::{derive_views, ClientGameStateRef};
 
     let (mut runner, rider) = drive_plus1_token_engine_to_declared_offer();
-
-    // THE ONE LINE that differs from the sibling above. Placed AFTER `DeclareShortcut` and BEFORE
-    // the first Accept — the only window that matters, because CR 732.2b's fan-out has happened
-    // (so declaration-time handling already saw an unmutated board) while CR 732.2c's completion
-    // has not (so nothing is materialized yet). The helper's RG-0 assert pins that window.
-    runner
-        .state_mut()
-        .objects
-        .get_mut(&rider)
-        .expect("the rider is still on the battlefield at the accept beat")
-        .counters
-        .remove(&CounterType::Plus1Plus1);
-
-    // (RG-1) MANDATORY PRECONDITION — the only thing separating `0 -> 1` from `N -> N+1`. Nothing
-    // else in this test reds if it is removed, which is exactly why it is asserted, not assumed.
-    // NEVER weaken it to make the test pass: RG-1 *is* the proof the `0 -> 1` path was driven.
-    assert_eq!(
-        plus1_of(&runner, rider),
-        0,
-        "RG-1: the bearer must carry ZERO +1/+1 counters at the accept beat, or this fixture is \
-         an N -> N+1 test wearing a 0 -> 1 label"
-    );
-
     while matches!(
         runner.state().waiting_for,
         WaitingFor::RespondToShortcut { .. }
@@ -527,8 +498,7 @@ fn plus_one_counter_growth_registers_a_target_the_bearer_does_not_yet_carry() {
             .expect("the opponent accepts");
     }
 
-    // (RG-3) The registration happened. Separates "registration missed the 0 -> 1 pair" from
-    // "the projection dropped it" — without this, a red A-1 has two explanations.
+    // (RG-3) The registration happened, so a red A-1 names the projection, not the take.
     let targets = runner
         .state()
         .unbounded_counter_targets
@@ -537,20 +507,24 @@ fn plus_one_counter_growth_registers_a_target_the_bearer_does_not_yet_carry() {
         .unwrap_or_default();
     assert!(
         targets.contains(&(rider, CounterType::Plus1Plus1)),
-        "RG-3: the accept must register the +1/+1 pair even though the bearer carries none of it \
-         — this is production's `a > b` admission with `b == 0`; got {targets:?} (waiting_for \
-         {:?})",
+        "RG-3: the take must register the +1/+1 pair; got {targets:?} (waiting_for {:?})",
         runner.state().waiting_for
     );
-
-    // Premise re-check: the stashed growth is applied at the next phase/step boundary, so the
-    // bearer is STILL at zero here. If a boundary had already run, A-1 would fail with a nonzero
-    // count and this names the reason.
-    assert_eq!(
-        plus1_of(&runner, rider),
-        0,
-        "the accepted growth must still be STASHED, not applied, at the derived-view seam"
+    assert!(
+        plus1_of(&runner, rider) >= 1,
+        "reach: the take grew the rider"
     );
+
+    runner
+        .state_mut()
+        .objects
+        .get_mut(&rider)
+        .expect("the rider is still on the battlefield after the take")
+        .counters_mut(Reader::Outside)
+        .remove(&CounterType::Plus1Plus1);
+
+    // (RG-1) The bearer carries zero, or this is the nonzero sibling under another label.
+    assert_eq!(plus1_of(&runner, rider), 0, "RG-1");
 
     // (A-1) THE DISCRIMINATOR. The row exists and carries `count: 0`. Under the old bare-type
     // shape this row was unrenderable; under a projector that filtered on
@@ -562,7 +536,7 @@ fn plus_one_counter_growth_registers_a_target_the_bearer_does_not_yet_carry() {
             pills: vec![CounterRowView {
                 counter: CounterType::Plus1Plus1,
                 count: 0,
-                magnitude: CounterMagnitude::Unbounded,
+                magnitude: DisplayMagnitude::Unbounded,
             }],
             loyalty: None,
         }),
@@ -625,7 +599,7 @@ fn plus_one_counter_growth_registers_a_target_the_bearer_does_not_yet_carry() {
 ///
 /// WHY A DIRECTLY-CONSTRUCTED STATE IS HONEST HERE. Reachability is STRUCTURAL, not scenario-
 /// dependent: `register_unbounded_counter_targets` is the store's single write authority and it
-/// keys strictly by the winning controller (`game::engine::materialize_object_growth_shortcut`
+/// keys strictly by the winning controller (`game::engine::write_unbounded_display`
 /// passes `proposal.proposer`), so "two seats hold the same pair" is reached by two accepted
 /// proposals in either order and carries no per-seat state beyond the key. Driving two full
 /// concurrent loop accepts would exercise the offer machinery, not this projection. The
@@ -661,11 +635,11 @@ fn two_seats_collapse_the_shared_pair_and_keep_the_distinct_one() {
     // "dedupe" that dropped rows and re-invented one from thin air cannot pass, and a collapse
     // that kept the wrong one of the two pairs cannot pass either.
     let charge = CounterType::Generic("charge".to_string());
-    let bearer_counters = &mut state
+    let bearer_counters = state
         .objects
         .get_mut(&bearer)
         .expect("the bearer is on the board")
-        .counters;
+        .counters_mut(Reader::Outside);
     bearer_counters.insert(CounterType::Plus1Plus1, 3);
     bearer_counters.insert(charge.clone(), 7);
 
@@ -710,12 +684,12 @@ fn two_seats_collapse_the_shared_pair_and_keep_the_distinct_one() {
                 CounterRowView {
                     counter: CounterType::Plus1Plus1,
                     count: 3,
-                    magnitude: CounterMagnitude::Unbounded,
+                    magnitude: DisplayMagnitude::Unbounded,
                 },
                 CounterRowView {
                     counter: charge.clone(),
                     count: 7,
-                    magnitude: CounterMagnitude::Unbounded,
+                    magnitude: DisplayMagnitude::Unbounded,
                 },
             ],
             loyalty: None,
@@ -735,11 +709,6 @@ fn two_seats_collapse_the_shared_pair_and_keep_the_distinct_one() {
 /// so the question this fixture answers is the OTHER half: an ordinary bearer's counters cease to
 /// exist when it changes zones (CR 122.2) and it stops being a permanent (CR 110.1), so NEITHER
 /// magnitude may publish a row — even though the `∞` store still names the pair.
-///
-/// THE SPECIFIC REGRESSION THIS PINS. The counter pass must NOT gain an
-/// `!accepted_axes.contains_key(..)` KEEP conjunct copied from the axis-row loop: that would make
-/// the accepted-collapse SCHEDULE decide a row's EXISTENCE, which the mirror invariant in
-/// `derive_views` forbids. Arm 3 reds if it does.
 ///
 /// Arm ORDER matters. Arm 1 asserts a POPULATED row in the same run, so arm 3's emptiness is a
 /// measured transition rather than a fixture that never had rows. Arm 2 separates "the projection
@@ -782,7 +751,7 @@ fn unbounded_counter_row_dies_with_its_bearer_but_the_store_does_not() {
             pills: vec![CounterRowView {
                 counter: CounterType::Plus1Plus1,
                 count: live,
-                magnitude: CounterMagnitude::Unbounded,
+                magnitude: DisplayMagnitude::Unbounded,
             }],
             loyalty: None,
         }),
@@ -820,9 +789,32 @@ fn unbounded_counter_row_dies_with_its_bearer_but_the_store_does_not() {
 
     // (4) THE POLARITY GUARD.
     assert!(
-        runner.state().objects[&rider].counters.is_empty(),
+        runner.state().objects[&rider]
+            .counters(Reader::Outside)
+            .is_empty(),
         "(4) `move_to_zone` — the single authority — is what cleared the counters; the \
          projection merely declined to invent rows. Got {:?}",
-        runner.state().objects[&rider].counters
+        runner.state().objects[&rider].counters(Reader::Outside)
     );
+}
+
+/// CR 732.2a: beside P1's Lightning Bolt the charge-growth loop is offered, and P0's accepted
+/// `Fixed(3)` performs three repetitions, each sacrificing Worldgorger Dragon once, so Black
+/// Market ("Whenever a creature dies, put a charge counter on this enchantment.") gains exactly
+/// three charge counters.
+#[test]
+fn a_counted_take_of_a_charge_growth_loop_beside_an_out_performs_its_count() {
+    let (mut runner, animate, dragon, rider) =
+        setup_2p_optional_charge_growth(LoopDetectionMode::Interactive);
+    let _ = runner.cast(animate).target_object(dragon).resolve();
+    drive_until_marked_collecting(&mut runner, P0, MARK_SEARCH_BEATS);
+    assert!(
+        matches!(runner.state().waiting_for, WaitingFor::LoopShortcut { .. }),
+        "{:?}",
+        runner.state().waiting_for
+    );
+    assert!(charge_of(&runner, rider) >= 1, "reach: the charge grew");
+    let (taken, _) = crate::mandatory_loop_draws::accepted_take(runner.state(), 3, "charge growth");
+    let taken = GameRunner::from_state(taken);
+    assert_eq!(charge_of(&taken, rider), charge_of(&runner, rider) + 3);
 }

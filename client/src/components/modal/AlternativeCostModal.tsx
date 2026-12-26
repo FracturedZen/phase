@@ -9,6 +9,7 @@ import type {
   SerializedAbilityCost,
   WaitingFor,
 } from "../../adapter/types.ts";
+import { useGameDispatch } from "../../hooks/useGameDispatch.ts";
 import { useCanActForWaitingState } from "../../hooks/usePlayerId.ts";
 import { useGameStore } from "../../stores/gameStore.ts";
 import { assertNever } from "../../utils/assertNever.ts";
@@ -262,7 +263,7 @@ function describeAdditionalCostDescription(
 export function AlternativeCostModal() {
   const canActForWaitingState = useCanActForWaitingState();
   const waitingFor = useGameStore((s) => s.waitingFor);
-  const dispatch = useGameStore((s) => s.dispatch);
+  const dispatch = useGameDispatch();
 
   if (waitingFor?.type !== "AlternativeCastChoice") return null;
   if (!canActForWaitingState) return null;
@@ -316,7 +317,7 @@ function AlternativeCostContent({
     >
       {copy.showOracleText && (
         <div className="px-3 pt-3 lg:px-5 lg:pt-4">
-          <CardTextboxPreview cardName={cardName} />
+          <CardTextboxPreview cardName={cardName} ownerPrinting={obj.printing} ownerPrintedRef={obj.printed_ref} />
         </div>
       )}
       <div className="flex flex-col gap-2 px-3 py-3 lg:px-5 lg:py-5">

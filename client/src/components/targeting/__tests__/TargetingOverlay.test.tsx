@@ -2,7 +2,7 @@ import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
-import type { GameState } from "../../../adapter/types.ts";
+import type { CopyRetargetKeepControl, GameState } from "../../../adapter/types.ts";
 import { buildGameObject, buildGameObjectWithCoreTypes, buildObjectMap } from "../../../test/factories/gameObjectFactory.ts";
 import {
   buildGameState,
@@ -17,6 +17,12 @@ import enGame from "../../../i18n/locales/en/game.json";
 import { useGameStore } from "../../../stores/gameStore.ts";
 import { useMultiplayerStore } from "../../../stores/multiplayerStore.ts";
 import { useUiStore } from "../../../stores/uiStore.ts";
+
+const dispatch = vi.hoisted(() => vi.fn());
+
+vi.mock("../../../hooks/useGameDispatch.ts", () => ({
+  useGameDispatch: () => dispatch,
+}));
 
 function mockDescriptionOverflow(overflowing: boolean): void {
   vi.spyOn(HTMLDivElement.prototype, "clientWidth", "get").mockReturnValue(100);
@@ -45,6 +51,8 @@ function createGameState(overrides: Partial<GameState> = {}): GameState {
 
 describe("TargetingOverlay", () => {
   beforeEach(() => {
+    dispatch.mockClear();
+    dispatch.mockResolvedValue(undefined);
     act(() => {
       // `playerNames` is reset too: the overlay's player-target controls label
       // themselves from it, so a name left behind by another suite would change
@@ -65,13 +73,11 @@ describe("TargetingOverlay", () => {
   // inside the overlay and no statement of where to click. The seat glow stays
   // as an equivalent second path; this asserts the overlay path exists.
   it("commits a legal player target in one click from the overlay", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
 
     act(() => {
       useGameStore.setState({
         gameState: createGameState(),
         waitingFor: createGameState().waiting_for,
-        dispatch,
       });
     });
 
@@ -87,8 +93,43 @@ describe("TargetingOverlay", () => {
     });
   });
 
+  it("keeps Ward's blight instruction and names the spell the payment protects", () => {
+    const creature = buildGameObjectWithCoreTypes(["Creature"], { id: 10, zone: "Battlefield" });
+    const bolt = buildGameObjectWithCoreTypes(["Instant"], { id: 20, zone: "Stack", name: "Lightning Bolt" });
+    const auntie = buildGameObjectWithCoreTypes(["Creature"], {
+      id: 30,
+      zone: "Battlefield",
+      name: "Auntie Ool, Cursewretch",
+    });
+    const gameState = createGameState({
+      objects: buildObjectMap(creature, bolt, auntie),
+      battlefield: [10, 30],
+      waiting_for: {
+        type: "UnlessBlightChoice",
+        data: {
+          player: 0,
+          counters: 2,
+          creatures: [10],
+          cost: { type: "Blight", count: 2 },
+          pending_effect: { source_id: 30, targets: [] },
+          trigger_event: { type: "BecomesTarget", data: { target: { Object: 30 }, source_id: 20 } },
+          remaining: [],
+          affected_object: 20,
+        },
+      },
+    });
+    act(() => {
+      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for });
+    });
+
+    render(<TargetingOverlay />);
+
+    expect(screen.getByText("Put 2 -1/-1 counters on a creature you control")).toBeInTheDocument();
+    expect(screen.getByText("Pay to protect Lightning Bolt")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Don’t Pay" })).toBeInTheDocument();
+  });
+
   it("uses the native keep-tapped skip action for an untap decision", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const permanent = buildGameObject({ id: 10, zone: "Battlefield", tapped: true });
     const gameState = createGameState({
       objects: buildObjectMap(permanent),
@@ -96,7 +137,7 @@ describe("TargetingOverlay", () => {
       waiting_for: { type: "UntapChoice", data: { player: 0, candidates: [10] } },
     });
     act(() => {
-      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for, dispatch });
+      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for });
     });
 
     render(<TargetingOverlay />);
@@ -109,7 +150,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("labels an 'of an opponent's choice' slot for the announcing viewer", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     // CR 601.2c: the engine routes the prompt to the slot's announcer, who is the
     // local viewer of this overlay — so `chooser` equals the local player. The
     // hint must still render (the prior `chooser !== localPlayerId` guard hid it).
@@ -139,7 +179,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -149,7 +188,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("dispatches null target when the active engine slot is optional and skipped", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       waiting_for: {
         type: "TargetSelection",
@@ -166,7 +204,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -181,7 +218,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("allows cancelling tap-creatures spell costs", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       objects: buildObjectMap(
         buildGameObjectWithCoreTypes(["Creature"], {
@@ -214,7 +250,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -226,7 +261,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("confirms selected creatures for mana ability costs", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       objects: buildObjectMap(
         buildGameObjectWithCoreTypes(["Land"], {
@@ -263,7 +297,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -285,7 +318,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("confirms an X-style tap cost paid below the maximum eligible count", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       objects: buildObjectMap(
         buildGameObjectWithCoreTypes(["Creature"], { id: 7, name: "Memnite" }),
@@ -310,7 +342,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -322,8 +353,6 @@ describe("TargetingOverlay", () => {
 
     const confirm = screen.getByRole("button", { name: "Confirm (1/3)" });
     expect(confirm).not.toBeDisabled();
-    const actions = confirm.closest<HTMLElement>("[data-board-choice-actions]");
-    expect(actions?.style.bottom).toBe("var(--game-board-choice-bottom)");
 
     fireEvent.click(confirm);
 
@@ -334,7 +363,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("gates an aggregate TapCreatures PayCost and submits SelectCards on a qualifying subset", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       objects: buildObjectMap(
         buildGameObjectWithCoreTypes(["Creature"], { id: 7, name: "Memnite", power: 1 }),
@@ -357,7 +385,7 @@ describe("TargetingOverlay", () => {
     });
 
     act(() => {
-      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for, dispatch });
+      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for });
     });
 
     render(<TargetingOverlay />);
@@ -384,7 +412,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("confirms aggregate-power board choices when the selected power is high enough", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       objects: buildObjectMap(
         buildGameObjectWithCoreTypes(["Artifact"], {
@@ -418,7 +445,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -436,8 +462,75 @@ describe("TargetingOverlay", () => {
     });
   });
 
+  it("labels an up-to keep with nothing selected as a confirm, not a skip", () => {
+    const gameState = createGameState({
+      objects: buildObjectMap(
+        buildGameObjectWithCoreTypes(["Creature"], {
+          id: 21,
+          name: "Keeper One",
+        }),
+        buildGameObjectWithCoreTypes(["Creature"], {
+          id: 22,
+          name: "Keeper Two",
+        }),
+      ),
+      waiting_for: {
+        type: "KeepExactPermanentsChoice",
+        data: {
+          player: 0,
+          target_player: 0,
+          eligible: [21, 22],
+          required_count: 2,
+          minimum_count: 0,
+          source_id: 50,
+          remaining_players: [],
+          all_kept: [],
+          scoped_players: [0],
+        },
+      },
+    });
+
+    act(() => {
+      useGameStore.setState({
+        gameState,
+        waitingFor: gameState.waiting_for,
+      });
+    });
+
+    render(<TargetingOverlay />);
+
+    expect(screen.getByRole("button", { name: "Confirm (0/2)" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Skip" })).toBeNull();
+  });
+
+  it("still labels a non-keep optional range with nothing selected as a skip", () => {
+    const gameState = createGameState({
+      objects: buildObjectMap(
+        buildGameObjectWithCoreTypes(["Land"], {
+          id: 21,
+          name: "Tapped Land",
+          tapped: true,
+        }),
+      ),
+      waiting_for: {
+        type: "ChooseUntapSubset",
+        data: { player: 0, group: [21], max: 1 },
+      },
+    });
+
+    act(() => {
+      useGameStore.setState({
+        gameState,
+        waitingFor: gameState.waiting_for,
+      });
+    });
+
+    render(<TargetingOverlay />);
+
+    expect(screen.getByRole("button", { name: "Skip" })).toBeTruthy();
+  });
+
   it("cancels crew selection back to priority", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       objects: buildObjectMap(
         buildGameObjectWithCoreTypes(["Artifact"], {
@@ -467,7 +560,6 @@ describe("TargetingOverlay", () => {
         gameState,
         waitingFor: gameState.waiting_for,
         legalActions: [{ type: "CancelCast" as const }],
-        dispatch,
       });
     });
 
@@ -479,7 +571,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("informs the player when the target slot is a spell on the stack", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const stackSpellTarget = buildGameObjectWithCoreTypes(["Instant"], {
       id: 8,
       card_id: 8,
@@ -513,7 +604,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -523,7 +613,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("informs the player when the target slot is up to one nonland permanent", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const nonLandTarget = buildGameObject({
       id: 7,
       card_id: 7,
@@ -555,7 +644,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -564,8 +652,52 @@ describe("TargetingOverlay", () => {
     expect(screen.getByText("up to one nonland permanent")).toBeInTheDocument();
   });
 
-  it("shows Keep Current Targets button for CopyRetarget and dispatches KeepAllCopyTargets", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
+  it.each([
+    { targetCount: 1, action: { type: "ChooseTarget", data: { target: null } } },
+    { targetCount: 2, action: { type: "ChooseTarget", data: { target: null } } },
+    { targetCount: 1, action: { type: "KeepAllCopyTargets" } },
+  ] satisfies { targetCount: number; action: CopyRetargetKeepControl["action"] }[])(
+    "renders the supplied final-slot keep ($targetCount total, $action.type)",
+    ({ targetCount, action }) => {
+      const gameState = createGameState({
+        waiting_for: {
+          type: "CopyRetarget",
+          data: {
+            player: 0,
+            copy_id: 233,
+            target_slots: Array.from({ length: targetCount }, (_, index) => ({
+              current: { Object: 61 + index },
+              legal_alternatives: [{ Object: 91 }],
+              can_keep: false,
+            })),
+            current_slot: targetCount - 1,
+            can_keep_rest: false,
+          },
+        },
+        derived: { copy_retarget_keep_controls: [{ label: "Current", action }] },
+      });
+
+      act(() => {
+        useGameStore.setState({
+          gameState,
+          waitingFor: gameState.waiting_for,
+        });
+      });
+
+      render(<TargetingOverlay />);
+
+      expect(screen.getAllByRole("button", { name: /^Keep / })).toHaveLength(1);
+      fireEvent.click(screen.getByRole("button", { name: "Keep This Target" }));
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(dispatch.mock.calls[0]?.[0]).toBe(action);
+    },
+  );
+
+  it("renders and dispatches the supplied keep rows in order after the first slot was decided", () => {
+    const controls: CopyRetargetKeepControl[] = [
+      { label: "Remaining", action: { type: "KeepAllCopyTargets" } },
+      { label: "CurrentAndContinue", action: { type: "ChooseTarget", data: { target: null } } },
+    ];
     const gameState = createGameState({
       waiting_for: {
         type: "CopyRetarget",
@@ -573,7 +705,47 @@ describe("TargetingOverlay", () => {
           player: 0,
           copy_id: 233,
           target_slots: [
-            { current: { Player: 0 }, legal_alternatives: [{ Player: 1 }], can_keep: true },
+            { current: { Object: 61 }, legal_alternatives: [{ Object: 91 }] },
+            { current: { Object: 62 }, legal_alternatives: [{ Object: 92 }], can_keep: false },
+            { current: { Object: 63 }, legal_alternatives: [{ Object: 93 }] },
+          ],
+          current_slot: 1,
+          can_keep_rest: false,
+        },
+      },
+      derived: { copy_retarget_keep_controls: controls },
+    });
+
+    act(() => {
+      useGameStore.setState({
+        gameState,
+        waitingFor: gameState.waiting_for,
+      });
+    });
+
+    render(<TargetingOverlay />);
+
+    const keepButtons = screen.getAllByRole("button", { name: /^Keep / });
+    expect(keepButtons.map((button) => button.textContent)).toEqual([
+      "Keep All Remaining Targets",
+      "Keep This Target and Continue",
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "Keep All Remaining Targets" }));
+    fireEvent.click(screen.getByRole("button", { name: "Keep This Target and Continue" }));
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(dispatch.mock.calls[0]?.[0]).toBe(controls[0]?.action);
+    expect(dispatch.mock.calls[1]?.[0]).toBe(controls[1]?.action);
+  });
+
+  it("hides keep buttons when the engine supplies no rows", () => {
+    const gameState = createGameState({
+      waiting_for: {
+        type: "CopyRetarget",
+        data: {
+          player: 0,
+          copy_id: 234,
+          target_slots: [
+            { current: { Object: 61 }, legal_alternatives: [{ Object: 91 }], can_keep: true },
           ],
           current_slot: 0,
           can_keep_rest: true,
@@ -585,67 +757,17 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
     render(<TargetingOverlay />);
 
-    const btn = screen.getByRole("button", { name: "Keep Current Targets" });
-    expect(btn).toBeInTheDocument();
-    fireEvent.click(btn);
-
-    expect(dispatch).toHaveBeenCalledWith({
-      type: "KeepAllCopyTargets",
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Keep This Target" }));
-    expect(dispatch).toHaveBeenCalledWith({
-      type: "ChooseTarget",
-      data: { target: null },
-    });
-  });
-
-  it("hides both keep buttons when the engine does not offer keeping", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
-    // CR 115.7d: the current target is present, but keeping it has no legal
-    // completion, so the engine reports `can_keep: false` and
-    // `can_keep_rest: false`; the overlay must not offer either keep.
-    const gameState = createGameState({
-      waiting_for: {
-        type: "CopyRetarget",
-        data: {
-          player: 0,
-          copy_id: 234,
-          target_slots: [
-            { current: { Object: 61 }, legal_alternatives: [{ Object: 91 }], can_keep: false },
-          ],
-          current_slot: 0,
-          can_keep_rest: false,
-        },
-      },
-    });
-
-    act(() => {
-      useGameStore.setState({
-        gameState,
-        waitingFor: gameState.waiting_for,
-        dispatch,
-      });
-    });
-
-    render(<TargetingOverlay />);
-
-    // Positive reach guard: the copy prompt itself rendered, so the absences
-    // below are the engine's permissions, not an overlay that never mounted.
     expect(screen.getByText("Choose new target for copy")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Keep Current Targets" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Keep This Target" })).toBeNull();
+    expect(screen.queryAllByRole("button", { name: /^Keep / })).toHaveLength(0);
     expect(screen.queryByRole("button", { name: "Skip" })).toBeNull();
   });
 
   it("shows Skip for a copy announcement slot the engine lets the player decline", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     // CR 115.6: an optional announcement slot ("up to two target creatures")
     // may be declined; the engine reports it as `can_decline`, not as a keep.
     const gameState = createGameState({
@@ -669,13 +791,12 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
     render(<TargetingOverlay />);
 
-    expect(screen.queryByRole("button", { name: "Keep This Target" })).toBeNull();
+    expect(screen.queryAllByRole("button", { name: /^Keep / })).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: "Skip" }));
     expect(dispatch).toHaveBeenCalledWith({
       type: "ChooseTarget",
@@ -683,8 +804,7 @@ describe("TargetingOverlay", () => {
     });
   });
 
-  it("hides Keep Current Targets button when the copy has no current target", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
+  it("hides keep actions when the copy has no current target", () => {
     const gameState = createGameState({
       waiting_for: {
         type: "CopyRetarget",
@@ -705,18 +825,17 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
     render(<TargetingOverlay />);
 
-    expect(screen.queryByRole("button", { name: "Keep Current Targets" })).toBeNull();
+    expect(screen.getByText("Choose target for copy")).toBeInTheDocument();
+    expect(screen.queryAllByRole("button", { name: /^Keep / })).toHaveLength(0);
   });
 
   it("renders mana symbols in trigger descriptions", () => {
     mockDescriptionOverflow(true);
-    const dispatch = vi.fn().mockResolvedValue([]);
     const sourceObject = buildGameObjectWithCoreTypes(["Instant"], {
       id: 9,
       card_id: 9,
@@ -742,7 +861,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -773,7 +891,7 @@ describe("TargetingOverlay", () => {
     });
 
     act(() => {
-      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for, dispatch: vi.fn() });
+      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for });
     });
 
     render(<TargetingOverlay />);
@@ -795,7 +913,7 @@ describe("TargetingOverlay", () => {
     });
     const gameState = createGameState({ waiting_for: waitingFor });
     act(() => {
-      useGameStore.setState({ gameState, waitingFor, dispatch: vi.fn() });
+      useGameStore.setState({ gameState, waitingFor });
     });
     render(<TargetingOverlay />);
     await waitFor(() => expect(screen.queryByText(description)).not.toBeInTheDocument());
@@ -816,10 +934,11 @@ describe("TargetingOverlay", () => {
 
   it("keeps the expanded description collapsible when the caption stops overflowing", async () => {
     mockDescriptionOverflow(true);
-    const resizeCallbacks: ResizeObserverCallback[] = [];
+    const resizeObservers: { callback: ResizeObserverCallback; targets: Element[] }[] = [];
     class ControlledResizeObserver {
-      constructor(callback: ResizeObserverCallback) { resizeCallbacks.push(callback); }
-      observe = vi.fn();
+      private readonly targets: Element[] = [];
+      constructor(callback: ResizeObserverCallback) { resizeObservers.push({ callback, targets: this.targets }); }
+      observe = vi.fn((target: Element) => { this.targets.push(target); });
       unobserve = vi.fn();
       disconnect = vi.fn();
     }
@@ -836,17 +955,22 @@ describe("TargetingOverlay", () => {
       }),
     });
     act(() => {
-      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for, dispatch: vi.fn() });
+      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for });
     });
     render(<TargetingOverlay />);
     fireEvent.click(screen.getByRole("button", {
       name: `Show the full description: ${description}`,
     }));
     expect(screen.getAllByText(description)).toHaveLength(2);
-    expect(resizeCallbacks.length).toBeGreaterThan(0);
+    // The caption line's own observer, not the prompt block's (which publishes
+    // the block's top and bottom edges for the stack panel).
+    const captionObservers = resizeObservers.filter(({ targets }) =>
+      targets.some((target) => !target.hasAttribute("data-targeting-prompt")),
+    );
+    expect(captionObservers.length).toBeGreaterThan(0);
 
     mockDescriptionOverflow(false);
-    act(() => resizeCallbacks.forEach((callback) => callback([], {} as ResizeObserver)));
+    act(() => captionObservers.forEach(({ callback }) => callback([], {} as ResizeObserver)));
     fireEvent.click(screen.getByRole("button", { name: `Show less: ${description}` }));
     expect(screen.getAllByText(description)).toHaveLength(1);
     await waitFor(() => expect(screen.queryByRole("button", {
@@ -855,7 +979,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("shows the active trigger damage amount during target selection", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       waiting_for: buildTriggerTargetSelectionWaitingFor({
         data: {
@@ -875,7 +998,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -885,7 +1007,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("shows the active slot's mode label beside the instruction, not inside it", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       waiting_for: {
         type: "TriggerTargetSelection",
@@ -902,7 +1023,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -915,7 +1035,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("renders mana symbols and source names in active mode labels", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const sourceObject = buildGameObjectWithCoreTypes(["Instant"], {
       id: 9,
       card_id: 9,
@@ -948,7 +1067,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -973,7 +1091,6 @@ describe("TargetingOverlay", () => {
   // so it is verified by browser measurement instead (see the block's comment
   // in TargetingOverlay.tsx for the measured figures per viewport).
   it("keeps a long mode label off the instruction line", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const modeLabel =
       "Target player creates X 0/1 colorless Eldrazi Spawn creature tokens with "
       + "\"Sacrifice this token: Add {C}.\"";
@@ -1015,7 +1132,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -1033,7 +1149,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("renders the populate creature-token prompt", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       waiting_for: {
         type: "PopulateChoice",
@@ -1045,7 +1160,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -1057,7 +1171,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("renders the token-host prompt", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       waiting_for: {
         type: "ChooseTokenHost",
@@ -1069,7 +1182,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -1080,8 +1192,116 @@ describe("TargetingOverlay", () => {
     ).toBeInTheDocument();
   });
 
+  it("renders the entry-blocking attacker prompt", () => {
+    const gameState = createGameState({
+      waiting_for: {
+        type: "EntryBlockingAttackerChoice",
+        data: { player: 0, object_id: 42, valid_attackers: [10, 11] },
+      },
+    });
+
+    act(() => {
+      useGameStore.setState({
+        gameState,
+        waitingFor: gameState.waiting_for,
+      });
+    });
+
+    render(<TargetingOverlay />);
+
+    expect(
+      screen.getByText("Choose which attacker it blocks"),
+    ).toBeInTheDocument();
+  });
+
+  // Fails if TargetingOverlay.tsx:404 stops reading objects[waitingFor.data.object_id].
+  it("names the blocking token in the entry-blocking attacker prompt", () => {
+    const soldier = buildGameObjectWithCoreTypes(["Creature"], {
+      id: 42,
+      name: "Soldier",
+      zone: "Battlefield",
+      display_visible_to_viewer: true,
+    });
+    const thopter = buildGameObjectWithCoreTypes(["Creature"], {
+      id: 43,
+      name: "Thopter",
+      zone: "Battlefield",
+      display_visible_to_viewer: true,
+    });
+    const objects = buildObjectMap(soldier, thopter);
+
+    for (const [objectId, prompt] of [
+      [42, "Choose which attacker Soldier blocks"],
+      [43, "Choose which attacker Thopter blocks"],
+    ] as const) {
+      const gameState = createGameState({
+        objects,
+        waiting_for: {
+          type: "EntryBlockingAttackerChoice",
+          data: { player: 0, object_id: objectId, valid_attackers: [10, 11] },
+        },
+      });
+
+      act(() => {
+        useGameStore.setState({
+          gameState,
+          waitingFor: gameState.waiting_for,
+        });
+      });
+
+      render(<TargetingOverlay />);
+
+      expect(screen.getByText(prompt)).toBeInTheDocument();
+      cleanup();
+    }
+  });
+
+  // Fails if TargetingOverlay.tsx:407 stops falling back when the token's name is hidden or blank.
+  it("keeps the unnamed entry-blocking attacker prompt when the token has no visible name", () => {
+    const hidden = buildGameObjectWithCoreTypes(["Creature"], {
+      id: 42,
+      name: "Soldier",
+      zone: "Battlefield",
+      face_down: true,
+      display_visible_to_viewer: false,
+    });
+    const unnamed = buildGameObjectWithCoreTypes(["Creature"], {
+      id: 42,
+      name: "",
+      zone: "Battlefield",
+      display_visible_to_viewer: true,
+    });
+    const redacted = buildGameObjectWithCoreTypes(["Creature"], {
+      id: 42,
+      name: "Hidden Card",
+      zone: "Battlefield",
+    });
+
+    for (const token of [hidden, unnamed, redacted]) {
+      const gameState = createGameState({
+        objects: buildObjectMap(token),
+        waiting_for: {
+          type: "EntryBlockingAttackerChoice",
+          data: { player: 0, object_id: 42, valid_attackers: [10, 11] },
+        },
+      });
+
+      act(() => {
+        useGameStore.setState({
+          gameState,
+          waitingFor: gameState.waiting_for,
+        });
+      });
+
+      render(<TargetingOverlay />);
+
+      expect(screen.getByText("Choose which attacker it blocks")).toBeInTheDocument();
+      expect(screen.queryByText(/Soldier|Hidden Card/)).toBeNull();
+      cleanup();
+    }
+  });
+
   it("renders the plain prompt when no mode label is present", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       waiting_for: {
         type: "TriggerTargetSelection",
@@ -1097,7 +1317,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -1118,7 +1337,6 @@ describe("TargetingOverlay", () => {
   // are asserted separately. Neither may be dropped: the kind says what to
   // pick, the progress says that picking one is not finishing.
   it("names the target kind and the slot progress for a multi-slot trigger", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const bear = buildGameObjectWithCoreTypes(["Creature"], { id: 7, name: "Bear" });
     const elf = buildGameObjectWithCoreTypes(["Creature"], { id: 8, name: "Elf" });
     const titan = buildGameObjectWithCoreTypes(["Creature"], { id: 9, name: "Inferno Titan" });
@@ -1151,7 +1369,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -1171,7 +1388,6 @@ describe("TargetingOverlay", () => {
   // player asked for a player target was told how many picks remained but never
   // what kind of thing to pick.
   it("names the player kind for a multi-slot trigger whose slot takes only players", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const legal = [{ Player: 0 }, { Player: 1 }];
 
     const gameState = createGameState({
@@ -1192,7 +1408,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -1204,7 +1419,6 @@ describe("TargetingOverlay", () => {
 
   it("collapses a long engine description until the player expands it", () => {
     mockDescriptionOverflow(true);
-    const dispatch = vi.fn().mockResolvedValue([]);
     const description =
       "Whenever this creature attacks, choose target player. That player loses "
       + "2 life unless they sacrifice a nonland permanent or discard a card, and "
@@ -1225,7 +1439,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -1257,7 +1470,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("advances the slot progress as each target is chosen for a multi-slot trigger", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const legal = [{ Object: 7 }, { Object: 8 }, { Player: 1 }];
 
     const gameState = createGameState({
@@ -1287,7 +1499,6 @@ describe("TargetingOverlay", () => {
       useGameStore.setState({
         gameState,
         waitingFor: gameState.waiting_for,
-        dispatch,
       });
     });
 
@@ -1311,7 +1522,6 @@ describe("TargetingOverlay", () => {
   // if a client-side inference were reinstated that happened to agree with the
   // engine; this one reds, because agreement is impossible by construction.
   it("renders the engine's category even when the objects contradict it", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const legal = [{ Object: 7 }, { Object: 8 }];
 
     const gameState = createGameState({
@@ -1332,7 +1542,7 @@ describe("TargetingOverlay", () => {
     });
 
     act(() => {
-      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for, dispatch });
+      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for });
     });
 
     render(<TargetingOverlay />);
@@ -1345,7 +1555,6 @@ describe("TargetingOverlay", () => {
   // fixture, as opposed to T1's contradiction fixture and the two multi-slot pins
   // which carry other concerns as well.
   it("names both halves of a mixed offer", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const legal = [{ Object: 7 }, { Player: 1 }];
 
     const gameState = createGameState({
@@ -1365,7 +1574,7 @@ describe("TargetingOverlay", () => {
     });
 
     act(() => {
-      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for, dispatch });
+      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for });
     });
 
     render(<TargetingOverlay />);
@@ -1380,7 +1589,6 @@ describe("TargetingOverlay", () => {
   // The engine omits the field when no announcement is live (Option +
   // skip_serializing_if), so the client must treat absence as ordinary.
   it("falls back to the generic prompt when the engine supplied no kind", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const legal = [{ Object: 7 }, { Object: 8 }, { Player: 1 }];
 
     const gameState = createGameState({
@@ -1405,7 +1613,7 @@ describe("TargetingOverlay", () => {
     });
 
     act(() => {
-      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for, dispatch });
+      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for });
     });
 
     render(<TargetingOverlay />);
@@ -1430,7 +1638,6 @@ describe("TargetingOverlay", () => {
   // same message through this same arm. What this test pins is the GUARD ORDER,
   // and that is a client-side contract.
   it("keeps the no-legal-targets message when the engine published no kind", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       waiting_for: buildTriggerTargetSelectionWaitingFor({
         data: {
@@ -1443,7 +1650,7 @@ describe("TargetingOverlay", () => {
     });
 
     act(() => {
-      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for, dispatch });
+      useGameStore.setState({ gameState, waitingFor: gameState.waiting_for });
     });
 
     render(<TargetingOverlay />);
@@ -1452,7 +1659,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("cancels saddle selection back to priority when the engine offers it", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       objects: buildObjectMap(
         buildGameObjectWithCoreTypes(["Creature"], {
@@ -1478,7 +1684,6 @@ describe("TargetingOverlay", () => {
         gameState,
         waitingFor: gameState.waiting_for,
         legalActions: [{ type: "CancelCast" as const }],
-        dispatch,
       });
     });
 
@@ -1490,7 +1695,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("cancels station selection back to priority when the engine offers it", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       objects: buildObjectMap(
         buildGameObjectWithCoreTypes(["Creature"], {
@@ -1514,7 +1718,6 @@ describe("TargetingOverlay", () => {
         gameState,
         waitingFor: gameState.waiting_for,
         legalActions: [{ type: "CancelCast" as const }],
-        dispatch,
       });
     });
 
@@ -1526,7 +1729,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("cancels equip target selection when the engine offers it", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       objects: buildObjectMap(
         buildGameObjectWithCoreTypes(["Artifact"], {
@@ -1553,7 +1755,6 @@ describe("TargetingOverlay", () => {
         gameState,
         waitingFor: gameState.waiting_for,
         legalActions: [{ type: "CancelCast" as const }],
-        dispatch,
       });
     });
 
@@ -1567,7 +1768,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("hides Cancel in every in-scope flow without an engine offer", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const objects = buildObjectMap(
       buildGameObjectWithCoreTypes(["Artifact"], {
         id: 20,
@@ -1636,7 +1836,6 @@ describe("TargetingOverlay", () => {
           gameState,
           waitingFor: gameState.waiting_for,
           legalActions: [],
-          dispatch,
         });
       });
 
@@ -1651,7 +1850,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("renders nothing for another player's keyword prompt", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       objects: buildObjectMap(
         buildGameObjectWithCoreTypes(["Creature"], {
@@ -1677,7 +1875,6 @@ describe("TargetingOverlay", () => {
         gameState,
         waitingFor: gameState.waiting_for,
         legalActions: [{ type: "CancelCast" as const }],
-        dispatch,
       });
     });
 
@@ -1687,7 +1884,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("keeps PayCost sacrifice-spell cancel without an engine offer", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       objects: buildObjectMap(
         buildGameObjectWithCoreTypes(["Creature"], {
@@ -1721,7 +1917,6 @@ describe("TargetingOverlay", () => {
         gameState,
         waitingFor: gameState.waiting_for,
         legalActions: [],
-        dispatch,
       });
     });
 
@@ -1733,7 +1928,6 @@ describe("TargetingOverlay", () => {
   });
 
   it("keeps BlightChoice cancel without an engine offer", () => {
-    const dispatch = vi.fn().mockResolvedValue([]);
     const gameState = createGameState({
       objects: buildObjectMap(
         buildGameObjectWithCoreTypes(["Creature"], {
@@ -1757,7 +1951,6 @@ describe("TargetingOverlay", () => {
         gameState,
         waitingFor: gameState.waiting_for,
         legalActions: [],
-        dispatch,
       });
     });
 
@@ -1766,6 +1959,111 @@ describe("TargetingOverlay", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
     expect(dispatch).toHaveBeenCalledWith({ type: "CancelCast" });
+  });
+
+  it("shows the Ward Blight amount and lets only the payer decline", () => {
+    const choice = {
+      counters: 2,
+      creatures: [7],
+      pending_effect: {},
+      cost: { type: "Blight", count: 2 },
+      remaining: [],
+    };
+    const gameState = createGameState({
+      waiting_for: {
+        type: "UnlessBlightChoice",
+        data: { ...choice, player: 1 },
+      },
+    });
+    act(() => {
+      useGameStore.setState({
+        gameState,
+        waitingFor: gameState.waiting_for,
+        legalActions: [],
+      });
+    });
+
+    render(<TargetingOverlay />);
+    expect(screen.queryByRole("button", { name: "Don’t Pay" })).not.toBeInTheDocument();
+    act(() => {
+      const payerPrompt = {
+        type: "UnlessBlightChoice",
+        data: { ...choice, player: 0 },
+      } satisfies GameState["waiting_for"];
+      useGameStore.setState({
+        gameState: { ...gameState, waiting_for: payerPrompt },
+        waitingFor: payerPrompt,
+      });
+    });
+    expect(screen.getByText("Put 2 -1/-1 counters on a creature you control"))
+      .toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Don’t Pay" }));
+    expect(dispatch).toHaveBeenCalledWith({ type: "PayUnlessCost", data: { pay: false } });
+  });
+
+  // CR 608.2d + CR 115.10a: a single-pick `ChooseObjectsSelection` (`max: 1`) is a
+  // choice made while the effect resolves, not a target. The overlay must not call
+  // it one, must offer no Cancel (the spell or ability is already resolving, so
+  // there is nothing to back out of — CR 733.1), and offers Skip only when the
+  // engine's `min` admits choosing nothing.
+  describe("single-pick object selection", () => {
+    function mountSelection(data: { min: number; max?: number }) {
+      const gameState = createGameState({
+        waiting_for: {
+          type: "ChooseObjectsSelection",
+          data: {
+            player: 0,
+            eligible: [{ Object: 7 }, { Player: 0 }, { Player: 1 }],
+            ...data,
+          },
+        },
+      });
+      act(() => {
+        useGameStore.setState({
+          gameState,
+          waitingFor: gameState.waiting_for,
+          legalActions: [],
+        });
+      });
+      return { dispatch, ...render(<TargetingOverlay />) };
+    }
+
+    it("names the pick as a choice, offers no Cancel or Skip, and commits a player in one click", () => {
+      const { container, dispatch } = mountSelection({ min: 1, max: 1 });
+
+      expect(screen.getByText("Choose one of the highlighted options")).toBeInTheDocument();
+      expect(container.textContent ?? "").not.toMatch(/target/i);
+      expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Skip" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Choose: Opp 2" })).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "Choose: You" }));
+
+      expect(dispatch).toHaveBeenCalledWith({
+        type: "ChooseTarget",
+        data: { target: { Player: 0 } },
+      });
+    });
+
+    it("offers Skip for an up-to-one pick and dispatches an empty choice", () => {
+      const { dispatch } = mountSelection({ min: 0, max: 1 });
+
+      expect(screen.getByText("Choose up to one of the highlighted options")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "Skip" }));
+
+      expect(dispatch).toHaveBeenCalledWith({
+        type: "ChooseTarget",
+        data: { target: null },
+      });
+    });
+
+    it("renders nothing for a multi-pick selection, which keeps its modal", () => {
+      const { container } = mountSelection({ min: 1, max: 2 });
+
+      expect(container).toBeEmptyDOMElement();
+    });
   });
 });
 

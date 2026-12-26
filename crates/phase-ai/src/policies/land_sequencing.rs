@@ -562,6 +562,7 @@ mod tests {
     fn unless_pay_sacrifice() -> TriggerDefinition {
         TriggerDefinition {
             unless_pay: Some(UnlessPayModifier {
+                kind: Default::default(),
                 cost: AbilityCost::Mana {
                     cost: ManaCost::generic(1),
                 },
@@ -574,7 +575,7 @@ mod tests {
                     AbilityKind::Spell,
                     Effect::Sacrifice {
                         target: TargetFilter::SelfRef,
-                        count: QuantityExpr::Fixed { value: 1 },
+                        count: QuantityExpr::Fixed { value: 1 }.into(),
                         min_count: 0,
                     },
                 ))

@@ -20,15 +20,21 @@
 //! value it saw.
 
 use engine::game::scenario::{GameScenario, P0, P1};
+use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::ability::{
     AbilityDefinition, AbilityKind, DieResultBranch, DieRollIgnoreRule, DieRollModifier, Effect,
     QuantityExpr, QuantityRef, ReplacementPlayerScope, ResolvedAbility,
 };
 use engine::types::actions::GameAction;
 use engine::types::events::GameEvent;
-use engine::types::game_state::WaitingFor;
+use engine::types::game_state::{CastPaymentMode, GameRng, RandomDraw, WaitingFor};
+use engine::types::identifiers::ObjectId;
+use engine::types::log::{LogCategory, LogImportance, LogSegment, LogVisibility};
+use engine::types::mana::{ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::replacements::ReplacementEvent;
+use engine::types::zones::Zone;
+use rand::Rng;
 
 const BARBARIAN_CLASS_L1: &str = "If you would roll one or more dice, instead roll that many \
 dice plus one and ignore the lowest roll.";
@@ -569,8 +575,8 @@ fn die_roll_replacement_is_scoped_to_its_controller() {
 }
 
 /// V11 — the aggregate "equal to the result(s)" value is summed over SURVIVING
-/// dice only (CR 706.4 + CR 706.6), and the `rolled_any == false` branch clears
-/// it rather than stamping `Some(0)`.
+/// dice only (CR 706.4 + CR 706.6), and a zero-count instruction rolls no dice
+/// and stamps `Some(0)` (the total of no results is 0; Hydradoodle's ruling).
 #[test]
 fn aggregate_die_result_covers_survivors_only() {
     let mut scenario = GameScenario::new();
@@ -591,17 +597,16 @@ fn aggregate_die_result_covers_survivors_only() {
         "CR 706.4: the aggregate must be the sum of every surviving roll"
     );
 
-    // CR 614.6 / the `rolled_any == false` branch: a zero-count instruction
-    // clears the stamp rather than leaving `Some(0)`.
+    // A zero-count instruction rolls no dice. CR 706.4 leaves the use of the
+    // results to the ability's text, and the total of no results is 0
+    // (Hydradoodle's ruling: with X = 0 no dice are rolled and it enters as a
+    // 0/0), so the stamp is `Some(0)`, not left stale or cleared.
     let (events, die_result) = resolve_roll(&mut runner, source, 0, 20, None, vec![]);
     assert!(
         die_rolls(&events).is_empty(),
         "a zero-count instruction rolls nothing"
     );
-    assert_eq!(
-        die_result, None,
-        "CR 706.6: with no surviving roll the die result must be cleared, not Some(0)"
-    );
+    assert_eq!(die_result, Some(0), "the total of zero rolled dice is 0");
 }
 
 /// V10 (runtime half) — the modifier applies ONLY to surviving dice, and the
@@ -653,6 +658,105 @@ fn modifier_applies_only_to_the_surviving_roll() {
         Some(emitted),
         "the aggregate must equal the single surviving roll's actual result"
     );
+}
+
+#[test]
+fn public_log_numeric_die_reports_one_modified_result_and_hides_the_ignored_roll() {
+    let db = crate::support::shared_card_db().expect("integration card fixture");
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let deck = scenario.add_real_card(P0, "The Deck of Many Things", Zone::Battlefield, db);
+    scenario.add_real_card(P0, "Pixie Guide", Zone::Battlefield, db);
+    scenario.add_real_card(P0, "Forest", Zone::Hand, db);
+    scenario.with_library_top(P0, &["Plains", "Mountain"]);
+    scenario.with_mana_pool(
+        P0,
+        vec![ManaUnit::new(ManaType::Colorless, ObjectId(0), false, vec![]); 2],
+    );
+    let mut runner = scenario.build();
+
+    let seed = (0..1024)
+        .find(|&seed| {
+            let mut rng = GameRng::seed_from_u64(seed);
+            let a = rng.draw(RandomDraw::Outcome).random_range(1..=20u8);
+            let b = rng.draw(RandomDraw::Outcome).random_range(1..=20u8);
+            a.max(b) == 18 && a.min(b) < 17
+        })
+        .expect("a deterministic pair with a unique high roll of 18");
+    runner.state_mut().rng = GameRng::seed_from_u64(seed);
+    runner
+        .act(GameAction::ActivateAbility {
+            source_id: deck,
+            ability_index: 0,
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .expect("activate The Deck of Many Things");
+    runner.act(GameAction::PassPriority).expect("caster passes");
+    let rolled = runner
+        .act(GameAction::PassPriority)
+        .expect("resolve the roll");
+
+    // CR 706.2 + CR 706.6: the survivor of the Pixie Guide roll is 18,
+    // reduced by the one card in hand; the ignored result is not a second roll.
+    assert_eq!(die_rolls(&rolled.events), [17]);
+    assert_eq!(
+        rolled
+            .events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                GameEvent::DieRollIgnored {
+                    player_id: P0,
+                    sides: 20,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+
+    let rows: Vec<_> = rolled
+        .log_entries
+        .iter()
+        .filter(|row| {
+            row.category == LogCategory::Special
+                && row.presentation.importance != LogImportance::Detail
+        })
+        .collect();
+    let [row] = rows.as_slice() else {
+        panic!("expected only the settled roll in the Timeline, got {rows:?}");
+    };
+    assert_eq!(
+        row.segments,
+        [
+            LogSegment::PlayerName {
+                player_id: P0,
+                name: "Player 1".into()
+            },
+            LogSegment::Text(" rolls a d".into()),
+            LogSegment::Number(20),
+            LogSegment::Text(": ".into()),
+            LogSegment::Number(17),
+        ]
+    );
+    assert_eq!(row.presentation.importance, LogImportance::Context);
+    assert_eq!(row.presentation.visibility, LogVisibility::Public);
+
+    let ignored: Vec<_> = rolled.log_entries.iter().filter(|row| row.segments.iter().any(
+        |segment| matches!(segment, LogSegment::Text(text) if text.starts_with(" ignores the lowest d")),
+    )).collect();
+    let [ignored] = ignored.as_slice() else {
+        panic!("expected one ignored die in Details, got {ignored:?}");
+    };
+    assert_eq!(ignored.category, LogCategory::Special);
+    assert_eq!(ignored.presentation.importance, LogImportance::Detail);
+    assert_eq!(
+        runner.state().players[0].hand.len(),
+        3,
+        "the settled result draws two cards"
+    );
+    assert!(runner.state().stack.is_empty());
+    assert!(matches!(rolled.waiting_for, WaitingFor::Priority { .. }));
 }
 
 /// V6 — a tie among lowest rolls opens a prompt offering exactly the tied
@@ -741,6 +845,8 @@ fn ignoring_a_non_lowest_roll_is_rejected() {
         source_id: source,
         controller: P0,
         roller: P0,
+        quantity_controller: None,
+        scoped_player: None,
         targets: vec![],
         sides: 6,
         results: vec![2, 2, 6],
@@ -751,8 +857,17 @@ fn ignoring_a_non_lowest_roll_is_rejected() {
         next_index: 0,
         running_total: 0,
         rolled_any: false,
+        rolled_results: Vec::new(),
         forced_ignored: vec![],
         chain_root_targets: Vec::new(),
+        trigger_context: None,
+        illegal_target_slots: Vec::new(),
+        chain_root_target_pins: Vec::new(),
+        declared_capture: None,
+        local_target_pins: Vec::new(),
+        keyed_target_incarnations: Vec::new(),
+        declared_player: None,
+        chain_tracked_set_id: None,
     };
     runner.state_mut().push_die_roll_frame(pending);
     runner.state_mut().waiting_for = WaitingFor::DieKeepChoice {
@@ -1155,6 +1270,8 @@ fn ai_candidates_cover_every_ignore_count() {
                 source_id: source,
                 controller: P0,
                 roller: P0,
+                quantity_controller: None,
+                scoped_player: None,
                 targets: vec![],
                 sides: 6,
                 results: results.clone(),
@@ -1165,8 +1282,17 @@ fn ai_candidates_cover_every_ignore_count() {
                 next_index: 0,
                 running_total: 0,
                 rolled_any: false,
+                rolled_results: Vec::new(),
                 forced_ignored: vec![],
                 chain_root_targets: Vec::new(),
+                trigger_context: None,
+                illegal_target_slots: Vec::new(),
+                chain_root_target_pins: Vec::new(),
+                declared_capture: None,
+                local_target_pins: Vec::new(),
+                keyed_target_incarnations: Vec::new(),
+                declared_player: None,
+                chain_tracked_set_id: None,
             });
         runner.state_mut().waiting_for = WaitingFor::DieKeepChoice {
             player: P0,
@@ -1391,6 +1517,8 @@ fn a_forced_lowest_roll_cannot_be_kept_by_picking_around_it() {
             source_id: source,
             controller: P0,
             roller: P0,
+            quantity_controller: None,
+            scoped_player: None,
             targets: vec![],
             sides: 20,
             results: vec![4, 7, 7],
@@ -1401,9 +1529,18 @@ fn a_forced_lowest_roll_cannot_be_kept_by_picking_around_it() {
             next_index: 0,
             running_total: 0,
             rolled_any: false,
+            rolled_results: Vec::new(),
             // The 4 is determined; only the tied 7s were offered to the roller.
             forced_ignored: vec![0],
             chain_root_targets: Vec::new(),
+            trigger_context: None,
+            illegal_target_slots: Vec::new(),
+            chain_root_target_pins: Vec::new(),
+            declared_capture: None,
+            local_target_pins: Vec::new(),
+            keyed_target_incarnations: Vec::new(),
+            declared_player: None,
+            chain_tracked_set_id: None,
         });
     runner.state_mut().waiting_for = WaitingFor::DieKeepChoice {
         player: P0,
@@ -1684,4 +1821,146 @@ fn a_run_ignoring_every_roll_is_determined_not_a_vacuous_prompt() {
         vec![0, 1],
         "CR 706.6: only the rolls tied for the lowest are legal picks"
     );
+}
+
+const ABERRANT_MIND_SORCERER: &str = "Psionic Spells — When this creature enters, choose target \
+instant or sorcery card in your graveyard, then roll a d20.\n1—9 | You may put that card on top of \
+your library.\n10—20 | Return that card to your hand.";
+const PIXIE_GUIDE_CARD: &str = "Flying\nGrant an Advantage — If you would roll one or more dice, \
+instead roll that many dice plus one and ignore the lowest roll.";
+const OPT: &str = "Scry 1. (Look at the top card of your library. You may put that card on the \
+bottom.)\nDraw a card.";
+
+/// Casts Aberrant Mind Sorcerer and drives its entry trigger until a prompt other than priority
+/// stands or the stack empties.
+fn cast_sorcerer_until_prompt(
+    runner: &mut engine::game::scenario::GameRunner,
+    sorcerer: engine::types::identifiers::ObjectId,
+    opt: engine::types::identifiers::ObjectId,
+) {
+    let card_id = runner.state().objects[&sorcerer].card_id;
+    runner
+        .act(GameAction::CastSpell {
+            object_id: sorcerer,
+            card_id,
+            targets: vec![],
+            payment_mode: Default::default(),
+        })
+        .expect("the Sorcerer is cast");
+    for _ in 0..20 {
+        let action = match &runner.state().waiting_for {
+            WaitingFor::Priority { .. } if runner.state().stack.is_empty() => return,
+            WaitingFor::Priority { .. } => GameAction::PassPriority,
+            WaitingFor::TriggerTargetSelection { .. } | WaitingFor::TargetSelection { .. } => {
+                GameAction::ChooseTarget {
+                    target: Some(engine::types::TargetRef::Object(opt)),
+                }
+            }
+            _ => return,
+        };
+        runner.act(action).expect("the drive's action is legal");
+    }
+}
+
+/// CR 706.3a + CR 608.2d: Aberrant Mind Sorcerer's "1—9" result beside Pixie Guide suspends on
+/// its "may" with the die-roll owner, installed before the branch, beneath the optional-effect
+/// frame; answering the "may" settles the roll.
+#[test]
+fn a_printed_die_branch_suspends_above_its_pre_installed_owner() {
+    use engine::types::resolution::{FrameKind, ResolutionFrame};
+    use engine::types::resolved_commands::{
+        ResolvedFrameTransition, ResolvedPromptTransition, ResolvedRulesCommand,
+    };
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let sorcerer = scenario
+        .add_creature_to_hand_from_oracle(
+            P0,
+            "Aberrant Mind Sorcerer",
+            3,
+            4,
+            ABERRANT_MIND_SORCERER,
+        )
+        .id();
+    scenario.add_creature_from_oracle(P0, "Pixie Guide", 1, 3, PIXIE_GUIDE_CARD);
+    let opt = scenario
+        .add_spell_to_hand_from_oracle(P0, "Opt", true, OPT)
+        .id();
+    let mut runner = scenario.build();
+    engine::game::zones::move_to_zone(runner.state_mut(), opt, Zone::Graveyard, &mut Vec::new());
+    let parsed = serde_json::to_string(&runner.state().objects[&sorcerer].trigger_definitions)
+        .expect("triggers serialize");
+    assert!(!parsed.contains("Unimplemented"), "{parsed}");
+
+    let start = runner.state().clone();
+    let seed = (0..512)
+        .find(|&seed| {
+            let mut trial = engine::game::scenario::GameRunner::from_state(start.clone());
+            trial.state_mut().rng = engine::types::game_state::GameRng::seed_from_u64(seed);
+            cast_sorcerer_until_prompt(&mut trial, sorcerer, opt);
+            matches!(
+                trial.state().waiting_for,
+                WaitingFor::OptionalEffectChoice { .. }
+            )
+        })
+        .expect("a seed rolls the 1—9 result");
+    runner.state_mut().rng = engine::types::game_state::GameRng::seed_from_u64(seed);
+    let journal_start = runner.state().resolved_rules_journal.entries().len();
+    cast_sorcerer_until_prompt(&mut runner, sorcerer, opt);
+    let state = runner.state();
+    assert!(
+        matches!(state.waiting_for, WaitingFor::OptionalEffectChoice { .. }),
+        "reach: {:?}",
+        state.waiting_for
+    );
+    let frames: Vec<FrameKind> = state
+        .resolution_stack
+        .iter()
+        .map(ResolutionFrame::kind)
+        .collect();
+    assert_eq!(
+        frames[frames.len() - 2..],
+        [FrameKind::DieRoll, FrameKind::OptionalEffect]
+    );
+    let commands: Vec<ResolvedRulesCommand> = state
+        .resolved_rules_journal
+        .entries_since(journal_start)
+        .iter()
+        .filter_map(|entry| entry.command.clone())
+        .collect();
+    let die_push = commands
+        .iter()
+        .position(|command| {
+            matches!(command, ResolvedRulesCommand::FrameTransition(frame)
+                if matches!(&frame.transition, ResolvedFrameTransition::Push { frame }
+                    if frame.kind() == FrameKind::DieRoll))
+        })
+        .expect("the die-roll owner's push is journaled");
+    let may = commands
+        .iter()
+        .position(|command| {
+            matches!(command, ResolvedRulesCommand::PromptTransition(prompt)
+            if matches!(&prompt.transition, ResolvedPromptTransition::Prompt {
+                resulting: WaitingFor::OptionalEffectChoice { .. },
+                ..
+            }))
+        })
+        .expect("the branch's prompt is journaled");
+    assert!(
+        die_push < may,
+        "the owner is installed before the branch runs"
+    );
+
+    runner
+        .act(GameAction::DecideOptionalEffect { accept: true })
+        .expect("the branch's own prompt is answerable");
+    let state = runner.state();
+    assert!(
+        !state
+            .resolution_stack
+            .iter()
+            .any(|frame| frame.kind() == FrameKind::DieRoll),
+        "the roll settles"
+    );
+    assert_eq!(state.players[0].library.front(), Some(&opt));
 }

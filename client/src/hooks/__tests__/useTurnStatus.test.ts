@@ -76,7 +76,7 @@ describe("useTurnStatus", () => {
     expect(result.current.canIActNow).toBe(true);
     expect(result.current.waitingSeatId).toBe(0);
     expect(result.current.waitingOnOpponent).toBe(false);
-    expect(result.current.reason?.key).toBe("status.reason.priorityMain");
+    expect(result.current.reason?.id).toBe("priorityMain");
   });
 
   it("separates turn from priority: opponent holds priority during MY turn", () => {
@@ -92,7 +92,7 @@ describe("useTurnStatus", () => {
     expect(result.current.canIActNow).toBe(false); // but not my decision
     expect(result.current.waitingSeatId).toBe(1);
     expect(result.current.waitingOnOpponent).toBe(true);
-    expect(result.current.reason?.key).toBe("status.reason.respondingToStack");
+    expect(result.current.reason?.id).toBe("respondingToStack");
   });
 
   it("turn control (Mindslaver): isMyTurn is false but I am the authorized actor", () => {
@@ -122,6 +122,25 @@ describe("useTurnStatus", () => {
     const { result } = renderHook(() => useTurnStatus());
     expect(result.current.waitingSeatId).toBeNull();
     expect(result.current.reason).toBeNull();
+  });
+
+  it.each([
+    ["holds no answer", false],
+    ["holds the answers", true],
+  ])("narrates no seat for the consent prompt when the client %s", (_label, answers) => {
+    setup({
+      seat: 0,
+      waitingFor: { type: "ResolveAllConsent", data: { epoch: 1, representative: 0 } },
+    });
+    useGameStore.setState({
+      legalActions: answers
+        ? [{ type: "RespondResolveAllConsent", data: { epoch: 1, decision: { type: "Grant" } } }]
+        : [],
+    });
+    const { result } = renderHook(() => useTurnStatus());
+    expect(result.current.canIActNow).toBe(answers);
+    expect(result.current.waitingSeatId).toBeNull();
+    expect(result.current.waitingOnOpponent).toBe(false);
   });
 
   it("resolves the semantic actor for delegated decisions (Assist helper, not caster)", () => {

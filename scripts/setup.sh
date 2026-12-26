@@ -141,7 +141,8 @@ else
   ./scripts/gen-scryfall-images.sh         & PID_IMAGES=$!
   ./scripts/gen-scryfall-token-images.sh   & PID_TOKEN_IMAGES=$!
   ./scripts/gen-scryfall-printings.sh      & PID_PRINTINGS=$!
-  # Locale card-art maps. Sourced from MTGJSON rather than Scryfall bulk, but
+  # Locale card-art shards (projected from maps kept in data/scryfall-locale-images).
+  # Sourced from MTGJSON rather than Scryfall bulk, but
   # the same category of artifact: runtime-only frontend image data, needed
   # only when a non-English UI language is selected.
   ./scripts/gen-scryfall-locale-images.sh  & PID_LOCALE_IMAGES=$!
@@ -161,11 +162,15 @@ else
   fi
 fi
 
-# Comprehensive Rules — gitignored, non-fatal on failure.
-if [ ! -f docs/MagicCompRules.txt ]; then
+# Comprehensive Rules — gitignored, non-fatal on failure. The fetch is a no-op
+# when the local copy is already the edition pinned in docs/MagicCompRules.edition.
+if ! ./scripts/check-cr-edition.sh >/dev/null 2>&1; then
   echo ""
   echo "Fetching MTG Comprehensive Rules (local dev reference only)..."
-  ./scripts/fetch-comp-rules.sh || echo "  (skipped — run ./scripts/fetch-comp-rules.sh later)"
+  ./scripts/fetch-comp-rules.sh --force || {
+    echo "  (skipped — run ./scripts/fetch-comp-rules.sh later)"
+    ./scripts/check-cr-edition.sh || :
+  }
 fi
 
 # --- Frontend deps (parallel-safe with cargo work below) ---

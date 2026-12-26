@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ParseKeys } from "i18next";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { motion } from "framer-motion";
 import { useLocation, useNavigate, useSearchParams } from "react-router";
@@ -20,7 +21,8 @@ import { DraftSteps } from "../components/draft/DraftSteps";
 import { SetSelector } from "../components/draft/SetSelector";
 import { PackDisplay, type PackDisplayController } from "../components/draft/PackDisplay";
 import { DraftWorkspace } from "../components/draft/workspace/DraftWorkspace";
-import { resolveWorkspacePickPlacement } from "../components/draft/workspace/workspacePlacement";
+import type { WorkspaceOrderingSnapshot } from "../components/draft/workspace/usePoolOrdering";
+import { DEFAULT_PHYSICAL_DRAFT_ZONE, NO_DECK_ONLY_IDS, resolveWorkspacePickPlacement } from "../components/draft/workspace/workspacePlacement";
 import {
   useDraftWorkspaceDrag,
   type DraftDropRequest,
@@ -32,11 +34,14 @@ import {
   repairDraftWorkspacePackScale,
   saveDraftWorkspacePreferences,
   setArrivingCardBoardPreferences,
+  withBuilderLayoutChoices,
   type DraftWorkspacePreferences,
   type ResponsiveDraftLayout,
 } from "../components/draft/workspace/workspacePreferences";
+import { useDraftWorkspacePreferences } from "../components/draft/workspace/useDraftWorkspacePreferences";
 import { DraftProgress } from "../components/draft/DraftProgress";
 import { LlmDrafterStatus } from "../components/draft/LlmDrafterStatus";
+import { DraftLogModal } from "../components/draft/DraftLogModal";
 import { LimitedDeckBuilder } from "../components/draft/LimitedDeckBuilder";
 import { SealedPackOpening } from "../components/draft/SealedPackOpening";
 import { ScreenChrome } from "../components/chrome/ScreenChrome";
@@ -48,7 +53,7 @@ import type { DraftRunFormat, DraftRunState } from "../services/quickDraftPersis
 
 // ── Format Picker ─────────────────────────────────────────────────────
 
-const FORMAT_OPTIONS: Array<{ value: DraftRunFormat; labelKey: string; descKey: string }> = [
+const FORMAT_OPTIONS: Array<{ value: DraftRunFormat; labelKey: ParseKeys<"draft">; descKey: ParseKeys<"draft"> }> = [
   { value: "single", labelKey: "formatPicker.single.label", descKey: "formatPicker.single.description" },
   { value: "bo3", labelKey: "formatPicker.bo3.label", descKey: "formatPicker.bo3.description" },
   { value: "run", labelKey: "formatPicker.run.label", descKey: "formatPicker.run.description" },
@@ -60,10 +65,25 @@ type DraftSetupMode = "quick" | "sealed" | "cube";
 const SEALED_PACK_COUNT = 6;
 /** Boosters a draft opens by default; the player may line up a different count. */
 const DRAFT_PACK_COUNT = 3;
+
+/** The store's workspace when a pending re-sort is ready to commit. */
+function readLatestWorkspace(): WorkspaceOrderingSnapshot | undefined {
+  const { view, workspaceState, pickInteractionLocked } = useDraftStore.getState();
+  if (!view || !workspaceState) return undefined;
+  return {
+    workspace: workspaceState,
+    pool: view.pool,
+    groups: view.pool_groups,
+    locked: pickInteractionLocked,
+    baseline: { view, workspace: workspaceState },
+  };
+}
+
 function readPickInteraction(): DraftPickInteractionSnapshot {
   const state = useDraftStore.getState();
   return {
     interactionGeneration: state.interactionGeneration,
+    interactionGenerationCause: state.interactionGenerationCause,
     pickInteractionLocked: state.pickInteractionLocked,
     pendingPickIntent: state.pendingPickIntent,
   };
@@ -83,8 +103,12 @@ function FormatPicker({
   onLaunch, onEnd, supportsBo3, pending, error, endError,
 }: { onLaunch: () => void; onEnd: () => void; supportsBo3: boolean; pending: boolean; error: string | null; endError: boolean }) {
   const { t } = useTranslation("draft");
+  const draftView = useDraftStore((s) => s.view);
   const runFormat = useDraftStore((s) => s.runFormat);
   const setRunFormat = useDraftStore((s) => s.setRunFormat);
+  const [draftLogOpen, setDraftLogOpen] = useState(false);
+  const draftLogOpenerRef = useRef<HTMLButtonElement | null>(null);
+  const hasDraftLog = (draftView?.draft_log?.seats.length ?? 0) > 0;
 
   return (
     <div className="flex flex-col items-center gap-8 py-16">
@@ -127,7 +151,7 @@ function FormatPicker({
         ))}
       </div>
 
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center justify-center gap-3">
         <button
           type="button"
           onClick={onLaunch}
@@ -137,6 +161,18 @@ function FormatPicker({
         >
           {t("formatPicker.startMatch")}{pending ? "…" : ""}
         </button>
+        {hasDraftLog && (
+          <button
+            type="button"
+            onClick={(event) => {
+              draftLogOpenerRef.current = event.currentTarget;
+              setDraftLogOpen(true);
+            }}
+            className={menuButtonClass({ tone: "neutral", size: "md" })}
+          >
+            {t("draftLog.openButton")}
+          </button>
+        )}
         <button
           type="button"
           onClick={onEnd}
@@ -148,6 +184,13 @@ function FormatPicker({
         </button>
       </div>
       {error && <p role="alert" className="text-sm text-red-200">{error}</p>}
+      {draftLogOpen && draftView && hasDraftLog && (
+        <DraftLogModal
+          view={draftView}
+          onClose={() => setDraftLogOpen(false)}
+          returnFocusRef={draftLogOpenerRef}
+        />
+      )}
     </div>
   );
 }
@@ -158,8 +201,12 @@ function BetweenMatches({
   onNext, onEnd, pending, error, endError,
 }: { onNext: () => void; onEnd: () => void; pending: boolean; error: string | null; endError: boolean }) {
   const { t } = useTranslation("draft");
+  const draftView = useDraftStore((s) => s.view);
   const runState = useDraftStore((s) => s.runState);
   const runFormat = useDraftStore((s) => s.runFormat);
+  const [draftLogOpen, setDraftLogOpen] = useState(false);
+  const draftLogOpenerRef = useRef<HTMLButtonElement | null>(null);
+  const hasDraftLog = (draftView?.draft_log?.seats.length ?? 0) > 0;
 
   if (!runState) return null;
 
@@ -177,7 +224,7 @@ function BetweenMatches({
 
       <p className="text-sm text-white/45">{t("run.upNext", { number: matchNumber })}</p>
 
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center justify-center gap-3">
         <button
           type="button"
           onClick={onNext}
@@ -187,6 +234,18 @@ function BetweenMatches({
         >
           {t("run.nextMatch")}{pending ? "…" : ""}
         </button>
+        {hasDraftLog && (
+          <button
+            type="button"
+            onClick={(event) => {
+              draftLogOpenerRef.current = event.currentTarget;
+              setDraftLogOpen(true);
+            }}
+            className={menuButtonClass({ tone: "neutral", size: "md" })}
+          >
+            {t("draftLog.openButton")}
+          </button>
+        )}
         <button
           type="button"
           onClick={onEnd}
@@ -197,6 +256,13 @@ function BetweenMatches({
         </button>
       </div>
       {error && <p role="alert" className="text-sm text-red-200">{error}</p>}
+      {draftLogOpen && draftView && hasDraftLog && (
+        <DraftLogModal
+          view={draftView}
+          onClose={() => setDraftLogOpen(false)}
+          returnFocusRef={draftLogOpenerRef}
+        />
+      )}
     </div>
   );
 }
@@ -205,8 +271,12 @@ function BetweenMatches({
 
 function RunComplete({ onDone, pending, error }: { onDone: () => void; pending: boolean; error: string | null }) {
   const { t } = useTranslation("draft");
+  const draftView = useDraftStore((s) => s.view);
   const runState = useDraftStore((s) => s.runState);
   const runFormat = useDraftStore((s) => s.runFormat);
+  const [draftLogOpen, setDraftLogOpen] = useState(false);
+  const draftLogOpenerRef = useRef<HTMLButtonElement | null>(null);
+  const hasDraftLog = (draftView?.draft_log?.seats.length ?? 0) > 0;
 
   if (!runState) return null;
 
@@ -248,16 +318,37 @@ function RunComplete({ onDone, pending, error }: { onDone: () => void; pending: 
 
       <MatchHistory results={runState.results} />
 
-      <button
-        type="button"
-        onClick={onDone}
-        disabled={pending}
-        aria-busy={pending}
-        className={menuButtonClass({ tone: "neutral", size: "lg", disabled: pending })}
-      >
-        {error ? t("run.retryEndRun") : t("run.endRun")}
-      </button>
+      <div className="flex flex-wrap items-center justify-center gap-3">
+        {hasDraftLog && (
+          <button
+            type="button"
+            onClick={(event) => {
+              draftLogOpenerRef.current = event.currentTarget;
+              setDraftLogOpen(true);
+            }}
+            className={menuButtonClass({ tone: "emerald", size: "lg" })}
+          >
+            {t("draftLog.openButton")}
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onDone}
+          disabled={pending}
+          aria-busy={pending}
+          className={menuButtonClass({ tone: "neutral", size: "lg", disabled: pending })}
+        >
+          {error ? t("run.retryEndRun") : t("run.endRun")}
+        </button>
+      </div>
       {error && <p role="alert" className="text-sm text-red-200">{error}</p>}
+      {draftLogOpen && draftView && hasDraftLog && (
+        <DraftLogModal
+          view={draftView}
+          onClose={() => setDraftLogOpen(false)}
+          returnFocusRef={draftLogOpenerRef}
+        />
+      )}
     </motion.div>
   );
 }
@@ -397,7 +488,7 @@ export function DraftPage() {
   const [endError, setEndError] = useState<string | null>(null);
   const launchInFlight = useRef(false);
   const endInFlight = useRef(false);
-  const [workspacePreferences, setWorkspacePreferences] = useState<DraftWorkspacePreferences>(loadDraftWorkspacePreferences);
+  const [workspacePreferences, setWorkspacePreferences] = useDraftWorkspacePreferences();
   const [responsiveViewport, setResponsiveViewport] = useState(() => ({
     width: window.innerWidth,
     height: window.innerHeight,
@@ -417,19 +508,32 @@ export function DraftPage() {
   const responsiveDrafting = phase === "drafting" && responsiveLayout !== "desktop";
   const phoneDeckbuilding = phase === "deckbuilding" && phoneLayout;
   const tabletDeckbuilding = phase === "deckbuilding" && tabletLayout;
+  const desktopDeckbuilding = phase === "deckbuilding" && responsiveLayout === "desktop";
+  const sealedOpening = phase === "opening";
+  // These screens are as tall as the shell, and their root scrolls.
+  const scrollsInPage = desktopDeckbuilding || sealedOpening;
   const fillEmbeddedHeight = useInShell()
-    && (responsiveDrafting || phoneDeckbuilding || tabletDeckbuilding);
+    && (responsiveDrafting || phoneDeckbuilding || tabletDeckbuilding || scrollsInPage);
+  const scrollRootRef = useRef<HTMLDivElement>(null);
+  // The root outlives its phase, so a new screen would inherit the old scroll.
+  useLayoutEffect(() => {
+    if (scrollRootRef.current) scrollRootRef.current.scrollTop = 0;
+  }, [phase]);
   const compactSteps = responsiveDrafting || phoneDeckbuilding || tabletDeckbuilding;
   useDraftShellChrome(
-    phoneLayout && phase === "drafting"
-      ? "phone-drafting"
-      : phoneDeckbuilding
-        ? "phone-deckbuilding"
-        : tabletDeckbuilding
-          ? "tablet-deckbuilding"
-        : responsiveDrafting
-          ? "tablet-drafting"
-        : "default",
+    sealedOpening
+      ? "sealed-opening"
+      : phoneLayout && phase === "drafting"
+        ? "phone-drafting"
+        : phoneDeckbuilding
+          ? "phone-deckbuilding"
+          : tabletDeckbuilding
+            ? "tablet-deckbuilding"
+            : desktopDeckbuilding
+              ? "desktop-deckbuilding"
+              : responsiveDrafting
+                ? "tablet-drafting"
+                : "default",
       undefined,
       "quick",
       !phoneLayout,
@@ -567,7 +671,12 @@ export function DraftPage() {
   }, [navigate, resumeProblem?.draftId]);
 
   const handleWorkspacePreferencesChange = useCallback((next: DraftWorkspacePreferences) => {
-    if (useDraftStore.getState().pickInteractionLocked) return;
+    if (useDraftStore.getState().pickInteractionLocked) {
+      // Builder layout choices made in Settings move no card and are saved
+      // already: a pick in flight defers every other change, never these.
+      setWorkspacePreferences((current) => withBuilderLayoutChoices(current, next));
+      return;
+    }
     setWorkspacePreferences(next);
     saveDraftWorkspacePreferences(next);
     // SYNCHRONOUSLY, not from an effect. An effect runs after commit, and an
@@ -584,11 +693,11 @@ export function DraftPage() {
     //
     // This is the only path that changes `deck`; `setPackScale` below spreads
     // `workspacePreferences` and touches one numeric field.
-    setArrivingCardBoardPreferences(next.deck);
-  }, []);
+    setArrivingCardBoardPreferences(next.sideboard);
+  }, [setWorkspacePreferences]);
   // Mount only. The change path publishes for itself, above.
   useEffect(() => {
-    setArrivingCardBoardPreferences(loadDraftWorkspacePreferences().deck);
+    setArrivingCardBoardPreferences(loadDraftWorkspacePreferences().sideboard);
   }, []);
 
   const handleDrop = useCallback((request: DraftDropRequest) => {
@@ -618,7 +727,6 @@ export function DraftPage() {
 
   const dragController = useDraftWorkspaceDrag({
     enabled: phase === "drafting" && introDismissed && !pickInteractionLocked,
-    workspaceProjectionEnabled: responsiveLayout === "desktop",
     retainLastValidWorkspaceTarget: true,
     readPickInteraction,
     subscribePickInteraction,
@@ -631,7 +739,7 @@ export function DraftPage() {
     placementHint?: DraftPickPlacementHint,
   ) => {
     const state = useDraftStore.getState();
-    if (placementHint !== undefined || destination !== "deck") {
+    if (placementHint !== undefined) {
       return state.confirmPick(destination, placementHint);
     }
     const card = state.view?.current_pack?.find((entry) => entry.instance_id === state.selectedCard);
@@ -642,11 +750,11 @@ export function DraftPage() {
         state.view.pool,
         state.view.pool_groups,
         state.workspaceState,
-        workspacePreferences.deck,
+        workspacePreferences[destination],
       )
       : { column: 0 };
     return state.confirmPick(destination, resolvedPlacement);
-  }, [workspacePreferences.deck]);
+  }, [workspacePreferences]);
 
   const handleAutoPick = useCallback(() => {
     const state = useDraftStore.getState();
@@ -656,16 +764,16 @@ export function DraftPage() {
         card.instance_id,
         resolveWorkspacePickPlacement(
           card,
-          "deck",
+          DEFAULT_PHYSICAL_DRAFT_ZONE,
           view.pool,
           view.pool_groups,
           workspaceState,
-          workspacePreferences.deck,
+          workspacePreferences.sideboard,
         ),
       ]))
       : undefined;
-    return state.autoPickCard("deck", placementHints);
-  }, [workspacePreferences.deck]);
+    return state.autoPickCard(DEFAULT_PHYSICAL_DRAFT_ZONE, placementHints);
+  }, [workspacePreferences.sideboard]);
 
   const packController = useMemo<PackDisplayController>(() => ({
     kind: "local-workspace",
@@ -698,7 +806,9 @@ export function DraftPage() {
   }), [handleWorkspacePreferencesChange, workspacePreferences]);
 
   return (
-    <div className={`menu-scene relative flex flex-col overflow-hidden ${fillEmbeddedHeight ? "h-full min-h-0 flex-1" : phoneLayout && phase === "drafting" && introDismissed ? "h-dvh min-h-0 overscroll-none" : tabletLayout && phase === "drafting" && introDismissed ? "h-full min-h-0" : "min-h-screen"}`}>
+    // Setup clips only sideways: `overflow-hidden` would make this a scroll
+    // container and unstick the set picker's pack bar.
+    <div ref={scrollRootRef} className={`menu-scene relative flex flex-col ${scrollsInPage && fillEmbeddedHeight ? "overflow-y-auto" : phase === "setup" ? "overflow-x-clip" : "overflow-hidden"} ${fillEmbeddedHeight ? "h-full min-h-0 flex-1" : phoneLayout && phase === "drafting" && introDismissed ? "h-dvh min-h-0 overscroll-none" : tabletLayout && phase === "drafting" && introDismissed ? "h-full min-h-0" : "min-h-screen"}`}>
       <ScreenChrome onBack={() => navigate("/draft")} />
       {phase === "drafting" && introDismissed && (
         <HoverCardPreview
@@ -716,11 +826,13 @@ export function DraftPage() {
           contentWidthClass="max-w-none"
           compactTopPadding={
             (phoneLayout && (phase === "drafting" || phase === "deckbuilding"))
-            || tabletDeckbuilding
+            || tabletDeckbuilding || scrollsInPage
           }
           fillEmbeddedHeight={fillEmbeddedHeight}
+          embeddedOverflow={scrollsInPage ? "grow" : "contain"}
         >
-        <div className={`flex w-full flex-col ${fillEmbeddedHeight ? "h-full min-h-0 flex-1" : ""}`}>
+        {/* The desktop builder and Sealed opening scroll, so this column grows with them. */}
+        <div className={`flex w-full flex-col ${fillEmbeddedHeight ? scrollsInPage ? "flex-1" : "h-full min-h-0 flex-1" : ""}`}>
         {resumeLoading ? (
           <div className="flex items-center justify-center py-24">
             <div className="h-8 w-8 animate-spin rounded-full border-2 border-gray-500 border-t-white" />
@@ -729,7 +841,7 @@ export function DraftPage() {
           <div
             className={phase === "drafting" && introDismissed
                 ? "mb-4"
-                : "mb-12"}
+                : desktopDeckbuilding ? "mb-4 shrink-0" : "mb-12"}
             data-draft-steps-spacing
           >
             <DraftSteps phase={phase} />
@@ -780,6 +892,7 @@ export function DraftPage() {
                 onStartDraft={handleStartDraft}
                 defaultPackCount={setupMode === "sealed" ? SEALED_PACK_COUNT : DRAFT_PACK_COUNT}
                 fixedPackCount={setupMode === "sealed"}
+                showPickEnhancements={setupMode === "quick"}
                 startLabel={
                   setupMode === "sealed"
                     ? t("setSelector.startSealed")
@@ -844,6 +957,7 @@ export function DraftPage() {
                 <DraftWorkspace
                   pool={draftView.pool}
                   poolGroups={draftView.pool_groups}
+                  distribution={draftView.distribution}
                   workspace={workspaceState}
                   preferences={workspacePreferences}
                   interactionLocked={pickInteractionLocked}
@@ -852,7 +966,11 @@ export function DraftPage() {
                   mobileOverlay
                   mobileWorkspaceOpen={mobileWorkspaceOpen}
                   onMobileWorkspaceOpenChange={setMobileWorkspaceOpen}
-                  onWorkspaceChange={(next) => useDraftStore.getState().setWorkspaceState(next)}
+                  // Grants are never offered while drafting: the drafting phase's workspace
+                  // holds no Deck-only addition, so the capability is explicitly empty.
+                  deckOnlyIds={NO_DECK_ONLY_IDS}
+                  readLatestWorkspace={readLatestWorkspace}
+                  onWorkspaceChange={(next, baseline) => useDraftStore.getState().setWorkspaceState(next, baseline)}
                   onPreferencesChange={handleWorkspacePreferencesChange}
                   onCardHover={setHoveredCard}
                 />
@@ -864,18 +982,23 @@ export function DraftPage() {
         {phase === "deckbuilding" && draftView && workspaceState && (
           <LimitedDeckBuilder
             responsiveLayout={responsiveLayout}
+            responsiveHeightMode={desktopDeckbuilding && fillEmbeddedHeight ? "container" : "viewport"}
             local={{
               view: draftView,
               workspace: workspaceState,
               preferences: workspacePreferences,
               interactionLocked: pickInteractionLocked,
-              onWorkspaceChange: (next) => useDraftStore.getState().setWorkspaceState(next),
+              readLatestWorkspace,
+              onWorkspaceChange: (next, baseline) => useDraftStore.getState().setWorkspaceState(next, baseline),
+              onWorkspaceTransaction: (next, baseline) => (useDraftStore.getState().setWorkspaceState(next, baseline)
+                ? useDraftStore.getState().workspaceState
+                : null),
               onPreferencesChange: handleWorkspacePreferencesChange,
-              onAddBasicLand: (name) => useDraftStore.getState().addBasicLand(name),
+              onAddBasicLand: (name, stack) => useDraftStore.getState().addBasicLand(name, stack),
               onRemoveBasicLand: (name) => useDraftStore.getState().removeBasicLand(name),
               onAutoSuggestDeck: () => useDraftStore.getState().autoSuggestDeck(),
               onAutoSuggestLands: () => useDraftStore.getState().autoSuggestLands(),
-              onSubmitDeck: () => useDraftStore.getState().submitDeck(),
+              onSubmitDeck: (commanders, companion) => useDraftStore.getState().submitDeck(commanders, companion),
               onCardHover: setHoveredCard,
             }}
           />

@@ -5,7 +5,7 @@
 //! "{T}: Add {R} or {G}.")"
 //!
 //! Before this change the Heartwood token had no registry entry
-//! (`crates/engine/data/known-tokens.toml`), so the whole ability parsed to
+//! (`crates/phase-ast/data/known-tokens.toml`), so the whole ability parsed to
 //! `Effect::Unimplemented { name: "create", .. }` (`supported: false`,
 //! `gap_count: 1` in the coverage report). This is a pure data-addition case:
 //! the token registry / `predefined_token_abilities` mechanism used by every
@@ -36,6 +36,7 @@
 //! the offered `ChooseManaColor` options, which the reach-guard below asserts
 //! explicitly before submitting the non-default (second-listed) color.
 
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0};
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -94,9 +95,14 @@ fn soul_tether_creates_a_heartwood_token_with_a_two_color_mana_ability() {
         "CR 111.10: the token's own name is its special type, got {:?}",
         token.card_types.subtypes
     );
-    assert_eq!(token.power, None, "a noncreature token carries no power");
     assert_eq!(
-        token.toughness, None,
+        token.power(Reader::Outside),
+        None,
+        "a noncreature token carries no power"
+    );
+    assert_eq!(
+        token.toughness(Reader::Outside),
+        None,
         "a noncreature token carries no toughness"
     );
     let mut colors = token.color.clone();

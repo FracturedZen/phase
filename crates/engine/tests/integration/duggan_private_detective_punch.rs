@@ -18,6 +18,7 @@
 //! `activate(..).resolve()` panics before reaching the damage assertion.
 
 use engine::game::layers::evaluate_layers;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameScenario, P0, P1};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaType, ManaUnit};
@@ -65,12 +66,12 @@ fn duggan_punch_deals_twice_power_and_records_once_per_game() {
         evaluate_layers(st);
     }
     assert_eq!(
-        runner.state().objects[&duggan].power,
+        runner.state().objects[&duggan].power(Reader::Outside),
         Some(4),
         "CR 208.2a: Duggan's power equals your hand size (4 cards → 4)"
     );
     assert_eq!(
-        runner.state().objects[&duggan].toughness,
+        runner.state().objects[&duggan].toughness(Reader::Outside),
         Some(4),
         "CR 208.2a: Duggan's toughness equals your hand size (4 cards → 4)"
     );
@@ -81,18 +82,22 @@ fn duggan_punch_deals_twice_power_and_records_once_per_game() {
 
     // CR 208.1 + Multiply(2, Power{Source}): 2 × 4 = 8 damage marked on the target.
     assert_eq!(
-        outcome.state().objects[&target].damage_marked,
+        outcome.state().objects[&target].damage_marked(Reader::Outside),
         8,
         "Duggan deals twice its power (2 × 4 = 8) to the targeted creature, \
          not 0 (dropped referent) and not the target's own power (2)"
     );
 
-    // CR 602.5b: "Activate only once" recorded the single per-game activation.
+    // CR 602.5b + CR 602.5c: "Activate only once" recorded the single
+    // per-game activation, keyed by the resolved acquisition (production
+    // constructor, so the body fingerprint matches the recorded key).
+    let key = engine::game::restrictions::ability_usage_key(outcome.state(), duggan, 0)
+        .expect("the activated slot resolves through the activation lookup");
     assert_eq!(
         outcome
             .state()
             .activated_abilities_this_game
-            .get(&(duggan, 0))
+            .get(&key)
             .copied(),
         Some(1),
         "Activate only once must record exactly one per-game activation (CR 602.5b)"

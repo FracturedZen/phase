@@ -134,7 +134,7 @@ fn cast_and_accept_alt(runner: &mut GameRunner, gush: ObjectId) -> (usize, Vec<O
         result.waiting_for
     );
     let result = runner
-        .act(GameAction::DecideOptionalCost { pay: true })
+        .act(GameAction::DecideOptionalCost { index: 0 })
         .expect("accept the alternative cost");
     match result.waiting_for {
         WaitingFor::PayCost {
@@ -168,12 +168,15 @@ fn tap_land_for_mana(runner: &mut GameRunner, land: ObjectId) {
         .into_iter()
         .flatten()
         .find_map(|action| match action {
-            GameAction::TapLandForMana { selection } => Some(selection.clone()),
+            GameAction::TapLandForMana { selection, .. } => Some(selection.clone()),
             _ => None,
         })
         .expect("the land offers a mana selection");
     runner
-        .act(GameAction::TapLandForMana { selection })
+        .act(GameAction::TapLandForMana {
+            selection,
+            payment_mode: CastPaymentMode::Auto,
+        })
         .expect("tap the land for mana");
 }
 
@@ -402,7 +405,7 @@ fn gush_declined_alt_cost_pays_the_mana_cost() {
     );
     board
         .runner
-        .act(GameAction::DecideOptionalCost { pay: false })
+        .act(GameAction::DecideOptionalCost { index: 1 })
         .expect("decline the alternative cost");
     board.runner.advance_until_stack_empty();
 
@@ -503,6 +506,8 @@ fn redirect_land_to_exile(id: ObjectId) -> ReplacementDefinition {
         .execute(AbilityDefinition::new(
             AbilityKind::Spell,
             Effect::ChangeZone {
+                actor: engine::types::ability::LibraryInstructionActor::Controller,
+                library_shuffle: Default::default(),
                 destination: Zone::Exile,
                 origin: None,
                 target: TargetFilter::SelfRef,

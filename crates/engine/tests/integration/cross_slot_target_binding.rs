@@ -27,7 +27,7 @@
 //!     the spell." (target_a = SelfRef, target_b = TriggeringSource.)
 //!
 //! None of the first three cards is in
-//! `crates/engine/tests/fixtures/integration_cards.json.gz`, so every board
+//! `crates/engine/tests/fixtures/integration_cards/`, so every board
 //! for T1/T2/T3/T5 is built from verbatim Oracle text via the
 //! `*_from_oracle` scenario helpers. T16 is a direct `validate_targets_in_
 //! chain` unit test on a hand-built stack-object ability (the plan's
@@ -41,6 +41,7 @@
 use engine::game::ability_utils::validate_targets_in_chain;
 use engine::game::effects::exchange_control;
 use engine::game::layers::flush_layers;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::triggers::drain_order_triggers_with_identity;
 use engine::game::zones::create_object;
@@ -826,8 +827,16 @@ fn prior_object_controller_slot_offers_the_first_targets_controllers_creatures()
             Zone::Graveyard,
             "{name}: A deals 3 to B"
         );
-        assert_eq!(state.objects[&a].damage_marked, 0, "{name}: A is undamaged");
-        assert_eq!(state.objects[&d].damage_marked, 0, "{name}: D is undamaged");
+        assert_eq!(
+            state.objects[&a].damage_marked(Reader::Outside),
+            0,
+            "{name}: A is undamaged"
+        );
+        assert_eq!(
+            state.objects[&d].damage_marked(Reader::Outside),
+            0,
+            "{name}: D is undamaged"
+        );
 
         // Three players: as above, plus P2 controls only E.
         let mut scenario = main_phase_scenario(3);
@@ -847,7 +856,7 @@ fn prior_object_controller_slot_offers_the_first_targets_controllers_creatures()
         );
         assert_eq!(runner.state().objects[&b].zone, Zone::Graveyard, "{name}");
         assert_eq!(
-            runner.state().objects[&e].damage_marked,
+            runner.state().objects[&e].damage_marked(Reader::Outside),
             0,
             "{name}: P2's E"
         );
@@ -884,7 +893,7 @@ fn prior_object_controller_slot_offers_the_first_targets_controllers_creatures()
         assert_prior_object_slot_offers(&mut runner, name, spell, &[a, e, b], vec![a, b], vec![b]);
         assert_eq!(runner.state().objects[&b].zone, Zone::Graveyard, "{name}");
         assert_eq!(
-            runner.state().objects[&e].damage_marked,
+            runner.state().objects[&e].damage_marked(Reader::Outside),
             0,
             "{name}: P2's E"
         );
@@ -1019,7 +1028,11 @@ fn prior_object_controller_slot_is_rechecked_on_resolution() {
             let ring = state.ring_level.get(&P0).copied().unwrap_or(0);
 
             assert_eq!(state.objects[&spell].zone, Zone::Graveyard, "{label}: cast");
-            assert_eq!(state.objects[&a].damage_marked, 0, "{label}: A");
+            assert_eq!(
+                state.objects[&a].damage_marked(Reader::Outside),
+                0,
+                "{label}: A"
+            );
             match mutation {
                 Mutation::None => {
                     assert_eq!(state.objects[&b].zone, Zone::Graveyard, "{label}: B dies");
@@ -1029,14 +1042,22 @@ fn prior_object_controller_slot_is_rechecked_on_resolution() {
                 }
                 Mutation::StealB => {
                     assert_eq!(state.objects[&b].zone, Zone::Battlefield, "{label}");
-                    assert_eq!(state.objects[&b].damage_marked, 0, "{label}: B");
+                    assert_eq!(
+                        state.objects[&b].damage_marked(Reader::Outside),
+                        0,
+                        "{label}: B"
+                    );
                     if breaking {
                         assert_eq!(ring, 1, "{label}: A is legal, so the spell resolved");
                     }
                 }
                 Mutation::BounceA | Mutation::StealA => {
                     assert_eq!(state.objects[&b].zone, Zone::Battlefield, "{label}");
-                    assert_eq!(state.objects[&b].damage_marked, 0, "{label}: B");
+                    assert_eq!(
+                        state.objects[&b].damage_marked(Reader::Outside),
+                        0,
+                        "{label}: B"
+                    );
                     if breaking {
                         assert_eq!(ring, 0, "{label}: every target illegal");
                     }
@@ -1160,11 +1181,20 @@ fn choose_new_targets_keeps_the_second_target_with_the_first_targets_controller(
             runner.advance_until_stack_empty();
             let state = runner.state();
             assert_eq!(
-                state.objects[&b2].damage_marked, 3,
+                state.objects[&b2].damage_marked(Reader::Outside),
+                3,
                 "{label}: A deals 3 to B2"
             );
-            assert_eq!(state.objects[&b].damage_marked, 0, "{label}: B");
-            assert_eq!(state.objects[&d].damage_marked, 0, "{label}: D");
+            assert_eq!(
+                state.objects[&b].damage_marked(Reader::Outside),
+                0,
+                "{label}: B"
+            );
+            assert_eq!(
+                state.objects[&d].damage_marked(Reader::Outside),
+                0,
+                "{label}: D"
+            );
         }
     }
 }
@@ -1213,11 +1243,24 @@ fn choose_new_targets_judges_the_second_target_against_the_final_first_target() 
         runner.advance_until_stack_empty();
         let state = runner.state();
         assert_eq!(
-            state.objects[&e2].damage_marked, 3,
+            state.objects[&e2].damage_marked(Reader::Outside),
+            3,
             "{name}: E1 deals 3 to E2"
         );
-        assert_eq!(state.objects[&a].damage_marked, 0, "{name}: A");
-        assert_eq!(state.objects[&b].damage_marked, 0, "{name}: B");
-        assert_eq!(state.objects[&e1].damage_marked, 0, "{name}: E1");
+        assert_eq!(
+            state.objects[&a].damage_marked(Reader::Outside),
+            0,
+            "{name}: A"
+        );
+        assert_eq!(
+            state.objects[&b].damage_marked(Reader::Outside),
+            0,
+            "{name}: B"
+        );
+        assert_eq!(
+            state.objects[&e1].damage_marked(Reader::Outside),
+            0,
+            "{name}: E1"
+        );
     }
 }

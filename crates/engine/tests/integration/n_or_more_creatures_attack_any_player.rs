@@ -38,6 +38,7 @@
 //! Cyclops (opponent-scoped subject, controller-scoped gate) never fired.
 
 use engine::game::combat::can_block_pair;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::zone_pipeline::{move_object_for_test, ZoneMoveRequest};
 use engine::types::ability::TargetRef;
@@ -72,6 +73,14 @@ const P3: PlayerId = PlayerId(3);
 fn drive_attack_triggers(runner: &mut GameRunner, target: Option<ObjectId>, accept: bool) -> usize {
     let mut optional_prompts = 0;
     for _ in 0..60 {
+        // CR 805.5b: the holding team passes together; the Priority arm
+        // below only runs on an empty stack, where the window is done.
+        if matches!(runner.state().waiting_for, WaitingFor::Priority { .. })
+            && !runner.state().stack.is_empty()
+        {
+            let _ = runner.pass_holding_team();
+            continue;
+        }
         let action = match &runner.state().waiting_for {
             WaitingFor::OrderTriggers { triggers, .. } => GameAction::OrderTriggers {
                 order: (0..triggers.len()).collect(),
@@ -152,7 +161,7 @@ fn has_double_strike(runner: &GameRunner, id: ObjectId) -> bool {
 
 fn oil_counters(runner: &GameRunner, id: ObjectId) -> u32 {
     runner.state().objects[&id]
-        .counters
+        .counters(Reader::Outside)
         .get(&CounterType::Generic("oil".to_string()))
         .copied()
         .unwrap_or(0)

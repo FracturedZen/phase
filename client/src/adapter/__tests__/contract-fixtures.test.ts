@@ -4,9 +4,11 @@ import { fileURLToPath } from "node:url";
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { getKeywordRows } from "../../viewmodel/keywordRows";
 import type { InteractionSubmission } from "../generated/interaction";
-import type { GameAction, GameObject, GameState, WaitingFor } from "../types";
+import type { DerivedViews, GameAction, GameObject, GameState, KeywordView, WaitingFor } from "../types";
 import { PROTOCOL_VERSION, WebSocketAdapter } from "../ws-adapter";
+import { disposePingingAdaptersAfterEach } from "./disposePingingAdapters";
 
 class MockWebSocket extends EventTarget {
   static OPEN = 1;
@@ -34,6 +36,7 @@ class MockWebSocket extends EventTarget {
 }
 
 vi.stubGlobal("WebSocket", MockWebSocket);
+disposePingingAdaptersAfterEach();
 
 const SERVER_HELLO = JSON.stringify({
   type: "ServerHello",
@@ -76,11 +79,17 @@ describe("shared adapter contract fixtures", () => {
 
   it("drives GameStarted through the websocket adapter", async () => {
     const fixture = readFixture<{ type: "GameStarted"; data: { state: GameState } }>("game_started.json");
+    // Explicit opt-out: these fixtures pin snapshot delivery, so no decoder
+    // preparation may introduce an await before the socket is created.
     const adapter = new WebSocketAdapter(
       "ws://localhost:9374/ws",
       "join",
       { main_deck: [], sideboard: [] },
       "ABC123",
+      undefined,
+      undefined,
+      undefined,
+      { stateCodecSessionProvider: null },
     );
     const listener = vi.fn();
     adapter.onEvent(listener);
@@ -106,11 +115,20 @@ describe("shared adapter contract fixtures", () => {
       data: { state: GameState; events: unknown[] };
     }>("state_update.json");
 
+    const digChoice = readFixture<WaitingFor>("waiting_for_dig_choice.json");
+    stateUpdateFixture.data.state.waiting_for = digChoice;
+
+    // Explicit opt-out: these fixtures pin snapshot delivery, so no decoder
+    // preparation may introduce an await before the socket is created.
     const adapter = new WebSocketAdapter(
       "ws://localhost:9374/ws",
       "join",
       { main_deck: [], sideboard: [] },
       "ABC123",
+      undefined,
+      undefined,
+      undefined,
+      { stateCodecSessionProvider: null },
     );
     const listener = vi.fn();
     adapter.onEvent(listener);
@@ -160,6 +178,38 @@ describe("shared adapter contract fixtures", () => {
     expect(gameObject.id).toBe(1);
   });
 
+  it("resolves keyword rows and reads battlefield statuses from the shared fixture", () => {
+    const derived = readFixture<
+      Pick<DerivedViews, "keyword_lists" | "keyword_markers" | "preview_only_keywords" | "battlefield_statuses">
+    >("keyword_status_views.json");
+
+    expect(getKeywordRows(derived, 1)).toStrictEqual([
+      { keyword: "Flying", origin: { kind: "printed" } },
+      { keyword: "Haste", origin: { kind: "granted", source_name: "Barbarian Class" } },
+    ] satisfies KeywordView[]);
+    expect(getKeywordRows(derived, 1, "preview_only_keywords")).toStrictEqual([
+      {
+        keyword: { Evoke: { type: "Mana", data: { type: "Cost", shards: ["Blue"], generic: 2 } } },
+        origin: { kind: "printed" },
+      },
+    ] satisfies KeywordView[]);
+    expect(getKeywordRows(derived, 4)).toStrictEqual([
+      {
+        keyword: { Ward: { type: "Mana", data: { type: "Cost", shards: [], generic: 2 } } },
+        origin: { kind: "cloaked" },
+      },
+      { keyword: "Haste", origin: { kind: "granted", source_name: "Barbarian Class" } },
+    ] satisfies KeywordView[]);
+    expect(getKeywordRows(derived, 2)).toBeUndefined();
+    expect(getKeywordRows(derived, 2, "preview_only_keywords")).toBeUndefined();
+
+    expect(derived.battlefield_statuses).toStrictEqual({
+      2: [{ kind: "goaded", players: [0] }],
+      3: [{ kind: "class_level", level: 3 }],
+      4: [{ kind: "cant_be_blocked" }],
+    } satisfies DerivedViews["battlefield_statuses"]);
+  });
+
   it("loads the curated shortcut allocation submission", () => {
     // `readFixture`'s `as T` is an unchecked cast, so the type annotation links
     // nothing on its own — the values are what tie this end to the Rust row.
@@ -172,19 +222,16 @@ describe("shared adapter contract fixtures", () => {
       type: "fixed",
       data: { iterations: 18 },
     });
-    // Every answerable point the offer publishes, not just the allocation: the
-    // Rust row drives this same payload through production submission, which
-    // refuses a partial pin set.
+    // Every answerable point the offer publishes: the Rust row drives this same
+    // payload through production submission, which refuses a partial pin set.
     expect(submission.response.data.pins).toEqual([
-      { group: 0, choiceIds: ["i-1.0.1.k0"], amounts: [] },
-      { group: 1, choiceIds: ["i-1.0.1.k2"], amounts: [] },
       {
         group: 2,
-        choiceIds: ["i-1.0.1.k4", "i-1.0.1.k5", "i-1.0.1.k6"],
+        choiceIds: ["i-1.0.1.k0", "i-1.0.1.k1", "i-1.0.1.k2"],
         amounts: [
-          { choiceId: "i-1.0.1.k4", amount: 6 },
-          { choiceId: "i-1.0.1.k5", amount: 6 },
-          { choiceId: "i-1.0.1.k6", amount: 6 },
+          { choiceId: "i-1.0.1.k0", amount: 6 },
+          { choiceId: "i-1.0.1.k1", amount: 6 },
+          { choiceId: "i-1.0.1.k2", amount: 6 },
         ],
       },
     ]);

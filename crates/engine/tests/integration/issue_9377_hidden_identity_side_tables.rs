@@ -102,7 +102,7 @@ fn commit_cast(runner: &mut GameRunner, spell: ObjectId, target: Option<TargetRe
             // Capsize's Buyback is an optional additional cost; decline it.
             WaitingFor::OptionalCostChoice { .. } => {
                 runner
-                    .act(GameAction::DecideOptionalCost { pay: false })
+                    .act(GameAction::DecideOptionalCost { index: 1 })
                     .expect("declining an optional cost must be accepted");
             }
             other => panic!("unexpected waiting_for while committing cast: {other:?}"),
@@ -795,6 +795,7 @@ fn hideaway_source_leaving_blanks_hidden_linked_exile_member() {
         exiled_id: lapse,
         source_id: windbrisk,
         kind: ExileLinkKind::TrackedBySource,
+        supplier: None,
     });
     fund(&mut runner, P0, &[(ManaType::Red, 3)]);
     runner.cast(rain).target_objects(&[windbrisk]).resolve();
@@ -1340,8 +1341,9 @@ fn damage_source_bounced_to_hand_blanks_damage_record_source() {
     let record = p1
         .damage_dealt_this_turn
         .iter()
-        .find(|r| r.source_id == mawcor)
-        .expect("the hidden record is kept");
+        .find(|r| r.source_id == ObjectId(0))
+        .expect("the hidden record is kept anonymously");
+    assert_eq!(record.source_incarnation, None);
     assert_eq!(record.source_name, HIDDEN);
     assert!(record.source_core_types.is_empty());
     assert_eq!(record.source_mana_value, 0);
@@ -1452,18 +1454,20 @@ fn filtered_cast_history_keeps_type_filtered_cost_reduction() {
 fn counter_records_for(state: &GameState, id: ObjectId) -> Vec<CounterAddedRecord> {
     state
         .counter_added_this_turn
+        .entries()
         .iter()
-        .filter(|r| r.object_id == id)
-        .cloned()
+        .filter(|e| e.record.object_id == id)
+        .map(|e| e.record.clone())
         .collect()
 }
 
 fn plus_one_counter_sum(state: &GameState) -> u32 {
     state
         .counter_added_this_turn
+        .entries()
         .iter()
-        .filter(|r| r.counter_type == CounterType::Plus1Plus1)
-        .map(|r| r.count)
+        .filter(|e| e.record.counter_type == CounterType::Plus1Plus1)
+        .map(|e| e.counters_placed())
         .sum()
 }
 
@@ -1479,9 +1483,6 @@ fn assert_counter_record_blanked(raw: &CounterAddedRecord, view: &CounterAddedRe
     assert!(view.supertypes.is_empty(), "{label}: supertypes kept");
     assert!(view.keywords.is_empty(), "{label}: keywords kept");
     assert!(view.colors.is_empty(), "{label}: colors kept");
-    assert!(view.counters.is_empty(), "{label}: counters kept");
-    assert_eq!(view.power, None, "{label}: power kept");
-    assert_eq!(view.toughness, None, "{label}: toughness kept");
     assert_eq!(view.mana_value, 0, "{label}: mana value kept");
     assert_eq!(
         (
@@ -2981,6 +2982,8 @@ fn frost_titan_tax_prompt_blanks_hidden_mana_source() {
         trigger_event,
         effect_description,
         remaining,
+        affected_object,
+        ..
     } = &raw.waiting_for
     else {
         panic!("reach-guard: expected UnlessPayment");
@@ -3031,6 +3034,8 @@ fn frost_titan_tax_prompt_blanks_hidden_mana_source() {
             trigger_event: view_event,
             effect_description: view_description,
             remaining: view_remaining,
+            affected_object: view_affected,
+            ..
         } = &view.waiting_for
         else {
             panic!("{label}: the prompt is still UnlessPayment");
@@ -3043,6 +3048,10 @@ fn frost_titan_tax_prompt_blanks_hidden_mana_source() {
             "{label}: description kept"
         );
         assert_eq!(view_remaining, remaining, "{label}: remaining kept");
+        assert_eq!(
+            view_affected, affected_object,
+            "{label}: affected object kept"
+        );
         assert_eq!(view_effect.source_id, pending_effect.source_id, "{label}");
         assert_eq!(view_effect.controller, pending_effect.controller, "{label}");
         assert_eq!(view_effect.effect, pending_effect.effect, "{label}");
@@ -3191,6 +3200,12 @@ fn frost_titan_pili_pala_payment_window_blanks_hidden_mana_source() {
         // Public spine: with the payment vector restored, the activation (resume,
         // retained ability and cost-move resume included) equals the raw one.
         let mut spine = window_parts(&view).0.clone();
+        // B4 redaction (Matt review 5895578196): the viewer boundary clears the
+        // engine-only announced key; trusted save/restore retains it.
+        assert_eq!(
+            spine.announced_usage_key, None,
+            "{label}: viewer redacts the announced usage key"
+        );
         let ManaAbilityResume::UnlessPayment { pending_effect, .. } = &mut spine.resume else {
             panic!("{label}: the window still resumes the unless-payment");
         };
@@ -3199,8 +3214,11 @@ fn frost_titan_pili_pala_payment_window_blanks_hidden_mana_source() {
             .as_mut()
             .expect("the latched source context is kept")
             .mana_spent_source_snapshots = raw_window_payment.clone();
+        // The trusted key is the only remaining delta beside the payment vector.
+        let mut expected = PendingManaAbility::clone(raw_pending);
+        expected.announced_usage_key = None;
         assert_eq!(
-            &spine, raw_pending,
+            &spine, &expected,
             "{label}: only the payment vector changed in the window"
         );
     }
@@ -3238,9 +3256,19 @@ fn frost_titan_pili_pala_payment_window_blanks_hidden_mana_source() {
 
     let p0 = filter_state_for_viewer(&raw, P0);
     assert_eq!(p0.objects[&island_a].name, "Island", "owner sees own hand");
+    // B4 redaction (Matt review 5895578196) applies to every viewer, owner
+    // included: the engine-only announced key is cleared while the activation
+    // itself stays intact.
+    assert_eq!(
+        window_parts(&p0).0.announced_usage_key,
+        None,
+        "owner view redacts the announced usage key"
+    );
+    let mut expected = PendingManaAbility::clone(raw_pending);
+    expected.announced_usage_key = None;
     assert_eq!(
         window_parts(&p0).0,
-        raw_pending,
+        &expected,
         "the owner keeps the window's activation intact"
     );
     assert_eq!(

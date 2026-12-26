@@ -5,6 +5,7 @@
 //! assertions flip when the silently-dropped " unless " tail is reverted (the
 //! counters would then always apply).
 
+use crate::game::object_reads::Reader;
 use crate::game::scenario::{GameScenario, P0, P1};
 use crate::types::counter::CounterType;
 use crate::types::identifiers::ObjectId;
@@ -167,7 +168,7 @@ fn counters_on(
         .state()
         .objects
         .get(&obj)
-        .and_then(|o| o.counters.get(&kind).copied())
+        .and_then(|o| o.counters(Reader::Outside).get(&kind).copied())
         .unwrap_or(0)
 }
 
@@ -280,7 +281,7 @@ fn steel_exemplar_reanimated_uncast_applies_counters() {
 // Thunder Salvo (DealDamage) and Lock and Load (Draw) share the SAME own-cast
 // exclusion seam as the ETB "unless" replacement: their spell-history filter
 // carries `FilterProp::Another`, peels through `peel_own_cast_exclusion`, and
-// resolves through the `SpellsCastThisTurn` exclusion arm. Unlike an ETB
+// resolves through the `SpellsCast` exclusion arm. Unlike an ETB
 // entrant, the resolving instant is still on the STACK and carries NO
 // `cast_from_zone`, so it is the direct runtime witness for the on-stack arm.
 

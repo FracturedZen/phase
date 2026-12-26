@@ -3,6 +3,7 @@
 
 use engine::game::ability_utils::build_resolved_from_def;
 use engine::game::effects::resolve_ability_chain;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameScenario, P0};
 use engine::parser::oracle_effect::parse_effect_chain;
 use engine::types::ability::Duration;
@@ -77,6 +78,7 @@ fn issue_1515_emperor_of_bones_binds_haste_and_delayed_sacrifice_to_returned_cre
         exiled_id: returned,
         source_id: emperor,
         kind: ExileLinkKind::TrackedBySource,
+        supplier: None,
     });
 
     let def = parse_effect_chain(EMPEROR_COUNTER_TRIGGER_EFFECT, AbilityKind::Spell);
@@ -98,7 +100,7 @@ fn issue_1515_emperor_of_bones_binds_haste_and_delayed_sacrifice_to_returned_cre
     );
     assert_eq!(
         state.objects[&returned]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Finality)
             .copied()
             .unwrap_or(0),
@@ -203,6 +205,7 @@ fn emperor_of_bones_counter_trigger_uses_returned_creature_in_cast_pipeline() {
         exiled_id: returned,
         source_id: emperor,
         kind: ExileLinkKind::TrackedBySource,
+        supplier: None,
     });
 
     runner.cast(counter_spell).target_object(emperor).resolve();
@@ -215,7 +218,7 @@ fn emperor_of_bones_counter_trigger_uses_returned_creature_in_cast_pipeline() {
     );
     assert_eq!(
         state.objects[&returned]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Finality)
             .copied()
             .unwrap_or(0),
@@ -261,6 +264,7 @@ fn emperor_of_bones_adapt_pipeline_binds_delayed_sacrifice_to_returned_creature(
         exiled_id: returned,
         source_id: emperor,
         kind: ExileLinkKind::TrackedBySource,
+        supplier: None,
     });
 
     runner
@@ -310,7 +314,7 @@ fn emperor_of_bones_adapt_without_linked_exile_has_no_riders_to_apply() {
     let state = runner.state();
     assert_eq!(
         state.objects[&emperor]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .copied()
             .unwrap_or(0),
@@ -369,6 +373,8 @@ fn empty_forward_result_generic_spell(
     let mut root = AbilityDefinition::new(
         AbilityKind::Spell,
         Effect::ChangeZone {
+            actor: engine::types::ability::LibraryInstructionActor::Controller,
+            library_shuffle: Default::default(),
             origin: Some(Zone::Graveyard),
             destination: Zone::Battlefield,
             target: TargetFilter::Typed(TypedFilter {
@@ -1079,7 +1085,7 @@ fn empty_forward_result_resolves_independent_sibling_before_dependent_tail() {
                 AbilityKind::Spell,
                 Effect::Sacrifice {
                     target: TargetFilter::ParentTarget,
-                    count: QuantityExpr::Fixed { value: 1 },
+                    count: QuantityExpr::Fixed { value: 1 }.into(),
                     min_count: 0,
                 },
             )),
@@ -1107,6 +1113,8 @@ fn empty_forward_result_resolves_independent_sibling_before_dependent_tail() {
 
     let mut forward_result = ResolvedAbility::new(
         Effect::ChangeZone {
+            actor: engine::types::ability::LibraryInstructionActor::Controller,
+            library_shuffle: Default::default(),
             origin: Some(Zone::Graveyard),
             destination: Zone::Battlefield,
             target: TargetFilter::Typed(TypedFilter {
@@ -1166,7 +1174,7 @@ fn empty_forward_result_suppresses_dependent_else_and_resumes_later_sibling() {
                 AbilityKind::Spell,
                 Effect::Sacrifice {
                     target: TargetFilter::ParentTarget,
-                    count: QuantityExpr::Fixed { value: 1 },
+                    count: QuantityExpr::Fixed { value: 1 }.into(),
                     min_count: 0,
                 },
             )),
@@ -1215,6 +1223,8 @@ fn empty_forward_result_suppresses_dependent_else_and_resumes_later_sibling() {
 
     let mut forward_result = ResolvedAbility::new(
         Effect::ChangeZone {
+            actor: engine::types::ability::LibraryInstructionActor::Controller,
+            library_shuffle: Default::default(),
             origin: Some(Zone::Graveyard),
             destination: Zone::Battlefield,
             target: TargetFilter::Typed(TypedFilter {
@@ -1285,6 +1295,7 @@ fn emperor_of_bones_resumes_riders_after_anointed_peacekeepers_as_enters_choices
         exiled_id: peacekeeper,
         source_id: emperor,
         kind: ExileLinkKind::TrackedBySource,
+        supplier: None,
     });
 
     let definition = parse_effect_chain(EMPEROR_COUNTER_TRIGGER_EFFECT, AbilityKind::Spell);
@@ -1318,7 +1329,7 @@ fn emperor_of_bones_resumes_riders_after_anointed_peacekeepers_as_enters_choices
             runner.waiting_for_kind()
         );
     };
-    assert!(matches!(choice_type, ChoiceType::CardName));
+    assert!(matches!(choice_type, ChoiceType::CardName { .. }));
     runner
         .act(GameAction::ChooseOption {
             choice: NAMED_CARD.to_string(),
@@ -1333,7 +1344,7 @@ fn emperor_of_bones_resumes_riders_after_anointed_peacekeepers_as_enters_choices
     ));
     assert_eq!(
         returned
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Finality)
             .copied()
             .unwrap_or(0),
@@ -1396,6 +1407,7 @@ fn emperor_of_bones_preserves_pay_amount_choice_through_replacement_pipeline() {
         exiled_id: peacekeeper,
         source_id: emperor,
         kind: ExileLinkKind::TrackedBySource,
+        supplier: None,
     });
     runner
         .state_mut()

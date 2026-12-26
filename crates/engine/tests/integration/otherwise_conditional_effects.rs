@@ -11,13 +11,14 @@
 //!     "if ~ is suspected") → Target/Source `MatchesFilter` (CR 611.2b, CR 701.60b);
 //!   - negated saddled designation ("if ~ isn't saddled") → Not(SourceMatchesFilter)
 //!     against `FilterProp::IsSaddled` (CR 702.171b);
-//!   - "they lost life this turn" → `LifeLostThisTurn { Target }` (CR 119.3, CR 115.1);
+//!   - "they lost life this turn" → `LifeLost { Target }` (CR 119.3, CR 115.1);
 //!   - "you don't control a Snail" → Not(IsPresent) (already supported).
 //!
 //! Each test drives BOTH branches through the real apply() pipeline so reverting
 //! the condition recognition (which makes the `else` branch fire unconditionally)
 //! fails the "if" branch's assertion.
 
+use engine::game::object_reads::Reader;
 use engine::game::scenario::GameScenario;
 use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
@@ -87,7 +88,7 @@ fn counters_on(runner: &engine::game::scenario::GameRunner, id: ObjectId, ct: Co
         .state()
         .objects
         .get(&id)
-        .and_then(|o| o.counters.get(&ct).copied())
+        .and_then(|o| o.counters(Reader::Outside).get(&ct).copied())
         .unwrap_or(0)
 }
 
@@ -956,7 +957,7 @@ fn bogardan_phoenix_with_death_counter_is_exiled_only() {
         .objects
         .get_mut(&phoenix)
         .unwrap()
-        .counters
+        .counters_mut(Reader::Outside)
         .insert(CounterType::Generic("death".to_string()), 1);
 
     runner.cast(destroy).target_object(phoenix).resolve();
@@ -1047,7 +1048,12 @@ fn drive_rent_end_step(
         match runner.state().waiting_for.clone() {
             WaitingFor::OptionalCostChoice { .. } => {
                 saw_payment_prompt = true;
-                if runner.act(GameAction::DecideOptionalCost { pay }).is_err() {
+                if runner
+                    .act(GameAction::DecideOptionalCost {
+                        index: if pay { 0 } else { 1 },
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }

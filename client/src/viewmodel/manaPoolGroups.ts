@@ -1,3 +1,4 @@
+import type { ParseKeys } from "i18next";
 import type {
   ManaRestriction,
   ManaSpellGrant,
@@ -19,7 +20,7 @@ export type ManaRestrictionTag = ExternallyTaggedVariantName<ManaRestriction>;
 // i18n key (under the `manaPool` group) per restriction variant. Exhaustive
 // `Record` — adding a `ManaRestriction` variant without a tooltip key here is a
 // type error.
-export const RESTRICTION_LABEL_KEYS: Record<ManaRestrictionTag, string> = {
+export const RESTRICTION_LABEL_KEYS = {
   OnlyForSpell: "manaPool.onlyForSpell",
   OnlyForSpellType: "manaPool.onlyForSpellType",
   OnlyForCreatureType: "manaPool.onlyForCreatureType",
@@ -34,13 +35,14 @@ export const RESTRICTION_LABEL_KEYS: Record<ManaRestrictionTag, string> = {
   OnlyForSpellFromZone: "manaPool.onlyForSpellFromZone",
   CannotCastSpellFromZone: "manaPool.cannotCastSpellFromZone",
   OnlyForFaceDownSpell: "manaPool.onlyForFaceDownSpell",
+  OnlyForSpellProperty: "manaPool.onlyForSpellProperty",
   OnlyForActivation: "manaPool.onlyForActivation",
   OnlyForXCosts: "manaPool.onlyForXCosts",
   OnlyForAny: "manaPool.onlyForAny",
   OnlyForSpecialAction: "manaPool.onlyForSpecialAction",
   Impossible: "manaPool.impossible",
   ConvokePayment: "manaPool.convokePayment",
-};
+} as const satisfies Record<ManaRestrictionTag, ParseKeys<"game">>;
 
 export function restrictionTag(restriction: ManaRestriction): ManaRestrictionTag {
   return typeof restriction === "string"
@@ -121,13 +123,42 @@ export function groupManaPoolUnits(units: ManaUnit[]): ManaPoolGroup[] {
  * fall back to a generic label.
  */
 export function manaGroupTooltip(
-  translate: (key: string) => string,
+  translate: (key: ParseKeys<"game">, options?: { spellType: string }) => string,
   group: Pick<ManaPoolGroup, "restrictions" | "grants" | "special">,
 ): string | undefined {
   if (!group.special) return undefined;
-  const parts = group.restrictions.map((r) =>
-    translate(RESTRICTION_LABEL_KEYS[restrictionTag(r)]),
-  );
+  // The two restrictions AND together, so together they mean abilities of that type's sources.
+  const ofTypeSources = group.restrictions.includes("OnlyForActivation")
+    ? group.restrictions.find(
+        (restriction): restriction is Extract<ManaRestriction, { OnlyForTypeSpellsOrAbilities: unknown }> =>
+          typeof restriction === "object" &&
+          "OnlyForTypeSpellsOrAbilities" in restriction &&
+          restriction.OnlyForTypeSpellsOrAbilities.ability === "OfSpellType",
+      )
+    : undefined;
+  const labelled = ofTypeSources
+    ? group.restrictions.filter(
+        (restriction) => restriction !== "OnlyForActivation" && restriction !== ofTypeSources,
+      )
+    : group.restrictions;
+  const parts = labelled.map((restriction) => {
+    if (typeof restriction === "object" && "OnlyForTypeSpellsOrAbilities" in restriction) {
+      const { ability, spell_type } = restriction.OnlyForTypeSpellsOrAbilities;
+      if (ability === "AnyNonSpellPayment") {
+        return translate("gamePage.manaRestrictions.cannotCastSpellsOutsideType", {
+          spellType: spell_type,
+        });
+      }
+    }
+    return translate(RESTRICTION_LABEL_KEYS[restrictionTag(restriction)]);
+  });
+  if (ofTypeSources) {
+    parts.unshift(
+      translate("gamePage.manaRestrictions.onlyForActivationOfTypeSources", {
+        spellType: ofTypeSources.OnlyForTypeSpellsOrAbilities.spell_type,
+      }),
+    );
+  }
   for (const grant of group.grants) {
     parts.push(
       grant === "CantBeCountered"

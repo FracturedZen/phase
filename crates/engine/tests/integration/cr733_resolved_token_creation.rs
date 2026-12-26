@@ -14,6 +14,7 @@
 //! `cr733_resolved_copy_token_creation`. Meld is not a birth at all — it reuses
 //! the existing component object's id — so it is not in this family.
 
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameScenario, P0};
 use engine::types::game_state::GameState;
 use engine::types::mana::ManaCost;
@@ -147,6 +148,21 @@ fn token_birth_then_same_turn_zone_change_replays_in_index_lockstep() {
                 engine::game::ledger::apply_resolved_ledger_edit(&mut replay, command)
                     .expect("the recorded ledger edit replays");
             }
+            ResolvedRulesCommand::ZoneRecord(command) => {
+                engine::game::zones::apply_resolved_zone_record_edit(&mut replay, command)
+                    .expect("the recorded zone-record edit replays");
+            }
+            ResolvedRulesCommand::TriggerCollection(command) => {
+                engine::game::triggers::apply_resolved_trigger_collection(&mut replay, command)
+                    .expect("the recorded trigger collection replays");
+            }
+            ResolvedRulesCommand::PromptTransition(command) => {
+                engine::game::effects::apply_resolution_prompt_transition(
+                    &mut replay,
+                    &command.transition,
+                )
+                .expect("the recorded prompt transition replays");
+            }
             other => panic!(
                 "fixture drift: this resolution journaled an unexpected family {other:?}; the \
                  replay above must cover every command in the window, not a filtered subset"
@@ -185,6 +201,11 @@ fn token_birth_then_same_turn_zone_change_replays_in_index_lockstep() {
             .count(),
         1,
         "the replayed birth records exactly one CR 403.3 battlefield entry"
+    );
+    // CR 608.2c: the instruction boundary the resolution journaled lands on the replayed ledger.
+    assert_eq!(
+        replay.instruction_boundary_marks,
+        state.instruction_boundary_marks
     );
 }
 
@@ -366,10 +387,14 @@ fn token_creation_journals_an_exact_resolved_birth() {
         "CR 613.7d: replay installs the recorded timestamp instead of re-drawing one"
     );
     assert_eq!(
-        replayed.power, token.power,
+        replayed.power(Reader::Outside),
+        token.power(Reader::Outside),
         "replay installs the same body the resolve path built"
     );
-    assert_eq!(replayed.toughness, token.toughness);
+    assert_eq!(
+        replayed.toughness(Reader::Outside),
+        token.toughness(Reader::Outside)
+    );
     assert!(
         replay.battlefield.contains(&token_id),
         "replay adds the token to the battlefield zone list, not just the object map"
@@ -414,4 +439,156 @@ fn token_creation_journals_an_exact_resolved_birth() {
         engine::game::effects::token::apply_resolved_token_creation(&mut replay, birth).is_err(),
         "a token birth is not idempotent: re-applying it must fail closed"
     );
+}
+
+/// CR733 journal-replay family + CR 111.11 + CR 202.3 (F2): a Gingerbrute Spec
+/// birth replays with its `{1}` catalog cost, through the shared
+/// `materialize_token_spec_body` — resolve and replay install the cost through
+/// the same function, so the two cannot drift.
+///
+/// REVERT-PROBE (discriminating, RUN): delete the cost install in
+/// `materialize_token_spec_body` ⇒ the replayed `mana_cost` is the zero-cost
+/// default while live holds `{1}`, and the discriminator below fails.
+#[test]
+fn gingerbrute_spec_birth_replays_its_catalog_mana_cost() {
+    // The upkeep line alone: the ETB line would crown P0 mid-test and confound
+    // the fixture (same isolation as the Ginger integration test).
+    const GINGER_UPKEEP: &str =
+        "At the beginning of each upkeep, if you're the monarch, create a Gingerbrute token.";
+
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::Untap);
+    scenario
+        .add_creature(P0, "Ginger, Queen of Sweets", 6, 4)
+        .from_oracle_text(GINGER_UPKEEP);
+    let mut runner = scenario.build();
+    runner.state_mut().monarch = Some(P0);
+    let pre_state = runner.state().clone();
+    let journal_start = pre_state.resolved_rules_journal.entries().len();
+
+    runner.advance_to_upkeep();
+    runner.advance_until_stack_empty();
+    let state = runner.state().clone();
+
+    // ── reach guards: the trigger really created the linked Gingerbrute ──
+    // (name + preset link only — the live cost is V8's claim in the Ginger
+    // test, so a reverted cost install must fail below, not here)
+    let token_id = *state
+        .last_created_token_ids
+        .first()
+        .expect("CR 111.1: the upkeep trigger must create the Gingerbrute token");
+    let live = &state.objects[&token_id];
+    assert_eq!(
+        live.name, "Gingerbrute",
+        "reach guard: F1 names the live token exactly"
+    );
+    assert!(
+        live.token_image_ref.is_some(),
+        "reach guard: the live Gingerbrute links its catalog preset, so a replay that drops the ref is observable"
+    );
+
+    let birth = state
+        .resolved_rules_journal
+        .entries()
+        .iter()
+        .skip(journal_start)
+        .filter_map(|entry| entry.command.clone())
+        .find_map(|command| match command {
+            ResolvedRulesCommand::TokenCreation(command)
+                if command.object.object_id == token_id =>
+            {
+                Some(command)
+            }
+            _ => None,
+        })
+        .expect("the Gingerbrute birth is journaled");
+
+    let mut replay = pre_state;
+    engine::game::effects::token::apply_resolved_token_creation(&mut replay, &birth)
+        .expect("the recorded birth must replay against its captured predecessor");
+    let replayed = &replay.objects[&token_id];
+
+    // THE DISCRIMINATOR. Body-only materialization without the cost install
+    // gives the zero-cost default here.
+    assert_eq!(
+        replayed.mana_cost,
+        ManaCost::generic(1),
+        "CR 111.11: replay installs the same {{1}} cost the live creation did"
+    );
+    assert_eq!(
+        replayed.base_mana_cost,
+        ManaCost::generic(1),
+        "CR 202.3: replay installs the same layer base, so the MV survives a layers pass"
+    );
+    assert_eq!(
+        replayed.effective_mana_value(),
+        1,
+        "CR 202.3: the replayed Gingerbrute's mana value is 1"
+    );
+}
+
+/// CR 614.6 + CR 111.1: under Hallowed Moonlight a created creature token is
+/// created in exile instead, and the turn's created-token ledger records exile.
+/// Replaying the birth onto the pre-birth state must record the same row.
+#[test]
+fn redirected_token_birth_replays_its_exile_ledger_row() {
+    const HALLOWED_MOONLIGHT: &str = "Until end of turn, if a creature would enter and it \
+         wasn't cast, exile it instead.\nDraw a card.";
+    const RECRUIT_THE_WORTHY: &str = "Buyback {3} (You may pay an additional {3} as you cast \
+         this spell. If you do, put this card into your hand as it resolves.)\nCreate a 1/1 \
+         white Soldier creature token.";
+
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.with_library_top(P0, &["Island", "Island"]);
+    let moonlight = scenario
+        .add_spell_to_hand_from_oracle(P0, "Hallowed Moonlight", true, HALLOWED_MOONLIGHT)
+        .with_mana_cost(ManaCost::zero())
+        .id();
+    let recruit = scenario
+        .add_spell_to_hand_from_oracle(P0, "Recruit the Worthy", true, RECRUIT_THE_WORTHY)
+        .with_mana_cost(ManaCost::zero())
+        .id();
+
+    let mut runner = scenario.build();
+    runner.cast(moonlight).resolve();
+    let committed = runner.cast(recruit).commit();
+    let pre_state = committed.state().clone();
+    let journal_start = pre_state.resolved_rules_journal.entries().len();
+    let outcome = committed.resolve();
+    let state = outcome.state();
+
+    let birth = state
+        .resolved_rules_journal
+        .entries()
+        .iter()
+        .skip(journal_start)
+        .filter_map(|entry| entry.command.clone())
+        .find_map(|command| match command {
+            ResolvedRulesCommand::TokenCreation(command) => Some(command),
+            _ => None,
+        })
+        .expect("the Soldier birth is journaled");
+    let token_id = birth.object.object_id;
+    assert_eq!(birth.entry_zone, Some(Zone::Exile), "reach: born in exile");
+    let live_row = state
+        .created_tokens_this_turn
+        .iter()
+        .find(|record| record.object_id == token_id)
+        .expect("the live birth reaches the created-token ledger");
+    assert_eq!(
+        live_row.to_zone,
+        Zone::Exile,
+        "reach: the live row records exile"
+    );
+
+    let mut replay = pre_state;
+    engine::game::effects::token::apply_resolved_token_creation(&mut replay, &birth)
+        .expect("the redirected birth replays");
+    let replayed_row = replay
+        .created_tokens_this_turn
+        .iter()
+        .find(|record| record.object_id == token_id)
+        .expect("replay records the birth on the created-token ledger");
+    assert_eq!(replayed_row, live_row);
 }

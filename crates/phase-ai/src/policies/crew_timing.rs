@@ -184,9 +184,13 @@ fn crew_subset_has_exact_combat_use(
     if apply_as_current_for_simulation(&mut replay, subset.clone()).is_err() {
         return false;
     }
-    resolve_all_fast_forward(&mut replay, actor, 1, |_, _| {
+    if resolve_all_fast_forward(&mut replay, actor, 1, |_, _| {
         ResolveAllCallbackDecision::Action(GameAction::PassPriority)
-    });
+    })
+    .is_err()
+    {
+        return false;
+    }
 
     // CR 508.1: A Vehicle can be declared as an attacker only before attackers
     // are declared, including priority in its controller's begin-combat step.
@@ -219,6 +223,7 @@ mod tests {
     use crate::context::AiContext;
     use engine::ai_support::{ActionMetadata, AiDecisionContext, CandidateAction, TacticalClass};
     use engine::game::effects::counter;
+    use engine::game::game_object::ObjectIncarnationRefExt;
     use engine::game::zones::create_object;
     use engine::types::ability::{
         AbilityDefinition, AbilityKind, ContinuousModification, Duration, Effect, ResolvedAbility,
@@ -265,10 +270,10 @@ mod tests {
             power: 1,
             once_per_turn: None,
         });
-        vehicle_object.base_power = Some(1);
-        vehicle_object.base_toughness = Some(1);
-        vehicle_object.power = Some(1);
-        vehicle_object.toughness = Some(1);
+        vehicle_object.set_copiable_base_power(Some(1));
+        vehicle_object.set_copiable_base_toughness(Some(1));
+        vehicle_object.set_power(Some(1));
+        vehicle_object.set_toughness(Some(1));
         vehicle_object.summoning_sick = false;
 
         let crew_member = create_object(
@@ -283,8 +288,8 @@ mod tests {
             .get_mut(&crew_member)
             .expect("crew member exists");
         crew_object.card_types.core_types.push(CoreType::Creature);
-        crew_object.power = Some(1);
-        crew_object.toughness = Some(1);
+        crew_object.set_power(Some(1));
+        crew_object.set_toughness(Some(1));
         (state, vehicle, crew_member)
     }
 
@@ -374,7 +379,8 @@ mod tests {
             .expect("engine accepts its listed crew subset");
         resolve_all_fast_forward(&mut replay, AI, 1, |_, _| {
             ResolveAllCallbackDecision::Action(GameAction::PassPriority)
-        });
+        })
+        .expect("the fixture's crew resolution is representable");
         assert!(get_valid_attacker_ids(&replay).contains(&vehicle));
     }
 
@@ -452,7 +458,8 @@ mod tests {
         // transient UEOT AddType(Creature) effect). ──
         resolve_all_fast_forward(&mut state, AI, 1, |_, _| {
             ResolveAllCallbackDecision::Action(GameAction::PassPriority)
-        });
+        })
+        .expect("the fixture's crew resolution is representable");
         assert!(
             engine::game::engine::crew_resolved_this_turn_contains(&state, vehicle),
             "reach-guard: resolving the crew recorded the resolved-crew marker"
@@ -575,8 +582,8 @@ mod tests {
         );
         let body2_obj = state.objects.get_mut(&body2).expect("body2 exists");
         body2_obj.card_types.core_types.push(CoreType::Creature);
-        body2_obj.power = Some(1);
-        body2_obj.toughness = Some(1);
+        body2_obj.set_power(Some(1));
+        body2_obj.set_toughness(Some(1));
         assert!(
             crew_has_exact_combat_use(&state, AI, vehicle, &activation),
             "reach-guard: with a fresh body the re-crew crews the Vehicle into an exact attack use"
@@ -648,7 +655,8 @@ mod tests {
         .expect("the self-animate activated ability must be announced and pushed to the stack");
         resolve_all_fast_forward(&mut state, AI, 1, |_, _| {
             ResolveAllCallbackDecision::Action(GameAction::PassPriority)
-        });
+        })
+        .expect("the fixture's crew resolution is representable");
 
         // (a) reach-guard: the generic install produced EXACTLY the transient
         // shape the round-2 shape-matcher keyed on — had `crew_payoff_live`

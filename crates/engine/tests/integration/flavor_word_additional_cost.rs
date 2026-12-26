@@ -14,6 +14,7 @@
 //! Oracle text: mana cost {0}, so the cast needs no mana.
 
 use engine::game::combat::AttackTarget;
+use engine::game::object_reads::Reader;
 use engine::game::players::linked_exile_cards_for_source;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::turns::start_next_turn;
@@ -129,7 +130,10 @@ fn attack_trigger_on_stack(runner: &GameRunner, source: ObjectId) -> bool {
 
 fn power_toughness(runner: &GameRunner, id: ObjectId) -> (Option<i32>, Option<i32>) {
     let object = &runner.state().objects[&id];
-    (object.power, object.toughness)
+    (
+        object.power(Reader::Outside),
+        object.toughness(Reader::Outside),
+    )
 }
 
 /// K1a. CR 118.8b + CR 601.2b: the printed line offers its optional cost.
@@ -176,7 +180,7 @@ fn declining_fallen_warrior_exiles_nothing() {
     announce_cast(&mut runner, dreadnought);
 
     runner
-        .act(GameAction::DecideOptionalCost { pay: false })
+        .act(GameAction::DecideOptionalCost { index: 1 })
         .expect("decline the optional cost");
     resolve_stack(&mut runner);
 
@@ -201,7 +205,7 @@ fn fallen_warrior_offers_only_creature_cards_from_your_graveyard() {
     announce_cast(&mut runner, dreadnought);
 
     runner
-        .act(GameAction::DecideOptionalCost { pay: true })
+        .act(GameAction::DecideOptionalCost { index: 0 })
         .expect("pay the optional cost");
 
     assert!(
@@ -263,7 +267,7 @@ fn declined_fallen_warrior_gives_no_attack_pump() {
     let mut runner = scenario.build();
     announce_cast(&mut runner, dreadnought);
     runner
-        .act(GameAction::DecideOptionalCost { pay: false })
+        .act(GameAction::DecideOptionalCost { index: 1 })
         .expect("decline the optional cost");
     resolve_stack(&mut runner);
     assert_eq!(runner.state().objects[&giant].zone, Zone::Graveyard);

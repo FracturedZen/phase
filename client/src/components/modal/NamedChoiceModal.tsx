@@ -1,13 +1,17 @@
+import type { ParseKeys } from "i18next";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { motion } from "framer-motion";
 
+import { CardTextboxPreview } from "./CardTextboxPreview.tsx";
 import { ChoiceOverlay, ConfirmButton } from "./ChoiceOverlay.tsx";
 import { useGameDispatch } from "../../hooks/useGameDispatch.ts";
+import { useGameStore } from "../../stores/gameStore.ts";
 import { useSeatColor } from "../../hooks/useSeatColor.ts";
 import { usePlayerId } from "../../hooks/usePlayerId.ts";
 import { usePlayerAvatarImage } from "../../hooks/usePlayerAvatarImage.ts";
 import { getCardNames } from "../../services/cardNames.ts";
+import { searchNames } from "../../services/cardNameSearch.ts";
 import {
   getPlayerDisplayName,
   useMultiplayerStore,
@@ -19,25 +23,25 @@ type OptionChoice = Extract<
   { type: "NamedChoice" | "OpponentGuess" }
 >;
 
-/** Maps a ChoiceType key to its i18n leaf under `namedChoice.title.*`. */
-const CHOICE_TYPE_TITLE_KEYS: Record<string, string> = {
-  CreatureType: "creatureType",
-  Color: "color",
-  OddOrEven: "oddOrEven",
-  BasicLandType: "basicLandType",
-  CardType: "cardType",
-  CardName: "cardName",
-  LandType: "landType",
-  Opponent: "opponent",
-  Player: "player",
-  TwoColors: "twoColors",
-  NumberRange: "numberRange",
-  Labeled: "labeled",
-  CardPredicate: "cardPredicate",
-  CardPredicateGuess: "cardPredicateGuess",
-  Keyword: "keyword",
-  CounterKind: "counterKind",
-};
+/** Maps a ChoiceType key to its `namedChoice.title.*` key. */
+const CHOICE_TYPE_TITLE_KEYS: ReadonlyMap<string, ParseKeys<"game">> = new Map([
+  ["CreatureType", "namedChoice.title.creatureType"],
+  ["Color", "namedChoice.title.color"],
+  ["OddOrEven", "namedChoice.title.oddOrEven"],
+  ["BasicLandType", "namedChoice.title.basicLandType"],
+  ["CardType", "namedChoice.title.cardType"],
+  ["CardName", "namedChoice.title.cardName"],
+  ["LandType", "namedChoice.title.landType"],
+  ["Opponent", "namedChoice.title.opponent"],
+  ["Player", "namedChoice.title.player"],
+  ["TwoColors", "namedChoice.title.twoColors"],
+  ["NumberRange", "namedChoice.title.numberRange"],
+  ["Labeled", "namedChoice.title.labeled"],
+  ["CardPredicate", "namedChoice.title.cardPredicate"],
+  ["CardPredicateGuess", "namedChoice.title.cardPredicateGuess"],
+  ["Keyword", "namedChoice.title.keyword"],
+  ["CounterKind", "namedChoice.title.counterKind"],
+]);
 
 /** Extract the string key from a ChoiceType value.
  * Unit variants serialize as strings; data variants serialize as
@@ -50,9 +54,46 @@ function getChoiceTypeKey(choiceType: string | Record<string, unknown>): string 
 
 const MAX_RESULTS = 10;
 
+type SecretAgendaChoice = Extract<WaitingFor, { type: "SecretAgendaChoice" }>;
+
+/** CR 702.106a / CR 702.106f: collects every name the engine asks for and sends
+ *  them as one answer, so a double agenda looks like any other agenda to the
+ *  table. The engine validates the answer; a rejected one simply starts over. */
+export function SecretAgendaModal({ data }: { data: SecretAgendaChoice["data"] }) {
+  const { t } = useTranslation("game");
+  const dispatch = useGameDispatch();
+  const [names, setNames] = useState<string[]>([]);
+
+  const handleName = (name: string) => {
+    const next = [...names, name];
+    if (next.length < data.name_count) {
+      setNames(next);
+      return;
+    }
+    setNames([]);
+    dispatch({ type: "ChooseSecretAgendaNames", data: { names: next } });
+  };
+
+  return (
+    <CardNameSearch
+      key={names.length}
+      title={t("namedChoice.secretAgendaTitle", {
+        current: names.length + 1,
+        total: data.name_count,
+      })}
+      subtitle={t("namedChoice.secretAgendaSubtitle")}
+      onConfirm={handleName}
+    />
+  );
+}
+
 export function NamedChoiceModal({ data }: { data: OptionChoice["data"] }) {
+  const promptIdentity = useGameStore((s) => s.gameState?.derived?.waiting_for_identity);
   const typeKey = getChoiceTypeKey(data.choice_type);
-  if (typeKey === "CardName") {
+  // CR 201.4: the open card-name prompt publishes no options (any card name may
+  // be typed). A closed card-name domain (Garth One-Eye) publishes exactly its
+  // legal names, so it renders them like any other enumerated choice.
+  if (typeKey === "CardName" && data.options.length === 0) {
     return <CardNameSearch />;
   }
   // CR 107.1a/b: the engine publishes a free-entry contract when the answer is
@@ -63,7 +104,15 @@ export function NamedChoiceModal({ data }: { data: OptionChoice["data"] }) {
   if (freeEntry?.kind === "Number") {
     return <NumberEntry contract={freeEntry} />;
   }
-  return <ButtonGrid data={data} typeKey={typeKey} />;
+  const answerSeat = "persist_player" in data ? data.persist_player : undefined;
+  const subjectId = "decision_subject_id" in data ? data.decision_subject_id : undefined;
+  return (
+    <ButtonGrid
+      key={promptIdentity ?? `${typeKey}/${data.player}/${answerSeat}/${subjectId}`}
+      data={data}
+      typeKey={typeKey}
+    />
+  );
 }
 
 /** CR 107.1a/b: free-entry numeric prompt, rendered and bounded entirely from
@@ -124,12 +173,18 @@ function NumberEntry({ contract }: { contract: FreeEntry }) {
   );
 }
 
-function CardNameSearch() {
+interface CardNameSearchProps {
+  title?: string;
+  subtitle?: string;
+  onConfirm?: (name: string) => void;
+}
+
+function CardNameSearch({ title, subtitle, onConfirm }: CardNameSearchProps) {
   const { t } = useTranslation("game");
   const dispatch = useGameDispatch();
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
-  const [allNames, setAllNames] = useState<string[]>([]);
+  const [allNames, setAllNames] = useState<readonly string[]>([]);
   const [highlightIndex, setHighlightIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -143,19 +198,7 @@ function CardNameSearch() {
 
   const matches = useMemo(() => {
     if (query.length < 2) return [];
-    const lower = query.toLowerCase();
-    const prefix: string[] = [];
-    const substring: string[] = [];
-    for (const name of allNames) {
-      const nameLower = name.toLowerCase();
-      if (nameLower.startsWith(lower)) {
-        prefix.push(name);
-      } else if (nameLower.includes(lower)) {
-        substring.push(name);
-      }
-      if (prefix.length + substring.length >= MAX_RESULTS) break;
-    }
-    return [...prefix, ...substring].slice(0, MAX_RESULTS);
+    return searchNames(allNames, query, MAX_RESULTS);
   }, [query, allNames]);
 
   // Reset highlight when matches change
@@ -164,10 +207,13 @@ function CardNameSearch() {
   }, [matches]);
 
   const handleConfirm = useCallback(() => {
-    if (selected) {
+    if (!selected) return;
+    if (onConfirm) {
+      onConfirm(selected);
+    } else {
       dispatch({ type: "ChooseOption", data: { choice: selected } });
     }
-  }, [dispatch, selected]);
+  }, [dispatch, onConfirm, selected]);
 
   const handleSelect = useCallback((name: string) => {
     setSelected(name);
@@ -194,7 +240,7 @@ function CardNameSearch() {
   const showResults = matches.length > 0 && !selected;
 
   return (
-    <ChoiceOverlay title={t("namedChoice.title.cardName")} subtitle={t("namedChoice.searchSubtitle")} footer={<ConfirmButton onClick={handleConfirm} disabled={!selected} />}>
+    <ChoiceOverlay title={title ?? t("namedChoice.title.cardName")} subtitle={subtitle ?? t("namedChoice.searchSubtitle")} footer={<ConfirmButton onClick={handleConfirm} disabled={!selected} />}>
       <div className="flex w-full max-w-md flex-col items-center gap-3">
         <div className="relative w-full">
           <input
@@ -289,9 +335,17 @@ const FILTERABLE_OPTION_THRESHOLD = 12;
 function ButtonGrid({ data, typeKey }: { data: OptionChoice["data"]; typeKey: string }) {
   const { t } = useTranslation("game");
   const dispatch = useGameDispatch();
+  const suggestions = useGameStore((s) => s.gameState?.derived?.named_choice_suggestions);
   const [selected, setSelected] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const filterRef = useRef<HTMLInputElement>(null);
+  // CR 608.2c + CR 608.2d: a per-object choice ("for each of those permanents,
+  // choose a different opponent") publishes the object the answer is for;
+  // render it through the shared card display, nothing derived client-side.
+  const subjectId = "decision_subject_id" in data ? data.decision_subject_id : undefined;
+  const subject = useGameStore((s) =>
+    subjectId == null ? undefined : s.gameState?.objects[subjectId],
+  );
 
   const handleConfirm = useCallback(() => {
     if (selected !== null) {
@@ -299,27 +353,60 @@ function ButtonGrid({ data, typeKey }: { data: OptionChoice["data"]; typeKey: st
     }
   }, [dispatch, selected]);
 
-  const titleKey = CHOICE_TYPE_TITLE_KEYS[typeKey];
-  const title = titleKey
-    ? t(`namedChoice.title.${titleKey}`)
-    : t("namedChoice.title.fallback");
+  const answerSeat = "persist_player" in data ? data.persist_player : undefined;
+  const ordersPlayers = "purpose" in data && data.purpose === "PerPlayerChoiceOrder";
+  const subtitle = ordersPlayers
+    ? t("zoneOpponentChooser.orderSubtitle")
+    : "substituted_quality" in data && data.substituted_quality
+      ? t("zoneOpponentChooser.substituteSubtitle")
+      : answerSeat != null && answerSeat !== data.player
+        ? t("namedChoice.delegatedSubtitle", {
+            player: getPlayerDisplayName(answerSeat, undefined, "seat"),
+          })
+        : t("namedChoice.buttonSubtitle");
+  const title = ordersPlayers
+    ? t("zoneOpponentChooser.orderTitle")
+    : t(CHOICE_TYPE_TITLE_KEYS.get(typeKey) ?? "namedChoice.title.fallback");
   const isPlayerChoice = typeKey === "Player" || typeKey === "Opponent";
   const showFilter = !isPlayerChoice && data.options.length > FILTERABLE_OPTION_THRESHOLD;
 
   const visibleOptions = useMemo(() => {
-    if (!showFilter || query.trim() === "") return data.options;
+    if (query.trim() === "") {
+      // Suggestions only lead a list the player can also search, so every
+      // legal option stays reachable.
+      return showFilter && typeKey === "CreatureType" && suggestions?.length
+        ? suggestions
+        : data.options;
+    }
+    if (!showFilter) return data.options;
     const lower = query.trim().toLowerCase();
     return data.options.filter((option) => option.toLowerCase().includes(lower));
-  }, [showFilter, query, data.options]);
+  }, [showFilter, query, data.options, suggestions, typeKey]);
 
   return (
     <ChoiceOverlay
       title={title}
-      subtitle={t("namedChoice.buttonSubtitle")}
+      subtitle={subtitle}
       widthClassName="w-fit max-w-full"
       maxWidthClassName="max-w-3xl"
       footer={<ConfirmButton onClick={handleConfirm} disabled={selected === null} />}
     >
+      {"prior_quality_choices" in data && !!data.prior_quality_choices?.length && (
+        <ul className="mx-auto mb-4 w-full max-w-sm px-6 text-sm">
+          {data.prior_quality_choices.map(([seat, answer]) => (
+            <li key={seat}>{getPlayerDisplayName(seat, undefined, "seat")} · {answer}</li>
+          ))}
+        </ul>
+      )}
+      {subject && (
+        <div className="mx-auto mb-4 w-full max-w-sm px-6" data-testid="named-choice-subject">
+          <CardTextboxPreview
+            cardName={subject.name}
+            ownerPrinting={subject.printing}
+            ownerPrintedRef={subject.printed_ref}
+          />
+        </div>
+      )}
       {showFilter && (
         <div className="mx-auto mb-4 w-full max-w-md">
           <input
@@ -348,6 +435,7 @@ function ButtonGrid({ data, typeKey }: { data: OptionChoice["data"]; typeKey: st
               <PlayerOptionButton
                 key={option}
                 option={option}
+                fallback={ordersPlayers ? "seat" : "opponent"}
                 isSelected={isSelected}
                 index={index}
                 onClick={onClick}
@@ -387,11 +475,13 @@ function ButtonGrid({ data, typeKey }: { data: OptionChoice["data"]; typeKey: st
  *  we render presentation here and pass the raw id back on confirm. */
 function PlayerOptionButton({
   option,
+  fallback,
   isSelected,
   index,
   onClick,
 }: {
   option: string;
+  fallback: NonNullable<Parameters<typeof getPlayerDisplayName>[2]>;
   isSelected: boolean;
   index: number;
   onClick: () => void;
@@ -401,7 +491,7 @@ function PlayerOptionButton({
   const seatColor = useSeatColor(playerId);
   const avatarIdentity = useMultiplayerStore((s) => s.playerAvatars.get(playerId) ?? null);
   const avatar = usePlayerAvatarImage(avatarIdentity);
-  const displayName = getPlayerDisplayName(playerId, myId);
+  const displayName = getPlayerDisplayName(playerId, myId, fallback);
   const activeAvatarSrc = avatar.src;
 
   return (

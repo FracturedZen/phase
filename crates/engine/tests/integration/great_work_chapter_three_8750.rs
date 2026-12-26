@@ -28,6 +28,7 @@
 //! chapter III comes from the CR 714.3c turn-based action, not from the test.
 
 use engine::game::casting::spell_objects_available_to_cast;
+use engine::game::object_reads::Reader;
 use engine::game::printed_cards::snapshot_object_face;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::triggers::drain_order_triggers_with_identity;
@@ -132,7 +133,7 @@ fn resolve_chapter_three() -> ChapterThree {
             .objects
             .get_mut(&urabrask)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Lore, 2);
     }
     {
@@ -409,8 +410,12 @@ fn a_printed_own_graveyard_permission_refuses_the_opponents_card_at_cast() {
                 graveyard_destination_replacement: None,
                 extra_cost: None,
                 enters_with_counter: None,
+                enter_tapped: engine::types::zones::EtbTapState::Unspecified,
                 required_cast_keyword: None,
                 pool: GraveyardPermissionPool::OwnGraveyard,
+                cast_limit: engine::types::statics::PermissionCastLimit::Unlimited,
+                mana_spend_permission: None,
+                enters_modifications: Default::default(),
             })
             // No controller on the filter: the pool is the only owner check.
             .affected(TargetFilter::Typed(TypedFilter::new(TypeFilter::Instant))),

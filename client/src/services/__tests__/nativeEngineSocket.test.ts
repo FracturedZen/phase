@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { expectPaymentView, paymentDerived } from "../../adapter/__tests__/entryPaymentFixture";
+import { expectPonderView, ponderDerived } from "../../adapter/__tests__/ponderChoiceFixture";
 
 const { ChannelMock, channelConstructMock, emitChannelEvent, invokeMock, isDesktopTauriMock, resetChannelMock } = vi.hoisted(() => {
   let listener: ((event: unknown) => void) | undefined;
@@ -114,6 +116,52 @@ describe("NativeEngineSocket", () => {
     expect(socket.readyState).toBe(NativeEngineSocket.OPEN);
     expect(socket.readyState).toBe(1);
     expect(messages).toEqual(["first", "second"]);
+  });
+
+  it("dispatches one message per text reassembled from shell fragments", async () => {
+    const connection = deferred<number>();
+    invokeMock.mockImplementation((command: string) => {
+      return command === "connect_native_engine" ? connection.promise : Promise.resolve(undefined);
+    });
+    const socket = new NativeEngineSocket();
+    const messages: string[] = [];
+    socket.onmessage = (event) => messages.push(event.data);
+    await vi.waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("connect_native_engine", {
+        onEvent: expect.any(ChannelMock),
+        textDelivery: "fragments",
+      });
+    });
+
+    const head = '{"type":"StateUpdate","data":{"derived":{"combat_damage_normal_total":';
+    emitChannelEvent({ type: "fragment", text: head });
+    await resolveConnection(connection);
+    emitChannelEvent({ type: "message", text: "0}}}" });
+    expect(messages).toEqual([head + "0}}}"]);
+
+    emitChannelEvent({ type: "fragment", text: head });
+    emitChannelEvent({ type: "fragment", text: "2" });
+    emitChannelEvent({ type: "message", text: "}}}" });
+    expect(messages).toEqual([head + "0}}}", head + "2}}}"]);
+
+    for (const viewer of [0, 1]) {
+      const frame = JSON.stringify({ type: "StateUpdate", data: { derived: ponderDerived(viewer, 0) } });
+      const middle = Math.floor(frame.length / 2);
+      emitChannelEvent({ type: "fragment", text: frame.slice(0, middle) });
+      emitChannelEvent({ type: "message", text: frame.slice(middle) });
+      const delivered = JSON.parse(messages[2 + viewer]);
+      expect(delivered.type).toBe("StateUpdate");
+      expectPonderView(delivered.data, viewer === 0);
+    }
+    for (const viewer of [0, 1]) {
+      const frame = JSON.stringify({ type: "StateUpdate", data: { derived: paymentDerived(viewer, 0) } });
+      const middle = Math.floor(frame.length / 2);
+      emitChannelEvent({ type: "fragment", text: frame.slice(0, middle) });
+      emitChannelEvent({ type: "message", text: frame.slice(middle) });
+      const delivered = JSON.parse(messages[4 + viewer]);
+      expect(delivered.type).toBe("StateUpdate");
+      expectPaymentView(delivered.data, viewer === 0);
+    }
   });
 
   it("finishes closing after a connection that was closed while connecting settles", async () => {
@@ -298,7 +346,7 @@ it("routes LAN lifecycle and a close-before-connect race to the independent brid
   const socket = new NativeEngineSocket({ type: "lan", url: "ws://192.168.1.2:9374/ws", origin: "https://phase-rs.dev" });
   socket.close();
   await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("connect_lan_server", {
-    url: "ws://192.168.1.2:9374/ws", origin: "https://phase-rs.dev", onEvent: expect.any(ChannelMock),
+    url: "ws://192.168.1.2:9374/ws", origin: "https://phase-rs.dev", onEvent: expect.any(ChannelMock), textDelivery: "fragments",
   }));
   connection.resolve(42);
   await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("lan_bridge_close", { id: 42 }));
@@ -322,7 +370,7 @@ it("restores a stored LAN URL's default port in the native payload", async () =>
   invokeMock.mockResolvedValue(42);
   const socket = new NativeEngineSocket({ type: "lan", url: "ws://192.168.1.2/ws", origin: "https://phase-rs.dev" });
   await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("connect_lan_server", {
-    url: "ws://192.168.1.2:80/ws", origin: "https://phase-rs.dev", onEvent: expect.any(ChannelMock),
+    url: "ws://192.168.1.2:80/ws", origin: "https://phase-rs.dev", onEvent: expect.any(ChannelMock), textDelivery: "fragments",
   }));
   socket.close();
 });

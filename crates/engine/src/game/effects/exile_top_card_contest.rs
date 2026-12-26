@@ -66,8 +66,9 @@ fn exile_round(
             // CR 614.6: route through the zone-change pipeline so exile
             // replacements apply. The library's owner performs "each player
             // exiles".
-            let request =
-                ZoneMoveRequest::effect(card, Zone::Exile, ability.source_id).performed_by(player);
+            let request = ZoneMoveRequest::effect(card, Zone::Exile, ability.source_id).actors(
+                crate::game::zone_pipeline::MoveActors::performer_and_owner(player),
+            );
             if track_exiled_by_source {
                 request.track_exiled_by_source()
             } else {
@@ -105,7 +106,9 @@ pub(crate) fn complete_round(
                 .map(|obj| (player, obj.effective_mana_value()))
         })
         .collect();
-    let Some(greatest) = exiled.iter().map(|&(_, mana_value)| mana_value).max() else {
+    let Some(greatest) =
+        crate::game::extremum::greatest(exiled.iter().map(|&(_, mana_value)| mana_value))
+    else {
         return finish(state, &ability, None, events);
     };
     let tied: Vec<PlayerId> = exiled

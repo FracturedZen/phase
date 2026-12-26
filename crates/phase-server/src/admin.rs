@@ -75,17 +75,33 @@ pub async fn admin_delete_draft(
     if !is_valid_draft_code(&code) {
         return (StatusCode::BAD_REQUEST, "Invalid draft code").into_response();
     }
-    let removed = app_state.draft_sessions.lock().await.remove_draft(&code);
+    // Under one draft guard: a code no resident pod holds deletes nothing (a
+    // row the startup restore retained stays the recovery source); otherwise
+    // the row is deleted before the pod is removed, so a failed delete keeps
+    // the pod and answers the failure. The delete runs off the socket
+    // runtime; a request dropped during it leaves the pod resident with no
+    // row until the pod's next save writes its row again.
+    let removed = {
+        let mut drafts = app_state.draft_sessions.lock().await;
+        if !drafts.sessions.contains_key(&code) {
+            return (StatusCode::NOT_FOUND, "Draft not found").into_response();
+        }
+        if let Err(error) = crate::delete_draft_row(&app_state.game_db, &code).await {
+            warn!(draft = %code, %error, "admin force-delete kept the draft: its row delete failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Draft row delete failed").into_response();
+        }
+        drafts.remove_draft(&code)
+    };
     match removed {
         Some(session) => {
             crate::teardown_removed_draft(
+                &app_state.draft_sessions,
                 &app_state.sessions,
                 &app_state.connections,
                 &app_state.draft_spectators,
                 &app_state.game_spectators,
                 &app_state.lobby,
                 &app_state.lobby_subscribers,
-                &app_state.game_db,
                 &code,
                 session,
             )
@@ -285,9 +301,11 @@ mod tests {
         AppState {
             sessions: Arc::new(Mutex::new(SessionManager::new())),
             draft_sessions: Arc::new(Mutex::new(DraftSessionManager::new())),
+            tournament_hosting: Arc::new(Mutex::new(server_core::TournamentHostingManager::new())),
             draft_pools: Arc::new(draft_pools::DraftPools::default()),
             connections: Arc::new(Mutex::new(HashMap::new())),
             db: Arc::new(engine::database::CardDatabase::default()),
+            combos: Arc::new(engine::database::ComboTable::default()),
             lobby: Arc::new(Mutex::new(Broker::new())),
             lobby_subscribers: Arc::new(Mutex::new(Vec::new())),
             player_count: Arc::new(AtomicU32::new(0)),
@@ -318,7 +336,13 @@ mod tests {
                 .get_mut(&draft_code)
                 .expect("draft")
                 .active_matches
-                .insert("m1".to_string(), match_code.clone());
+                .insert(
+                    "m1".to_string(),
+                    server_core::persist::MatchBinding::Lifetime(server_core::FullSessionKey {
+                        game_code: match_code.clone(),
+                        generation: 1,
+                    }),
+                );
             draft_code
         };
 
@@ -416,68 +440,334 @@ mod tests {
             .collect()
     }
 
-    /// Persists queued behind a busy blocking pool land after a force-delete
-    /// and a reap; neither removed pod's row may come back.
-    #[test]
-    fn a_queued_persist_cannot_resurrect_a_removed_draft() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .enable_all()
-            .build()
-            .expect("runtime");
-        rt.block_on(async {
-            let temp_dir = tempfile::tempdir().expect("temp dir");
-            let state = app_state(&temp_dir);
-            let (deleted, kept, reaped) = {
-                let mut drafts = state.draft_sessions.lock().await;
-                let (a, _, _) = drafts.create_draft(draft_config(), "Host".to_string());
-                let (b, _, _) = drafts.create_draft(draft_config(), "Host".to_string());
-                let (c, _, _) = drafts.create_draft(draft_config(), "Host".to_string());
-                drafts.reconnect.grace_period = std::time::Duration::ZERO;
-                drafts.handle_disconnect(&c, 0, std::time::Instant::now());
-                (a, b, c)
-            };
-            let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
-            let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
-            let blocker = tokio::task::spawn_blocking(move || {
-                started_tx.send(()).unwrap();
-                gate_rx.recv().unwrap();
-            });
-            started_rx.recv().unwrap();
-            for code in [&deleted, &kept, &reaped] {
-                crate::persist_draft_session_async(&state.game_db, code, &state.draft_sessions)
-                    .await;
-            }
-            let response = super::admin_delete_draft(State(state.clone()), Path(deleted.clone()))
-                .await
-                .into_response();
-            assert_eq!(response.status(), axum::http::StatusCode::OK);
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            crate::sweep_draft_seat_expiry(
-                &state.draft_sessions,
-                &state.sessions,
-                &state.connections,
-                &state.draft_spectators,
-                &state.game_spectators,
-                &state.lobby,
-                &state.lobby_subscribers,
-                &state.game_db,
+    fn scheduler(state: &AppState) -> crate::fifo_scheduler::FifoScheduler {
+        crate::fifo_scheduler::FifoScheduler::over(
+            &state.draft_sessions,
+            &state.game_db,
+            &state.connections,
+            &state.draft_spectators,
+            &state.lobby,
+            &state.lobby_subscribers,
+        )
+    }
+
+    fn row_of(state: &AppState, code: &str) -> Option<String> {
+        state
+            .game_db
+            .load_all_drafts()
+            .expect("load rows")
+            .into_iter()
+            .find_map(|(key, json)| (key == code).then_some(json))
+    }
+
+    async fn force_delete(state: &AppState, code: &str) -> axum::http::StatusCode {
+        super::admin_delete_draft(State(state.clone()), Path(code.to_string()))
+            .await
+            .into_response()
+            .status()
+    }
+
+    /// A legacy pod saved through the fence's install: its code.
+    async fn installed_legacy_pod(state: &AppState) -> String {
+        let scheduler = scheduler(state);
+        let mut drafts = state.draft_sessions.lock().await;
+        let staged = drafts
+            .stage_public_legacy(
+                draft_config(),
+                "Host".to_string(),
+                server_core::PersistedLobbyMeta {
+                    host_name: "Host".to_string(),
+                    public: true,
+                    password: None,
+                    timer_seconds: None,
+                    start_when_full: true,
+                    ranked: false,
+                },
             )
-            .await;
+            .expect("a legacy pod");
+        crate::fifo_scheduler::install_staged_locked(&mut drafts, &scheduler, staged)
+            .await
+            .expect("saved and installed")
+    }
+
+    /// A force-delete deletes the row before it answers; while the delete
+    /// fails it answers the failure and keeps the pod, on both flows.
+    #[tokio::test]
+    async fn a_force_delete_whose_row_delete_fails_keeps_the_pod() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let state = app_state(&temp_dir);
+        let legacy = installed_legacy_pod(&state).await;
+        let (fifo, _) = crate::fifo_scheduler::create_private_fifo(
+            &scheduler(&state),
+            crate::fifo_scheduler_tests::fifo_off_config(),
+            (0..8).map(|seat| format!("P{seat}")).collect(),
+        )
+        .await
+        .expect("a FIFO pod");
+        let path = temp_dir.path().join("games.db");
+        for code in [&legacy, &fifo] {
+            assert!(row_of(&state, code).is_some(), "reach: {code} is saved");
+            let conn = crate::fifo_scheduler_tests::fault_delete(&path, code);
+            assert_eq!(
+                force_delete(&state, code).await,
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            );
+            assert!(state
+                .draft_sessions
+                .lock()
+                .await
+                .sessions
+                .contains_key(code));
+            assert!(row_of(&state, code).is_some());
+            crate::fifo_scheduler_tests::release_delete(conn, code);
+            assert_eq!(force_delete(&state, code).await, axum::http::StatusCode::OK);
             assert!(!state
                 .draft_sessions
                 .lock()
                 .await
                 .sessions
-                .contains_key(&reaped));
-            gate_tx.send(()).unwrap();
-            blocker.await.unwrap();
-            tokio::task::spawn_blocking(|| ()).await.unwrap();
+                .contains_key(code));
+            assert_eq!(row_of(&state, code), None);
+        }
+    }
 
-            let rows = draft_rows(&state);
-            assert!(rows.contains(&kept), "the queued save ran");
-            assert!(!rows.contains(&deleted));
-            assert!(!rows.contains(&reaped));
+    /// A row the startup restore retained for recovery has no resident pod:
+    /// its force-delete answers `404` and deletes nothing.
+    #[tokio::test]
+    async fn a_force_delete_never_deletes_a_retained_row() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let state = app_state(&temp_dir);
+        state
+            .game_db
+            .save_draft_session("KEPT01", "not json")
+            .unwrap();
+        crate::restore_persisted_drafts(&scheduler(&state), 75).await;
+        assert!(state.draft_sessions.lock().await.holds_code("KEPT01"));
+        assert!(!state
+            .draft_sessions
+            .lock()
+            .await
+            .sessions
+            .contains_key("KEPT01"));
+        assert_eq!(
+            force_delete(&state, "KEPT01").await,
+            axum::http::StatusCode::NOT_FOUND
+        );
+        assert_eq!(row_of(&state, "KEPT01").as_deref(), Some("not json"));
+    }
+
+    /// After a force-delete and a reap neither pod nor row remains, and an
+    /// action on the deleted code finds no pod.
+    #[tokio::test]
+    async fn a_removed_draft_leaves_no_row_and_no_pod() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let state = app_state(&temp_dir);
+        let deleted = installed_legacy_pod(&state).await;
+        let kept = installed_legacy_pod(&state).await;
+        let reaped = installed_legacy_pod(&state).await;
+        let (deleted_token, kept_row) = {
+            let mut drafts = state.draft_sessions.lock().await;
+            drafts.reconnect.grace_period = std::time::Duration::ZERO;
+            drafts.mark_seat_departed(&reaped, 0, std::time::Instant::now());
+            (
+                drafts.sessions[&deleted].player_tokens[0].clone(),
+                row_of(&state, &kept),
+            )
+        };
+        assert_eq!(
+            force_delete(&state, &deleted).await,
+            axum::http::StatusCode::OK
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        crate::sweep_draft_seat_expiry(
+            &state.draft_sessions,
+            &state.sessions,
+            &state.connections,
+            &state.draft_spectators,
+            &state.game_spectators,
+            &state.lobby,
+            &state.lobby_subscribers,
+            &state.game_db,
+        )
+        .await;
+        for code in [&deleted, &reaped] {
+            assert!(!state
+                .draft_sessions
+                .lock()
+                .await
+                .sessions
+                .contains_key(code));
+            assert_eq!(row_of(&state, code), None);
+        }
+        assert!(kept_row.is_some());
+        assert_eq!(row_of(&state, &kept), kept_row);
+
+        let (tx, mut rx) = crate::socket_mailbox::channel();
+        {
+            let scheduler = scheduler(&state);
+            let mut drafts = state.draft_sessions.lock().await;
+            let _ = crate::fifo_scheduler::answer_seat_command_locked(
+                &mut drafts,
+                &scheduler,
+                &deleted,
+                &deleted_token,
+                None,
+                server_core::protocol::DraftRequestId::try_from(1).unwrap(),
+                draft_core::types::DraftAction::StartDraft,
+                None,
+                scheduler.clock.now_ms(),
+                &tx,
+            )
+            .await;
+        }
+        match rx.try_recv() {
+            Ok(crate::ServerMessage::DraftCommandRefused {
+                refusal: server_core::protocol::DraftCommandRefusal::Rejected { reason },
+                ..
+            }) => assert!(reason.starts_with("Draft not found"), "{reason}"),
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        assert_eq!(row_of(&state, &deleted), None);
+    }
+
+    /// Contract with the P2P draft host client (`hostDraftCode` in
+    /// client/src/adapter/p2p-draft-host.ts). `G37RUJ` is what the client's
+    /// code draw yields for the pinned draw 0xbbbbbbbb
+    /// (p2pDraftHostPublicCode.test.ts asserts the same literal); `draft-bbbbbbbb`
+    /// is the `draft-` + 8 hex identifier the host sent before that fix. The
+    /// production handler must store the first and reject the second before
+    /// storage (HTTP 400).
+    #[tokio::test]
+    async fn p2p_backup_store_accepts_client_draft_code_and_rejects_legacy_shape() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let state = app_state(&temp_dir);
+        let request = |draft_code: &str| super::P2pBackupRequest {
+            draft_code: draft_code.to_string(),
+            host_peer_id: "host-peer-abc".to_string(),
+            snapshot_json: r#"{"draftStarted":true}"#.to_string(),
+        };
+
+        let accepted = super::p2p_backup_store(State(state.clone()), axum::Json(request("G37RUJ")))
+            .await
+            .into_response();
+        assert_eq!(accepted.status(), axum::http::StatusCode::OK);
+        assert!(state
+            .game_db
+            .load_p2p_backup("G37RUJ")
+            .expect("load")
+            .is_some());
+
+        let rejected =
+            super::p2p_backup_store(State(state.clone()), axum::Json(request("draft-bbbbbbbb")))
+                .await
+                .into_response();
+        assert_eq!(rejected.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(state
+            .game_db
+            .load_p2p_backup("draft-bbbbbbbb")
+            .expect("load")
+            .is_none());
+    }
+
+    /// A submitted deck is private to its seat until its match launches it, and
+    /// the backup row is readable by any pod guest who can derive the host peer
+    /// id. Posts a snapshot that carries EVERY retained copy of a deck (as an
+    /// older or hostile client would send it, unredacted) through the production
+    /// store handler, then reads it back through the production GET handler:
+    /// neither the stored row nor the response may contain a deck marker. The
+    /// client projection half is `p2pDraftHostBackupDeckPrivacy.test.ts`.
+    /// Synthetic marker card names; no printed card's text is involved.
+    #[tokio::test]
+    async fn p2p_backup_get_never_returns_submitted_decks() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let state = app_state(&temp_dir);
+        let markers = [
+            "Marker Submitted",
+            "Marker Sideboard",
+            "Marker Launch",
+            "Marker Guest Launch",
+            "Marker Bo3",
+            "Marker Command",
+            "Marker Workspace",
+            "Marker Fingerprint",
+            "dmarker0001",
+            "dmarker0002",
+            "dmarker0003",
+        ];
+        let session = serde_json::json!({
+            "submitted_decks": { "1": { "seat": 1, "main_deck": [markers[0]], "commanders": [] } },
+            "pools": [[]],
         });
+        let launch_decks = serde_json::json!({
+            "player": { "main_deck": [markers[2]], "sideboard": [markers[1]], "commander": [] },
+            "opponent": { "main_deck": [markers[2]], "sideboard": [], "commander": [] },
+            "ai_decks": [],
+        });
+        let snapshot = serde_json::json!({
+            "draftStarted": true,
+            "draftSessionJson": session.to_string(),
+            "deckSubmissionReceipts": [
+                { "seat": 1, "submissionId": "s1", "payloadFingerprint": markers[7] }
+            ],
+            "matchLaunches": [
+                { "matchId": "m1", "seat": 0, "launch": { "type": "HumanHost", "deckPayload": launch_decks } },
+                { "matchId": "m1", "seat": 1, "launch": { "type": "HumanGuest", "localDeck": { "main_deck": [markers[3]] } } }
+            ],
+            "bo3State": [
+                { "matchId": "m1", "gameNumber": 1, "decks": [{ "seat": 1, "main": [{ "name": markers[4], "count": 4 }], "sideboard": [] }] }
+            ],
+            "intergameCommands": [{
+                "commandId": "c1",
+                "payload": { "type": "SubmitSideboard", "main": [{ "name": markers[5], "count": 4 }], "sideboard": [] },
+                "launchPayload": { "deckPayload": launch_decks },
+                "launchDigest": markers[8],
+                "payloadDigest": markers[9],
+            }],
+            "launchDigests": [{ "matchId": "m1", "seat": 1, "digest": markers[10] }],
+            "perSeatWorkspaceSnapshots": { "1": { "virtualBasics": [{ "name": markers[6] }] } },
+        });
+
+        let stored = super::p2p_backup_store(
+            State(state.clone()),
+            axum::Json(super::P2pBackupRequest {
+                draft_code: "G37RUJ".to_string(),
+                host_peer_id: "host-peer-abc".to_string(),
+                snapshot_json: snapshot.to_string(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(stored.status(), axum::http::StatusCode::OK);
+
+        let (_, row, _) = state
+            .game_db
+            .load_p2p_backup("G37RUJ")
+            .expect("load")
+            .expect("row stored");
+        for marker in markers {
+            assert!(!row.contains(marker), "stored row leaks {marker}");
+        }
+
+        // A pod guest knows the host peer id and the draft code.
+        let response = super::p2p_backup_get(
+            State(state.clone()),
+            Path("G37RUJ".to_string()),
+            axum::extract::Query(super::P2pBackupGetQuery {
+                host_peer_id: "host-peer-abc".to_string(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body = String::from_utf8(body.to_vec()).expect("utf8");
+        // Reach guard: a real snapshot came back.
+        assert!(body.contains("draftStarted"));
+        for marker in markers {
+            assert!(!body.contains(marker), "GET response leaks {marker}");
+        }
+        assert!(!body.contains("payloadFingerprint"));
     }
 }

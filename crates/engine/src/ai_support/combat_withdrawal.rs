@@ -8,6 +8,7 @@
 use std::ops::ControlFlow;
 
 use crate::game::combat_damage::{assess_combat_impact, CombatImpact};
+use crate::game::game_object::ObjectIncarnationRefExt;
 use crate::types::ability::{Effect, ResolvedAbility, TargetRef};
 use crate::types::ability_visit::visit_ability_def;
 use crate::types::actions::GameAction;
@@ -305,8 +306,8 @@ mod tests {
             .get_mut(&object_id)
             .expect("created object exists");
         object.card_types.core_types.push(CoreType::Creature);
-        object.power = Some(power);
-        object.toughness = Some(toughness);
+        object.set_power(Some(power));
+        object.set_toughness(Some(toughness));
         object_id
     }
 
@@ -353,6 +354,7 @@ mod tests {
                 current_slot: 0,
                 selected_slots: Vec::new(),
                 current_legal_targets: legal_targets,
+                repair: None,
             },
         };
     }

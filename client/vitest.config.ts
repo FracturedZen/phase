@@ -75,13 +75,19 @@ export default defineConfig({
     __SCRYFALL_DATA_URL__: JSON.stringify("/scryfall-data.json"),
     __SCRYFALL_TOKEN_IMAGES_URL__: JSON.stringify("/scryfall-token-images.json"),
     __SCRYFALL_PRINTINGS_URL__: JSON.stringify("/scryfall-printings.json"),
+    __SCRYFALL_PRINTINGS_SINGLETONS_URL__: JSON.stringify("/scryfall-printings-singletons.json"),
     __SCRYFALL_SETS_URL__: JSON.stringify("/scryfall-sets.json"),
+    __SET_LIST_URL__: JSON.stringify("/set-list.json"),
     __DRAFT_POOLS_URL__: JSON.stringify("/draft-pools.json"),
     __DECKS_URL__: JSON.stringify("/decks.json"),
     __CARD_DATA_URL__: JSON.stringify("/card-data.json"),
       __CARD_DATA_META_URL__: JSON.stringify("/card-data-meta.json"),
     __CARD_DATA_LOCALE_URL_TEMPLATE__: JSON.stringify("/card-data.{lng}.json"),
-    __SCRYFALL_IMAGES_LOCALE_URL_TEMPLATE__: JSON.stringify("/scryfall-images.v2.{lng}.json"),
+    __SCRYFALL_IMAGES_LOCALE_SHARD_URL_TEMPLATE__: JSON.stringify("/scryfall-images.v2.{lng}.shard-{prefix}.json"),
+    __SCRYFALL_IMAGES_LOCALE_SHARD_PREFIX_WIDTH__: JSON.stringify(1),
+    __SCRYFALL_IMAGES_LOCALE_SHARD_LOCALES__: JSON.stringify(["de", "es", "fr", "it", "ja", "pt", "zh"]),
+    __SCRYFALL_PRINTINGS_SHARD_URL_TEMPLATE__: JSON.stringify("/scryfall-printings-shard-{prefix}.json"),
+    __SCRYFALL_PRINTINGS_SHARD_PREFIX_WIDTH__: JSON.stringify(1),
     __CHANGELOG_URL__: JSON.stringify("/changelog.json"),
     __CHANGELOG_META_URL__: JSON.stringify("/changelog-meta.json"),
     __STATUS_URL__: JSON.stringify("/status.json"),
@@ -98,6 +104,7 @@ export default defineConfig({
     __PREVIEW_SITE_URL__: JSON.stringify("https://preview.phase-rs.dev"),
     __RELEASE_SITE_URL__: JSON.stringify("https://phase-rs.dev"),
     __IS_RELEASE_BUILD__: JSON.stringify(false),
+    __IS_PREVIEW_BUILD__: "globalThis.__IS_PREVIEW_BUILD__",
     // Empty ⇒ telemetry is build-disabled in tests (no network egress).
     __TELEMETRY_URL__: JSON.stringify(""),
   },
@@ -128,6 +135,10 @@ export default defineConfig({
     exclude: ["src/**/*.integration.test.{ts,tsx}"],
     setupFiles: ["src/test-setup.ts"],
     pool: "threads",
+    // The default 5 s is shorter than real work takes on a busy machine: a synchronous source scan on the default has
+    // run 8.0 s there, where GitHub's slowest test on the default takes about 2.9 s. A test that really hangs is
+    // reported this much later. Tests that set their own limit keep it.
+    testTimeout: 15_000,
     coverage: {
       enabled: !coverageExplicitlyDisabled,
       provider: "v8",

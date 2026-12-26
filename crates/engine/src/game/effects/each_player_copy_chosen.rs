@@ -27,6 +27,7 @@ use crate::game::quantity::aggregate_property_over;
 use crate::types::ability::{
     AggregateFunction, ContinuousModification, CopyChooseScope, CopyScale, Effect, EffectError,
     EffectKind, PlayerFilter, QuantityExpr, ResolvedAbility, TargetFilter, TargetRef,
+    TokenAttackDestination,
 };
 use crate::types::events::GameEvent;
 use crate::types::game_state::{
@@ -56,6 +57,12 @@ pub(crate) struct CopyChosenParams {
 }
 
 impl CopyChosenParams {
+    pub(crate) fn eligible_objects(&self, state: &GameState, player: PlayerId) -> Vec<ObjectId> {
+        let ctx =
+            FilterContext::from_source_with_controller(self.source_id, self.source_controller);
+        compute_eligible(state, player, &self.choose_filter, self.choose_scope, &ctx)
+    }
+
     pub(crate) fn from_pending(p: &PendingEachPlayerCopyChosen) -> Self {
         Self {
             choose_filter: p.choose_filter.clone(),
@@ -153,15 +160,13 @@ pub(crate) fn advance_to_next_player(
         let player = players_left[0];
         let rest: Vec<PlayerId> = players_left[1..].to_vec();
 
-        let ctx =
-            FilterContext::from_source_with_controller(params.source_id, params.source_controller);
-        let eligible = compute_eligible(
-            state,
-            player,
-            &params.choose_filter,
-            params.choose_scope,
-            &ctx,
-        );
+        // CR 102.1 + CR 800.4a: a queued chooser may have left the game.
+        if !players::is_alive(state, player) {
+            players_left = rest;
+            continue;
+        }
+
+        let eligible = params.eligible_objects(state, player);
 
         // CR 101.3: a player with no eligible object does nothing — skip.
         if eligible.is_empty() {
@@ -182,7 +187,7 @@ pub(crate) fn advance_to_next_player(
             continue;
         }
 
-        state.waiting_for = WaitingFor::EachPlayerCopyChosenSelection {
+        state.set_waiting_for(WaitingFor::EachPlayerCopyChosenSelection {
             player,
             eligible: eligible.into_iter().map(TargetRef::Object).collect(),
             min: params.min,
@@ -197,7 +202,7 @@ pub(crate) fn advance_to_next_player(
             all_choices,
             scoped_players: params.scoped_players.clone(),
             trigger_event: params.trigger_event.clone(),
-        };
+        });
         return Ok(());
     }
 }
@@ -253,6 +258,7 @@ pub(crate) fn drive_from_copy(
             owner: TargetFilter::Controller,
             source_filter: Some(TargetFilter::SpecificObject { id: copy_source }),
             enters_attacking: false,
+            attack_destination: TokenAttackDestination::ControllerChooses,
             tapped: false,
             count: QuantityExpr::Fixed { value: 1 },
             extra_keywords: vec![],
@@ -422,16 +428,25 @@ fn park_each_player_copy_chosen_after_current_step(
 /// CR 102.1 + CR 103.1: The battlefield controller a chooser draws their
 /// eligible pool from, given the effect's `choose_scope`. `Chooser` = the
 /// chooser themselves; `Neighbor { direction }` = the seat-neighbor resolved by
-/// the `players::neighbor` authority.
-fn pool_controller(state: &GameState, chooser: PlayerId, scope: CopyChooseScope) -> PlayerId {
+/// the `players::neighbor` authority; `Any` = no controller restriction
+/// (CR 608.2c: the filter alone names the pool).
+fn pool_controller(
+    state: &GameState,
+    chooser: PlayerId,
+    scope: CopyChooseScope,
+) -> Option<PlayerId> {
     match scope {
-        CopyChooseScope::Chooser => chooser,
-        CopyChooseScope::Neighbor { direction } => players::neighbor(state, chooser, direction),
+        CopyChooseScope::Chooser => Some(chooser),
+        CopyChooseScope::Neighbor { direction } => {
+            Some(players::neighbor(state, chooser, direction))
+        }
+        CopyChooseScope::Any => None,
     }
 }
 
 /// Compute the objects matching `choose_filter` on the battlefield of the
-/// controller `scope` designates relative to `player` (their own or a neighbor's).
+/// controller `scope` designates relative to `player` (their own, a neighbor's, or
+/// any controller's).
 fn compute_eligible(
     state: &GameState,
     player: PlayerId,
@@ -446,7 +461,7 @@ fn compute_eligible(
         .copied()
         .filter(|id| {
             state.objects.get(id).is_some_and(|obj| {
-                obj.controller == controller
+                controller.is_none_or(|controller| obj.controller == controller)
                     && !obj.is_emblem
                     && matches_target_filter(state, *id, choose_filter, ctx)
             })
@@ -470,7 +485,7 @@ pub(crate) fn is_live_eligible_choice(
     // seat-relative pool tracks any control change since the prompt was seeded.
     let controller = pool_controller(state, player, scope);
     state.objects.get(&id).is_some_and(|obj| {
-        obj.controller == controller
+        controller.is_none_or(|controller| obj.controller == controller)
             && !obj.is_emblem
             && state.battlefield.contains(&id)
             && matches_target_filter(state, id, choose_filter, &ctx)
@@ -504,6 +519,7 @@ fn make_pending(
 
 #[cfg(test)]
 mod tests {
+    use crate::game::object_reads::Reader;
     use std::sync::Arc;
 
     use super::*;
@@ -540,10 +556,10 @@ mod tests {
     ) -> ObjectId {
         let id = create_object(state, card_id, player, name.to_string(), Zone::Battlefield);
         let obj = state.objects.get_mut(&id).unwrap();
-        obj.base_power = Some(power);
-        obj.base_toughness = Some(power);
-        obj.power = Some(power);
-        obj.toughness = Some(power);
+        obj.set_copiable_base_power(Some(power));
+        obj.set_copiable_base_toughness(Some(power));
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(power));
         obj.base_card_types = CardType {
             supertypes: if legendary {
                 vec![Supertype::Legendary]
@@ -677,7 +693,7 @@ mod tests {
         // Only one creature chosen → no scaling counters even though scale is set.
         assert_eq!(
             token
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -751,7 +767,7 @@ mod tests {
         );
         assert_eq!(
             token
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -868,7 +884,7 @@ mod tests {
             .expect("token exists");
         assert_eq!(
             token
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -1060,7 +1076,7 @@ mod tests {
             let tok = state.objects.get(&token_for(&state, owner)).unwrap();
             assert_eq!(tok.name, want_name, "{owner:?} copies left neighbor");
             assert_eq!(
-                tok.base_power,
+                tok.copiable_base_power(Reader::Outside),
                 Some(want_power),
                 "{owner:?} copies left neighbor's power"
             );
@@ -1182,7 +1198,7 @@ mod tests {
             tok.name, "NeighborA",
             "P0's token copies the chosen neighbor creature"
         );
-        assert_eq!(tok.base_power, Some(4));
+        assert_eq!(tok.copiable_base_power(Reader::Outside), Some(4));
         assert!(tok.has_keyword(&Keyword::Menace));
         assert!(
             !matches!(

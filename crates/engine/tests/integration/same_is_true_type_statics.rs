@@ -5,6 +5,7 @@
 //! a non-token object copy is excluded from the card arm (CR 108.2b).
 
 use engine::game::layers::{evaluate_layers, flush_layers};
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameScenario, P0, P1};
 use engine::game::zones::move_to_zone;
 use engine::parser::oracle::parse_oracle_text;
@@ -545,14 +546,16 @@ fn maskwood_nexus_changes_owned_creature_cards_outside_the_battlefield() {
             runner.state().objects[&owned_card]
                 .card_types
                 .subtypes
-                .contains(&subtype.to_string()),
+                .iter()
+                .any(|i| i == subtype),
             "owned hand card must gain {subtype}"
         );
         assert!(
             !runner.state().objects[&opponent_card]
                 .card_types
                 .subtypes
-                .contains(&subtype.to_string()),
+                .iter()
+                .any(|i| i == subtype),
             "opponent hand card must not gain {subtype}"
         );
     }
@@ -593,14 +596,18 @@ fn biotransference_casts_a_creature_spell_as_an_artifact() {
     );
     let token = tokens[0];
     assert_eq!(token.name, "Necron Warrior");
-    assert_eq!(token.power, Some(2));
-    assert_eq!(token.toughness, Some(2));
+    assert_eq!(token.power(Reader::Outside), Some(2));
+    assert_eq!(token.toughness(Reader::Outside), Some(2));
     assert_eq!(token.color, vec![ManaColor::Black]);
     assert!(token.card_types.core_types.contains(&CoreType::Artifact));
     assert!(token.card_types.core_types.contains(&CoreType::Creature));
     for subtype in ["Necron", "Warrior"] {
         assert!(
-            token.card_types.subtypes.contains(&subtype.to_string()),
+            token
+                .card_types
+                .subtypes
+                .iter()
+                .any(|i: &String| i == subtype),
             "Biotransference's token must have the printed {subtype} subtype: {token:#?}"
         );
     }

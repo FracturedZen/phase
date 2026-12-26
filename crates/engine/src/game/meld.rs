@@ -14,8 +14,8 @@ use crate::game::printed_cards::{
 };
 use crate::game::zone_pipeline::{self, BatchMoveResult, ZoneMoveRequest, ZoneMoveResult};
 use crate::types::ability::{
-    ControllerRef, Effect, EffectError, FilterProp, PermanentEntryMode, ResolvedAbility,
-    TargetFilter, TypedFilter,
+    ControllerRef, Effect, EffectError, EntryAttackDestination, FilterProp, PermanentEntryMode,
+    ResolvedAbility, TargetFilter, TypedFilter,
 };
 use crate::types::events::GameEvent;
 use crate::types::game_state::{
@@ -100,10 +100,10 @@ pub fn perform_meld(
         [] => emit_resolved(state, ability.source_id, events),
         [only] => begin_selected_meld(state, only.clone(), events),
         _ => {
-            state.waiting_for = WaitingFor::MeldPairChoice {
+            state.set_waiting_for(WaitingFor::MeldPairChoice {
                 player: controller,
                 choices,
-            };
+            });
         }
     }
     Ok(())
@@ -245,6 +245,8 @@ pub(crate) fn finish_meld_entry(
     state.liminal_entries.insert(
         context.source_id,
         LiminalEntry {
+            blocking_attacker: None,
+            copy_settlement: None,
             // CR 701.42a: the meld result is card-backed — its two component
             // cards are real objects in exile — so it is not a CR 111.1 token
             // projection and never enters through `ProposedEvent::TokenEntry`.
@@ -253,6 +255,7 @@ pub(crate) fn finish_meld_entry(
             source_id: context.source_id,
             controller: context.controller,
             enters_attacking: attack_target.is_some(),
+            attack_destination: EntryAttackDestination::AnyDefender,
             attach_to: None,
             sacrifice_at: None,
             remaining_count: 0,
@@ -317,7 +320,7 @@ pub(crate) fn finish_meld_delivery(
                 entry.replacement_applied.clone(),
             )),
             LiminalEntryKind::Token => None,
-            LiminalEntryKind::TransformedEntry => None,
+            LiminalEntryKind::TransformedEntry | LiminalEntryKind::OutsideGameCard { .. } => None,
         })
         .unwrap_or((context, attack_target, Default::default()));
     state.liminal_entries.remove(&context.source_id);
@@ -452,11 +455,11 @@ pub(crate) fn finish_deferred_meld_entry(
 
     if targets.len() > 1 {
         park_meld_entry_event(state, context.source_id, events);
-        state.waiting_for = WaitingFor::MeldAttackTargetChoice {
+        state.set_waiting_for(WaitingFor::MeldAttackTargetChoice {
             player: controller,
             context,
             valid_targets: targets,
-        };
+        });
         return;
     }
 
@@ -554,7 +557,8 @@ fn park_meld_entry_event(state: &mut GameState, source_id: ObjectId, events: &mu
             } if *object_id == source_id
         )
     }) {
-        state.deferred_entry_events.push(events.remove(index));
+        let event = events.remove(index);
+        crate::game::engine_replacement::park_pending_entry(state, event);
     }
 }
 
@@ -569,9 +573,17 @@ fn finalize_meld_entry_snapshot(
     let combat_status = crate::game::zones::capture_combat_status(state, source_id);
     refresh_meld_entry_records(state, source_id, combat_status, events);
 
-    let replay_deferred_entry = !state.deferred_entry_events.is_empty();
+    let replay_deferred_entry =
+        crate::game::engine_replacement::entry_park_holds_entrant(state, source_id);
     if replay_deferred_entry {
-        events.extend(state.deferred_entry_events.iter().cloned());
+        events.extend(
+            state
+                .parked_entry_events()
+                .filter(|parked| {
+                    crate::game::engine_replacement::is_entry_event_of(parked, source_id)
+                })
+                .cloned(),
+        );
     }
     // CR 701.42a: the pair is now one permanent on the battlefield. Announced
     // after its entry event so observers see the entry, then the meld.
@@ -606,7 +618,9 @@ fn refresh_meld_entry_records(
         realized.played_from_zone = old.played_from_zone;
         realized.attachments = old.attachments;
         realized.linked_exile_snapshot = old.linked_exile_snapshot;
+        realized.block_pairs = old.block_pairs;
         realized.co_departed = old.co_departed;
+        realized.co_entered = old.co_entered;
         realized.entered_incarnation = old.entered_incarnation;
         realized.attached_to = old.attached_to;
         realized.turn_zone_change_index = old.turn_zone_change_index;
@@ -616,10 +630,12 @@ fn refresh_meld_entry_records(
         *record = realized;
     };
 
-    for event in events
-        .iter_mut()
-        .chain(state.deferred_entry_events.iter_mut())
-    {
+    for event in events.iter_mut().chain(
+        state
+            .deferred_entry_events
+            .iter_mut()
+            .map(|parked| &mut parked.event),
+    ) {
         if let GameEvent::ZoneChanged {
             object_id,
             to: Zone::Battlefield,
@@ -632,28 +648,29 @@ fn refresh_meld_entry_records(
             }
         }
     }
-    if let Some(record) = state
+    let zone_change = state
         .zone_changes_this_turn
-        .iter_mut()
-        .rev()
-        .find(|record| record.object_id == source_id && record.to_zone == Zone::Battlefield)
-    {
-        refresh(record);
-    }
-    if let Some(record) = state
+        .iter()
+        .rposition(|record| record.object_id == source_id && record.to_zone == Zone::Battlefield)
+        .and_then(|index| {
+            crate::game::zones::row_rewrite(&state.zone_changes_this_turn, index, refresh)
+        });
+    let battlefield_entry = state
         .battlefield_entries_this_turn
-        .iter_mut()
-        .rev()
-        .find(|record| record.object_id == source_id)
-    {
-        record.name = object.name.clone();
-        record.core_types = object.card_types.core_types.clone();
-        record.subtypes = object.card_types.subtypes.clone();
-        record.supertypes = object.card_types.supertypes.clone();
-        record.colors = object.color.clone();
-        record.keywords = object.keywords.clone();
-        record.controller = object.controller;
-    }
+        .iter()
+        .rposition(|record| record.object_id == source_id)
+        .and_then(|index| {
+            crate::game::zones::row_rewrite(&state.battlefield_entries_this_turn, index, |record| {
+                record.name = object.name.clone();
+                record.core_types = object.card_types.core_types.clone();
+                record.subtypes = object.card_types.subtypes.clone();
+                record.supertypes = object.card_types.supertypes.clone();
+                record.colors = object.color.clone();
+                record.keywords = object.keywords.clone();
+                record.controller = object.controller;
+            })
+        });
+    crate::game::zones::rewrite_zone_rows(state, zone_change, battlefield_entry);
 }
 
 pub(crate) fn finish_deferred_meld_resolution(
