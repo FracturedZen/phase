@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::game::game_object::{ExileSupplier, ObjectIdentityBindingExt};
-use crate::types::ability::{AggregateFunction, ControllerRef, PlayerRelation, SeatDirection};
-use crate::types::events::{GameEvent, PlayerActionKind};
+use crate::types::ability::{
+    AggregateFunction, ControllerRef, PlayerRelation, RelativeTurnOrderAnchor, SeatDirection,
+    TurnOrderAnchor,
+};
+use crate::types::events::{GameEvent, LifeProjection, PlayerActionKind, ReportedLife};
 use crate::types::game_state::GameState;
 use crate::types::game_state::StackEntry;
 use crate::types::game_state::{LinkedExileSnapshot, TriggerSourceContext};
@@ -160,17 +163,26 @@ pub fn next_player_in_turn_order(state: &GameState, current: PlayerId) -> Player
 /// choose, so the next player in turn order after them elects instead
 /// (CR 800.4h). "Another player" is any player other than the one who left —
 /// every player still in the game, in APNAP order, the elector included
-/// (CR 102.1). The second sentence of CR 800.4g does not apply to either
-/// caller: the original choice was the one the object's instructions give its
-/// controller (CR 608.2c + CR 608.2d), made by whoever controlled it when the
-/// choice was to be made — not by an opponent of the controller. A later change
-/// of control (a thief leaving, CR 800.4a) makes another player the object's
-/// controller; it does not turn that controller's own choice into an opponent's
-/// choice, and the new controller is the player its instructions now name
-/// (CR 608.2c).
+/// (CR 102.1). When the original choice was to be made by an opponent of the
+/// object's controller, the second sentence of CR 800.4g applies: the elector
+/// must choose another opponent of that controller if possible
+/// ([`SubstituteChooserPreference::PreserveOpponentRelation`]). It does not
+/// apply to a choice the object's instructions give its controller
+/// (CR 608.2c + CR 608.2d): a later change of control (a thief leaving,
+/// CR 800.4a) makes another player the object's controller without turning
+/// that controller's own choice into an opponent's choice, and the new
+/// controller is the player its instructions now name
+/// ([`SubstituteChooserPreference::Unrestricted`]).
 pub(crate) struct SubstituteChooserElection {
     pub elector: PlayerId,
     pub candidates: Vec<PlayerId>,
+}
+
+/// CR 800.4g: whether a substitute for a departed chooser must, if possible,
+/// be another opponent of the object's controller.
+pub(crate) enum SubstituteChooserPreference {
+    Unrestricted,
+    PreserveOpponentRelation { original: PlayerId },
 }
 
 /// The election of a substitute chooser for a choice that `object` — the
@@ -180,16 +192,53 @@ pub(crate) fn substitute_chooser_election(
     state: &GameState,
     object: &StackEntry,
 ) -> SubstituteChooserElection {
-    let controller = super::stack::resolving_object_controller(state, object);
+    substitute_chooser_election_with_preference(
+        state,
+        object,
+        SubstituteChooserPreference::Unrestricted,
+    )
+}
+
+/// CR 800.4g: an opponent's choice goes to another opponent of the object’s
+/// controller if possible. CR 800.4h determines who elects when needed.
+pub(crate) fn substitute_chooser_election_with_preference(
+    state: &GameState,
+    object: &StackEntry,
+    preference: SubstituteChooserPreference,
+) -> SubstituteChooserElection {
+    substitute_chooser_election_for_controller(
+        state,
+        super::stack::resolving_object_controller(state, object),
+        preference,
+        is_alive,
+    )
+}
+
+pub(crate) fn substitute_chooser_election_for_controller(
+    state: &GameState,
+    controller: PlayerId,
+    preference: SubstituteChooserPreference,
+    eligible: fn(&GameState, PlayerId) -> bool,
+) -> SubstituteChooserElection {
     let elector = if is_alive(state, controller) {
         controller
     } else {
         next_player_in_turn_order(state, controller)
     };
-    let candidates = apnap_order(state)
+    let mut candidates: Vec<_> = apnap_order(state)
         .into_iter()
-        .filter(|&player| is_alive(state, player))
+        .filter(|&player| eligible(state, player))
         .collect();
+    if matches!(
+        preference,
+        SubstituteChooserPreference::PreserveOpponentRelation { original }
+            if is_opponent(state, controller, original)
+    ) && candidates
+        .iter()
+        .any(|&player| is_opponent(state, controller, player))
+    {
+        candidates.retain(|&player| is_opponent(state, controller, player));
+    }
     SubstituteChooserElection {
         elector,
         candidates,
@@ -326,6 +375,12 @@ pub fn performed_action_this_way(
     player: PlayerId,
     action: PlayerActionKind,
 ) -> bool {
+    if action == PlayerActionKind::Discard {
+        return state
+            .settled_discards_this_way
+            .as_ref()
+            .is_some_and(|results| results.iter().any(|result| result.player == player));
+    }
     state.player_actions_this_way.contains(&(player, action))
 }
 
@@ -360,20 +415,57 @@ pub fn apnap_order(state: &GameState) -> Vec<PlayerId> {
 /// filtered out regardless of branch.
 pub fn apnap_order_from(
     state: &GameState,
-    starting_with: Option<ControllerRef>,
+    starting_with: Option<TurnOrderAnchor>,
     controller: PlayerId,
 ) -> Vec<PlayerId> {
-    let seat_order = &state.seat_order;
-    let len = seat_order.len();
-    if len == 0 {
-        return Vec::new();
-    }
+    let anchor = explicit_apnap_anchor(state, starting_with, controller)
+        .map(ResolvedTurnOrderAnchor::start_seat)
+        .unwrap_or(state.active_player);
+    super::topology::apnap_order_from(state, anchor)
+}
 
+/// Where a "starting with" walk begins, and whether that seat chooses first.
+#[derive(Clone, Copy)]
+pub(crate) enum ResolvedTurnOrderAnchor {
+    /// CR 101.1: the named player personally makes the first choice.
+    Personal(PlayerId),
+    /// CR 805.6: the walk starts at this seat's side, and a shared-turn team
+    /// orders its own members' choices.
+    Side(PlayerId),
+}
+
+impl ResolvedTurnOrderAnchor {
+    pub(crate) fn start_seat(self) -> PlayerId {
+        match self {
+            Self::Personal(seat) | Self::Side(seat) => seat,
+        }
+    }
+}
+
+pub(crate) fn explicit_apnap_anchor(
+    state: &GameState,
+    starting_with: Option<TurnOrderAnchor>,
+    controller: PlayerId,
+) -> Option<ResolvedTurnOrderAnchor> {
     // CR 101.4 + CR 800.4: Resolve the start anchor. Each `ControllerRef`
     // variant is listed explicitly so introducing a new variant produces a
     // compile error here rather than a silent fall-back to APNAP.
-    let start_player = match starting_with {
-        Some(ControllerRef::You) => controller,
+    let reference = match starting_with {
+        Some(TurnOrderAnchor::Relative(RelativeTurnOrderAnchor::NextOpponentAfterController)) => {
+            return super::topology::apnap_order_from(state, controller)
+                .into_iter()
+                .find(|&seat| is_opponent(state, controller, seat))
+                .map(|seat| {
+                    ResolvedTurnOrderAnchor::Side(super::topology::normalize_shared_turn_recipient(
+                        state, seat,
+                    ))
+                });
+        }
+        Some(TurnOrderAnchor::Player(reference)) => reference,
+        None => return None,
+    };
+    match reference {
+        ControllerRef::You => Some(ResolvedTurnOrderAnchor::Personal(controller)),
         // CR 101.4 + CR 109.4: a resolution-time snapshot names the anchor
         // outright, so it anchors AT that id. Folding it into the default arm
         // below would silently order from the active player whenever the
@@ -381,10 +473,8 @@ pub fn apnap_order_from(
         // exists to represent. Unlike its dynamic siblings there is nothing to
         // resolve and no context to be missing, so there is no reason to fail
         // closed here.
-        Some(ControllerRef::SpecificPlayer { id }) => id,
-        None
-        | Some(
-            ControllerRef::Opponent
+        ControllerRef::SpecificPlayer { id } => Some(ResolvedTurnOrderAnchor::Personal(id)),
+        ControllerRef::Opponent
             | ControllerRef::ScopedPlayer
             | ControllerRef::TargetPlayer
             | ControllerRef::TargetOpponent
@@ -399,17 +489,8 @@ pub fn apnap_order_from(
             // CR 303.4b: Enchanted-player scope is not enumerable. Fail closed.
             | ControllerRef::EnchantedPlayer
             // CR 102.1: the active player is exactly this default anchor.
-            | ControllerRef::ActivePlayer,
-        ) => state.active_player,
-    };
-
-    // CR 101.4 + CR 103.1: APNAP follows the current turn-order direction, with
-    // each shared side collapsed to a single choice group and each individual seat
-    // its own group (see `topology::apnap_choice_groups_from`). Flattening that is
-    // the living APNAP order for every side shape — uniform-individual (one group
-    // per seat), uniform-shared, and the mixed Horde game alike — so this is a
-    // single delegation rather than a per-format branch.
-    super::topology::apnap_order_from(state, start_player)
+            | ControllerRef::ActivePlayer => None,
+    }
 }
 
 /// CR 603.10a + CR 607.2a: Return the cards linked as "exiled with" `source_id`.
@@ -473,16 +554,20 @@ fn pile_reader_pair(state: &GameState, source: &TriggerSourceContext) -> Option<
     crate::game::exile_links::resolving_exile_supplier(state, source.identity.reference.object_id)
 }
 
-/// CR 607.1 + CR 607.5: latched and LKI reads. A characteristic pair
-/// (`Paired`) reads only its own pair's pile (`ExileSupplier::pairs_with`), so
-/// it refuses a granted exile and a different pair's exile. A granted reader
-/// (abilities acquired as a linked pair by one effect, CR 607.5) does not read a
-/// characteristic pile either: a `Paired` supplier is refused, a `Granted` one
-/// admitted. Unknown provenance (`None`) on either side keeps the legacy
+/// CR 607.1 + CR 607.5: compatibility for latched, LKI, and casting-permission
+/// reads. A characteristic reader (`Paired`) matches the exiling object's
+/// incarnation and copiable ability set (`ExileSupplier::pairs_with`), so it
+/// refuses a granted exile and a different characteristic set's exile.
+/// A granted reader (abilities acquired as a linked pair by one effect,
+/// CR 607.5) accepts a `Granted` supplier and refuses a `Paired` one.
+/// Unknown provenance (`None`) on either side keeps the legacy
 /// fail-open behavior. The grant's effect identity is not tracked, so two
-/// unrelated grants on the same object can still share a latched or LKI pile.
+/// unrelated grants on the same object can still share a pile.
 /// The strict-pairing sibling is `ExileSupplier::pairs_with`.
-fn pair_compatible(supplier: Option<ExileSupplier>, reader: Option<ExileSupplier>) -> bool {
+pub(crate) fn pair_compatible(
+    supplier: Option<ExileSupplier>,
+    reader: Option<ExileSupplier>,
+) -> bool {
     use ExileSupplier::{Granted, Paired};
 
     match (supplier, reader) {
@@ -586,6 +671,52 @@ fn de_duplicated(entries: impl Iterator<Item = LinkedExileSnapshot>) -> Vec<Link
     entries
         .filter(|snap| seen.insert((snap.exiled_id, snap.incarnation)))
         .collect()
+}
+
+/// CR 607.2a + CR 607.3 + CR 608.2h: read this exact producer's current
+/// exiled cards, or its departure record once the source has left.
+pub fn linked_exile_cards_for_supplier(
+    state: &GameState,
+    reader: crate::game::game_object::PairedExileSupplier,
+) -> Vec<LinkedExileSnapshot> {
+    if reader.slot.is_none() {
+        return Vec::new();
+    }
+    let bound = reader.pair.creator;
+    let admits = |entry: &LinkedExileSnapshot| {
+        entry.supplier == Some(ExileSupplier::Paired(reader))
+            && entry.is_still_exiled(state)
+            && state
+                .objects
+                .get(&entry.exiled_id)
+                .is_some_and(|obj| obj.is_represented_by_a_card())
+    };
+    if state
+        .objects
+        .get(&bound.object_id)
+        .is_some_and(|obj| obj.incarnation == bound.incarnation && obj.zone == Zone::Battlefield)
+    {
+        de_duplicated(
+            crate::game::zones::live_linked_exile_snapshots(
+                state,
+                bound.object_id,
+                Zone::Battlefield,
+            )
+            .filter(admits),
+        )
+    } else {
+        de_duplicated(
+            state
+                .linked_exile_lki
+                .get(&bound.object_id)
+                .into_iter()
+                .flatten()
+                .filter(|lki| lki.departed == bound.incarnation)
+                .flat_map(|lki| &lki.snapshot)
+                .filter(|entry| admits(entry))
+                .cloned(),
+        )
+    }
 }
 
 /// CR 607.2a + CR 400.7 + CR 607.5: The cards linked to a trigger bound to
@@ -752,10 +883,21 @@ pub fn teammates(state: &GameState, player: PlayerId) -> Vec<PlayerId> {
 /// shared-side key, so a Horde seat never collapses into the survivor pool.
 /// CR 810.9d is the confirming example: a per-team extremum (Repay in Kind)
 /// reads each team's total once, not each member.
-pub(crate) fn aggregate_over_teams<I>(
+#[cfg(test)]
+fn aggregate_over_teams<I>(state: &GameState, players: I, aggregate: AggregateFunction) -> i32
+where
+    I: IntoIterator<Item = PlayerId>,
+{
+    aggregate_over_teams_with_override(state, players, aggregate, None)
+}
+
+/// CR 810.9a + CR 810.9d + CR 614.12: team-deduped life fold using an optional
+/// pre-choice life override during simultaneous battlefield entry conditions.
+pub(crate) fn aggregate_over_teams_with_override<I>(
     state: &GameState,
     players: I,
     aggregate: AggregateFunction,
+    life_override: Option<&[crate::types::game_state::PreChoicePlayerLife]>,
 ) -> i32
 where
     I: IntoIterator<Item = PlayerId>,
@@ -763,11 +905,12 @@ where
     let mut seen = std::collections::BTreeSet::new();
     let team_sums = players.into_iter().filter_map(|pid| {
         let key = super::topology::shared_life_dedup_key(state, pid);
-        seen.insert(key).then(|| team_life_sum(state, pid))
+        seen.insert(key)
+            .then(|| team_life_sum_with_override(state, pid, life_override))
     });
     let exact = match aggregate {
-        AggregateFunction::Max => team_sums.max().unwrap_or(0),
-        AggregateFunction::Min => team_sums.min().unwrap_or(0),
+        AggregateFunction::Max => super::extremum::greatest(team_sums).unwrap_or(0),
+        AggregateFunction::Min => super::extremum::least(team_sums).unwrap_or(0),
         AggregateFunction::Sum => team_sums.sum(),
     };
     super::arithmetic::i64_to_i32_saturating(exact)
@@ -778,7 +921,37 @@ where
 /// team can overflow it. Outside a shared-life format it is the player's own
 /// life, and a player who has left the game reads 0, as `team_life_total` does.
 pub(crate) fn team_life_sum(state: &GameState, player: PlayerId) -> i64 {
-    life_fields_total(state, &super::topology::shared_life_members(state, player))
+    team_life_sum_with_override(state, player, None)
+}
+
+/// CR 810.4 + CR 810.9a + CR 614.12: exact team shared life total, reading each
+/// living team member's life from `life_override` when present (pre-choice life
+/// totals for simultaneous entry conditions).
+pub(crate) fn team_life_sum_with_override(
+    state: &GameState,
+    player: PlayerId,
+    life_override: Option<&[crate::types::game_state::PreChoicePlayerLife]>,
+) -> i64 {
+    let members = super::topology::shared_life_members(state, player);
+    let Some(overrides) = life_override else {
+        return life_fields_total(state, &members);
+    };
+    members
+        .iter()
+        .filter_map(|pid| {
+            overrides
+                .iter()
+                .find(|entry| entry.player == *pid)
+                .map(|entry| i64::from(entry.life))
+                .or_else(|| {
+                    state
+                        .players
+                        .iter()
+                        .find(|p| p.id == *pid)
+                        .map(|p| i64::from(p.life))
+                })
+        })
+        .sum()
 }
 
 /// CR 810.4 + CR 810.9a: A player's team's shared life total. In non-team
@@ -795,7 +968,48 @@ pub(crate) fn team_life_sum(state: &GameState, player: PlayerId) -> i64 {
 /// saturation keeps the sign, so the CR 810.8c / CR 704.5a "0 or less" check
 /// answers as the exact total does.
 pub fn team_life_total(state: &GameState, player: PlayerId) -> i32 {
-    super::arithmetic::i64_to_i32_saturating(team_life_sum(state, player))
+    team_life_total_with_override(state, player, None)
+}
+
+/// CR 810.4 + CR 810.9a + CR 614.12: `team_life_total` with an optional
+/// pre-choice life override for simultaneous battlefield entry conditions.
+pub(crate) fn team_life_total_with_override(
+    state: &GameState,
+    player: PlayerId,
+    life_override: Option<&[crate::types::game_state::PreChoicePlayerLife]>,
+) -> i32 {
+    super::arithmetic::i64_to_i32_saturating(team_life_sum_with_override(
+        state,
+        player,
+        life_override,
+    ))
+}
+
+/// CR 119.3 + CR 810.9a: event-time readback after a settled life change.
+/// Shared seats display the pool; individual seats display their stored life.
+pub fn displayed_life_total(state: &GameState, player: PlayerId) -> Option<i32> {
+    let seat = state.players.iter().find(|p| p.id == player)?;
+    if super::topology::has_shared_life(state, player) {
+        Some(team_life_total(state, player))
+    } else {
+        Some(seat.life)
+    }
+}
+
+/// CR 119.3 + CR 810.9a: the displayed total and its projection against the
+/// seat's (or shared side's) starting life total. A seat with no life total, and
+/// a departed seat of a shared side, has no projection.
+pub fn reported_life(state: &GameState, player: PlayerId) -> Option<ReportedLife> {
+    let seat = state.players.iter().find(|p| p.id == player)?;
+    let total = displayed_life_total(state, player)?;
+    let departed_from_pool =
+        super::topology::has_shared_life(state, player) && !is_alive(state, player);
+    let projection = if seat.has_no_life_total || departed_from_pool {
+        None
+    } else {
+        LifeProjection::of(total, state.starting_life_total(player))
+    };
+    Some(ReportedLife { total, projection })
 }
 
 /// CR 810.4 + CR 810.9: The stored life fields a life change to `player`
@@ -991,7 +1205,7 @@ mod tests {
 
         let anchored = apnap_order_from(
             &state,
-            Some(ControllerRef::SpecificPlayer { id: PlayerId(2) }),
+            Some(ControllerRef::SpecificPlayer { id: PlayerId(2) }.into()),
             PlayerId(0),
         );
         assert_eq!(
@@ -1458,7 +1672,7 @@ mod tests {
         // so the controller is prompted first regardless of whose turn it is.
         let mut state = make_state(4, FormatConfig::commander());
         state.active_player = PlayerId(2);
-        let order = apnap_order_from(&state, Some(ControllerRef::You), PlayerId(0));
+        let order = apnap_order_from(&state, Some(ControllerRef::You.into()), PlayerId(0));
         assert_eq!(
             order,
             vec![PlayerId(0), PlayerId(1), PlayerId(2), PlayerId(3)],
@@ -1470,7 +1684,7 @@ mod tests {
         // 3-player game, AP=P2, controller=P0 → P0 first, then P1, then P2.
         let mut state = make_state(3, FormatConfig::commander());
         state.active_player = PlayerId(2);
-        let order = apnap_order_from(&state, Some(ControllerRef::You), PlayerId(0));
+        let order = apnap_order_from(&state, Some(ControllerRef::You.into()), PlayerId(0));
         assert_eq!(order, vec![PlayerId(0), PlayerId(1), PlayerId(2)]);
     }
 
@@ -1481,7 +1695,7 @@ mod tests {
         let mut state = make_state(4, FormatConfig::commander());
         state.active_player = PlayerId(3);
         eliminate(&mut state, PlayerId(1));
-        let order = apnap_order_from(&state, Some(ControllerRef::You), PlayerId(0));
+        let order = apnap_order_from(&state, Some(ControllerRef::You.into()), PlayerId(0));
         assert_eq!(order, vec![PlayerId(0), PlayerId(2), PlayerId(3)]);
     }
 
@@ -1491,7 +1705,7 @@ mod tests {
         // not currently produced as turn-order overrides — fall back to APNAP.
         let mut state = make_state(3, FormatConfig::free_for_all());
         state.active_player = PlayerId(1);
-        let order = apnap_order_from(&state, Some(ControllerRef::Opponent), PlayerId(0));
+        let order = apnap_order_from(&state, Some(ControllerRef::Opponent.into()), PlayerId(0));
         assert_eq!(order, vec![PlayerId(1), PlayerId(2), PlayerId(0)]);
     }
 
@@ -2226,14 +2440,20 @@ mod tests {
         use ExileSupplier::{Granted, Paired};
 
         let creator = ObjectIncarnationRef::of(ObjectId(1), 1);
-        let own = Paired(LinkedAbilitySource {
-            creator,
-            characteristic_set: Own,
-        });
-        let other = Paired(LinkedAbilitySource {
-            creator,
-            characteristic_set: copied_set(7),
-        });
+        let own = Paired(
+            LinkedAbilitySource {
+                creator,
+                characteristic_set: Own,
+            }
+            .into(),
+        );
+        let other = Paired(
+            LinkedAbilitySource {
+                creator,
+                characteristic_set: copied_set(7),
+            }
+            .into(),
+        );
         let readers = [None, Some(Granted), Some(own)];
         for (supplier, expected) in [
             (None, [true, true, true]),
@@ -2248,6 +2468,93 @@ mod tests {
                     "supplier {supplier:?}, reader {reader:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn definite_exile_reader_requires_the_exact_slot_before_deduplication() {
+        use crate::game::game_object::{
+            CharacteristicTriggerSlot, LinkedAbilitySource, PairedExileSupplier,
+        };
+        use crate::types::ability::{CharacteristicSetRef, TriggerBaseSetInstanceRef};
+        use crate::types::game_state::{ExileLink, ExileLinkKind};
+        use crate::types::identifiers::ObjectIncarnationRef;
+
+        let (mut state, source, donor, decoy) = live_source_with_exiles();
+        let creator = ObjectIncarnationRef::of(source, state.objects[&source].incarnation);
+        let printed = |base, index| CharacteristicTriggerSlot::Printed {
+            base_set: TriggerBaseSetInstanceRef(base),
+            printed_index: index,
+        };
+        for (set, slot, sibling) in [
+            (CharacteristicSetRef::Own, printed(2, 1), printed(2, 0)),
+            (
+                copied_set(9),
+                CharacteristicTriggerSlot::CopiedValue { copied_slot: 2 },
+                CharacteristicTriggerSlot::CopiedValue { copied_slot: 0 },
+            ),
+        ] {
+            let pair = LinkedAbilitySource {
+                creator,
+                characteristic_set: set,
+            };
+            let reader = PairedExileSupplier {
+                pair,
+                slot: Some(slot),
+            };
+            let link = |exiled_id, supplier| ExileLink {
+                source_id: source,
+                exiled_id,
+                supplier,
+                kind: ExileLinkKind::TrackedBySource,
+            };
+            state.exile_links.clear();
+            // One card has multiple records. A foreign writer listed first cannot
+            // hide the correct writer; duplicate exact records still give one token.
+            state.exile_links.push(link(donor, None));
+            for supplier in [
+                None,
+                Some(ExileSupplier::Granted),
+                Some(ExileSupplier::Paired(pair.into())),
+                Some(ExileSupplier::Paired(PairedExileSupplier {
+                    slot: Some(sibling),
+                    ..reader
+                })),
+                Some(ExileSupplier::Paired(PairedExileSupplier {
+                    slot: Some(printed(8, 1)),
+                    ..reader
+                })),
+                Some(ExileSupplier::Paired(PairedExileSupplier {
+                    pair: LinkedAbilitySource {
+                        characteristic_set: copied_set(11),
+                        ..pair
+                    },
+                    ..reader
+                })),
+                Some(ExileSupplier::Paired(PairedExileSupplier {
+                    pair: LinkedAbilitySource {
+                        creator: ObjectIncarnationRef::of(decoy, creator.incarnation),
+                        ..pair
+                    },
+                    ..reader
+                })),
+            ] {
+                state.exile_links.push(link(decoy, supplier));
+            }
+            for _ in 0..2 {
+                state
+                    .exile_links
+                    .push(link(donor, Some(ExileSupplier::Paired(reader))));
+            }
+            resolving_characteristic(&mut state, decoy, copied_set(99));
+            assert_eq!(
+                linked_exile_cards_for_supplier(&state, reader)
+                    .iter()
+                    .map(|entry| entry.exiled_id)
+                    .collect::<Vec<_>>(),
+                vec![donor]
+            );
+            assert!(linked_exile_cards_for_supplier(&state, pair.into()).is_empty());
         }
     }
 
@@ -2276,10 +2583,13 @@ mod tests {
         );
         let incarnation = state.objects[&source].incarnation;
         let pair = |set| {
-            Some(ExileSupplier::Paired(LinkedAbilitySource {
-                creator: ObjectIncarnationRef::of(source, incarnation),
-                characteristic_set: set,
-            }))
+            Some(ExileSupplier::Paired(
+                LinkedAbilitySource {
+                    creator: ObjectIncarnationRef::of(source, incarnation),
+                    characteristic_set: set,
+                }
+                .into(),
+            ))
         };
         let snap = |id, supplier| LinkedExileSnapshot {
             exiled_id: id,
@@ -2562,10 +2872,13 @@ mod tests {
             // A link of this kind, recorded by an ability of the STALE
             // incarnation's own pair, on the card the stale reader could read.
             let pair = |incarnation| {
-                Some(ExileSupplier::Paired(LinkedAbilitySource {
-                    creator: ObjectIncarnationRef::of(source, incarnation),
-                    characteristic_set: Own,
-                }))
+                Some(ExileSupplier::Paired(
+                    LinkedAbilitySource {
+                        creator: ObjectIncarnationRef::of(source, incarnation),
+                        characteristic_set: Own,
+                    }
+                    .into(),
+                ))
             };
             state.exile_links.push(ExileLink {
                 exiled_id: stale_card,

@@ -719,6 +719,7 @@ pub fn room_effects(
             let grant = simple(
                 Effect::GrantCastingPermission {
                     permission: CastingPermission::PlayFromExile {
+                        graveyard_replacement: None,
                         provenance: crate::types::ability::PlayFromExileProvenance::Impulse,
                         mode: crate::types::ability::CardPlayMode::Play,
                         duration: Duration::UntilEndOfTurn,
@@ -728,6 +729,7 @@ pub fn room_effects(
                         frequency: crate::types::statics::CastFrequency::Unlimited,
                         source_id: None,
                         invalidation: None,
+                        source_name: None,
                         exiled_by_ability_controller: None,
                         mana_spend_permission: None,
                         card_filter: None,
@@ -737,6 +739,7 @@ pub fn room_effects(
                         alt_ability_cost: None,
                         without_paying_mana_cost: false,
                         land_enter_tapped: crate::types::zones::EtbTapState::Unspecified,
+                        play_window: None,
                     },
                     target: TargetFilter::Any,
                     grantee: Default::default(),
@@ -1300,10 +1303,15 @@ fn creature_token(
 /// Undercity room 8 (Throne of the Dead Three): reveal 10, put a creature from
 /// among them onto the battlefield with three +1/+1 counters, grant hexproof
 /// until your next turn, then shuffle.
+///
+/// The parser covers the whole room. The counters ride
+/// `Effect::Dig.enter_with_counters`, so no counter sub-ability is added.
+/// CR 400.7j + CR 608.2c: "It" is the creature this effect just put onto the
+/// battlefield, so the hexproof grant binds to `ParentTarget`.
 fn throne_of_dead_three(source_id: ObjectId, controller: PlayerId) -> ResolvedAbility {
     const ORACLE: &str = "Reveal the top ten cards of your library. Put a creature card from among them onto the battlefield with three +1/+1 counters on it. It gains hexproof until your next turn. Then shuffle.";
     let def = parse_effect_chain(ORACLE, AbilityKind::Spell);
-    patch_throne_parsed_chain(build_resolved_from_def(&def, source_id, controller))
+    build_resolved_from_def(&def, source_id, controller)
 }
 
 /// CR 309.4c: Dungeon of the Mad Mage room 8 (Mad Wizard's Lair) — draw three,
@@ -1351,36 +1359,7 @@ fn mad_wizards_lair(source_id: ObjectId, controller: PlayerId) -> ResolvedAbilit
     draw
 }
 
-/// The oracle parser covers reveal / hexproof / shuffle but the dig-from-among form
-/// does not lift "with N +1/+1 counters on it" onto `Effect::Dig`. Wire the counter
-/// clause explicitly and retarget the hexproof grant at the dug creature (CR 608.2c).
-fn patch_throne_parsed_chain(mut root: ResolvedAbility) -> ResolvedAbility {
-    if !resolved_chain_contains(&root, |effect| {
-        matches!(
-            effect,
-            Effect::PutCounter {
-                counter_type: CounterType::Plus1Plus1,
-                ..
-            }
-        )
-    }) {
-        let tail = root.sub_ability.take();
-        let mut counters = simple(
-            Effect::PutCounter {
-                counter_type: CounterType::Plus1Plus1,
-                count: fixed(3),
-                target: TargetFilter::ParentTarget,
-            },
-            root.source_id,
-            root.controller,
-        );
-        counters.sub_ability = tail;
-        root.sub_ability = Some(Box::new(counters));
-    }
-    retarget_hexproof_to_parent(&mut root);
-    root
-}
-
+#[cfg(test)]
 fn resolved_chain_contains(
     ability: &ResolvedAbility,
     mut pred: impl FnMut(&Effect) -> bool,
@@ -1392,22 +1371,6 @@ fn resolved_chain_contains(
         .sub_ability
         .as_ref()
         .is_some_and(|sub| resolved_chain_contains(sub, pred))
-}
-
-fn retarget_hexproof_to_parent(ability: &mut ResolvedAbility) {
-    if let Effect::GenericEffect {
-        static_abilities, ..
-    } = &mut ability.effect
-    {
-        for st in static_abilities.iter_mut() {
-            if matches!(st.affected, Some(TargetFilter::SelfRef)) {
-                st.affected = Some(TargetFilter::ParentTarget);
-            }
-        }
-    }
-    if let Some(sub) = ability.sub_ability.as_mut() {
-        retarget_hexproof_to_parent(sub);
-    }
 }
 
 /// CR 309.4c + CR 115.10 + CR 115.10a: Baldur's Gate Wilderness room 14
@@ -2778,17 +2741,35 @@ mod tests {
             "Throne must reveal top ten, got {:?}",
             ability.effect
         );
+        // The "with three +1/+1 counters on it" tail rides the Dig's
+        // `enter_with_counters` (applied once at entry) — never a separate
+        // PutCounter sub-ability (which would double-apply).
+        let Effect::Dig {
+            enter_with_counters,
+            ..
+        } = &ability.effect
+        else {
+            panic!("Throne root must be a Dig, got {:?}", ability.effect);
+        };
+        assert_eq!(
+            enter_with_counters.len(),
+            1,
+            "one entry-counter clause, got {enter_with_counters:?}"
+        );
         assert!(
-            super::resolved_chain_contains(ability, |effect| matches!(
+            matches!(
+                &enter_with_counters[0],
+                (CounterType::Plus1Plus1, QuantityExpr::Fixed { value: 3 })
+            ),
+            "three +1/+1 entry counters, got {:?}",
+            enter_with_counters[0]
+        );
+        assert!(
+            !super::resolved_chain_contains(ability, |effect| matches!(
                 effect,
-                Effect::PutCounter {
-                    counter_type: CounterType::Plus1Plus1,
-                    count: QuantityExpr::Fixed { value: 3 },
-                    target: TargetFilter::ParentTarget,
-                }
+                Effect::PutCounter { .. }
             )),
-            "Throne must put three +1/+1 counters on the dug creature, got {:?}",
-            ability
+            "no PutCounter sub-ability: entry counters apply exactly once"
         );
         assert!(
             super::resolved_chain_contains(ability, |effect| {

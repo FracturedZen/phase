@@ -190,6 +190,9 @@ mod tests {
             waiting_for: WaitingFor::DeclareAttackers {
                 player: AI,
                 valid_attacker_ids: vec![],
+                declarer_valid_attacker_ids: vec![],
+                valid_attacker_ids_by_owner: Default::default(),
+                reopened_reason: None,
                 valid_attack_targets: vec![],
                 valid_attack_targets_by_attacker: None,
                 attacker_constraints: Default::default(),
@@ -302,8 +305,8 @@ mod tests {
             core_types: vec![CoreType::Creature],
             subtypes: Vec::new(),
         };
-        obj.power = Some(1);
-        obj.toughness = Some(1);
+        obj.set_power(Some(1));
+        obj.set_toughness(Some(1));
         state.battlefield.push_back(oid);
         oid
     }

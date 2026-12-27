@@ -35,6 +35,7 @@
 
 use engine::game::engine::apply;
 use engine::game::match_flow::apply_trusted_match_forfeit;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::game::zones::move_to_zone;
@@ -687,7 +688,8 @@ fn optional_sacrifice_spell(
         },
     );
     payoff.condition = Some(AbilityCondition::effect_performed());
-    payoff.declares_return_result = return_result;
+    payoff.declares_return_result =
+        return_result.map(engine::types::ability::InstructionResultDeclaration::ZoneChanges);
     let mut continuation = AbilityDefinition::new(
         AbilityKind::Spell,
         Effect::LoseLife {
@@ -2268,7 +2270,9 @@ fn a_loop_draw_retires_a_survivors_deferred_trigger() {
         .players
         .iter()
         .all(|player| !player.is_eliminated));
-    assert!(runner.state().objects[&doctor].counters.is_empty());
+    assert!(runner.state().objects[&doctor]
+        .counters(Reader::Outside)
+        .is_empty());
     assert_finished_game_retired_its_resolution(&runner, None);
 }
 
@@ -2289,7 +2293,7 @@ fn a_nonterminal_pact_keeps_its_deferred_trigger() {
     runner.advance_until_stack_empty();
     assert_eq!(
         runner.state().objects[&doctor]
-            .counters
+            .counters(Reader::Outside)
             .get(&engine::types::counter::CounterType::Time),
         Some(&1)
     );
@@ -2696,7 +2700,7 @@ fn enable_spoken_actions(runner: &mut GameRunner, players: &[PlayerId]) {
 /// Both printed permanents enter through fixture setup. Public activation,
 /// targeting and priority passes reach the Rod's spoken payment; P1's public
 /// tell then matches a real graveyard card while that payment choice is pending.
-fn rod_with_a_queued_gotcha(players: u8) -> (GameRunner, ObjectId, ObjectId) {
+fn rod_with_a_queued_gotcha(players: u8) -> (GameRunner, ObjectId, ObjectId, ObjectId) {
     let mut scenario = board(players);
     let rod = scenario
         .add_artifact_from_oracle(P0, "Rod of Spanking", ROD_OF_SPANKING)
@@ -2749,7 +2753,11 @@ fn rod_with_a_queued_gotcha(players: u8) -> (GameRunner, ObjectId, ObjectId) {
             target: Some(engine::types::ability::TargetRef::Player(P1)),
         })
         .unwrap();
-    pass_until_prompt(&mut runner);
+    let entry = runner.state().stack.back().unwrap();
+    assert_eq!(entry.source_id, rod);
+    let activation = entry.id;
+    let offer = pass_until_prompt(&mut runner);
+    assert!(rod_outcomes(&offer, activation).is_empty());
     assert!(matches!(
         &runner.state().waiting_for,
         WaitingFor::UnlessPayment {
@@ -2784,27 +2792,44 @@ fn rod_with_a_queued_gotcha(players: u8) -> (GameRunner, ObjectId, ObjectId) {
         "the Rod's pending spoken payment outlives its resolution carrier"
     );
     assert_round_trips(&runner);
-    (runner, source, returns)
+    (runner, source, returns, activation)
+}
+
+fn rod_outcomes(
+    events: &[GameEvent],
+    entry: ObjectId,
+) -> Vec<engine::types::events::StackResolutionOutcome> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            GameEvent::StackResolved { object_id, outcome } if *object_id == entry => {
+                Some(*outcome)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// CR 104.1 + CR 104.3a: a tell made under an unresolved printed ability
 /// cannot leave a Gotcha offer waiting for priority after terminal concession.
 #[test]
 fn terminal_concession_retires_a_queued_gotcha_offer() {
-    let (mut runner, _, returns) = rod_with_a_queued_gotcha(2);
-    concede(&mut runner, P1);
+    let (mut runner, _, returns, activation) = rod_with_a_queued_gotcha(2);
+    let end = runner.act(GameAction::Concede { player_id: P1 }).unwrap();
+    assert!(rod_outcomes(&end.events, activation).is_empty());
     assert_eq!(runner.state().objects[&returns].zone, Zone::Graveyard);
     assert_finished_game_retired_its_resolution(&runner, Some(P0));
 }
 
 #[test]
 fn sideboarding_retires_a_queued_gotcha_offer() {
-    let (mut runner, _, _) = rod_with_a_queued_gotcha(2);
+    let (mut runner, _, _, activation) = rod_with_a_queued_gotcha(2);
     runner.state_mut().set_match_config(MatchConfig {
         match_type: MatchType::Bo3,
         ..Default::default()
     });
-    concede(&mut runner, P1);
+    let end = runner.act(GameAction::Concede { player_id: P1 }).unwrap();
+    assert!(rod_outcomes(&end.events, activation).is_empty());
     assert_eq!(runner.state().match_phase, MatchPhase::BetweenGames);
     assert!(matches!(
         runner.state().waiting_for,
@@ -2817,9 +2842,10 @@ fn sideboarding_retires_a_queued_gotcha_offer() {
 /// queued offer, which can subsequently be announced and actually return the card.
 #[test]
 fn nonterminal_concession_preserves_a_queued_gotcha_offer() {
-    let (mut runner, source, returns) = rod_with_a_queued_gotcha(3);
+    let (mut runner, source, returns, activation) = rod_with_a_queued_gotcha(3);
     let pending = runner.state().un_actions.pending_offers.clone();
-    concede(&mut runner, P2);
+    let bystander = runner.act(GameAction::Concede { player_id: P2 }).unwrap();
+    assert!(rod_outcomes(&bystander.events, activation).is_empty());
     assert!(runner.state().game_end.is_none());
     assert!(matches!(
         runner.state().waiting_for,
@@ -2827,9 +2853,13 @@ fn nonterminal_concession_preserves_a_queued_gotcha_offer() {
     ));
     assert_eq!(runner.state().un_actions.pending_offers, pending);
     assert_round_trips(&runner);
-    runner
+    let answered = runner
         .act(GameAction::PayUnlessCost { pay: false })
         .unwrap();
+    assert_eq!(
+        rod_outcomes(&answered.events, activation),
+        [engine::types::events::StackResolutionOutcome::Resolved]
+    );
     assert!(runner.state().un_actions.pending_offers.is_empty());
     assert_eq!(runner.state().un_actions.gotcha_offers.len(), 1);
     assert_eq!(

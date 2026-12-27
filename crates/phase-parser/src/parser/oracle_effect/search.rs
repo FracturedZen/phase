@@ -1,9 +1,9 @@
-use crate::parser::oracle_nom::error::{OracleError, OracleResult};
+use crate::parser::oracle_nom::error::{oracle_err, OracleError, OracleResult};
 use nom::branch::alt;
 use nom::bytes::complete::{tag, take_till1, take_until};
-use nom::character::complete::space1;
-use nom::combinator::{all_consuming, map, opt, peek, rest, value, verify};
-use nom::multi::separated_list1;
+use nom::character::complete::{anychar, space1};
+use nom::combinator::{all_consuming, eof, map, opt, peek, recognize, rest, value, verify};
+use nom::multi::{many_till, separated_list1};
 use nom::sequence::{preceded, terminated};
 use nom::Parser;
 
@@ -19,16 +19,17 @@ use super::super::oracle_target::{
     parse_type_phrase_folding, parse_type_phrase_folding_with_ctx, parse_zone_word,
 };
 use super::super::oracle_util::{
-    contains_possessive, infer_core_type_for_subtype, split_around, strip_after,
+    infer_core_type_for_subtype, split_around, strip_after, strip_possessive,
 };
 use super::sequence::{parse_choice_partition_destination, parse_rest_cards_reference};
 use super::{capitalize, scan_contains_phrase, ParseContext};
 use crate::parser::oracle_ir::ast::{SearchLibraryDetails, SearchZoneList, SeekDetails};
 use crate::parser::oracle_ir::diagnostic::OracleDiagnostic;
 use crate::types::ability::{
-    AggregateFunction, Comparator, ControllerRef, FilterProp, ObjectProperty, ObjectScope,
-    QuantityExpr, QuantityRef, SearchDestinationSplit, SearchSelectionConstraint, SharedQuality,
-    SharedQualityRelation, TargetFilter, TypeFilter, TypedFilter,
+    AggregateFunction, ChooseFromZoneConstraint, Comparator, ControllerRef, FilterProp,
+    ObjectProperty, ObjectScope, QuantityExpr, QuantityRef, SearchDestinationSplit,
+    SearchSelectionConstraint, SharedQuality, SharedQualityRelation, TargetFilter, TypeFilter,
+    TypedFilter,
 };
 use crate::types::card_type::{CoreType, Supertype};
 #[cfg(test)]
@@ -280,6 +281,26 @@ pub(crate) fn parse_total_mana_value_comparator(
     Ok((rest, (comparator, amount as i32)))
 }
 
+/// CR 202.3 + CR 608.2d: "with total mana value <N> or less|greater" with a
+/// literal N — the whole-set budget a resolution-time chosen set carries.
+/// The numeric lookahead keeps X on the dynamic path (the shared comparator
+/// reads X as 0).
+pub(crate) fn parse_fixed_total_mana_value_budget(
+    input: &str,
+) -> OracleResult<'_, ChooseFromZoneConstraint> {
+    map(
+        preceded(
+            tag("with total mana value "),
+            preceded(
+                peek(nom_primitives::parse_number),
+                parse_total_mana_value_comparator,
+            ),
+        ),
+        |(comparator, value)| ChooseFromZoneConstraint::TotalManaValue { comparator, value },
+    )
+    .parse(input)
+}
+
 fn parse_total_mana_value_constraint(
     input: &str,
 ) -> Result<(&str, SearchSelectionConstraint), nom::Err<OracleError<'_>>> {
@@ -319,6 +340,32 @@ fn scan_distinct_qualities_constraint(lower: &str) -> Option<SearchSelectionCons
             )
         })
         .map(|(constraint, _)| constraint)
+}
+
+/// CR 608.2c + CR 201.2b: Parse a full distinct-qualities selection restriction
+/// ("with different names", "that have different ...", "that don't share ...
+/// with each other") using pure nom combinators. Callers wrap in
+/// `all_consuming` when unrecognized post-owner qualifiers must fail closed.
+pub(super) fn parse_distinct_qualities_constraint_all_consuming(
+    input: &str,
+) -> OracleResult<'_, SearchSelectionConstraint> {
+    alt((
+        preceded(tag("with different "), parse_quality_list_constraint),
+        preceded(tag("that have different "), parse_quality_list_constraint),
+        preceded(
+            tag("that each have different "),
+            parse_quality_list_constraint,
+        ),
+        preceded(
+            tag("that don't share "),
+            parse_each_other_quality_constraint,
+        ),
+        preceded(
+            tag("that do not share "),
+            parse_each_other_quality_constraint,
+        ),
+    ))
+    .parse(input)
 }
 
 fn parse_quality_list_constraint(
@@ -550,6 +597,10 @@ fn parse_filter_region_terminator(input: &str) -> Option<&str> {
         ", then ",
         ", shuffle ",
         ", exile ",
+        // CR 701.23a: "search ... for <filter> and put <referent> <dest>" stays
+        // unsplit as one search compound so " and put " terminates the filter
+        // region cleanly.
+        " and put ",
         " and exile ",
         " and reveal ",
         " with different names",
@@ -575,87 +626,94 @@ fn parse_filter_region_delimiter<'a>(input: &'a str, delimiter: &'static str) ->
     Some(before)
 }
 
-// (nom `alt` arm that consumes the conjunction, amount pushed back onto
-// the remainder so the "basic" supertype stays on the following segment)
-#[derive(Clone, Copy)]
-enum Conjunction {
-    AndA,
-    AndAn,
-    AndBasic,
-    CommaA,
-    CommaAn,
-    CommaAndA,
-    CommaAndAn,
-    CommaBasic,
-    CommaAndBasic,
+/// The separator between two items of a card-description list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListJoiner {
+    List,
+    And,
+    AndOr,
 }
 
-/// Split a filter-region string (no action chain) on article/basic
-/// conjunctions using a nom `take_until` scan. For basic variants the supertype
-/// stays attached to the following segment by re-prepending `"basic "` to the
-/// remainder after consuming the shared delimiter prefix. Returns a
-/// single-segment vector when no conjunction matches.
-fn split_filter_conjunctions(filter_region: &str) -> Vec<&str> {
+/// ", a " / " and an " / ", and/or a " / ", basic ": a separator plus the
+/// article opening the next item. "basic " is only peeked, so the supertype
+/// stays on that item. Without "and" the separator needs its comma.
+fn parse_list_joiner(input: &str) -> OracleResult<'_, ListJoiner> {
+    let (after_separator, comma) = opt(tag(",")).parse(input)?;
+    let (after_separator, _) = tag(" ").parse(after_separator)?;
+    let (after_joiner, joiner) = alt((
+        value(ListJoiner::AndOr, tag("and/or ")),
+        value(ListJoiner::And, tag("and ")),
+        value(ListJoiner::List, tag("")),
+    ))
+    .parse(after_separator)?;
+    if joiner == ListJoiner::List && comma.is_none() {
+        return Err(oracle_err(input));
+    }
+    let (rest, _) = alt((
+        value((), tag("a ")),
+        value((), tag("an ")),
+        value((), peek(tag("basic "))),
+    ))
+    .parse(after_joiner)?;
+    Ok((rest, joiner))
+}
+
+/// Split at every separator `is_boundary` admits. Returns the trimmed items and
+/// the separators between them.
+fn split_at_list_joiners(
+    text: &str,
+    is_boundary: fn(ListJoiner) -> bool,
+) -> (Vec<&str>, Vec<ListJoiner>) {
     let mut segments = Vec::new();
-    let mut remaining = filter_region;
+    let mut joiners = Vec::new();
+    let mut remaining = text;
     loop {
-        let Some((rest, before, conj)) = parse_next_filter_conjunction(remaining) else {
+        let mut scan = (
+            recognize(many_till(
+                anychar::<_, OracleError<'_>>,
+                peek(verify(parse_list_joiner, |joiner: &ListJoiner| {
+                    is_boundary(*joiner)
+                })),
+            )),
+            parse_list_joiner,
+        );
+        let Ok((rest, (before, joiner))) = scan.parse(remaining) else {
             segments.push(remaining.trim());
             break;
         };
         segments.push(before.trim());
-        remaining = match conj {
-            Conjunction::AndA
-            | Conjunction::AndAn
-            | Conjunction::CommaA
-            | Conjunction::CommaAn
-            | Conjunction::CommaAndA
-            | Conjunction::CommaAndAn => rest,
-            // Keep the "basic " supertype attached to the following segment.
-            // SAFETY: `rest` is a suffix of `remaining`, so stepping back
-            // "basic ".len() bytes yields a well-aligned slice that begins with
-            // "basic …".
-            Conjunction::AndBasic | Conjunction::CommaBasic | Conjunction::CommaAndBasic => {
-                let start = remaining.len() - rest.len() - "basic ".len();
-                &remaining[start..]
-            }
-        };
+        joiners.push(joiner);
+        remaining = rest;
     }
-    segments
+    (segments, joiners)
 }
 
-fn parse_next_filter_conjunction(input: &str) -> Option<(&str, &str, Conjunction)> {
-    [
-        (", and basic ", Conjunction::CommaAndBasic),
-        (", and an ", Conjunction::CommaAndAn),
-        (", and a ", Conjunction::CommaAndA),
-        (", basic ", Conjunction::CommaBasic),
-        (", an ", Conjunction::CommaAn),
-        (", a ", Conjunction::CommaA),
-        (" and basic ", Conjunction::AndBasic),
-        (" and an ", Conjunction::AndAn),
-        (" and a ", Conjunction::AndA),
-    ]
-    .into_iter()
-    .filter_map(|(delimiter, conjunction)| {
-        parse_filter_conjunction_delimiter(input, delimiter, conjunction)
-    })
-    .min_by_key(|(_, before, _)| before.len())
+/// Split a filter-region string (no action chain) on article/basic
+/// conjunctions. "and/or" is not a boundary here. Returns a single-segment
+/// vector when no conjunction matches.
+fn split_filter_conjunctions(filter_region: &str) -> Vec<&str> {
+    split_at_list_joiners(filter_region, |joiner| joiner != ListJoiner::AndOr).0
 }
 
-fn parse_filter_conjunction_delimiter<'a>(
-    input: &'a str,
-    delimiter: &'static str,
-    conjunction: Conjunction,
-) -> Option<(&'a str, &'a str, Conjunction)> {
-    let mut scan = (
-        take_until::<_, _, OracleError<'_>>(delimiter),
-        tag(delimiter),
-    );
-    let Ok((rest, (before, _))) = scan.parse(input) else {
-        return None;
-    };
-    Some((rest, before, conjunction))
+fn is_single_card_description(segment: &str) -> bool {
+    nom_primitives::scan_contains(segment, "card named ")
+        || many_till(anychar::<_, OracleError<'_>>, terminated(tag("card"), eof))
+            .parse(segment)
+            .is_ok()
+}
+
+/// CR 608.2d: "[a] X card, a Y card, and/or a Z card" offers one optional pick
+/// per description. `text` starts after the first article. `None` unless every
+/// item is a single card description and only the last separator is "and/or".
+pub(super) fn split_and_or_card_slots(text: &str) -> Option<Vec<&str>> {
+    let (segments, joiners) = split_at_list_joiners(text, |_| true);
+    let (last, earlier) = joiners.split_last()?;
+    (*last == ListJoiner::AndOr
+        && earlier.iter().all(|joiner| *joiner == ListJoiner::List)
+        && segments
+            .iter()
+            .all(|segment| is_single_card_description(segment)))
+    .then_some(segments)
 }
 
 /// Locate `tag_prefix` at a word boundary in `lower` and return the byte offset of
@@ -889,6 +947,28 @@ pub(crate) fn parse_search_filter(text: &str, ctx: &mut ParseContext) -> TargetF
     let (type_word, suffix_text) = split_search_type_word_and_suffix(clean);
 
     parse_search_filter_fallback(type_word, suffix_text, is_basic, ctx)
+}
+
+/// [`parse_search_filter`] for a caller that offers cards by the filter: `None` when the parse
+/// reports a `TargetFallback`, because the filter then admits cards the text excludes. Those
+/// diagnostics stay on `ctx`. Text that `search_filter_region` or a suffix sentinel cuts off is
+/// not reported.
+pub(super) fn parse_search_filter_in_full(
+    text: &str,
+    ctx: &mut ParseContext,
+) -> Option<TargetFilter> {
+    // Set earlier diagnostics aside: `push_diagnostic` drops a repeat, so a count taken before
+    // and after would miss text that an earlier attempt already reported.
+    let earlier = std::mem::take(&mut ctx.diagnostics);
+    let filter = parse_search_filter(text, ctx);
+    let own = std::mem::replace(&mut ctx.diagnostics, earlier);
+    let unread = own
+        .iter()
+        .any(|diagnostic| matches!(diagnostic, OracleDiagnostic::TargetFallback { .. }));
+    for diagnostic in own {
+        ctx.push_diagnostic(diagnostic);
+    }
+    (!unread).then_some(filter)
 }
 
 /// CR 201.2 + CR 701.23a: Parse a "card named X" search filter (e.g. the filter
@@ -2312,7 +2392,7 @@ fn zone_for_scope(props: &[FilterProp]) -> Option<Zone> {
     })
 }
 
-fn owner_scope_non_battlefield_zones(filter: TargetFilter) -> TargetFilter {
+pub(super) fn owner_scope_non_battlefield_zones(filter: TargetFilter) -> TargetFilter {
     match filter {
         TargetFilter::Typed(mut typed) => {
             if let Some(controller) = typed.controller.clone() {
@@ -2678,9 +2758,7 @@ fn parse_search_filter_suffixes(
             }
         }
 
-        if let Some((prop, consumed)) =
-            parse_mana_value_suffix(remaining, &mut ParseContext::default())
-        {
+        if let Some((prop, consumed)) = parse_mana_value_suffix(remaining, ctx) {
             suffix.properties.push(prop);
             remaining = remaining[consumed..].trim_start();
             continue;
@@ -2701,37 +2779,20 @@ fn parse_search_filter_suffixes(
             continue;
         }
 
+        // CR 201.2c + CR 109.5: the comparison group is the permanents
+        // described by the entire noun phrase, including its controller.
         if let Ok((rest, _)) =
             tag::<_, _, OracleError<'_>>("with a different name than each ").parse(remaining)
         {
-            let end = rest
-                .find(" you control")
-                .unwrap_or_else(|| rest.find(',').unwrap_or(rest.len()));
-            let inner_type = rest[..end].trim();
-            let inner_filter = match inner_type {
-                "aura" => TargetFilter::Typed(
-                    TypedFilter::new(TypeFilter::Enchantment).subtype("Aura".to_string()),
-                ),
-                "creature" => TargetFilter::Typed(TypedFilter::creature()),
-                "enchantment" => TargetFilter::Typed(TypedFilter::new(TypeFilter::Enchantment)),
-                "artifact" => TargetFilter::Typed(TypedFilter::new(TypeFilter::Artifact)),
-                _ => {
-                    ctx.push_diagnostic(OracleDiagnostic::TargetFallback {
-                        context: "unrecognized inner type in different-name filter".into(),
-                        text: inner_type.into(),
-                        line_index: 0,
-                    });
-                    TargetFilter::Any
-                }
-            };
-            suffix.properties.push(FilterProp::DifferentNameFrom {
-                filter: Box::new(inner_filter),
-            });
-            let skip = rest
-                .find(" you control")
-                .map_or(end, |position| position + " you control".len());
-            remaining = rest[skip..].trim_start();
-            continue;
+            let (filter, rest) =
+                parse_type_phrase_folding_with_ctx(rest, &mut ctx.clone_player_antecedents());
+            if search_filter_has_meaningful_content(&filter) {
+                suffix.properties.push(FilterProp::DifferentNameFrom {
+                    filter: Box::new(filter),
+                });
+                remaining = rest.trim_start();
+                continue;
+            }
         }
 
         // Dispatch-loop diagnostic: unmatched trailing text indicates a parser gap
@@ -2864,34 +2925,131 @@ pub(super) fn is_zone_pair_search_split_clause(lower: &str) -> bool {
     scan_preceded(lower, "put ", parse_zone_pair_search_split).is_some()
 }
 
+/// CR 701.23a + CR 608.2c: a search puts its card where the first destination phrase in
+/// `lower` says; later phrases belong to later instructions (an "instead" override).
 pub(super) fn parse_search_destination(lower: &str) -> Zone {
-    if scan_contains_phrase(lower, "onto the battlefield") {
-        Zone::Battlefield
-    } else if scan_contains_phrase(lower, "exile it")
-        || scan_contains_phrase(lower, "exile them")
-        || scan_contains_phrase(lower, "exile that card")
-        || scan_contains_phrase(lower, "exile the card")
-    {
-        Zone::Exile
-    } else if contains_possessive(lower, "into", "hand") {
-        Zone::Hand
-    } else if contains_possessive(lower, "on top of", "library") {
-        Zone::Library
-    } else if contains_possessive(lower, "into", "graveyard") {
-        Zone::Graveyard
-    } else {
-        Zone::Hand
+    parse_stated_search_destination(lower).unwrap_or(Zone::Hand)
+}
+
+/// CR 701.23a: Searching finds a card; it never moves it. CR 701.23e + CR 701.20b:
+/// a reveal instruction in the same effect shows the found card without moving it.
+/// A destination exists only when the text states one ("put it into your hand",
+/// "exile it", …). `None` means no delivery destination was recognized, so the
+/// found card stays where it is (Grim Reminder: "Search your library for a nonland
+/// card and reveal it. … Then shuffle.").
+pub(super) fn parse_stated_search_destination(lower: &str) -> Option<Zone> {
+    fn possessive(i: &str) -> OracleResult<'_, ()> {
+        strip_possessive(i)
+            .map(|(_, rest)| (rest, ()))
+            .ok_or_else(|| oracle_err(i))
     }
+    nom_primitives::scan_at_word_boundaries(lower, |i: &str| {
+        alt((
+            value(Zone::Battlefield, tag("onto the battlefield")),
+            value(
+                Zone::Exile,
+                alt((
+                    tag("exile it"),
+                    tag("exile them"),
+                    tag("exile that card"),
+                    tag("exile the card"),
+                )),
+            ),
+            value(Zone::Hand, (tag("into "), possessive, tag("hand"))),
+            value(
+                Zone::Library,
+                (tag("on top of "), possessive, tag("library")),
+            ),
+            value(
+                Zone::Graveyard,
+                (tag("into "), possessive, tag("graveyard")),
+            ),
+        ))
+        .parse(i)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::ability::{
-        AttachmentReferent, Comparator, QuantityRef, SharedQuality, SharedQualityRelation,
+        AttachmentReferent, Comparator, Effect, QuantityRef, SharedQuality, SharedQualityRelation,
     };
     use crate::types::keywords::{Keyword, KeywordKind};
     use crate::types::mana::{ManaColor, ManaCost};
+
+    #[test]
+    fn light_paws_search_binds_the_entrant_and_the_name_comparison_controller() {
+        let parsed = crate::parser::parse_oracle_text(
+            "Whenever an Aura you control enters, if you cast it, you may search your library for an Aura card with mana value less than or equal to that Aura and with a different name than each Aura you control, put that card onto the battlefield attached to Light-Paws, then shuffle.",
+            "Light-Paws, Emperor's Voice",
+            &[],
+            &["Creature".to_string()],
+            &[],
+        );
+        let search = parsed.triggers[0]
+            .execute
+            .as_deref()
+            .expect("search trigger");
+        let Effect::SearchLibrary {
+            filter: TargetFilter::Typed(filter),
+            ..
+        } = search.effect.as_ref()
+        else {
+            panic!("expected an Aura search, got {:?}", search.effect);
+        };
+        assert!(filter.properties.contains(&FilterProp::Cmc {
+            comparator: Comparator::LE,
+            value: QuantityExpr::Ref {
+                qty: QuantityRef::ObjectManaValue {
+                    scope: ObjectScope::EventSource,
+                },
+            },
+        }));
+        assert!(filter.properties.iter().any(|property| matches!(
+            property,
+            FilterProp::DifferentNameFrom { filter } if matches!(
+                filter.as_ref(),
+                TargetFilter::Typed(TypedFilter {
+                    type_filters,
+                    controller: Some(ControllerRef::You),
+                    ..
+                }) if type_filters.contains(&TypeFilter::Subtype("Aura".into()))
+            )
+        )));
+    }
+
+    #[test]
+    fn disciple_of_deceit_comparison_keeps_its_discard_antecedent() {
+        let parsed = crate::parser::parse_oracle_text(
+            "Inspired — Whenever this creature becomes untapped, you may discard a nonland card. If you do, search your library for a card with the same mana value as that card, reveal it, put it into your hand, then shuffle.",
+            "Disciple of Deceit",
+            &[],
+            &["Creature".to_string()],
+            &[],
+        );
+        let discard = parsed.triggers[0]
+            .execute
+            .as_deref()
+            .expect("discard trigger");
+        assert!(matches!(discard.effect.as_ref(), Effect::Discard { .. }));
+        let search = discard.sub_ability.as_deref().expect("discard follow-up");
+        let Effect::SearchLibrary {
+            filter: TargetFilter::Typed(filter),
+            ..
+        } = search.effect.as_ref()
+        else {
+            panic!("expected a filtered search, got {:?}", search.effect);
+        };
+        assert!(filter.properties.contains(&FilterProp::Cmc {
+            comparator: Comparator::EQ,
+            value: QuantityExpr::Ref {
+                qty: QuantityRef::ObjectManaValue {
+                    scope: ObjectScope::Target,
+                },
+            },
+        }));
+    }
 
     fn assert_exact_named_union(filter: &TargetFilter, expected: &[&str]) {
         let TargetFilter::Or { filters } = filter else {
@@ -5406,7 +5564,9 @@ mod tests {
             FilterProp::Cmc {
                 comparator: Comparator::LE,
                 value: QuantityExpr::Ref {
-                    qty: QuantityRef::LifeGainedThisTurn { .. },
+                    qty: QuantityRef::LifeGained {
+                        basis: crate::types::ability::LifeGainBasis::ThisTurn(_)
+                    },
                 },
             }
         )));

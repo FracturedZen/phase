@@ -2,6 +2,9 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import i18n from "i18next";
 
+import { deckListIdentityKey } from "../multiplayer/deckListData";
+import { activateGameSleeve, type GameSleeveBindings } from "../services/gameSleeves";
+
 import type { PlayerAvatarIdentity } from "../services/playerAvatars.ts";
 
 import type {
@@ -37,6 +40,8 @@ import {
   clearWsSession,
   loadWsSession,
   saveWsSession,
+  type HostedAiSleeveBindings,
+  type WsHostSessionData,
   type WsSessionData,
 } from "../services/multiplayerSession";
 import {
@@ -47,7 +52,6 @@ import {
   resolveGuestOver,
   subscribeLobbyOver,
   type BrokerClient,
-  type LookupJoinTargetOptions,
   type LookupJoinTargetResult,
   type RegisterHostRequest,
   type ResolveResult,
@@ -115,7 +119,7 @@ import {
   isOfficialMultiplayerServerUrl,
 } from "../config/multiplayerServer";
 import { saveActiveGame, useGameStore } from "./gameStore";
-import { usePreferencesStore, type AiDeckSelection } from "./preferencesStore";
+import { AI_DECK_RANDOM, usePreferencesStore, type AiDeckSelection } from "./preferencesStore";
 import {
   canAttemptNativeEngine,
   ensureNativeEngine,
@@ -143,8 +147,16 @@ type HostingStatus = "idle" | "connecting" | "waiting";
  */
 export type ConnectionMode = "server" | "p2p";
 
-// Module-level WebSocket ref (non-serializable, lives outside store)
-let hostWs: PhaseSocketTransport | null = null;
+interface ServerHostSocket {
+  ws: PhaseSocketTransport;
+  session: WsSessionData | null;
+  publishedSlots?: PlayerSlot[];
+  reconnecting?: true;
+  seatRemovalTimer?: ReturnType<typeof setTimeout>;
+  refreshingSeatLayout?: true;
+}
+
+let hostSocket: ServerHostSocket | null = null;
 // Stops the keepalive on whichever hosting socket is current. The two
 // store-owned teardowns below have no per-socket closure to read; the socket's
 // own `onclose` uses its closure's stopper instead, so a superseded socket
@@ -182,6 +194,7 @@ function asDeckPayload(deck: HostingDeck): DeckListData {
     ...(deck.bracket_tier ? { bracket_tier: deck.bracket_tier } : {}),
     ...(deck.combo_declaration ? { combo_declaration: deck.combo_declaration } : {}),
     ...(deck.printings !== undefined ? { printings: deck.printings } : {}),
+    ...(deck.sleeve ? { sleeve: deck.sleeve } : {}),
   };
 }
 
@@ -435,6 +448,123 @@ export function directoryLobbySources(
   });
 }
 
+/** One row of the host-target picker. The two listing fields answer different
+ *  questions and are keyed differently on purpose. */
+export interface HostCandidate {
+  source: LobbySource;
+  /** The row announcing this URL, whoever owns the source. Supplies the `Full`
+   *  mode hint only. */
+  announced: DirectorySource | null;
+  /** The listing whose protocol verdict applies to this source, or `null` when
+   *  no directory listing owns it. */
+  listing: DirectorySource | null;
+}
+
+/**
+ * The servers this client may place a hosted game on, best-evidenced first.
+ *
+ * A candidate runs games: either its handshake reported `Full`, or its
+ * directory row announces `mode: "Full"`. A `LobbyOnly` broker only brokers
+ * peer ids — it cannot run a match however well it scores, which is why the
+ * filter is on the mode and never on the rank.
+ *
+ * A candidate this client cannot handshake with is KEPT and rendered with its
+ * reason, the way `ServerPicker` renders an incompatible listing, rather than
+ * dropped: a server missing from the list reads as "not announced", while a
+ * greyed one with its version reads as what it is. {@link hostRejection} is
+ * what keeps it out of the submission.
+ *
+ * Ordering matches `compareLobbyGameEntries`' convention (`?? -1`), so an
+ * unranked server sorts last rather than first.
+ */
+export function fullHostCandidates(
+  state: Pick<
+    MultiplayerState,
+    "userLobbySources" | "sourceStatus" | "directorySources" | "disabledDirectorySources"
+  >,
+): HostCandidate[] {
+  // The mode hint reads the RAW projection: an announcement that a URL runs
+  // games is true whoever owns the source, and it only ever ADMITS a candidate.
+  const announced = new Map(
+    state.directorySources.map((entry) => [entry.source.url, entry]),
+  );
+  // The verdict reads the SHADOWING-AWARE list, because it EXCLUDES. A preset
+  // or hand-added URL the directory also lists is judged at its handshake —
+  // the same rule `ensureSubscriptionSocket`'s dial gate states, resolved
+  // through the same single shadowing predicate.
+  const owned = new Map(
+    directoryLobbySources(state).map(({ entry }) => [entry.source.url, entry]),
+  );
+  return lobbySources(state)
+    .map((source) => ({
+      source,
+      announced: announced.get(source.url) ?? null,
+      listing: owned.get(source.url) ?? null,
+    }))
+    .filter(
+      (candidate) =>
+        candidate.source.kind === "Full" || candidate.announced?.row.mode === "Full",
+    )
+    .sort((a, b) => (b.source.score ?? -1) - (a.source.score ?? -1));
+}
+
+/**
+ * Why this client cannot place a hosted game on `listing`, or `null` when it
+ * can.
+ *
+ * BOTH surfaces, because hosting uses both: the lobby page opens the browse
+ * socket (`ensureSubscriptionSocket`, LOBBY surface) before it hosts, and the
+ * host's own socket (`openServerHostSocket` for a game, the native draft
+ * adapter for a draft pod) then dials the same server on the FULL surface.
+ * Neither verdict is computed here — both were produced by
+ * `serverProtocolRejection` in `projectDirectoryRow` and are only read.
+ */
+export function hostRejection(listing: DirectorySource | null): string | null {
+  if (!listing) return null;
+  return listing.rejection ?? listing.fullRejection;
+}
+
+/**
+ * The candidates a hosted game can be placed on now, in `candidates`' order:
+ * no stored protocol verdict refuses them, and their socket is open on a
+ * compatible `Full` server. Returns the same row objects it was given, so a
+ * picker can test a row's membership by identity.
+ */
+export function selectableHostCandidates(
+  candidates: readonly HostCandidate[],
+  sourceStatus: MultiplayerState["sourceStatus"],
+): HostCandidate[] {
+  return candidates.filter((candidate) => {
+    const status = sourceStatus.get(candidate.source.url);
+    return hostRejection(candidate.listing) === null
+      && status?.state === "open"
+      && status.serverInfo?.mode === "Full"
+      && isServerCompatible(status.serverInfo);
+  });
+}
+
+/**
+ * The dedicated server a hosted game or draft goes to by default: the anchor
+ * (`hostingServer`) when it is selectable, else the best selectable
+ * candidate, else `null` when no server can host. Host Game's default pick
+ * and Host Draft's server.
+ */
+export function dedicatedHostServer(
+  state: Pick<
+    MultiplayerState,
+    | "hostingServer"
+    | "userLobbySources"
+    | "sourceStatus"
+    | "directorySources"
+    | "disabledDirectorySources"
+  >,
+): string | null {
+  const selectable = selectableHostCandidates(fullHostCandidates(state), state.sourceStatus);
+  return selectable.find((candidate) => candidate.source.url === state.hostingServer)?.source.url
+    ?? selectable[0]?.source.url
+    ?? null;
+}
+
 /** The source games are hosted/registered on, as a `LobbySource`. `null` in
  * direct-codes mode. A hosting server that is not (or no longer) a browsed
  * source still resolves, as an ad-hoc origin. */
@@ -486,7 +616,7 @@ export function compareLobbyGameEntries(a: LobbyGameEntry, b: LobbyGameEntry): n
  * on first multiplayer-home entry via `ensureSubscriptionSocket`, not at app
  * boot: users who never touch multiplayer don't pay for a WS. Shared between
  * the lobby subscribe path (SubscribeLobby / LobbyUpdate traffic) and the
- * join-adjacent RPCs aimed at that same authority. The `withReconnect`
+ * P2P guest resolution and tournament RPCs aimed at that authority. The `withReconnect`
  * wrapper re-handshakes on unexpected drops; `onStateChange` drives
  * pending-RPC rejection, per-source status and re-subscribe.
  */
@@ -496,8 +626,8 @@ interface SourceChannel {
    * `null` if the factory exhausts all retries without ever connecting. */
   firstOpen: Promise<PhaseSocket | null> | null;
   /**
-   * AbortControllers for in-flight join-adjacent RPCs (`resolveGuest`,
-   * `lookupJoinTarget`) on this channel, and for every tournament RPC issued
+   * AbortControllers for in-flight `resolveGuest` calls on this channel,
+   * and for every tournament RPC issued
    * through {@link runTournamentRpc} against this authority
    * (`createTournament`, `joinTournament`, `getTournament`,
    * `startTournamentRound`, `reportMatchResult`, `dropFromTournament`,
@@ -507,6 +637,7 @@ interface SourceChannel {
    * reconnect use fresh controllers.
    */
   pendingRpcAborts: Set<AbortController>;
+  sharedLookups: Map<string, ReturnType<typeof lookupJoinTargetOver>>;
   /** Per-socket detach returned by `subscribeLobbyOver`. Re-bound on
    * reconnect; `null` when no listener is attached. */
   attachDetach: (() => void) | null;
@@ -586,6 +717,7 @@ function channelFor(url: string): SourceChannel {
     reconnect: null,
     firstOpen: null,
     pendingRpcAborts: new Set(),
+    sharedLookups: new Map(),
     attachDetach: null,
     ambientDetach: null,
     snapshot: null,
@@ -844,6 +976,11 @@ function attachAmbientListener(
     }
     const frame = parseAmbientFrame(msg);
     if (!frame) return;
+    if (frame.kind === "passwordRequired") {
+      for (const key of channel.sharedLookups.keys()) {
+        if (key.startsWith(`${frame.gameCode}\n`)) return;
+      }
+    }
     if (frame.kind === "playerCount") {
       const status = get().sourceStatus.get(url);
       // No status row means this channel is not tracked (closed, or never
@@ -1013,8 +1150,7 @@ export type GatedTournamentRpcResult<T> =
  * Single authority for giving a tournament RPC its socket and its abort
  * registration.
  *
- * Delegates to {@link withOriginSocket}, the same funnel the join-adjacent
- * RPCs use, rather than keeping a parallel one: acquiring the channel,
+ * Delegates to {@link withOriginSocket}, which P2P guest resolution also uses: acquiring the channel,
  * registering an `AbortController` so a `reconnecting` transition or a
  * teardown cuts the wait short, and removing it in `finally` are exactly that
  * function's job, and a second copy is one edit away from disagreeing with it
@@ -1475,7 +1611,7 @@ export interface AiSeatConfig {
   deck?: DeckChoice;
   /** The seat's deck selection: an AI deck catalog id, or the Random sentinel
    *  (which stays Random even after `deck` is resolved). Used by the host form and
-   *  the all-AI local start only; it is never sent on the wire — `deck` carries
+   *  the all-AI local start and host lobby picker; it is never sent on the wire — `deck` carries
    *  the concrete decklist. */
   deckId?: AiDeckSelection;
 }
@@ -1524,6 +1660,7 @@ export interface HostingSettings {
   /** CR 732.2a: combo (infinite-loop) detector opt-in, chosen at match creation. */
   loopDetection: LoopDetectionMode;
   aiSeats: AiSeatConfig[];
+  localSleeves?: GameSleeveBindings;
   startWhenFull: boolean;
   /** Optional per-match label shown in the lobby, distinct from `displayName`
    * (the player's global identity). `null` means "use the player's name". */
@@ -1537,13 +1674,8 @@ export interface HostingSettings {
   pile?: PileSource;
 }
 
-/** Snapshot of the host's session config, captured at startHosting time.
- *  Immutable after creation — format lock prevents mid-wait changes. */
-export interface HostSession {
-  formatConfig: FormatConfig;
-  timerSeconds: number | null;
-  matchType: MatchType;
-}
+/** The host room's locked format and device-local sleeve selections. */
+export type HostSession = WsHostSessionData;
 
 /** Single toast entry keyed by caller.
  *
@@ -1754,8 +1886,10 @@ interface MultiplayerActions {
    */
   takeActiveP2PHost: (gameId: string) => P2PHostAdapter | null;
   seatMutate: (mutation: SeatMutation) => void;
-  /** Like `seatMutate` but awaits P2P work; server sends are still fire-and-forget. */
-  seatMutateAsync: (mutation: SeatMutation) => Promise<void>;
+  /** Awaits P2P work; server sends are fire-and-forget. Deck selections pass
+   * hashes or an empty list and an optional local catalog ID. Edits that
+   * reuse the deck omit both arguments. */
+  seatMutateAsync: (mutation: SeatMutation, localSleeve?: readonly string[], deckId?: string) => Promise<void>;
   /** Remove open seats, then start — mutations run in order (fixes Start-now races). */
   startLobbyWithCurrentPlayers: () => Promise<void>;
   /**
@@ -1794,10 +1928,7 @@ interface MultiplayerActions {
     code: string,
     origin: LobbySource,
     password?: string,
-    opts?: Pick<
-      LookupJoinTargetOptions,
-      "reserve" | "displayName" | "releaseReservationToken"
-    >,
+    opts?: { signal?: AbortSignal },
   ) => Promise<LookupJoinTargetResult>;
   /**
    * Subscribe to lobby-list updates across every enabled source. `onUpdate`
@@ -1904,9 +2035,10 @@ function closeHostWebSocket(): void {
     hostPingStop();
     hostPingStop = null;
   }
-  if (hostWs) {
-    hostWs.close();
-    hostWs = null;
+  if (hostSocket) {
+    stopSeatRemovalRecovery(hostSocket);
+    hostSocket.ws.close();
+    hostSocket = null;
   }
 }
 
@@ -1927,12 +2059,12 @@ function abandonThenClose(ws: PhaseSocketTransport): void {
   ws.send(JSON.stringify({ type: "AbandonGame" }));
 }
 
-function activeServerHostingSocket(get: () => MultiplayerState): PhaseSocketTransport | null {
-  if (hostWs) {
-    if (hostWs.readyState !== WebSocket.OPEN) {
+function activeServerHostingSocket(get: () => MultiplayerState): ServerHostSocket | null {
+  if (hostSocket) {
+    if (hostSocket.ws.readyState !== WebSocket.OPEN) {
       throw new Error("Host connection is not active.");
     }
-    return hostWs;
+    return hostSocket;
   }
   if (
     get().hostingStatus === "waiting" &&
@@ -1942,6 +2074,270 @@ function activeServerHostingSocket(get: () => MultiplayerState): PhaseSocketTran
     throw new Error("Host connection is not active.");
   }
   return null;
+}
+
+function hostedAiDeckKey(deck: DeckChoice): string | undefined {
+  if (deck.type !== "DeckList") return;
+  return JSON.stringify([deckListIdentityKey(deck.data), deck.data.sleeve?.pattern, deck.data.sleeve?.color]);
+}
+
+function pendingHostedSlotValues(pendingFrom: string | readonly string[] | undefined): readonly string[] {
+  return typeof pendingFrom === "string" ? [pendingFrom] : pendingFrom ?? [];
+}
+
+function recordHostedAiSleeve(
+  room: HostSession, seat: number, deck: DeckChoice, hashes: readonly string[], prior?: HostedSlot, deckId?: string,
+): void {
+  const identityKey = hostedAiDeckKey(deck) ?? "Ai";
+  const previous = room.aiSleeves?.[seat];
+  const pendingFrom = [...pendingHostedSlotValues(previous?.pendingFrom)];
+  const published = prior && hostedSlotValue(prior);
+  if (!pendingFrom.length && published !== undefined && published !== identityKey) {
+    pendingFrom.push(published);
+  }
+  if (previous && previous.identityKey !== identityKey && previous.identityKey !== published) {
+    pendingFrom.push(previous.identityKey);
+  }
+  // A hashless submission can still publish before the next deck selection.
+  (room.aiSleeves ??= {})[seat] = {
+    identityKey,
+    hashes: deck.type === "DeckList" && deck.data.sleeve ? hashes : [],
+    ...(deckId && deckId !== AI_DECK_RANDOM && { deckId }),
+    ...(pendingFrom.length && { pendingFrom }),
+  };
+}
+
+function captureHostSession(settings: HostingSettings, aiSeats: AiSeatConfig[]): HostSession {
+  const ownSleeve = settings.localSleeves?.[0];
+  const room: HostSession = {
+    formatConfig: settings.formatConfig,
+    timerSeconds: settings.timerSeconds,
+    matchType: settings.matchType,
+    ...(ownSleeve?.length && { localSleeves: { 0: ownSleeve } }),
+  };
+  for (const seat of aiSeats) {
+    recordHostedAiSleeve(room, seat.seatIndex, seat.deck ?? aiSeatDeckChoice(seat.deckName),
+      settings.localSleeves?.[seat.seatIndex] ?? [], undefined, seat.deckId);
+  }
+  return room;
+}
+
+type HostedSlot = Pick<PlayerSlot, "playerId" | "kind">;
+
+function hostedSlotDeckKey({ kind }: HostedSlot): string | undefined {
+  return kind.type === "Ai" ? hostedAiDeckKey(kind.data.deck) : undefined;
+}
+
+function hostedSlotValue(slot: HostedSlot): string {
+  return hostedSlotDeckKey(slot) ?? slot.kind.type;
+}
+
+export function hostedAiDeckSelection(room: HostSession | null, slot: PlayerSlot): string | undefined {
+  const binding = room?.aiSleeves?.[slot.playerId];
+  if (slot.kind.type === "Ai" && binding?.identityKey === hostedSlotValue(slot)) return binding.deckId;
+}
+
+function discardUncertainHostedAiSleeves(room: HostSession, removals: readonly number[]): void {
+  const firstUncertainSeat = Math.min(...removals);
+  for (const seat of Object.keys(room.aiSleeves ?? {})) {
+    if (Number(seat) >= firstUncertainSeat) delete room.aiSleeves?.[Number(seat)];
+  }
+}
+
+function reconcileHostedAiSleeves(
+  room: HostSession | null, slots: readonly HostedSlot[], prior: readonly HostedSlot[] = [], reconnecting?: boolean,
+): boolean {
+  if (!room || !slots.length) return false;
+  const oldSize = room.sleeveLayoutSize;
+  room.sleeveLayoutSize = slots.length;
+  const shrink = Math.max(0, (oldSize ?? slots.length) - slots.length);
+  const pending = room.sleeveRemovals;
+  if (reconnecting && shrink > 0 && pending && shrink < pending.length) {
+    // A partial shrink cannot identify which pending removals took effect.
+    // A shrink larger than the pending count is handled below.
+    discardUncertainHostedAiSleeves(room, pending);
+  }
+  // A shrink confirms a removal. Its submitted index distinguishes adjacent
+  // identical AI decks, whose public slots alone cannot identify the survivor.
+  const removals = pending?.splice(0, shrink) ?? [];
+  if (!room.aiSleeves) return removals.length > 0;
+
+  let previous = room.aiSleeves;
+  for (const removed of removals) {
+    const shifted: HostedAiSleeveBindings = {};
+    for (const [seat, binding] of Object.entries(previous)) {
+      const index = Number(seat);
+      if (index !== removed) shifted[index > removed ? index - 1 : index] = binding;
+    }
+    previous = shifted;
+  }
+
+  const published = [...slots].sort((a, b) => a.playerId - b.playerId);
+  const next: HostedAiSleeveBindings = {};
+  if (shrink > removals.length) {
+    if (removals.length === 0 && prior.length === oldSize) {
+      // Equal-sized groups of identical decks preserve their relative order.
+      // With fewer copies, the snapshot cannot identify which one survived.
+      for (const key of new Set(published.map(hostedSlotDeckKey))) {
+        if (key === undefined) continue;
+        const before = prior.filter((slot) => hostedSlotDeckKey(slot) === key)
+          .sort((a, b) => a.playerId - b.playerId);
+        const after = published.filter((slot) => hostedSlotDeckKey(slot) === key);
+        if (before.length !== after.length) continue;
+        before.forEach((slot, index) => {
+          const binding = previous[slot.playerId];
+          if (binding?.identityKey === key && binding.pendingFrom === undefined
+            && (binding.hashes.length || binding.deckId)) {
+            next[after[index].playerId] = binding;
+          }
+        });
+      }
+    }
+  } else {
+    for (const slot of published) {
+      const seat = slot.playerId;
+      const binding = previous[seat];
+      if (!binding) continue;
+      const value = hostedSlotValue(slot);
+      const pending = pendingHostedSlotValues(binding.pendingFrom);
+      const earlier = pending.indexOf(value);
+      if (earlier >= 0) {
+        // Keep the last observed value for subsequent snapshots of the same deck.
+        next[seat] = earlier === 0 ? binding : { ...binding, pendingFrom: pending.slice(earlier) };
+      } else if (binding.identityKey === value && (binding.hashes.length || binding.deckId)) {
+        const { pendingFrom, ...confirmed } = binding;
+        next[seat] = pendingFrom === undefined ? binding : confirmed;
+      }
+    }
+  }
+  const changed = oldSize !== slots.length
+    || Object.keys(next).length !== Object.keys(room.aiSleeves).length
+    || Object.entries(next).some(([seat, binding]) => room.aiSleeves?.[Number(seat)] !== binding);
+  room.aiSleeves = next;
+  return changed;
+}
+
+function bindHostedGameSleeves(
+  gameId: string, room: HostSession | null, slots: readonly HostedSlot[] | undefined,
+): void {
+  if (!room?.localSleeves && !room?.aiSleeves) return;
+  const bindings: GameSleeveBindings = { 0: room.localSleeves?.[0] };
+  if (slots) {
+    reconcileHostedAiSleeves(room, slots);
+    for (const slot of slots) {
+      const binding = room.aiSleeves?.[slot.playerId];
+      if (binding?.hashes.length && binding.identityKey === hostedSlotDeckKey(slot)) {
+        bindings[slot.playerId] = binding.hashes;
+      }
+    }
+  } else if (!room.sleeveRemovals?.length) {
+    // A started-game reconnect skips the snapshot that would confirm seat indices.
+    for (const [seat, binding] of Object.entries(room.aiSleeves ?? {})) {
+      if (binding?.hashes.length && binding.pendingFrom === undefined) bindings[Number(seat)] = binding.hashes;
+    }
+  }
+  activateGameSleeve(gameId, bindings);
+}
+
+function publishP2PHostSlots(
+  adapter: P2PHostAdapter, set: (partial: Partial<MultiplayerState>) => void,
+): void {
+  const { hostSession, playerSlots } = useMultiplayerStore.getState();
+  const slots = adapter.getPlayerSlots();
+  reconcileHostedAiSleeves(hostSession, slots, playerSlots);
+  set({ playerSlots: slots });
+}
+
+function requirePublishedServerSeats(room: HostSession | null): void {
+  if (hostSocket && room?.sleeveRemovals?.length) {
+    throw new Error(i18n.t("common:hostControl.seatRemovalPending"));
+  }
+}
+
+const SEAT_REMOVAL_TIMEOUT_MS = 10_000;
+
+function stopSeatRemovalRecovery(held: ServerHostSocket): void {
+  clearTimeout(held.seatRemovalTimer);
+  delete held.seatRemovalTimer;
+  delete held.refreshingSeatLayout;
+}
+
+function scheduleSeatRemovalRecovery(
+  held: ServerHostSocket, room: HostSession, set: MultiplayerSet, get: MultiplayerGet,
+): void {
+  if (held.seatRemovalTimer !== undefined || held.refreshingSeatLayout) return;
+  held.seatRemovalTimer = setTimeout(() => {
+    delete held.seatRemovalTimer;
+    if (hostSocket !== held || get().hostSession !== room || held.ws.readyState !== WebSocket.OPEN) return;
+    const { session } = held;
+    const pending = room.sleeveRemovals;
+    if (!session || !pending?.length) return;
+
+    // A snapshot can establish the current layout but may not tell us which
+    // identical seats survived a batch of removals with missing responses.
+    discardUncertainHostedAiSleeves(room, pending);
+
+    held.refreshingSeatLayout = true;
+    saveWsSession({ ...session, hostSession: room }, session);
+    // On the current socket, Reconnect runs after earlier seat mutations
+    // and publishes GameCreated followed by the authoritative slots.
+    held.ws.send(JSON.stringify({
+      type: "Reconnect",
+      data: {
+        game_code: session.gameCode,
+        player_token: session.playerToken,
+        full_key: session.fullKey,
+      },
+    }));
+    set({ hostSession: room });
+  }, SEAT_REMOVAL_TIMEOUT_MS);
+}
+
+async function runHostedSeatMutation(
+  mutation: SeatMutation, set: MultiplayerSet, get: MultiplayerGet, localSleeve?: readonly string[], deckId?: string,
+): Promise<void> {
+  const { hostSession: room, playerSlots } = get();
+  const serverSocket = activeServerHostingSocket(get);
+  if (serverSocket) {
+    serverSocket.ws.send(JSON.stringify({
+      type: "SeatMutate",
+      data: { mutation },
+    }));
+  }
+
+  const removal = mutation.type === "Remove" ? mutation.data.seatIndex : undefined;
+  if (room) {
+    const projectedSize = (room.sleeveLayoutSize ?? playerSlots.length)
+      - (room.sleeveRemovals?.length ?? 0);
+    if (removal !== undefined && removal > 0 && removal < projectedSize) {
+      (room.sleeveRemovals ??= []).push(removal);
+      if (serverSocket) scheduleSeatRemovalRecovery(serverSocket, room, set, get);
+    }
+    // Deck selections supply hashes or an empty list. Difficulty edits omit them.
+    if (localSleeve !== undefined && mutation.type === "SetKind" && mutation.data.kind.type === "Ai") {
+      recordHostedAiSleeve(room, mutation.data.seatIndex, mutation.data.kind.data.deck, localSleeve,
+        playerSlots.find((slot) => slot.playerId === mutation.data.seatIndex), deckId);
+    }
+    const session = serverSocket?.session;
+    if (session && (removal !== undefined || localSleeve !== undefined)) {
+      saveWsSession({ ...session, hostSession: room }, session);
+      // Local-only changes can leave the published slot values identical.
+      set({ hostSession: room });
+    }
+  }
+
+  if (!serverSocket) {
+    try {
+      await runP2PSeatMutation(mutation, set);
+    } catch (error) {
+      if (removal !== undefined) {
+        const pending = room?.sleeveRemovals;
+        const index = pending?.indexOf(removal) ?? -1;
+        if (index !== -1) pending?.splice(index, 1);
+      }
+      throw error;
+    }
+  }
 }
 
 async function runP2PSeatMutation(
@@ -1957,7 +2353,7 @@ async function runP2PSeatMutation(
     await startActiveP2PHostGame(set);
   } else {
     await adapter.applySeatMutation(mutation);
-    set({ playerSlots: adapter.getPlayerSlots() });
+    publishP2PHostSlots(adapter, set);
   }
 }
 
@@ -1969,6 +2365,7 @@ async function startActiveP2PHostGame(
 
   await adapter.startPregameGame();
   const gameId = activeP2PHostGameId ?? crypto.randomUUID();
+  bindHostedGameSleeves(gameId, useMultiplayerStore.getState().hostSession, adapter.getPlayerSlots());
   saveActiveGame({ id: gameId, mode: "p2p-host", difficulty: "" });
   useGameStore.setState({ gameId });
   setState({
@@ -2435,7 +2832,9 @@ function finalizeRememberedHostConfig(
     : "Off";
   const loopDetection: LoopDetectionMode = loopDetectionType === "Interactive" || loopDetectionType === "On"
     ? { type: "Interactive" }
-    : { type: "Off" };
+    : loopDetectionType === "Tournament"
+      ? { type: "Tournament" }
+      : { type: "Off" };
   const aiSeats: AiSeatConfig[] = [];
   if (Array.isArray(persisted.aiSeats)) {
     for (const seat of persisted.aiSeats) {
@@ -2636,9 +3035,10 @@ function savePregameHostSession(
   get: MultiplayerGet,
   data: { game_code: string; player_token: string; full_key?: { game_code: string; generation: number } },
   serverUrl: string,
-  held: { session: WsSessionData | null },
+  held: ServerHostSocket,
 ): void {
   if (!data.full_key || data.full_key.game_code !== data.game_code) return;
+  const previous = held.session;
   const existing = loadWsSession();
   const hostSession = get().hostSession ?? existing?.hostSession;
   held.session = {
@@ -2650,10 +3050,11 @@ function savePregameHostSession(
     ...(hostSession ? { hostSession } : {}),
     ...(hostSession ? { hostIsPublic: get().hostIsPublic } : {}),
   };
-  saveWsSession(held.session);
+  // Guard only a live record: an expired one is renewed, another room's is kept.
+  saveWsSession(held.session, existing ? previous ?? undefined : undefined);
 }
 
-function clearPregameHostMetadataFromWsSession(held: { session: WsSessionData | null }): void {
+function clearPregameHostMetadataFromWsSession(held: ServerHostSocket): void {
   const session = held.session;
   if (!session) return;
   saveWsSession({
@@ -2668,11 +3069,11 @@ function clearPregameHostMetadataFromWsSession(held: { session: WsSessionData | 
 function handleServerHostMessage(
   set: MultiplayerSet,
   get: MultiplayerGet,
-  ws: PhaseSocketTransport,
+  held: ServerHostSocket,
   msg: { type: string; data?: unknown },
   serverUrl: string,
-  held: { session: WsSessionData | null },
   requestedCode?: string,
+  immediateStartSlots?: readonly Pick<PlayerSlot, "playerId" | "kind">[],
 ): void {
   if (msg.type === "GameCreated") {
     const data = msg.data as {
@@ -2687,6 +3088,7 @@ function handleServerHostMessage(
       get().cancelHosting();
       return;
     }
+    if (held.refreshingSeatLayout) held.reconnecting = true;
     savePregameHostSession(get, data, serverUrl, held);
     // Reset reconnect counter on successful (re)connection.
     hostReconnectAttempt = 0;
@@ -2694,10 +3096,11 @@ function handleServerHostMessage(
   } else if (msg.type === "GameStarted") {
     gameStartedFired = true;
     hostHandoffs += 1;
+    stopSeatRemovalRecovery(held);
     clearPregameHostMetadataFromWsSession(held);
-    ws.close();
-    if (hostWs && hostWs !== ws) hostWs.close();
-    hostWs = null;
+    held.ws.close();
+    if (hostSocket && hostSocket !== held) hostSocket.ws.close();
+    hostSocket = null;
     // This arm performs the handoff itself and never routes through
     // `closeHostWebSocket`, so the keepalive has to be stopped here.
     if (hostPingStop) {
@@ -2705,6 +3108,11 @@ function handleServerHostMessage(
       hostPingStop = null;
     }
     const gameId = crypto.randomUUID();
+    const { hostSession } = get();
+    // A dedicated server can accept a fully AI-filled create and start
+    // atomically, before there is a lobby slot publication.
+    bindHostedGameSleeves(gameId, hostSession,
+      held.publishedSlots ?? immediateStartSlots ?? (held.reconnecting ? undefined : []));
     saveActiveGame({ id: gameId, mode: "online", difficulty: "" });
     useGameStore.setState({ gameId });
     const names = new Map<number, string>();
@@ -2727,12 +3135,34 @@ function handleServerHostMessage(
       const before = prior.find((p) => p.playerId === slot.playerId);
       return !before || before.kind.type !== "JoinedHuman";
     });
+    const room = get().hostSession;
+    const sleevesChanged = reconcileHostedAiSleeves(room, data.slots, prior, held.reconnecting);
+    const unconfirmedRemovals = held.reconnecting && room?.sleeveRemovals?.length;
+    // The first reconnect snapshot settles the old connection's removals.
+    if (held.reconnecting && room) delete room.sleeveRemovals;
+    delete held.reconnecting;
+    if (!room?.sleeveRemovals?.length) stopSeatRemovalRecovery(held);
+    if ((sleevesChanged || unconfirmedRemovals) && held.session && room) {
+      saveWsSession({ ...held.session, hostSession: room }, held.session);
+    }
+    held.publishedSlots = data.slots;
     set({ playerSlots: data.slots });
     for (const joiner of newJoiners) {
       get().showToast(`${joiner.name} joined the game.`);
     }
   } else if (msg.type === "Error") {
     const data = msg.data as { message: string; code?: string };
+    // These reducer errors are specific to Remove. A refused removal has
+    // no slot publication, so retire its index without shifting bindings.
+    if (data.message === "Seat mutation failed: SeatClaimed"
+      || data.message === "Seat mutation failed: BelowFormatMin") {
+      const room = get().hostSession;
+      if (room?.sleeveRemovals?.shift() !== undefined) {
+        if (!room.sleeveRemovals.length) stopSeatRemovalRecovery(held);
+        if (held.session) saveWsSession({ ...held.session, hostSession: room }, held.session);
+        set({ hostSession: room });
+      }
+    }
     console.error("Host error:", data.message);
     get().showToast(
       data.code === "code_in_use"
@@ -2753,6 +3183,7 @@ async function openServerHostSocket(
   serverUrl: string,
   dialed: WsSessionData | null,
   requestedCode?: string,
+  immediateStartSlots?: readonly Pick<PlayerSlot, "playerId" | "kind">[],
 ): Promise<void> {
   // The dialed URL arrives as an argument rather than being read from store
   // state, and every caller supplies the one the session records: every frame
@@ -2771,7 +3202,7 @@ async function openServerHostSocket(
   const handoffs = hostHandoffs;
   let socket;
   try {
-    socket = await openPhaseSocket(url);
+    socket = await openPhaseSocket(url, { requireFull: true });
   } catch (err) {
     if (attempt !== serverHostAttempt) return;
     if (
@@ -2783,7 +3214,7 @@ async function openServerHostSocket(
       return;
     }
     if (!gameStartedFired) {
-      hostWs = null;
+      hostSocket = null;
       onReopen();
     }
     return;
@@ -2794,13 +3225,17 @@ async function openServerHostSocket(
   }
 
   set({ serverInfo: socket.serverInfo });
-  hostWs = socket.ws;
   const stopPing = startSocketKeepalive(socket.ws);
   hostPingStop = stopPing;
 
   // Each host socket carries the session it dialed, so `GameStarted`
   // re-stamps this socket's game even if the stored copy expired or was refused.
-  const held = { session: dialed };
+  const held: ServerHostSocket = {
+    ws: socket.ws,
+    session: dialed,
+    ...(dialed && { reconnecting: true }),
+  };
+  hostSocket = held;
   socket.ws.onmessage = (event) => {
     if (handoffs !== hostHandoffs) {
       socket.ws.close();
@@ -2810,18 +3245,20 @@ async function openServerHostSocket(
       type: string;
       data?: unknown;
     };
-    handleServerHostMessage(set, get, socket.ws, msg, url, held, requestedCode);
+    handleServerHostMessage(set, get, held, msg, url, requestedCode, immediateStartSlots);
   };
   socket.ws.onerror = () => {
-    if (!gameStartedFired && hostWs === socket.ws) {
-      hostWs = null;
+    if (!gameStartedFired && hostSocket === held) {
+      stopSeatRemovalRecovery(held);
+      hostSocket = null;
       onReopen();
     }
   };
   socket.ws.onclose = () => {
+    stopSeatRemovalRecovery(held);
     stopPing();
-    if (!gameStartedFired && hostWs === socket.ws) {
-      hostWs = null;
+    if (!gameStartedFired && hostSocket === held) {
+      hostSocket = null;
       onReopen();
     }
   };
@@ -2875,8 +3312,14 @@ type ConnectionLostResult = {
   message: string;
 };
 
+function canOpenLobbySocket(state: MultiplayerState, url: string): boolean {
+  if (!isValidWebSocketUrl(url)) return false;
+  const listed = unshadowedDirectorySources(state).find((entry) => entry.source.url === url);
+  return !listed || listed.rejection === null;
+}
+
 /**
- * Run one join-adjacent RPC against a specific lobby authority.
+ * Run an RPC on a specific authority's shared lobby channel.
  *
  * Opens (or reuses) that source's channel, registers an abort controller on
  * it so a mid-RPC `reconnecting` transition cuts the wait short, and — when
@@ -3117,12 +3560,14 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
       setIsSpectator: (value) => set({ isSpectator: value }),
       setPlayerDisconnected: (pid) =>
         set((state) => {
+          if (state.disconnectedPlayers.has(pid)) return {};
           const next = new Set(state.disconnectedPlayers);
           next.add(pid);
           return { disconnectedPlayers: next };
         }),
       setPlayerReconnected: (pid) =>
         set((state) => {
+          if (!state.disconnectedPlayers.has(pid)) return {};
           const next = new Set(state.disconnectedPlayers);
           next.delete(pid);
           return { disconnectedPlayers: next };
@@ -3133,6 +3578,7 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
 
       startHosting: (settings, deck, serverUrl) => {
         const aiSeats = effectiveAiSeats(settings);
+        const hostSession = captureHostSession(settings, aiSeats);
         // Clean up any existing hosting session (server or P2P).
         closeHostWebSocket();
         disposeActiveP2PHost();
@@ -3152,11 +3598,8 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
           hostIsPublic: settings.public,
           hostingStatus: "connecting",
           hostGameCode: null,
-          hostSession: {
-            formatConfig: settings.formatConfig,
-            timerSeconds: settings.timerSeconds,
-            matchType: settings.matchType,
-          },
+          hostSession,
+          playerSlots: [],
           pendingGameRoute: null,
         });
 
@@ -3188,11 +3631,18 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
           serverUrl,
           null,
           settings.requestedCode,
+          aiSeats.length === settings.formatConfig.max_players - 1 ? aiSeats.map((seat) => ({
+            playerId: seat.seatIndex,
+            kind: {
+              type: "Ai",
+              data: { difficulty: seat.difficulty, deck: seat.deck ?? aiSeatDeckChoice(seat.deckName) },
+            },
+          })) : undefined,
         );
       },
 
       resumeServerHosting: () => {
-        if (hostWs || get().hostingStatus !== "idle") {
+        if (hostSocket || get().hostingStatus !== "idle") {
           return get().hostingStatus !== "idle";
         }
 
@@ -3238,9 +3688,10 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
       cancelHosting: () => {
         p2pHostingAttempt += 1;
         // A closed host socket leaves the room alive for the reconnect grace.
-        if (hostWs?.readyState === WebSocket.OPEN) {
-          abandonThenClose(hostWs);
-          hostWs = null;
+        if (hostSocket?.ws.readyState === WebSocket.OPEN) {
+          stopSeatRemovalRecovery(hostSocket);
+          abandonThenClose(hostSocket.ws);
+          hostSocket = null;
         }
         closeHostWebSocket();
         disposeActiveP2PHost();
@@ -3325,6 +3776,7 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
         const attempt = ++p2pHostingAttempt;
         const isCurrentAttempt = () => p2pHostingAttempt === attempt;
         const aiSeats = effectiveAiSeats(settings);
+        const hostSession = captureHostSession(settings, []);
         closeHostWebSocket();
         clearWsSession();
         gameStartedFired = false;
@@ -3345,11 +3797,7 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
           hostIsPublic: opts.brokerUrl !== null && settings.public,
           hostingStatus: "connecting",
           hostGameCode: null,
-          hostSession: {
-            formatConfig: settings.formatConfig,
-            timerSeconds: settings.timerSeconds,
-            matchType: settings.matchType,
-          },
+          hostSession,
           pendingGameRoute: null,
         });
 
@@ -3489,7 +3937,7 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
           p2pAdapter.onEvent((event) => {
             if (!isCurrentAttempt()) return;
             if (event.type === "playerSlotsUpdated" || event.type === "lobbyProgress") {
-              set({ playerSlots: p2pAdapter.getPlayerSlots() });
+              publishP2PHostSlots(p2pAdapter, set);
             } else if (event.type === "playerIdentity") {
               const names = new Map<number, string>();
               for (const [playerId, name] of Object.entries(event.playerNames ?? {})) {
@@ -3519,16 +3967,12 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
           }
           destroyHostedRoom = null;
 
+          publishP2PHostSlots(p2pAdapter, set);
           set({
             hostIsPublic: opts.brokerUrl !== null && settings.public,
             hostingStatus: "waiting",
             hostGameCode: host.roomCode,
-            hostSession: {
-              formatConfig: settings.formatConfig,
-              timerSeconds: settings.timerSeconds,
-              matchType: settings.matchType,
-            },
-            playerSlots: p2pAdapter.getPlayerSlots(),
+            hostSession,
             // P2P/broker hosting has no advertised game-server URL. Clear any
             // serverInfo left by a prior online-host session so the P2P share
             // string is the bare room code, never a stale `code@<old-server>`.
@@ -3536,6 +3980,9 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
           });
 
           for (const seat of aiSeats) {
+            const choice = seat.deck ?? aiSeatDeckChoice(seat.deckName);
+            recordHostedAiSleeve(hostSession, seat.seatIndex, choice,
+              settings.localSleeves?.[seat.seatIndex] ?? [], undefined, seat.deckId);
             // An admitted human keeps this seat; a stale AI assignment succeeds
             // without seating that AI, and setup continues with the other seats.
             await p2pAdapter.applySeatMutation({
@@ -3547,7 +3994,7 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
                   type: "Ai",
                   data: {
                     difficulty: seat.difficulty,
-                  deck: seat.deck ?? aiSeatDeckChoice(seat.deckName),
+                    deck: choice,
                   },
                 },
               },
@@ -3589,16 +4036,9 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
         return adapter;
       },
 
-      seatMutateAsync: async (mutation) => {
-        const serverSocket = activeServerHostingSocket(get);
-        if (serverSocket) {
-          serverSocket.send(JSON.stringify({
-            type: "SeatMutate",
-            data: { mutation },
-          }));
-          return;
-        }
-        await runP2PSeatMutation(mutation, set);
+      seatMutateAsync: async (mutation, localSleeve, deckId) => {
+        if (mutation.type !== "Start") requirePublishedServerSeats(get().hostSession);
+        await runHostedSeatMutation(mutation, set, get, localSleeve, deckId);
       },
 
       seatMutate: (mutation) => {
@@ -3611,20 +4051,18 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
       },
 
       startLobbyWithCurrentPlayers: async () => {
+        requirePublishedServerSeats(get().hostSession);
         const waiting = get()
           .playerSlots.filter((slot) => slot.kind.type === "WaitingHuman")
           .sort((a, b) => b.playerId - a.playerId);
+        // Removing from highest to lowest keeps the remaining indices valid.
         for (const slot of waiting) {
-          await get().seatMutateAsync({
-            type: "Remove",
-            data: { seatIndex: slot.playerId },
-          });
+          await runHostedSeatMutation({ type: "Remove", data: { seatIndex: slot.playerId } }, set, get);
         }
-        await get().seatMutateAsync({ type: "Start" });
+        await runHostedSeatMutation({ type: "Start" }, set, get);
       },
 
       ensureSubscriptionSocket: async (url) => {
-        if (!isValidWebSocketUrl(url)) return null;
         // The protocol window, decided before the socket. A directory-listed
         // authority arrives with its versions already confirmed against that
         // server's own `/info` at announce time, so a verdict exists before any
@@ -3653,8 +4091,7 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
         // Placed BEFORE `channelFor`: no channel is created and no
         // `sourceStatus` row is written, so a gated server does not read as
         // "offline" and does not light the degraded-sources chip.
-        const listed = unshadowedDirectorySources(get()).find((d) => d.source.url === url);
-        if (listed && listed.rejection !== null) return null;
+        if (!canOpenLobbySocket(get(), url)) return null;
         const channel = channelFor(url);
         // Fast path: handle is live and currently has a connected socket.
         const existing = channel.reconnect?.current();
@@ -3687,7 +4124,7 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
               // quantity the directory's histogram edges are scaled for.
               const startedAt = Date.now();
               // The shared subscription socket carries lobby frames only —
-              // `SubscribeLobby`, the join-target RPCs, `PlayerCount`. Declaring
+              // `SubscribeLobby`, P2P guest resolution and tournament RPCs. Declaring
               // the surface keeps it usable against a server whose full-game
               // protocol has drifted from this build's, which is the whole point
               // of versioning the lobby separately. Server-run hosting and
@@ -3859,15 +4296,64 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
           }),
         ),
 
-      lookupJoinTarget: async (code, origin, password, opts) =>
-        withOriginSocket(set, get, origin.url, (socket, signal) =>
-          lookupJoinTargetOver(socket, code, password, {
-            signal,
-            reserve: opts?.reserve,
-            displayName: opts?.displayName,
-            releaseReservationToken: opts?.releaseReservationToken,
-          }),
-        ),
+      lookupJoinTarget: async (code, origin, password, { signal } = {}) => {
+        const unavailable: ConnectionLostResult = {
+          ok: false,
+          reason: "connection_lost",
+          message: "Lobby connection unavailable. Check your server address.",
+        };
+        if (signal?.aborted || !canOpenLobbySocket(get(), origin.url)) return unavailable;
+        // Bare Error replies carry no game code, so prefer a socket owned by
+        // this lookup. A full server can refuse the extra WebSocket upgrade.
+        let socket: PhaseSocket;
+        try {
+          socket = await openPhaseSocket(origin.url, { surface: "lobby", signal });
+        } catch (err) {
+          if (signal?.aborted || (err instanceof HandshakeError && err.kind === "aborted")) {
+            return unavailable;
+          }
+          const channel = subscriptionChannels.get(origin.url);
+          const shared = channel?.reconnect?.current();
+          if (channel && shared?.ws.readyState === WebSocket.OPEN) {
+            // The lookup handles its own password response, so the ambient
+            // dialog stays shut. No signal here: the reply still arrives after
+            // the caller has moved on (the caller ignores it), and it must
+            // stay owned. A repeat of the same request waits for that reply.
+            const key = `${code}\n${password ?? ""}`;
+            let pending = channel.sharedLookups.get(key);
+            if (!pending) {
+              pending = lookupJoinTargetOver(shared, code, password)
+                .catch(() => unavailable)
+                .finally(() => channel.sharedLookups.delete(key));
+              channel.sharedLookups.set(key, pending);
+            }
+            return pending;
+          }
+          if (err instanceof HandshakeError && err.kind === "protocol_mismatch") {
+            get().showToast(err.message);
+          }
+          return unavailable;
+        }
+
+        // An abort closes the transport before a superseding Watch dials.
+        let closed = false;
+        const close = () => {
+          if (closed) return;
+          closed = true;
+          socket.close();
+        };
+        try {
+          const lookup = lookupJoinTargetOver(socket, code, password, { signal });
+          signal?.addEventListener("abort", close, { once: true });
+          if (signal?.aborted) close();
+          return await lookup;
+        } catch {
+          return unavailable;
+        } finally {
+          signal?.removeEventListener("abort", close);
+          close();
+        }
+      },
 
       subscribeAmbientLobby: (onFrame) => {
         ambientSubscribers.add(onFrame);
@@ -4141,6 +4627,10 @@ export const useMultiplayerStore = create<MultiplayerState & MultiplayerActions>
         return {
           ...current,
           ...saved,
+          displayName:
+            typeof saved.displayName === "string"
+              ? saved.displayName
+              : current.displayName,
           lastHostConfig: normalizeRememberedHostConfig(saved.lastHostConfig),
           // Tournament credentials are NEVER hydrated from this localStorage
           // blob (v7): they live in sessionStorage now. Forcing the in-memory
@@ -4269,14 +4759,36 @@ useMultiplayerStore.subscribe((state, prev) => {
   }
 });
 
-export function getPlayerDisplayName(playerId: number, myId?: number): string {
+/** Longer than any real seat name; the lobby allows 20 characters. */
+const MAX_SHOWN_NAME_LENGTH = 64;
+const INVISIBLE_CHARACTERS = /[\p{Cc}\p{Cf}\p{Cs}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]/gu;
+
+/**
+ * A direct P2P peer names itself without the lobby's checks, so its name can be
+ * any JSON value, blank to the eye, or endless. `undefined` means the part that
+ * would be shown has nothing to read. A shortened name loses its direction
+ * controls, because the cut could drop the one that ends an override.
+ */
+function readableName(name: unknown): string | undefined {
+  if (typeof name !== "string") return undefined;
+  const characters = [...name];
+  const shown = characters.slice(0, MAX_SHOWN_NAME_LENGTH).join("");
+  if (!shown.replace(INVISIBLE_CHARACTERS, "")) return undefined;
+  return characters.length > MAX_SHOWN_NAME_LENGTH ? `${shown.replace(/\p{Bidi_Control}/gu, "")}…` : name;
+}
+
+export function getPlayerDisplayName(
+  playerId: number,
+  myId?: number,
+  fallback: "opponent" | "seat" = "opponent",
+): string {
   if (playerId === myId) return i18n.t("game:player.you");
-  return getOpponentDisplayName(playerId);
+  const state = useMultiplayerStore.getState();
+  const name = readableName(state.playerNames.get(playerId));
+  if (name) return name;
+  return i18n.t(`game:player.${fallback}`, { seat: playerId + 1 });
 }
 
 export function getOpponentDisplayName(playerId: number): string {
-  const state = useMultiplayerStore.getState();
-  const name = state.playerNames.get(playerId);
-  if (name) return name;
-  return i18n.t("game:player.opponent", { seat: playerId + 1 });
+  return getPlayerDisplayName(playerId);
 }

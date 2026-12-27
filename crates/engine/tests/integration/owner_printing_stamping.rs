@@ -232,6 +232,103 @@ fn start(state: &mut GameState) {
 }
 
 #[test]
+fn finished_and_unmarked_copies_of_one_printing_survive_setup_and_projection() {
+    use engine::game::derived_views::ClientGameStateRef;
+    use engine::game::scenario::GameRunner;
+    use engine::types::actions::{GameAction, MulliganChoice};
+    use engine::types::game_state::{MulliganDecisionPhase, WaitingFor};
+
+    let db = crate::support::shared_card_db().expect("committed card database");
+    assert!(db.get_face_by_name("Forest").is_some());
+    let mut marked = art_row(DeckSection::MainDeck, "Forest", 3, "m21", "272");
+    marked.printing.finish = Some(json!({"foil":"standard"}));
+    let unmarked = art_row(DeckSection::MainDeck, "Forest", 4, "m21", "272");
+    let list = DeckList {
+        player: PlayerDeckList {
+            main_deck: names(&[("Forest", 7)]),
+            printings: vec![marked, unmarked],
+            ..Default::default()
+        },
+        opponent: PlayerDeckList {
+            main_deck: names(&[("Plains", 12)]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let payload = resolve_deck_list(db, &engine::database::ComboTable::default(), &list);
+    let mut state = GameState::new(FormatConfig::freeform(), 2, 42);
+    load_and_hydrate_decks(&mut state, &payload, Some(db));
+    start(&mut state);
+    let mut runner = GameRunner::from_state(state);
+    // CR 103.5: take a mulligan and finish the subsequent Keep and bottom choice.
+    runner
+        .act(GameAction::MulliganDecision {
+            choice: MulliganChoice::Mulligan,
+        })
+        .unwrap();
+    let mut bottomed = false;
+    let mut owner_kept = false;
+    for _ in 0..4 {
+        let WaitingFor::MulliganDecision { pending, .. } = &runner.state().waiting_for else {
+            break;
+        };
+        let entry = &pending[0];
+        let action = match entry.phase {
+            MulliganDecisionPhase::Declare => {
+                owner_kept |= entry.player == PlayerId(0);
+                GameAction::MulliganDecision {
+                    choice: MulliganChoice::Keep,
+                }
+            }
+            MulliganDecisionPhase::BottomCards { count, .. } => {
+                assert_eq!(entry.player, PlayerId(0));
+                assert_eq!(count, 1);
+                let state = runner.state();
+                let plain = state.players[0]
+                    .hand
+                    .iter()
+                    .copied()
+                    .find(|id| {
+                        state.objects[id]
+                            .printing
+                            .get()
+                            .as_ref()
+                            .is_some_and(|printing| printing.finish.is_none())
+                    })
+                    .expect("unmarked physical copy in the redrawn hand");
+                bottomed = true;
+                GameAction::SelectCards { cards: vec![plain] }
+            }
+        };
+        runner.act(action).unwrap();
+    }
+    assert!(owner_kept && bottomed);
+    let state = runner.state();
+    assert!(matches!(state.waiting_for, WaitingFor::Priority { .. }));
+    let full_state = serde_json::to_value(state).unwrap();
+    let projected =
+        serde_json::to_value(ClientGameStateRef::wrap(state, Some(PlayerId(0)))).unwrap();
+    let hand = &state.players[0].hand;
+    assert_eq!(
+        hand.iter().collect::<std::collections::HashSet<_>>().len(),
+        6
+    );
+    let mut finished = 0;
+    for id in hand {
+        let key = id.0.to_string();
+        let full = &full_state["objects"][&key]["printing"];
+        assert_eq!(full["set_code"], "m21");
+        assert_eq!(full["collector_number"], "272");
+        assert_eq!(projected["state"]["objects"][&key]["printing"], *full);
+        if full.get("finish").is_some() {
+            assert_eq!(full["finish"], json!({"foil":"standard"}));
+            finished += 1;
+        }
+    }
+    assert_eq!(finished, 3);
+}
+
+#[test]
 fn normalization_is_lenient_section_bound_ordered_and_capped() {
     let db = database();
     let mut list = reference_list();
@@ -791,6 +888,7 @@ fn engine_replay_preserves_per_id_choices_including_submitted_dandan() {
         list.opponent.printings = vec![choice(DeckSection::MainDeck, "Forest", 2, "opponent")];
         let count = 2 + list.ai_decks.len() as u8;
         let header = ReplayHeader {
+            accepted_registrations: None,
             format_config: format.clone(),
             match_config: Default::default(),
             player_count: count,
@@ -1591,7 +1689,7 @@ mod post_load_creators {
     use engine::game::engine::start_game_with_starting_player;
     use engine::game::scenario::{GameRunner, P0, P1};
     use engine::game::visibility::{filter_state_for_unseated_viewer, filter_state_for_viewer};
-    use engine::types::ability::{Effect, OutsideGameSourcePool};
+    use engine::types::ability::{BasicLandType, Effect, OutsideGameSourcePool};
     use engine::types::ability_visit::visit_ability_def;
     use engine::types::actions::{GameAction, MulliganChoice, OutsideGameSelection};
     use engine::types::card::CardFace;
@@ -2913,7 +3011,8 @@ mod post_load_creators {
         );
     }
 
-    // CR 400.11a + CR 400.11b: offer the ordinary sideboard copy, then create it in hand.
+    // CR 400.11a + CR 400.11b + MTR 7.2: offer the ordinary sideboard copy and
+    // the Limited basic-land supply, then create the chosen sideboard copy in hand.
     fn wish_for(
         runner: &mut GameRunner,
         name: &str,
@@ -2946,13 +3045,40 @@ mod post_load_creators {
             runner,
             OutsideGameSelection::Sideboard { sideboard_index: 0 },
             |choices| {
-                let [choice] = choices else {
-                    panic!("expected one offer, got {choices:?}")
-                };
+                let mut sideboard_offer = None;
+                let mut limited_lands = Vec::new();
+                for choice in choices {
+                    match &choice.source {
+                        OutsideGameChoiceSource::Sideboard {
+                            sideboard_index: 0, ..
+                        } => {
+                            assert!(
+                                sideboard_offer.replace(choice).is_none(),
+                                "expected one sideboard offer, got {choices:?}"
+                            );
+                        }
+                        OutsideGameChoiceSource::LimitedBasicLand { land_type, .. } => {
+                            limited_lands.push((choice.name.as_str(), *land_type, choice.count));
+                        }
+                        _ => panic!("unexpected Living Wish offer: {choices:?}"),
+                    }
+                }
+                let choice = sideboard_offer.expect("the sideboard slot must be offered");
                 assert_eq!(choice.count, count);
                 assert_eq!(choice.name, name);
                 assert!(
                     matches!(&choice.source, OutsideGameChoiceSource::Sideboard { sideboard_index: 0, card } if card.scryfall_oracle_id.as_ref() == Some(&expected_oracle))
+                );
+                assert_eq!(
+                    limited_lands,
+                    [
+                        ("Plains", BasicLandType::Plains, 1),
+                        ("Island", BasicLandType::Island, 1),
+                        ("Swamp", BasicLandType::Swamp, 1),
+                        ("Mountain", BasicLandType::Mountain, 1),
+                        ("Forest", BasicLandType::Forest, 1),
+                    ],
+                    "Limited Living Wish must offer only the five basic lands besides the sideboard copy"
                 );
             },
         );
@@ -3073,6 +3199,40 @@ mod post_load_creators {
         assert!(pool.registered_main.is_empty());
         assert!(pool.registered_sideboard.is_empty());
         assert!(pool.printings.get().is_none());
+    }
+
+    #[test]
+    fn finished_sideboard_copy_remains_private_and_binds_when_swapped_into_game_two() {
+        let mut finished = art_row(DeckSection::Sideboard, "Island", 1, "m21", "263");
+        finished.printing.finish = Some(json!({"foil":"standard"}));
+        let mut runner = printing_match(PlayerDeckList {
+            main_deck: names(&[("Forest", 40)]),
+            sideboard: names(&[("Island", 1)]),
+            printings: vec![finished.clone()],
+            ..Default::default()
+        });
+
+        concede(&mut runner, P1);
+        let owner = filter_state_for_viewer(runner.state(), P0);
+        assert_eq!(
+            record_of(&owner, P0).rows(),
+            std::slice::from_ref(&finished)
+        );
+        assert_eq!(owner.deck_pools[0].current_sideboard.len(), 1);
+        assert_private_pool(&filter_state_for_viewer(runner.state(), P1));
+        assert_private_pool(&filter_state_for_unseated_viewer(runner.state()));
+
+        game_two(
+            &mut runner,
+            &[("Forest", 39), ("Island", 1)],
+            &[("Forest", 1)],
+        );
+        assert_deck_art(
+            runner.state(),
+            P0,
+            "Island",
+            &[(Some(finished.printing), 1)],
+        );
     }
 
     #[test]
@@ -3961,6 +4121,7 @@ fn basic_art_replay_preserves_literal_copy_mapping_and_land_action() {
     let mut live = load_art_reference(&db, &list);
     assert_art_reference(&live, &expected);
     let mut log = ReplayLog::new(ReplayHeader {
+        accepted_registrations: None,
         format_config: FormatConfig::freeform(),
         match_config: Default::default(),
         player_count: 2,

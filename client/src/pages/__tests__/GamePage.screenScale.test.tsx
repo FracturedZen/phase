@@ -1,8 +1,16 @@
+import { File as NodeFile } from "node:buffer";
+import { webcrypto } from "node:crypto";
 import type { ReactNode } from "react";
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router";
 
+import userEvent from "@testing-library/user-event";
+
+import { deleteCustomSleeve, listCustomSleeves, uploadCustomSleeve } from "../../services/customSleeves";
+import { activateGameSleeve } from "../../services/gameSleeves";
+import { sleeveAsset } from "../../services/sleeves";
+import { installFifoWebLocks, uninstallWebLocks } from "../../test/helpers/webLocks";
 import { GamePage } from "../GamePage.tsx";
 import { useGameStore } from "../../stores/gameStore.ts";
 import { useMultiplayerStore } from "../../stores/multiplayerStore.ts";
@@ -84,7 +92,8 @@ it("drives the real board's saved row caps on mount, resize and visible resume, 
   expect(board).not.toBeNull();
   expect(board?.querySelector('[data-object-id="101"]')).not.toBeNull();
   const grid = board?.closest<HTMLElement>('[style*="grid-template-rows"]');
-  expect(grid?.style.gridTemplateRows).toBe("minmax(0,min(8%,calc(60px * var(--screen-scale, 1)))) 1fr minmax(0,min(30%,calc(240px * var(--screen-scale, 1))))");
+  // The saved bottom band here is a dragged one (30%, 240px), so it keeps its say above the hand's minimum.
+  expect(grid?.style.gridTemplateRows).toBe("minmax(0,min(8%,calc(60px * var(--screen-scale, 1)))) 1fr minmax(0,max(var(--hand-band-floor, 0px),min(30%,calc(240px * var(--screen-scale, 1)))))");
   const scale = () => document.documentElement.style.getPropertyValue("--screen-scale");
   expect(Number(scale())).toBeCloseTo(4 / 3);
   act(() => { size(3840, 2160); window.dispatchEvent(new Event("resize")); });
@@ -103,4 +112,59 @@ it("drives the real board's saved row caps on mount, resize and visible resume, 
     document.dispatchEvent(new Event("visibilitychange"));
   });
   expect(scale()).toBe("");
+});
+
+it("replaces the active board's custom sleeve when it is deleted in game Settings", async () => {
+  const user = userEvent.setup();
+  const gameId = "delete-active-sleeve";
+  const sleeve = { type: "Pattern", pattern: "Panel", color: "#171e2a" } as const;
+  const state = gameStateFactory.withPlayers({ id: 0, library: [101], sleeve }, 1).priority(0).build();
+  const revoke = vi.spyOn(URL, "revokeObjectURL");
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("crypto", webcrypto);
+  vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue({ width: 488, height: 680, close: vi.fn() }));
+  installFifoWebLocks();
+
+  try {
+    const png = new NodeFile([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], "board-sleeve.png", { type: "image/png" });
+    await uploadCustomSleeve(png as unknown as File);
+    const [{ hash }] = await listCustomSleeves();
+    act(() => {
+      activateGameSleeve(gameId, { 0: [hash] });
+      useGameStore.setState({ gameId, gameMode: "online", gameState: state, waitingFor: state.waiting_for });
+      useMultiplayerStore.setState({ activePlayerId: 0, isSpectator: false });
+      usePreferencesStore.setState({ multiplayerBoardLayout: "focused", multiplayerSplitLayoutNudgeDismissed: true, animationSpeedMultiplier: 0 });
+    });
+    const { container } = render(
+      <MemoryRouter initialEntries={[`/game/${gameId}?mode=join`]}>
+        <Routes><Route path="/game/:id" element={<GamePage />} /></Routes>
+      </MemoryRouter>,
+    );
+    const cardBack = () => {
+      const library = container.querySelector<HTMLElement>('[data-library-pile="0"]');
+      if (!library) throw new Error("missing the active player's library");
+      return within(library).getByRole("img", { name: "Card back" });
+    };
+    await waitFor(() => expect(cardBack().getAttribute("src")).toMatch(/^blob:/));
+    const oldUrl = cardBack().getAttribute("src");
+
+    await user.click(screen.getByRole("button", { name: "Game menu" }));
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const settings = within(screen.getByRole("dialog", { name: "Settings" }));
+    await user.click(settings.getByRole("button", { name: "Data" }));
+    await user.click(await settings.findByRole("button", { name: "Delete board-sleeve" }));
+    const confirm = within(screen.getByRole("alertdialog", { name: "Delete custom sleeve?" }));
+    await user.click(confirm.getByRole("button", { name: "Delete board-sleeve" }));
+
+    await waitFor(() => expect(cardBack()).toHaveAttribute("src", sleeveAsset(sleeve.pattern, sleeve.color)));
+    expect(await listCustomSleeves()).toEqual([]);
+    expect(revoke).toHaveBeenCalledWith(oldUrl);
+  } finally {
+    cleanup();
+    activateGameSleeve("after-delete-active-sleeve");
+    for (const { hash } of await listCustomSleeves()) await deleteCustomSleeve(hash);
+    uninstallWebLocks();
+    vi.unstubAllGlobals();
+    localStorage.removeItem("phase-local-game-sleeves");
+  }
 });

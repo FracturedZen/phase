@@ -1,7 +1,12 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { CardPrinting } from "../../../adapter/types.ts";
 import { useCardImage } from "../../../hooks/useCardImage.ts";
+import { usePreferencesStore } from "../../../stores/preferencesStore.ts";
+import { useGameStore } from "../../../stores/gameStore";
+import { useGameSleeveImage } from "../../../services/gameSleeves";
+import { sleeveAsset, type BackPresentation } from "../../../services/sleeves.ts";
 import { CardImage } from "../CardImage.tsx";
 
 const mockUseEngineCardData = vi.hoisted(() => vi.fn<() => { name: string; oracle_text?: string } | null>(() => null));
@@ -270,6 +275,35 @@ describe("CardImage art fallback (issue #6156)", () => {
   });
 });
 
+describe("pattern sleeves", () => {
+  const sleeve: BackPresentation = { seat: 1, sleeve: { type: "Pattern", pattern: "Panel", color: "#171e2a" } };
+
+  it("uses the same sleeve for distinct backs and suppresses the opponent asset", () => {
+    const prefs = usePreferencesStore.getState();
+    prefs.setShowOpponentsSleeves(true);
+    mockUseCardImage.mockReturnValue({ src: null, isLoading: false, isRotated: false, isFlip: false });
+    try {
+      const { rerender } = render(
+        <>
+          <CardImage cardName="Grizzly Bears" faceDown sleeve={sleeve} />
+          <CardImage cardName="Walking Corpse" faceDown sleeve={sleeve} />
+        </>,
+      );
+      expect(screen.getAllByRole("img").map((img) => img.getAttribute("src")))
+        .toEqual([sleeveAsset("Panel", "#171e2a"), sleeveAsset("Panel", "#171e2a")]);
+      expect(mockUseCardImage.mock.calls.map(([name]) => name)).toEqual(["", ""]);
+
+      act(() => prefs.setShowOpponentsSleeves(false));
+      rerender(<CardImage cardName="Grizzly Bears" faceDown sleeve={sleeve} />);
+      expect(screen.getByRole("img")).toHaveAttribute("src", "card-back.png");
+      rerender(<CardImage cardName="Grizzly Bears" faceDown sleeve={{ ...sleeve, seat: 0 }} />);
+      expect(screen.getByRole("img")).toHaveAttribute("src", sleeveAsset("Panel", "#171e2a"));
+    } finally {
+      act(() => prefs.setShowOpponentsSleeves(true));
+    }
+  });
+});
+
 describe("CardImage face-down marker (#7532)", () => {
   it("renders the marker token art for a face-down permanent", () => {
     mockUseCardImage.mockReturnValue({
@@ -288,7 +322,8 @@ describe("CardImage face-down marker (#7532)", () => {
     );
   });
 
-  it("falls back to the card back when the marker image fails to load", () => {
+  it("falls back to the sleeve when the marker image fails to load", () => {
+    const sleeve: BackPresentation = { seat: 0, sleeve: { type: "Pattern", pattern: "Panel", color: "#213626" } };
     const advanceFailedSource = vi.fn();
     mockUseCardImage.mockReturnValue({
       src: "https://cards.scryfall.io/normal/front/m/a/manifest.jpg",
@@ -299,7 +334,7 @@ describe("CardImage face-down marker (#7532)", () => {
     });
 
     const { rerender } = render(
-      <CardImage cardName="Hidden" faceDown faceDownCause="Manifest" />,
+      <CardImage cardName="Grizzly Bears" faceDown faceDownCause="Manifest" sleeve={sleeve} />,
     );
     const img = screen.getByRole("img");
     // A resolved marker URL can still 404 (CDN gap, stale printing). A face-down
@@ -315,9 +350,9 @@ describe("CardImage face-down marker (#7532)", () => {
       isRotated: false,
       isFlip: false,
     });
-    rerender(<CardImage cardName="Hidden" faceDown faceDownCause="Manifest" />);
+    rerender(<CardImage cardName="Grizzly Bears" faceDown faceDownCause="Manifest" sleeve={sleeve} />);
 
-    expect(screen.getByRole("img")).toHaveAttribute("src", "card-back.png");
+    expect(screen.getByRole("img")).toHaveAttribute("src", sleeveAsset("Panel", "#213626"));
   });
 
   it("keeps the card back when no marker applies", () => {
@@ -332,5 +367,291 @@ describe("CardImage face-down marker (#7532)", () => {
     render(<CardImage cardName="Hidden" faceDown faceDownCause="TurnedFaceDown" />);
 
     expect(screen.getByRole("img")).toHaveAttribute("src", "card-back.png");
+  });
+});
+
+it("qualifies the selected exact rung, clears at the same URL for nonfoil, and retires ordinary art", () => {
+  const printingId = "39704000-65d3-4d39-849e-a3b617376bbc";
+  const oracleId = "30b24e8e-3b0e-4d8e-90f3-f66eb7c1858c";
+  const src = `https://cards.scryfall.io/normal/front/3/9/${printingId}.jpg?1783915632`;
+  const small = src.replace("/normal/", "/small/");
+  const standard: CardPrinting = { set_code: "cmm", collector_number: "286", resolved_finish: { foil: "standard" } };
+  const image = { src, isLoading: false, isRotated: false, isFlip: false };
+  const setPrinting = (printing: CardPrinting) => mockUseCardImage.mockReturnValue({
+    ...image,
+    ownerFace: { printing, oracleId, printingId, faceIndex: 0, generation: "witness", source: { kind: "remote", src } },
+  });
+  const card = (ownerPrinting: CardPrinting) => <CardImage cardName="Eternal Witness" oracleId={oracleId} ownerPrinting={ownerPrinting} />;
+  setPrinting(standard);
+  const { container, rerender } = render(card(standard));
+  const foil = () => container.querySelector("[data-card-foil]")?.getAttribute("data-card-foil");
+  const node = screen.getByRole("img", { name: "Eternal Witness" });
+  expect(node).toHaveAttribute("src", src);
+  expect(node).toHaveAttribute("srcset", `${small} 146w, ${src} 488w`);
+  expect(foil()).toBeUndefined();
+  Object.defineProperties(node, {
+    decode: { value: undefined },
+      currentSrc: { value: small },
+    complete: { value: true },
+    naturalWidth: { value: 146 },
+    naturalHeight: { value: 204 },
+  });
+  fireEvent.load(node);
+  expect(foil()).toBe("standard");
+
+  const nonfoil = { ...standard, resolved_finish: "nonfoil" } as const;
+  setPrinting(nonfoil);
+  rerender(card(nonfoil));
+  expect(screen.getByRole("img", { name: "Eternal Witness" })).toBe(node);
+  expect(foil()).toBeUndefined();
+  setPrinting(standard);
+  rerender(card(standard));
+  expect(foil()).toBe("standard");
+
+  const etched = { ...standard, resolved_finish: "etched" } as const;
+  setPrinting(etched);
+  rerender(card(etched));
+  expect(screen.getByRole("img", { name: "Eternal Witness" })).toBe(node);
+  expect(foil()).toBe("etched");
+
+  mockUseCardImage.mockReturnValue(image);
+  rerender(card(standard));
+  expect(screen.getByRole("img", { name: "Eternal Witness" })).not.toBe(node);
+  fireEvent.load(node);
+  fireEvent.error(node);
+  expect(foil()).toBeUndefined();
+});
+
+it("uses per-seat private images while respecting the opponent sleeve preference", () => {
+  const gallery = { type: "Pattern", pattern: "Panel", color: "#171e2a" } as const;
+  const oldGameId = useGameStore.getState().gameId;
+  const oldShowOpponents = usePreferencesStore.getState().showOpponentsSleeves;
+  useGameStore.setState({ gameId: "custom-test" });
+  useGameSleeveImage.setState({ gameId: "custom-test", urls: { 0: "blob:local-sleeve", 1: "blob:ai-sleeve" } });
+  usePreferencesStore.setState({ showOpponentsSleeves: true });
+  try {
+    render(<>
+      <CardImage cardName="Grizzly Bears" faceDown sleeve={{ seat: 0, sleeve: gallery }} />
+      <CardImage cardName="Walking Corpse" faceDown sleeve={{ seat: 0, sleeve: gallery }} />
+      <CardImage cardName="Llanowar Elves" faceDown sleeve={{ seat: 1, sleeve: gallery }} />
+      <CardImage cardName="Forest" faceDown />
+    </>);
+    expect(screen.getAllByRole("img").map((img) => img.getAttribute("src")))
+      .toEqual(["blob:local-sleeve", "blob:local-sleeve", "blob:ai-sleeve", "card-back.png"]);
+    act(() => usePreferencesStore.setState({ showOpponentsSleeves: false }));
+    expect(screen.getAllByRole("img")[0]).toHaveAttribute("src", "blob:local-sleeve");
+    expect(screen.getAllByRole("img")[2]).toHaveAttribute("src", "card-back.png");
+    act(() => useGameSleeveImage.setState({ urls: {} }));
+    expect(screen.getAllByRole("img")[0]).toHaveAttribute("src", sleeveAsset("Panel", "#171e2a"));
+  } finally {
+    act(() => {
+      useGameStore.setState({ gameId: oldGameId });
+      useGameSleeveImage.setState({ gameId: null, urls: {} });
+      usePreferencesStore.setState({ showOpponentsSleeves: oldShowOpponents });
+    });
+  }
+});
+
+describe("CardImage on a board tile", () => {
+  const loading = { src: null, isLoading: true, isRotated: false, isFlip: false };
+  const ready = (src: string) => ({ src, isLoading: false, isRotated: false, isFlip: false });
+  const face = (key: string) => ({ occurrence: "900:1", face: key, session: 1 });
+  const decode = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "decode");
+
+  afterEach(() => {
+    if (decode) Object.defineProperty(HTMLImageElement.prototype, "decode", decode);
+    else Reflect.deleteProperty(HTMLImageElement.prototype, "decode");
+  });
+
+  it("marks a decoded face, and hides a later one over the name tile until it has decoded", async () => {
+    Object.defineProperty(HTMLImageElement.prototype, "decode", { configurable: true, value: () => Promise.resolve() });
+    usePreferencesStore.setState({ animationSpeedMultiplier: 1 });
+    mockUseCardImage.mockReturnValue(ready("front.png"));
+    const { container, rerender } = render(<CardImage battlefieldTile cardName="Front" tileFace={face("front")} />);
+    const marked = () => container.querySelector("[data-painted-face]")?.getAttribute("data-painted-face") ?? null;
+    expect(marked()).toBeNull();
+    await act(async () => { fireEvent.load(screen.getByRole("img", { name: "Front" })); });
+    expect(marked()).toBe("front");
+
+    mockUseCardImage.mockReturnValue(loading);
+    rerender(<CardImage battlefieldTile cardName="Back" tileFace={face("back")} />);
+    expect(marked()).toBeNull();
+
+    mockUseCardImage.mockReturnValue(ready("back.png"));
+    rerender(<CardImage battlefieldTile cardName="Back" tileFace={face("back")} />);
+    expect(container.querySelector('img[src="back.png"]')).toHaveStyle({ opacity: "0" });
+    expect(screen.getByTestId("card-art-fallback")).toHaveTextContent("Back");
+    await act(async () => { fireEvent.load(container.querySelector('img[src="back.png"]')!); });
+    expect(container.querySelector<HTMLElement>('img[src="back.png"]')!.style.opacity).toBe("");
+    expect(marked()).toBe("back");
+  });
+
+  it("never hides a new picture of the same face", async () => {
+    Object.defineProperty(HTMLImageElement.prototype, "decode", { configurable: true, value: () => Promise.resolve() });
+    usePreferencesStore.setState({ animationSpeedMultiplier: 1 });
+    const tileFace = { occurrence: "901:1", face: "same", session: 1 };
+    mockUseCardImage.mockReturnValue(ready("a.png"));
+    const { container, rerender } = render(<CardImage cardName="Front" tileFace={tileFace} />);
+    await act(async () => { fireEvent.load(container.querySelector('img[src="a.png"]')!); });
+    mockUseCardImage.mockReturnValue(ready("b.png"));
+    rerender(<CardImage cardName="Front" tileFace={tileFace} />);
+
+    expect(container.querySelector<HTMLElement>('img[src="b.png"]')!.style.opacity).toBe("");
+  });
+
+  const decodes = (result: () => Promise<void>) => {
+    Object.defineProperty(HTMLImageElement.prototype, "decode", { configurable: true, value: result });
+    usePreferencesStore.setState({ animationSpeedMultiplier: 1 });
+  };
+  const marker = (container: HTMLElement) =>
+    container.querySelector("[data-painted-face]")?.getAttribute("data-painted-face") ?? null;
+  const load = (container: HTMLElement) =>
+    act(async () => { fireEvent.load(container.querySelector("img")!); });
+  const tileFace = (occurrence: string, key: string) => ({ occurrence, face: key, session: 1 });
+
+  it("marks a new face at once when it shares the decoded picture's URL", async () => {
+    decodes(() => Promise.resolve());
+    mockUseCardImage.mockReturnValue(ready("flip.png"));
+    const { container, rerender } = render(<CardImage cardName="Flip" tileFace={tileFace("902:1", "upright")} />);
+    await load(container);
+    rerender(<CardImage cardName="Flip" tileFace={tileFace("902:1", "flipped")} />);
+
+    expect(marker(container)).toBe("flipped");
+  });
+
+  it("marks a new face whose lookup passes through no URL back to the same one", async () => {
+    decodes(() => Promise.resolve());
+    mockUseCardImage.mockReturnValue(ready("flip.png"));
+    const { container, rerender } = render(<CardImage cardName="Flip" tileFace={tileFace("905:1", "upright")} />);
+    await load(container);
+    const painted = container.querySelector("img");
+
+    // As the real lookup does: no URL for one render of a changed request.
+    mockUseCardImage.mockReturnValueOnce(loading);
+    rerender(<CardImage cardName="Flip" tileFace={tileFace("905:1", "flipped")} />);
+    // Only a new element loads again.
+    if (container.querySelector("img") !== painted) await load(container);
+
+    expect(marker(container)).toBe("flipped");
+  });
+
+  it("decodes again when a rejected picture is retried at the same URL", async () => {
+    decodes(() => Promise.reject(new Error("broken")));
+    mockUseCardImage.mockReturnValue(ready("retry.png"));
+    const { container } = render(<CardImage cardName="Retry" tileFace={tileFace("903:1", "retry")} />);
+    await load(container);
+    const image = container.querySelector<HTMLElement>("img")!;
+    expect(image.style.opacity).toBe("0");
+
+    decodes(() => Promise.resolve());
+    await load(container);
+
+    expect(image.style.opacity).toBe("");
+    expect(marker(container)).toBe("retry");
+  });
+
+  it("drops the mark when the offered widths change under one URL", async () => {
+    decodes(() => Promise.resolve());
+    const offered = (small: string) => ({ ...ready("wide.png"), rungs: { small, normal: "wide.png" } });
+    mockUseCardImage.mockReturnValue(offered("one.png"));
+    const { container, rerender } = render(<CardImage cardName="Wide" tileFace={tileFace("904:1", "wide")} />);
+    await load(container);
+    expect(marker(container)).toBe("wide");
+
+    mockUseCardImage.mockReturnValue(offered("two.png"));
+    rerender(<CardImage cardName="Wide" tileFace={tileFace("904:1", "wide")} />);
+
+    expect(marker(container)).toBeNull();
+  });
+
+  it("does nothing away from a board tile, also when the URL changes", async () => {
+    mockUseCardImage.mockReturnValue(ready("front.png"));
+    const { container, rerender } = render(<CardImage cardName="Front" />);
+    await load(container);
+    expect(marker(container)).toBeNull();
+
+    mockUseCardImage.mockReturnValue(ready("back.png"));
+    mockUseCardImage.mockClear();
+    rerender(<CardImage cardName="Front" />);
+
+    // A state update while rendering would run the card a second time.
+    expect(mockUseCardImage).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("CardImage as a battlefield tile", () => {
+  it("shows the card's name instead of the pulse while art is resolving", () => {
+    mockUseCardImage.mockReturnValue({ src: null, isLoading: true, isRotated: false, isFlip: false });
+
+    render(<CardImage battlefieldTile cardName="Grizzly Bears" />);
+
+    expect(screen.getByRole("img", { name: "Grizzly Bears" })).toHaveTextContent("Grizzly Bears");
+  });
+
+  it("keeps the name tile under the art; other surfaces have none", () => {
+    mockUseCardImage.mockReturnValue({ src: "bears.png", isLoading: false, isRotated: false, isFlip: false });
+
+    const { rerender } = render(<CardImage battlefieldTile cardName="Grizzly Bears" />);
+
+    const tile = screen.getByTestId("card-art-fallback");
+    expect(tile.closest("[aria-hidden=true]")).not.toBeNull();
+    expect(tile.compareDocumentPosition(screen.getByAltText("Grizzly Bears")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // jsdom does not paint: only a positioned image draws over the absolutely positioned tile.
+    expect(screen.getByAltText("Grizzly Bears")).toHaveClass("relative");
+
+    rerender(<CardImage cardName="Grizzly Bears" />);
+    expect(screen.getByAltText("Grizzly Bears")).toBeInTheDocument();
+    expect(screen.queryByTestId("card-art-fallback")).toBeNull();
+  });
+
+  it("keeps the card back, never the card's name, under a face-down marker", () => {
+    mockUseCardImage.mockReturnValue({ src: "marker.png", isLoading: false, isRotated: false, isFlip: false });
+
+    render(<CardImage battlefieldTile cardName="Grizzly Bears" faceDown faceDownCause="Morph" />);
+
+    const back = screen.getByAltText("Card back");
+    expect(back.closest("[aria-hidden=true]")).not.toBeNull();
+    expect(back.compareDocumentPosition(screen.getByAltText("Morph")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByText("Grizzly Bears")).toBeNull();
+  });
+});
+
+describe("CardImage name labels", () => {
+  const labels = (container: HTMLElement) => Array.from(container.querySelectorAll("[data-card-label='name']"));
+  const shows = (image: { isRotated?: boolean; isFlip?: boolean; src?: string | null }) => mockUseCardImage.mockReturnValue({
+    src: "/card.jpg", isLoading: false, isRotated: false, isFlip: false, ...image,
+  });
+
+  it("marks one name on an ordinary card, another place on one printed on its side, and both of a flip card", () => {
+    const placesOf = (image: Parameters<typeof shows>[0]) => {
+      shows(image);
+      const { container, unmount } = render(<CardImage cardName="Grizzly Bears" labelsName />);
+      const places = labels(container).map(({ className }) => className);
+      unmount();
+      return places;
+    };
+    const upright = placesOf({});
+    const sideways = placesOf({ isRotated: true });
+    const flip = placesOf({ isFlip: true });
+    expect([upright.length, sideways.length, flip.length]).toEqual([1, 1, 2]);
+    expect(sideways[0]).not.toBe(upright[0]);
+    expect(flip[0]).toBe(upright[0]);
+  });
+
+  it("leaves the text tile to its own heading, and marks nothing on a face-down card or where nobody asks", () => {
+    shows({ src: null });
+    const tile = render(<CardImage cardName="Grizzly Bears" labelsName />);
+    expect(labels(tile.container).map(({ textContent }) => textContent)).toEqual(["Grizzly Bears"]);
+    shows({});
+    expect(labels(render(<CardImage cardName="Grizzly Bears" labelsName faceDown />).container)).toEqual([]);
+    expect(labels(render(<CardImage cardName="Grizzly Bears" />).container)).toEqual([]);
+  });
+
+  it("marks no name on the tile the art covers", () => {
+    shows({});
+    const { container } = render(<CardImage battlefieldTile cardName="Grizzly Bears" labelsName />);
+    expect(screen.getByTestId("card-art-fallback")).toBeInTheDocument();
+    expect(labels(container)).toHaveLength(1);
+    expect(screen.getByTestId("card-art-fallback").querySelector("[data-card-label]")).toBeNull();
   });
 });

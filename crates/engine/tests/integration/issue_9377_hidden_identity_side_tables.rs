@@ -1341,8 +1341,9 @@ fn damage_source_bounced_to_hand_blanks_damage_record_source() {
     let record = p1
         .damage_dealt_this_turn
         .iter()
-        .find(|r| r.source_id == mawcor)
-        .expect("the hidden record is kept");
+        .find(|r| r.source_id == ObjectId(0))
+        .expect("the hidden record is kept anonymously");
+    assert_eq!(record.source_incarnation, None);
     assert_eq!(record.source_name, HIDDEN);
     assert!(record.source_core_types.is_empty());
     assert_eq!(record.source_mana_value, 0);
@@ -1453,18 +1454,20 @@ fn filtered_cast_history_keeps_type_filtered_cost_reduction() {
 fn counter_records_for(state: &GameState, id: ObjectId) -> Vec<CounterAddedRecord> {
     state
         .counter_added_this_turn
+        .entries()
         .iter()
-        .filter(|r| r.object_id == id)
-        .cloned()
+        .filter(|e| e.record.object_id == id)
+        .map(|e| e.record.clone())
         .collect()
 }
 
 fn plus_one_counter_sum(state: &GameState) -> u32 {
     state
         .counter_added_this_turn
+        .entries()
         .iter()
-        .filter(|r| r.counter_type == CounterType::Plus1Plus1)
-        .map(|r| r.count)
+        .filter(|e| e.record.counter_type == CounterType::Plus1Plus1)
+        .map(|e| e.counters_placed())
         .sum()
 }
 
@@ -1480,9 +1483,6 @@ fn assert_counter_record_blanked(raw: &CounterAddedRecord, view: &CounterAddedRe
     assert!(view.supertypes.is_empty(), "{label}: supertypes kept");
     assert!(view.keywords.is_empty(), "{label}: keywords kept");
     assert!(view.colors.is_empty(), "{label}: colors kept");
-    assert!(view.counters.is_empty(), "{label}: counters kept");
-    assert_eq!(view.power, None, "{label}: power kept");
-    assert_eq!(view.toughness, None, "{label}: toughness kept");
     assert_eq!(view.mana_value, 0, "{label}: mana value kept");
     assert_eq!(
         (

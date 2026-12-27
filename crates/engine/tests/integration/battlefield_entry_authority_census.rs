@@ -984,13 +984,14 @@ fn enclosing_fn(headers: &[(usize, String)], line: usize) -> Option<&str> {
         .map(|(_, name)| name.as_str())
 }
 
-/// The two production `from: None` constructions that are NOT the authority, each adjudicated by
+/// Production `from: None` hits that are NOT the authority, each adjudicated by
 /// name with its verdict. A failure message naming them reads as "a NEW construction appeared",
 /// not as "someone re-measured".
 const ADJUDICATED_SURVIVORS: &str = "\n  \
      engine/src/game/log.rs      — a match PATTERN (`GameEvent::ZoneChanged { .., from: None, to, .. } => …`), a CONSUMER, not a writer;\n  \
      engine/src/game/merge.rs    — already routed through `record_zone_change`, and its `to: dest` is a VARIABLE, which the \
-     `Battlefield`-hardcoding authority cannot serve.\n";
+     `Battlefield`-hardcoding authority cannot serve;\n  \
+     engine/src/game/zone_pipeline.rs — a match PATTERN in `settle_batch_owner` finding a split merge component, a CONSUMER, not a writer.\n";
 
 #[test]
 fn every_from_none_battlefield_entry_construction_lives_in_the_authority() {
@@ -1003,13 +1004,13 @@ fn every_from_none_battlefield_entry_construction_lives_in_the_authority() {
 
     assert_eq!(
         (production.len(), test_scoped.len()),
-        (3, 14),
-        "the no-origin-zone battlefield-entry construction surface moved. Expected 3 production \
-         constructions — the authority plus two adjudicated survivors:{ADJUDICATED_SURVIVORS}\
+        (4, 15),
+        "the no-origin-zone battlefield-entry construction surface moved. Expected 4 production \
+         hits — the authority plus three adjudicated survivors:{ADJUDICATED_SURVIVORS}\
          A NEW production hit means a SEVENTH clone of the record/emit split was written: route it \
          through `zones::record_and_emit_entry_from_no_zone` instead. A REMOVED hit means the \
-         authority or a survivor moved. The 14 test-scoped hits include \
-         the Saga entry-boundary regression, 9 other constructions spelled `from: None` \
+         authority or a survivor moved. The 15 test-scoped hits include \
+         the Saga entry-boundary regression, 10 other constructions spelled `from: None` \
          (one is the exile creation record of the pinned mana-value test in `quantity.rs`), \
          and 4 written in field-init shorthand \
          (`analysis/sim.rs`, `trigger_matchers.rs`, `targeting.rs`, `game_state.rs`), which the shorthand branch of \
@@ -1022,6 +1023,7 @@ fn every_from_none_battlefield_entry_construction_lives_in_the_authority() {
         vec![
             ("engine/src/game/log.rs".to_string(), 1),
             ("engine/src/game/merge.rs".to_string(), 1),
+            ("engine/src/game/zone_pipeline.rs".to_string(), 1),
             ("engine/src/game/zones.rs".to_string(), 1),
         ],
         "per-file production multiset moved. Absent files must NOT appear — that exactness is what \
@@ -1087,7 +1089,7 @@ fn every_token_created_construction_lives_in_the_single_emitter() {
 
     assert_eq!(
         (production.len(), test_scoped.len()),
-        (1, 10),
+        (1, 11),
         "the `TokenCreated` construction surface moved. Expected one production construction — \
          `token::push_committed_token_entry_events`, the SINGLE emitter every one of its eight \
          callers inherits its `record.is_some()` gate from. \
@@ -1096,8 +1098,8 @@ fn every_token_created_construction_lives_in_the_single_emitter() {
          it, which makes `trigger_matchers::match_token_created` skip its CR 111.2 controller \
          filter and fire for a controller it should have rejected. Route it through \
          `token::push_committed_token_entry_events` instead. A REMOVED hit means the emitter moved. \
-         The 10 test-scoped constructions include `analysis/sim.rs`, \
-         `game/log.rs`, `game/triggers.rs` x4, and `game/effects/destroy.rs` x4. \
+         The 11 test-scoped constructions include `analysis/sim.rs`, \
+         `game/log.rs` x2, `game/triggers.rs` x4, and `game/effects/destroy.rs` x4. \
          Production hits = {production:#?}"
     );
 

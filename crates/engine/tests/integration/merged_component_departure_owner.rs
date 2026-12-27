@@ -54,6 +54,7 @@
 //! its known look-back defect is outside these positioned-placement changes.
 
 use engine::game::merge::{merge_object_onto, MergeSide};
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::ability::{
@@ -786,7 +787,7 @@ fn concession_resume_of_a_triggered_ability_performs_state_based_actions() {
         .objects
         .get_mut(&arbor)
         .expect("Dryad Arbor exists")
-        .damage_marked = 1;
+        .set_damage_marked(1);
 
     cast_until_resolved_or_asked(&mut runner, leviathan, &[]);
     for _ in 0..6 {
@@ -803,7 +804,10 @@ fn concession_resume_of_a_triggered_ability_performs_state_based_actions() {
         "the enters trigger is resolving, not waiting on the stack"
     );
     assert_eq!(runner.state().objects[&marshal].zone, Zone::Battlefield);
-    assert_eq!(runner.state().objects[&arbor].toughness, Some(2));
+    assert_eq!(
+        runner.state().objects[&arbor].toughness(Reader::Outside),
+        Some(2)
+    );
 
     let conceded = concede(&mut runner, P1);
     assert!(
@@ -848,7 +852,10 @@ fn concession_resume_puts_the_spell_into_the_graveyard_before_state_based_action
 
     cast_until_resolved_or_asked(&mut runner, ceremony, &[mender, karn]);
     assert_commander_prompt(runner.state(), P1, karn);
-    assert_eq!(runner.state().objects[&lord].toughness, Some(1));
+    assert_eq!(
+        runner.state().objects[&lord].toughness(Reader::Outside),
+        Some(1)
+    );
 
     let conceded = concede(&mut runner, P1);
     assert!(
@@ -864,7 +871,10 @@ fn concession_resume_puts_the_spell_into_the_graveyard_before_state_based_action
         Zone::Battlefield,
         "CR 608.2n: the ceremony was in a graveyard when the state-based actions ran"
     );
-    assert_eq!(runner.state().objects[&lord].toughness, Some(1));
+    assert_eq!(
+        runner.state().objects[&lord].toughness(Reader::Outside),
+        Some(1)
+    );
 }
 
 /// CR 104.2a + CR 104.1 + CR 704.5a: a concession whose resumed resolution
@@ -917,26 +927,23 @@ fn concession_resume_that_ends_the_game_leaves_nothing_owed() {
     assert!(runner.state().pending_replacement.is_none());
 }
 
-/// CR 704.5a + CR 608.2n + CR 704.4 + CR 603.6c: the chooser leaves through
-/// the player-loss state-based action instead of conceding. The engine's
-/// player-loss safety net (#962) applies that loss at the prompt rather than at
-/// the next priority (CR 104.3b), so the resolution it interrupts must still be
-/// finished before anyone receives priority, and the departure's own leave
-/// triggers must still be collected. P1 is at 0 life
+/// CR 704.5a + CR 608.2n + CR 704.4 + CR 603.6c: the chooser's loss is due while
+/// the resolution asks them for a choice. They lose the next time a player would
+/// receive priority (CR 104.3b), so they answer first, the resolution finishes,
+/// and the departure's own leave triggers are collected. P1 is at 0 life
 /// with Platinum Angel and owns the merged commander pile; P1's graveyard holds
 /// the only graveyard card, and P0 controls Lord of Extinction. Rebuking
 /// Ceremony targets the pile and the Angel, and P1 arranges them (CR 401.4);
 /// the Angel moves first, Circuit Mender follows and Brokkos's CR 903.9b prompt
-/// parks the split. At that action's boundary P1 loses, which cancels the
-/// prompt; the ceremony is
-/// finished and put into P0's graveyard before the remaining state-based
+/// parks the split. P1 at 0 life is still in the game and answers it; the
+/// ceremony is finished and put into P0's graveyard before the state-based
 /// actions, so the Lord survives and nothing is parked when priority is given.
 /// P0 also has an Extractor Demon that P1 stole: P0's own Super Shredder, the
 /// unstolen observer, triggers once for each permanent that left, and the stolen
 /// Demon triggers for none, because the departure is collected once, against the
 /// observers as they were before P1 left.
 #[test]
-fn player_loss_during_the_prompt_finishes_the_resolution_before_priority() {
+fn a_losing_chooser_answers_the_prompt_and_the_resolution_finishes_before_the_loss() {
     let db = shared_card_db().expect("integration card fixture must load");
     let mut scenario = GameScenario::new_with_format(FormatConfig::commander(), 3, 7);
     scenario.at_phase(Phase::PreCombatMain);
@@ -955,7 +962,10 @@ fn player_loss_during_the_prompt_finishes_the_resolution_before_priority() {
     scenario.with_mana_pool(P1, mana(ManaType::Red, 5));
     let mut runner = scenario.build();
     let pile = merge_pile(&mut runner, Pile::BrokkosUnderMender, mender, brokkos, true);
-    assert_eq!(runner.state().objects[&lord].toughness, Some(1));
+    assert_eq!(
+        runner.state().objects[&lord].toughness(Reader::Outside),
+        Some(1)
+    );
 
     steal_for(&mut runner, P1, turn_against, stolen_demon);
 
@@ -977,6 +987,14 @@ fn player_loss_during_the_prompt_finishes_the_resolution_before_priority() {
         })
         .expect("P1 arranges the three cards");
 
+    assert_commander_prompt(runner.state(), P1, pile.brokkos);
+    assert_eq!(runner.state().objects[&angel].zone, Zone::Library);
+    assert!(
+        !runner.state().players[1].is_eliminated,
+        "CR 704.4: P1's loss waits for the ceremony to finish"
+    );
+    answer(&mut runner, 0);
+
     assert!(
         runner.state().players[1].is_eliminated,
         "CR 704.5a: without Platinum Angel, P1 at 0 life loses"
@@ -997,7 +1015,10 @@ fn player_loss_during_the_prompt_finishes_the_resolution_before_priority() {
         Zone::Battlefield,
         "CR 608.2n + CR 704.4: the ceremony was in a graveyard when the state-based actions ran"
     );
-    assert_eq!(runner.state().objects[&lord].toughness, Some(1));
+    assert_eq!(
+        runner.state().objects[&lord].toughness(Reader::Outside),
+        Some(1)
+    );
     assert_eq!(runner.state().objects[&patrol].zone, Zone::Exile);
     assert_eq!(
         runner.state().objects[&stolen_demon].controller,

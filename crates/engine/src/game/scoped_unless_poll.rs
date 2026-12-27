@@ -68,10 +68,16 @@ fn payment_is_deferred_selection(cost: &AbilityCost) -> bool {
     match cost {
         // CR 701.21a: the payer chooses which permanents to sacrifice.
         AbilityCost::Sacrifice(sacrifice) => match sacrifice.requirement {
-            SacrificeRequirement::Count { .. } | SacrificeRequirement::Aggregate { .. } => true,
-            // No unless-cost producer emits "sacrifice all"; the per-seat path
-            // fails it closed.
-            SacrificeRequirement::All => false,
+            SacrificeRequirement::ObjectCount {
+                bounds: crate::types::ability::CostObjectCount::Exactly { .. },
+            }
+            | SacrificeRequirement::Variable
+            | SacrificeRequirement::Aggregate { .. } => true,
+            // The per-seat path does not bind a minimum or a determined set.
+            SacrificeRequirement::ObjectCount {
+                bounds: crate::types::ability::CostObjectCount::AtLeast { .. },
+            }
+            | SacrificeRequirement::All => false,
         },
         // CR 701.9a + CR 701.9b: a chosen discard is a choice; a random one is
         // not (the game picks at payment time).
@@ -152,48 +158,85 @@ fn admits(ability: &ResolvedAbility) -> bool {
         && !chain_reads_payment_outcome(ability)
 }
 
+/// What opening an APNAP unless poll did.
+pub(crate) enum ScopedUnlessOpening {
+    /// The instruction is not one the poll supports; its other route owns it.
+    NotAdmitted,
+    /// The first seat that may pay is being asked.
+    Asked,
+    /// CR 118.12a + CR 614.17b: no seat may choose to pay, so nobody is asked:
+    /// this is the instruction for all of them, without its unless cost.
+    NoneMayPay(Box<ResolvedAbility>),
+}
+
 /// CR 101.4 + CR 118.12a: open the poll for `ability`, whose scope covers
-/// `players` in APNAP order. Returns false — leaving the per-seat route in
-/// charge — when the instruction is not one the poll supports.
+/// `players` in APNAP order.
 pub(crate) fn begin(
     state: &mut GameState,
     ability: &ResolvedAbility,
     players: &[PlayerId],
-) -> bool {
-    if !admits(ability) {
-        return false;
-    }
-    let Some((&first, rest)) = players.split_first() else {
-        return false;
+) -> ScopedUnlessOpening {
+    let Some(&first) = players.first().filter(|_| admits(ability)) else {
+        return ScopedUnlessOpening::NotAdmitted;
     };
-    let poll = Box::new(PendingPlayerScopeUnlessPunishment {
+    let mut poll = Box::new(PendingPlayerScopeUnlessPunishment {
+        terminal_report: None,
         ability: Box::new(ability.clone()),
         current_player: first,
-        remaining_players: rest.to_vec(),
+        remaining_players: players.to_vec(),
         declining_players: Vec::new(),
         payments: Vec::new(),
         current_picks: Vec::new(),
         trigger_event: state.current_trigger_event.clone(),
     });
-    state.waiting_for = seat_prompt(state, &poll, first);
+    let Some(prompt) = next_seat_prompt(state, &mut poll) else {
+        return ScopedUnlessOpening::NoneMayPay(instruction_for_decliners(&poll));
+    };
+    state.set_waiting_for(prompt);
     state.pending_player_scope_unless_punishment = Some(poll);
-    true
+    ScopedUnlessOpening::Asked
+}
+
+/// CR 101.4: move the poll to the next seat with a choice to make and build its
+/// prompt; `None` once every seat has answered.
+fn next_seat_prompt(
+    state: &mut GameState,
+    poll: &mut PendingPlayerScopeUnlessPunishment,
+) -> Option<WaitingFor> {
+    while !poll.remaining_players.is_empty() {
+        let next = poll.remaining_players.remove(0);
+        // CR 800.4f: a player who left the game makes no further choice.
+        if !crate::game::players::is_alive(state, next) {
+            continue;
+        }
+        poll.current_player = next;
+        if let Some(prompt) = seat_prompt(state, poll, next) {
+            return Some(prompt);
+        }
+        // CR 614.17b: a seat that can't choose to pay doesn't pay (CR 118.12a).
+        poll.declining_players.push(next);
+    }
+    None
 }
 
 /// CR 118.12a + CR 608.2c: `seat`'s own unless prompt, built by the same
-/// authority the per-seat route uses (a choice among costs first, CR 118.12a).
+/// authority the per-seat route uses (a choice among costs first, CR 118.12a),
+/// or `None` when `seat` may not choose to pay the cost at all (CR 614.17b).
+/// Takes `&mut GameState` because the prompt authority arms the spoken-payment
+/// instance when the prompt surfaces.
 fn seat_prompt(
-    state: &GameState,
+    state: &mut GameState,
     poll: &PendingPlayerScopeUnlessPunishment,
     seat: PlayerId,
-) -> WaitingFor {
+) -> Option<WaitingFor> {
     let bound = effects::bind_scoped_seat(&poll.ability, poll.ability.controller, seat);
     let modifier = bound
         .unless_pay
         .as_ref()
         .expect("an admitted poll keeps its unless cost");
     let (cost, repeat) = effects::resolved_unless_cost(state, &bound, &modifier.cost);
-    effects::unless_payment_prompt(state, &bound, seat, &[], cost, repeat)
+    crate::game::costs::unless_payment_is_choosable(state, seat, &cost, &bound)
+        .then(|| effects::unless_payment_prompt(state, &bound, seat, &[], cost, repeat))
 }
 
 /// Whether `player`'s prompt about `source_id` is the poll's live question.
@@ -221,7 +264,9 @@ pub(crate) fn answer(
         .pending_player_scope_unless_punishment
         .as_deref()
         .expect("the poll is live while its prompt is answered");
-    let pending_effect = effects::bind_scoped_seat(&poll.ability, poll.ability.controller, player);
+    let pending_effect = crate::types::game_state::PendingUnlessEffect::from(
+        effects::bind_scoped_seat(&poll.ability, poll.ability.controller, player),
+    );
     let trigger_event = poll.trigger_event.clone();
     // CR 614.17b: a player can't choose to pay a cost that includes an event
     // that can't happen.
@@ -249,7 +294,7 @@ pub(crate) fn answer(
         trigger_event.as_ref(),
     )? {
         UnlessSelectionPrep::Prompt(wf) => {
-            state.waiting_for = *wf;
+            state.set_waiting_for(*wf);
             Ok(state.waiting_for.clone())
         }
         UnlessSelectionPrep::ZeroDiscard => {
@@ -284,13 +329,13 @@ pub(crate) fn record_sacrifice_pick(
     chosen: ObjectId,
     permanents: Vec<ObjectId>,
     remaining: u32,
-    pending_effect: Box<ResolvedAbility>,
+    pending_effect: Box<crate::types::game_state::PendingUnlessEffect>,
     events: &mut Vec<GameEvent>,
 ) -> Result<WaitingFor, EngineError> {
     push_current_pick(state, chosen);
     if remaining > 1 {
         let eligible = permanents.into_iter().filter(|id| *id != chosen).collect();
-        state.waiting_for = WaitingFor::WardSacrificeChoice {
+        state.set_waiting_for(WaitingFor::WardSacrificeChoice {
             player,
             permanents: eligible,
             pending_effect,
@@ -300,7 +345,7 @@ pub(crate) fn record_sacrifice_pick(
                 .pending_player_scope_unless_punishment
                 .as_deref()
                 .and_then(|poll| poll.trigger_event.clone()),
-        };
+        });
         return Ok(state.waiting_for.clone());
     }
     let picks = take_current_picks(state);
@@ -328,7 +373,7 @@ pub(crate) fn record_discard_pick(
     chosen: ObjectId,
     remaining: u32,
     filter: Option<TargetFilter>,
-    pending_effect: Box<ResolvedAbility>,
+    pending_effect: Box<crate::types::game_state::PendingUnlessEffect>,
     events: &mut Vec<GameEvent>,
 ) -> Result<WaitingFor, EngineError> {
     push_current_pick(state, chosen);
@@ -348,13 +393,17 @@ pub(crate) fn record_discard_pick(
         .into_iter()
         .filter(|id| !picked.contains(id))
         .collect();
-        state.waiting_for = WaitingFor::WardDiscardChoice {
+        state.set_waiting_for(WaitingFor::WardDiscardChoice {
             player,
             cards,
             pending_effect,
             remaining: remaining - 1,
+            trigger_event: state
+                .pending_player_scope_unless_punishment
+                .as_ref()
+                .and_then(|poll| poll.trigger_event.clone()),
             filter,
-        };
+        });
         return Ok(state.waiting_for.clone());
     }
     let picks = take_current_picks(state);
@@ -403,7 +452,7 @@ fn commit_payment(
     advance(state, poll, events)
 }
 
-/// CR 101.4: ask the next seat still in the game, or settle once every seat
+/// CR 101.4: ask the next seat with a choice to make, or settle once every seat
 /// has answered.
 fn advance(
     state: &mut GameState,
@@ -411,14 +460,8 @@ fn advance(
     events: &mut Vec<GameEvent>,
 ) -> Result<WaitingFor, EngineError> {
     poll.current_picks.clear();
-    while !poll.remaining_players.is_empty() {
-        let next = poll.remaining_players.remove(0);
-        // CR 800.4a: a player who left the game makes no further choice.
-        if !crate::game::players::is_alive(state, next) {
-            continue;
-        }
-        poll.current_player = next;
-        state.waiting_for = seat_prompt(state, &poll, next);
+    if let Some(prompt) = next_seat_prompt(state, &mut poll) {
+        state.set_waiting_for(prompt);
         state.pending_player_scope_unless_punishment = Some(poll);
         return Ok(state.waiting_for.clone());
     }
@@ -470,6 +513,7 @@ fn settle(
     run_settlement(
         state,
         PlayerScopeUnlessSettlement {
+            terminal_report: poll.terminal_report,
             source_id: poll.ability.source_id,
             controller: poll.ability.controller,
             discards,
@@ -492,6 +536,7 @@ pub(crate) fn settle_token_unless_sacrifice(
     controller: PlayerId,
     sacrifices: Vec<(PlayerId, Vec<ObjectIncarnationRef>)>,
     tokens: Option<Box<ResolvedAbility>>,
+    terminal_report: Option<Box<crate::game::stack::DetachedUnlessReport>>,
     events: &mut Vec<GameEvent>,
 ) -> Result<WaitingFor, EngineError> {
     crate::game::engine_payment_choices::set_active_priority(state);
@@ -499,6 +544,7 @@ pub(crate) fn settle_token_unless_sacrifice(
     run_settlement(
         state,
         PlayerScopeUnlessSettlement {
+            terminal_report,
             source_id,
             controller,
             discards: Vec::new(),
@@ -551,6 +597,7 @@ fn run_settlement_steps(
     mut settlement: PlayerScopeUnlessSettlement,
     events: &mut Vec<GameEvent>,
 ) -> Result<WaitingFor, EngineError> {
+    let boundary = state.resolution_stack.capture_child_boundary();
     // CR 118.12 + CR 701.9a: each chosen discard is the payment of a cost, so
     // discard-level replacements (madness, CR 702.35a) apply and effect-caused
     // ones (Library of Leng) do not.
@@ -584,8 +631,10 @@ fn run_settlement_steps(
             state.pending_cost_move_resume = Some(
                 PendingCostMoveResume::PlayerScopeUnlessSettlement(Box::new(settlement)),
             );
-            state.waiting_for =
-                crate::game::replacement::replacement_choice_waiting_for(choice_player, state);
+            state.set_waiting_for(crate::game::replacement::replacement_choice_waiting_for(
+                choice_player,
+                state,
+            ));
             return Ok(state.waiting_for.clone());
         }
     }
@@ -629,6 +678,9 @@ fn run_settlement_steps(
                 if let Some(punishment) = settlement.punishment {
                     effects::prepend_to_pending_continuation(state, *punishment);
                 }
+                if let Some(report) = settlement.terminal_report {
+                    report.after_unless_instruction(state, boundary, events);
+                }
                 return Ok(state.waiting_for.clone());
             }
             effects::PendingPlayerScopeSacrificeOutcome::WaitingForNextChoice => {
@@ -642,6 +694,9 @@ fn run_settlement_steps(
     if let Some(punishment) = settlement.punishment.as_deref() {
         effects::resolve_ability_chain(state, punishment, events, 0)
             .map_err(|error| EngineError::InvalidAction(format!("{error:?}")))?;
+    }
+    if let Some(report) = settlement.terminal_report {
+        report.after_unless_instruction(state, boundary, events);
     }
     if matches!(state.waiting_for, WaitingFor::Priority { .. }) {
         crate::game::engine::resume_pending_continuation_if_priority(state, events)?;

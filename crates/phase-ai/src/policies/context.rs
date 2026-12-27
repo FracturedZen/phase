@@ -1,5 +1,7 @@
 use engine::ai_support::{AiDecisionContext, CandidateAction};
 use engine::game::ability_utils::modal_spell_mode_ability_refs;
+use engine::game::casting::can_pay_cost_after_auto_tap;
+use engine::game::effects::deal_damage::DivisionDamage;
 use engine::game::game_object::GameObject;
 use engine::game::players::is_opponent;
 use engine::game::targeting::find_legal_targets;
@@ -8,6 +10,7 @@ use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::game_state::{GameState, WaitingFor};
 use engine::types::identifiers::ObjectId;
+use engine::types::mana::ManaCost;
 use engine::types::player::PlayerId;
 
 use crate::ability_chain::AbilityWalk;
@@ -19,6 +22,8 @@ use crate::config::{AiConfig, PolicyPenalties};
 use crate::eval::{strategic_intent, StrategicIntent};
 #[cfg(test)]
 use engine::types::game_state::CastPaymentMode;
+
+use super::self_cost::BenefitAppraisal;
 
 /// Position of the node being scored within the current AI decision's search
 /// tree. `Root` is the node the AI will actually commit an action at
@@ -33,6 +38,63 @@ use engine::types::game_state::CastPaymentMode;
 pub enum SearchDepth {
     Root,
     Lookahead,
+}
+
+/// What every option of one sacrifice payment is judged against.
+#[derive(Clone, Copy)]
+pub(crate) struct SacrificePayment<'a> {
+    pub(crate) cheapest: &'a [ObjectId],
+    pub(crate) cheapest_price: f64,
+    pub(crate) appraisal: BenefitAppraisal,
+}
+
+/// Scratch space for one candidate sweep on an immutable board. Each dealer
+/// shares a single bounded forecast memo and prepared replacement index.
+pub struct PolicySweep<'a> {
+    pub(crate) state: &'a GameState,
+    pub(crate) decision: &'a AiDecisionContext,
+    pub(crate) stack: super::stack_awareness::StackForecast<'a>,
+    /// Filled by the first option of a sacrifice payment; one sweep is one
+    /// decision, so the rest reuse it.
+    pub(crate) sacrifice_payment: Option<SacrificePayment<'a>>,
+    dealers: std::collections::HashMap<ObjectId, DivisionDamage<'a>>,
+    /// Whether the spell being announced can be paid for at each total cost its
+    /// remaining targets would give it. One entry usually serves every target.
+    announced_costs: std::collections::BTreeMap<ManaCost, bool>,
+}
+
+impl<'a> PolicySweep<'a> {
+    pub(crate) fn new(state: &'a GameState, decision: &'a AiDecisionContext) -> Self {
+        Self {
+            state,
+            decision,
+            stack: super::stack_awareness::StackForecast::new(state),
+            sacrifice_payment: None,
+            dealers: Default::default(),
+            announced_costs: Default::default(),
+        }
+    }
+
+    /// CR 601.2h: whether `player` can pay `cost` for `spell`, the one spell being
+    /// announced in this sweep. The answer simulates tapping on a cloned state.
+    pub(super) fn can_pay_announced(
+        &mut self,
+        player: PlayerId,
+        spell: ObjectId,
+        cost: ManaCost,
+    ) -> bool {
+        let state = self.state;
+        *self
+            .announced_costs
+            .entry(cost)
+            .or_insert_with_key(|cost| can_pay_cost_after_auto_tap(state, player, spell, cost))
+    }
+
+    pub(super) fn damage(&mut self, dealer: ObjectId) -> &mut DivisionDamage<'a> {
+        self.dealers
+            .entry(dealer)
+            .or_insert_with(|| DivisionDamage::from_source(self.state, dealer))
+    }
 }
 
 pub struct PolicyContext<'a> {

@@ -684,6 +684,22 @@ describe("groupByName", () => {
     ];
     expect(groupByName(zeroVsAbsent, undefined, undefined, {}, false)).toHaveLength(1);
   });
+
+  it("separates phased-out copies from phased-in ones, but not by the phase-out cause", () => {
+    const objects = [
+      makeGameObject({ id: 1, name: "Grizzly Bears" }),
+      makeGameObject({ id: 2, name: "Grizzly Bears", phase_status: { status: "PhasedIn" } }),
+      makeGameObject({ id: 3, name: "Grizzly Bears", phase_status: { status: "PhasedOut", cause: "Directly" } }),
+      makeGameObject({ id: 4, name: "Grizzly Bears", phase_status: { status: "PhasedOut", cause: "Indirectly" } }),
+    ];
+
+    const groups = groupByName(objects, undefined, undefined, undefined, false);
+
+    // Absent and PhasedIn look the same; both PhasedOut causes look the same; the two looks split.
+    expect(groups).toHaveLength(2);
+    expect(groups.find((g) => g.count === 2)?.ids).toEqual([1, 2]);
+    expect(groups.find((g) => g.ids.includes(3))?.ids).toEqual([3, 4]);
+  });
 });
 
 describe("owner-printing battlefield identity", () => {
@@ -851,4 +867,22 @@ describe("owner-printing battlefield identity", () => {
       });
     }
   });
+});
+
+it("groups the same Eternal Witness printing by its canonical displayed finish when owner art is enabled", () => {
+  const row = { set_code: "cmm", collector_number: "286" };
+  const copies = [
+    row,
+    { ...row, finish: { foil: "surge" }, resolved_finish: "nonfoil" as const },
+    { ...row, finish: { foil: 7 }, resolved_finish: "nonfoil" as const },
+    { ...row, finish: { foil: "standard" }, resolved_finish: { foil: "standard" } as const },
+    { ...row, finish: { foil: "future-treatment" }, resolved_finish: { foil: "standard" } as const },
+  ].map((printing, index) => makeGameObject({
+    id: index + 1, name: "Eternal Witness",
+    printed_ref: { oracle_id: "30b24e8e-3b0e-4d8e-90f3-f66eb7c1858c", face_name: "Eternal Witness" },
+    printing,
+  }));
+  const ids = (enabled: boolean) => groupByName(copies, undefined, undefined, undefined, enabled).map((group) => group.ids);
+  expect(ids(true)).toEqual([[1, 2, 3], [4, 5]]);
+  expect(ids(false)).toEqual([copies.map(({ id }) => id)]);
 });
