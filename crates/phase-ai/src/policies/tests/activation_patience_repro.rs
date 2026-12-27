@@ -57,6 +57,7 @@ use engine::types::actions::GameAction;
 use engine::types::card::LayoutKind;
 use engine::types::card::LayoutKind::{Adventure, Omen, Prepare};
 use engine::types::card_type::{CardType, CoreType};
+use engine::types::format::FormatConfig;
 use engine::types::game_state::{DelayedTrigger, GameState, WaitingFor};
 use engine::types::identifiers::{CardId, ObjectId};
 use engine::types::mana::{ManaCost, ManaExpiry, ManaRestriction, ManaType, ManaUnit};
@@ -114,8 +115,8 @@ fn creature(
         .map(|text| parse_oracle_text(text, name, &[], &["Creature".to_string()], &[]).abilities);
     let obj = state.objects.get_mut(&id).unwrap();
     obj.card_types.core_types.push(CoreType::Creature);
-    obj.power = Some(power);
-    obj.toughness = Some(toughness);
+    obj.set_power(Some(power));
+    obj.set_toughness(Some(toughness));
     obj.summoning_sick = false;
     if let Some(abilities) = parsed {
         *Arc::make_mut(&mut obj.abilities) = abilities;
@@ -1644,17 +1645,16 @@ fn an_upkeep_own_library_change_is_not_held_while_the_draw_is_ahead() {
             "{1}, Sacrifice a creature: Look at the top two cards of target opponent's library, then exile one of them.",
             0,
             |ability| {
-                look_player(&ability.effect).is_some_and(names_an_opponent)
-                    && ability.sub_ability.as_ref().is_some_and(|sub| {
-                        matches!(
-                            *sub.effect,
-                            Effect::ChangeZone {
-                                origin: None,
-                                target: TargetFilter::ParentTarget,
-                                ..
-                            }
-                        )
-                    })
+                matches!(
+                    &*ability.effect,
+                    Effect::Dig {
+                        player,
+                        destination: Some(Zone::Exile),
+                        keep_count: Some(1),
+                        up_to: false,
+                        ..
+                    } if names_an_opponent(player)
+                ) && ability.sub_ability.is_none()
             },
             HOLD,
         ),
@@ -3335,4 +3335,50 @@ fn a_deferrable_ping_is_not_held_during_the_opponents_upkeep() {
          deferring only gives up a live response window"
     );
     assert_eq!(delta, 0.0);
+}
+
+/// CR 805.4a + CR 805.4b: a Two-Headed Giant team shares its upkeep and each member draws in the
+/// draw step, so the active player's teammate waits for that draw and the main phase as the
+/// active player does. A trigger of the active player's that opens the shared draw step stands
+/// the window down for the teammate too. In the opposing team's upkeep nothing is held.
+#[test]
+fn a_teammate_of_the_active_player_holds_through_the_shared_upkeep() {
+    let teammate = PlayerId(1);
+    let team_board = |active: PlayerId| {
+        let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 4242);
+        state.phase = Phase::Upkeep;
+        state.active_player = active;
+        state.priority_player = AI;
+        state.waiting_for = WaitingFor::Priority { player: AI };
+        let pinger = creature(
+            &mut state,
+            &mut Ids::new(),
+            AI,
+            "Prodigal Sorcerer",
+            1,
+            1,
+            Some("{T}: This creature deals 1 damage to any target."),
+        );
+        Board { state, pinger }
+    };
+
+    let mut board = team_board(teammate);
+    let (delta, reason) = score_and_reason(&verdict_for(&board));
+    assert_eq!(reason, "activation_patience_hold");
+    assert!(delta < 0.0, "got {delta}");
+
+    let dragon = add_trigger_permanent(
+        &mut board.state,
+        teammate,
+        "Avaricious Dragon",
+        AVARICIOUS_DRAGON,
+    );
+    assert_eq!(
+        only_trigger(&board.state, dragon).constraint,
+        Some(TriggerConstraint::OnlyDuringYourTurn),
+        "premise: the trigger is its controller's own"
+    );
+    assert_stands_down(&board, "the active teammate's own draw-step trigger");
+
+    assert_stands_down(&team_board(PlayerId(2)), "an opposing team's upkeep");
 }

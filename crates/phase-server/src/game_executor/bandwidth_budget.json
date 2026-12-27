@@ -10,52 +10,52 @@
     {
       "seat": 0,
       "updates": 187,
-      "json_bytes": 14184564,
-      "wire_bytes": 1196360
+      "json_bytes": 12601705,
+      "wire_bytes": 1051896
     },
     {
       "seat": 1,
       "updates": 187,
-      "json_bytes": 14347919,
-      "wire_bytes": 1218677
+      "json_bytes": 12695574,
+      "wire_bytes": 1070780
     },
     {
       "seat": 2,
       "updates": 187,
-      "json_bytes": 14268438,
-      "wire_bytes": 1202448
+      "json_bytes": 12650588,
+      "wire_bytes": 1058041
     },
     {
       "seat": 3,
       "updates": 187,
-      "json_bytes": 14402330,
-      "wire_bytes": 1208652
+      "json_bytes": 12788104,
+      "wire_bytes": 1063812
     }
   ],
   "codec_seats": [
     {
       "seat": 0,
       "updates": 187,
-      "json_bytes": 868013,
-      "wire_bytes": 260453
+      "json_bytes": 873772,
+      "wire_bytes": 281890
     },
     {
       "seat": 1,
       "updates": 187,
-      "json_bytes": 873605,
-      "wire_bytes": 263309
+      "json_bytes": 874434,
+      "wire_bytes": 285500
     },
     {
       "seat": 2,
       "updates": 187,
-      "json_bytes": 882957,
-      "wire_bytes": 263650
+      "json_bytes": 885839,
+      "wire_bytes": 285478
     },
     {
       "seat": 3,
       "updates": 187,
-      "json_bytes": 911308,
-      "wire_bytes": 266705
+      "json_bytes": 914577,
+      "wire_bytes": 288726
     }
   ]
 }

@@ -200,6 +200,7 @@ fn persisted_commander_save_keeps_its_commander_damage_threshold() {
 
 fn replay_header(format_config: FormatConfig, deck_data: Option<DeckList>) -> ReplayHeader {
     ReplayHeader {
+        accepted_registrations: None,
         format_config,
         match_config: MatchConfig::default(),
         player_count: 2,
@@ -398,7 +399,8 @@ fn record_legacy_game(
 }
 
 /// CR 903.12d: a Brawl deck is exactly 60 cards including its commander; Historic
-/// Brawl declares exactly 100.
+/// Brawl declares exactly 100. The replay also rebuilds the running damage count and
+/// the recorded loss.
 #[test]
 fn legacy_brawl_replay_reconstructs_its_commander_damage_loss() {
     let db = fixture_db();
@@ -437,6 +439,35 @@ fn legacy_brawl_replay_reconstructs_its_commander_damage_loss() {
             tally >= 21,
             "{label:?}: CR 704.6c: {tally} commander damage"
         );
+
+        let counted = live
+            .damage_tally
+            .get()
+            .as_ref()
+            .expect("the live game counted its damage");
+        assert!(
+            !counted.cards.is_empty(),
+            "{label:?}: the live game must hold a counted card"
+        );
+        assert_eq!(
+            state.damage_tally.get(),
+            live.damage_tally.get(),
+            "{label:?}"
+        );
+        assert_eq!(state.game_record.get(), live.game_record.get(), "{label:?}");
+        let departed = state
+            .game_record
+            .get()
+            .as_ref()
+            .expect("the replayed game recorded a result")
+            .departures
+            .iter()
+            .flat_map(|departure| departure.players.iter())
+            .find(|departed| departed.player == P1)
+            .expect("P1 left the replayed game");
+        let commander = departed.commander.as_ref().expect("P1 lost to a commander");
+        assert_eq!(commander.name.as_str(), "Red Hulk", "{label:?}");
+        assert_eq!(commander.controller, P0, "{label:?}");
 
         let mut current = load_replay(
             &with_header_threshold(&log, serde_json::Value::Null),

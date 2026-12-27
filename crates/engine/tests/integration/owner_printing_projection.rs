@@ -42,6 +42,7 @@ use engine::game::scenario_db::GameScenarioDbExt;
 use engine::game::specialize::SpecializeFaceMap;
 use engine::game::visibility::{
     filter_events_for_viewer, filter_state_for_unseated_viewer, filter_state_for_viewer,
+    HIDDEN_CARD_NAME,
 };
 use engine::game::zone_pipeline::{move_object_for_test, ZoneMoveRequest};
 use engine::game::zones::create_object;
@@ -172,8 +173,8 @@ impl Board {
         });
     }
 
-    /// Every serialized carrier a viewer receives, labelled: the filtered state, the client
-    /// wire (filtered state plus derived rows) and the filtered raw events. The unseated
+    /// Every carrier a viewer receives, labelled: the filtered state as kept in memory, the
+    /// client wire (filtered state plus derived rows) and the filtered raw events. The unseated
     /// audience has no event filter.
     fn forms(&self, viewer: Viewer) -> Vec<(String, Value)> {
         let raw = self.state();
@@ -183,19 +184,19 @@ impl Board {
                 let wire = ClientGameStateRef::wrap_filtered(raw, &filtered, Some(seat));
                 let wire = json(&wire);
                 let events = filter_events_for_viewer(&self.log, raw, seat);
-                (json(&filtered), wire, Some(json(&events)))
+                (in_memory(&filtered), wire, Some(json(&events)))
             }
             Viewer::Spectator => {
                 let filtered = filter_state_for_viewer(raw, SPECTATOR);
                 let wire = ClientGameStateRef::wrap_filtered(raw, &filtered, None);
                 let wire = json(&wire);
                 let events = filter_events_for_viewer(&self.log, raw, SPECTATOR);
-                (json(&filtered), wire, Some(json(&events)))
+                (in_memory(&filtered), wire, Some(json(&events)))
             }
             Viewer::Unseated => {
                 let filtered = filter_state_for_unseated_viewer(raw);
                 let wire = json(&ClientGameStateRef::wrap(raw, None));
-                (json(&filtered), wire, None)
+                (in_memory(&filtered), wire, None)
             }
         };
         let mut forms = vec![
@@ -232,11 +233,11 @@ impl Board {
     }
 
     /// The exposure rule on every form (authoritative ones included): a printing node exposes
-    /// its card's name. Also asserts the rule was exercised: every state and wire form held at
-    /// least one stamped printing, so a vacuous pass cannot hide a broken harness.
+    /// its card's name. Also asserts the rule was exercised: every state form held at least one
+    /// stamped printing, so a vacuous pass cannot hide a broken harness.
     fn assert_exposure_rule(&self, step: &str) {
         for (label, seen) in self.assert_follows_name(step) {
-            if label.ends_with("state") || label.ends_with("wire") {
+            if label.ends_with("state") {
                 assert!(seen > 0, "{step}: reach: {label} held no stamped printing");
             }
         }
@@ -276,6 +277,12 @@ impl Board {
 
 fn json<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).expect("carrier serializes")
+}
+
+fn in_memory(projection: &GameState) -> Value {
+    projection
+        .to_value_with_client_unread_journals()
+        .expect("projection serializes")
 }
 
 /// Number of nodes whose `set_code` is `set_code`.
@@ -848,6 +855,16 @@ fn lki_and_side_tables_follow_the_name() {
     assert!(paid_snapshots[0]["lki"].get("printing").is_none());
     assert_eq!(paid_snapshots[1]["lki"]["name"], "Public Forest");
     assert!(paid_snapshots[1]["lki"].get("printing").is_none());
+    for (label, wire) in p1.iter().filter(|(label, _)| label.ends_with("wire")) {
+        assert!(wire["state"].get("objects").is_some());
+        for key in [
+            "attacker_declarations_this_turn",
+            "zone_changes_this_turn",
+            "lki_cache",
+        ] {
+            assert!(wire["state"].get(key).is_none(), "{label} omits {key}");
+        }
+    }
     let declared = records_of(state_form, "attacker_declarations_this_turn", attacker);
     assert_eq!(declared.len(), 1);
     assert_eq!(declared[0]["lki"]["name"], HIDDEN);
@@ -1073,11 +1090,17 @@ fn stack_row_of_a_face_down_cast_has_no_printing_and_ignores_cached_lki() {
             "{viewer:?}: no printing from the cached earlier incarnation: {row}"
         );
     }
-    // The opponent's filtered cache still holds the earlier incarnation's name (parity); it
-    // carries no printing.
+    // CR 708.5: the opponent can't look at the face-down spell, so its filtered cache drops
+    // the earlier incarnation's last-known information under the same id. The controller's
+    // view keeps it.
     let p1 = filter_state_for_viewer(board.state(), P1);
-    assert!(json(&p1.lki_cache[&trap]).get("printing").is_none());
-    assert_eq!(p1.lki_cache[&trap].name, MORPH_NAME);
+    assert!(
+        !p1.lki_cache.contains_key(&trap),
+        "the opponent's cache must not name the face-down spell"
+    );
+    let p0_view = filter_state_for_viewer(board.state(), P0);
+    assert_eq!(p0_view.lki_cache[&trap].name, MORPH_NAME);
+    assert!(json(&p0_view.lki_cache[&trap]).get("printing").is_none());
     board.assert_exposure_rule("face-down cast row");
 }
 
@@ -1120,6 +1143,7 @@ fn triggered_stack_rows_follow_their_latched_authority() {
                 description: None,
                 source_name: name.to_string(),
                 subject_match_count: None,
+                damage_total: None,
                 die_result: None,
                 provenance: None,
             },
@@ -2033,7 +2057,7 @@ fn face_down_cast_conceals_the_printing_through_turn_up_and_departure() {
     board.assert_nowhere("BEAST", "resolved face down");
     board.act(GameAction::TurnFaceUp {
         object_id: morph,
-        x: 0,
+        x: Some(0),
     });
     let object = &board.state().objects[&morph];
     assert!(!object.face_down, "reach: turned face up");
@@ -2087,6 +2111,66 @@ fn cancelled_face_down_cast_returns_the_card_to_hand_without_resurrecting_a_prin
     );
     assert_eq!(base_set_code(board.state(), morph), None);
     board.assert_nowhere("CNCL", "after the cancel");
+}
+
+/// CR 702.37a + CR 708.2 + CR 733.1: a face-down cast cancelled during mana payment reports
+/// `SpellCastCancelled` once to the caster, the opponent and a spectator, and the event does not
+/// show the opponent or spectator which card it was. The cast is driven only through the
+/// public `CastSpell` and `ChooseAlternativeCast` actions with manual payment.
+#[test]
+fn cancelled_face_down_cast_reports_once_and_keeps_the_card_hidden() {
+    let mut s = scenario();
+    let morph = add_morph(&mut s, P0);
+    let mut board = Board::new(s);
+    fund(&mut board, P0, 5);
+    // Glacial Stalker's printed {5}{U} stays affordable, so the face-down {3} is a choice.
+    fund_unit(&mut board, P0, ManaType::Blue);
+    cast(&mut board, morph, CastPaymentMode::Manual);
+    board.act(GameAction::ChooseAlternativeCast {
+        choice: AlternativeCastDecision::Alternative,
+    });
+    assert!(
+        matches!(board.state().waiting_for, WaitingFor::ManaPayment { .. }),
+        "reach: the cast waits at mana payment, got {:?}",
+        board.state().waiting_for
+    );
+    assert!(
+        board.state().objects[&morph].face_down,
+        "reach: the announced cast is face down"
+    );
+
+    let before = board.log.len();
+    board.act(GameAction::CancelCast);
+    let cancel_events = board.log[before..].to_vec();
+    assert_eq!(board.state().objects[&morph].zone, Zone::Hand);
+
+    let expected = GameEvent::SpellCastCancelled {
+        player_id: P0,
+        object_id: morph,
+        returned_to: Some(Zone::Hand),
+    };
+    for viewer in [P0, P1, SPECTATOR] {
+        let events = filter_events_for_viewer(&cancel_events, board.state(), viewer);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, GameEvent::SpellCastCancelled { .. }))
+                .collect::<Vec<_>>(),
+            vec![&expected],
+            "viewer {viewer:?} receives the cancellation exactly once"
+        );
+    }
+    for viewer in [P1, SPECTATOR] {
+        let state = filter_state_for_viewer(board.state(), viewer);
+        let hidden = state
+            .objects
+            .get(&morph)
+            .expect("the projection keeps the hidden card slot");
+        assert_eq!(
+            hidden.name, HIDDEN_CARD_NAME,
+            "viewer {viewer:?} must not learn the card's identity"
+        );
+    }
 }
 
 /// The printing `tag` is held by the owner's forms (the authoritative state and the owner's

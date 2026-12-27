@@ -45,7 +45,7 @@ function stubBracketOutcome(outcome: BracketEstimateOutcome): void {
 }
 
 vi.mock("../feedService", () => ({
-  feedDeckToParsedDeck: vi.fn((deck: { main: ParsedDeck["main"]; sideboard?: ParsedDeck["sideboard"]; commander?: string[] }) => ({
+  feedDeckToParsedDeck: vi.fn((deck: { main: ParsedDeck["main"]; sideboard?: ParsedDeck["sideboard"]; commander?: ParsedDeck["commander"] }) => ({
     main: deck.main,
     sideboard: deck.sideboard ?? [],
     commander: deck.commander,
@@ -829,6 +829,22 @@ describe("combo declarations", () => {
       bracket_tier: null,
       combo_declaration: EARLY_COMBO,
     });
+  });
+
+  it("submits a null tier for an estimated bracket-5 deck, which the cEDH launch gate refuses", () => {
+    const estimated: AiDeckCandidate = {
+      ...makeCandidate("EstimatedB5", 5),
+      declaredBracket: null,
+      comboDeclaration: { kind: "undeclared" },
+    };
+    const declared: AiDeckCandidate = { ...estimated, declaredBracket: 5 };
+
+    // The seat sends the declared tag, never the filter bracket: the
+    // estimated deck reaches the engine undeclared and plays at its own
+    // estimate, while only the declared deck carries the Cedh tier the
+    // `validate_cedh_bracket` gate accepts.
+    expect(candidateDeclarations(estimated).bracket_tier).toBeNull();
+    expect(candidateDeclarations(declared).bracket_tier).toBe("cedh");
   });
 
   it("submits a candidate's own deck with that candidate's declarations, not a neighbour's", async () => {

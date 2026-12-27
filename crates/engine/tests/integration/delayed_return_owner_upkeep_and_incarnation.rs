@@ -20,6 +20,10 @@
 //!     Untap that creature. It gains haste until end of turn. (It can attack and
 //!     {T} this turn.)"
 //!   * Cremate — "Exile target card from a graveyard.\nDraw a card."
+//!   * Luminous Broodmoth — "Flying\nWhenever a creature you control without
+//!     flying dies, return it to the battlefield under its owner's control with a
+//!     flying counter on it."
+//!   * Raise the Alarm — "Create two 1/1 white Soldier creature tokens."
 //!   * Noxious Revival — "({G/P} can be paid with either {G} or 2 life.)\nPut
 //!     target card from a graveyard on top of its owner's library."
 //!   * Thought Scour — "Target player mills two cards.\nDraw a card."
@@ -45,16 +49,20 @@
 //!     target; the merged permanent has every component's abilities.
 //!   * CR 730.3 / CR 730.3c: a merged permanent that leaves becomes several
 //!     objects; an effect that finds the new object finds all of them.
+//!   * CR 704.5d: a token in a zone other than the battlefield ceases to exist.
 
 use engine::database::card_db::CardDatabase;
 use engine::game::game_object::ObjectIncarnationRefExt;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::ability::{DelayedTriggerCondition, TargetRef};
 use engine::types::actions::{AlternativeCastDecision, GameAction};
+use engine::types::counter::CounterType;
 use engine::types::events::GameEvent;
 use engine::types::game_state::{CastingVariant, DelayedTrigger, WaitingFor};
 use engine::types::identifiers::{ObjectId, ObjectIncarnationRef};
+use engine::types::keywords::KeywordKind;
 use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
@@ -242,8 +250,14 @@ fn merged_board(extra: impl FnOnce(&mut GameScenario)) -> (GameRunner, ObjectId,
         "reach-guard: the Oracle-built Phytotitan keeps its dies trigger through the rehydrate"
     );
     mutate_gemrazer_under(&mut runner, gemrazer, phytotitan);
-    assert_eq!(runner.state().objects[&phytotitan].power, Some(7));
-    assert_eq!(runner.state().objects[&phytotitan].toughness, Some(2));
+    assert_eq!(
+        runner.state().objects[&phytotitan].power(Reader::Outside),
+        Some(7)
+    );
+    assert_eq!(
+        runner.state().objects[&phytotitan].toughness(Reader::Outside),
+        Some(2)
+    );
     (runner, phytotitan, gemrazer, spells)
 }
 
@@ -892,12 +906,22 @@ fn together_forever_returns_a_merged_component_after_cremate_exiles_the_survivor
 }
 
 #[test]
-fn together_forever_does_not_open_a_merged_death_to_scarblades_malice() {
+fn together_forever_merged_death_fires_scarblades_malice_once() {
     together_forever_merged_death(true);
 }
 
+fn assert_returned_with_one_flying_counter(runner: &GameRunner, id: ObjectId) {
+    assert_eq!(zone(runner, id), Zone::Battlefield);
+    assert_eq!(
+        runner.state().objects[&id]
+            .counters(Reader::Outside)
+            .get(&CounterType::Keyword(KeywordKind::Flying)),
+        Some(&1)
+    );
+}
+
 #[test]
-fn broodmoth_trigger_stays_on_stack_after_cremate_exiles_the_merged_host() {
+fn broodmoth_returns_the_merged_component_after_cremate_exiles_the_host() {
     let db = CardDatabase::from_integration_fixture_typing_faces_on_read()
         .expect("integration card fixture must load");
     let mut scenario = GameScenario::new();
@@ -909,14 +933,11 @@ fn broodmoth_trigger_stays_on_stack_after_cremate_exiles_the_merged_host() {
             .collect(),
     );
     let broodmoth = scenario.add_real_card(P0, "Luminous Broodmoth", Zone::Battlefield, &db);
-    let host = scenario
-        .add_creature(P0, "Mutate host", 2, 2)
-        .with_subtypes(vec!["Beast"])
-        .id();
+    let host = scenario.add_real_card(P0, "Grizzly Bears", Zone::Battlefield, &db);
     let gemrazer = scenario.add_real_card(P0, "Gemrazer", Zone::Hand, &db);
     let murder = add_free_spell(&mut scenario, P0, "Murder", "Destroy target creature.");
     let cremate = add_free_spell(&mut scenario, P0, "Cremate", CREMATE);
-    scenario.add_card_to_library_top(P0, "Cremate draw");
+    scenario.add_real_card(P0, "Grizzly Bears", Zone::Library, &db);
     let mut runner = scenario.build();
     engine::game::rehydrate_game_from_card_db(runner.state_mut(), &db);
     mutate_gemrazer_under(&mut runner, gemrazer, host);
@@ -939,8 +960,51 @@ fn broodmoth_trigger_stays_on_stack_after_cremate_exiles_the_merged_host() {
         WaitingFor::Priority { .. }
     ));
     assert_eq!(zone(&runner, host), Zone::Exile);
+    assert_returned_with_one_flying_counter(&runner, gemrazer);
+}
 
-    // The merged-component return is tracked upstream in phase-rs/phase#11378.
+#[test]
+fn broodmoth_returns_the_card_under_a_merged_token() {
+    let db = CardDatabase::from_integration_fixture_typing_faces_on_read()
+        .expect("integration card fixture must load");
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    // Raise the Alarm costs {1}{W}; Gemrazer's mutate cost is {1}{G}{G}.
+    scenario.with_mana_pool(
+        P0,
+        [ManaType::White]
+            .into_iter()
+            .chain([ManaType::Green; 4])
+            .map(|color| ManaUnit::new(color, ObjectId(0), false, vec![]))
+            .collect(),
+    );
+    scenario.add_real_card(P0, "Luminous Broodmoth", Zone::Battlefield, &db);
+    let alarm = scenario.add_real_card(P0, "Raise the Alarm", Zone::Hand, &db);
+    let gemrazer = scenario.add_real_card(P0, "Gemrazer", Zone::Hand, &db);
+    let murder = add_free_spell(&mut scenario, P0, "Murder", "Destroy target creature.");
+    let mut runner = scenario.build();
+    engine::game::rehydrate_game_from_card_db(runner.state_mut(), &db);
+    let before = runner.state().battlefield.clone();
+    runner.cast(alarm).resolve();
+    let token = *runner
+        .state()
+        .battlefield
+        .iter()
+        .find(|id| !before.contains(id))
+        .expect("Raise the Alarm creates a Soldier token");
+    mutate_gemrazer_under(&mut runner, gemrazer, token);
+    assert_eq!(
+        runner.state().objects[&token].merged_components,
+        vec![token, gemrazer]
+    );
+
+    cast_and_resolve_all(&mut runner, murder, TargetRef::Object(token));
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::Priority { .. }
+    ));
+    assert!(!runner.state().objects.contains_key(&token));
+    assert_returned_with_one_flying_counter(&runner, gemrazer);
 }
 
 #[test]
@@ -1250,6 +1314,63 @@ fn automatic_mana_payment_fires_death_frenzy_once_for_a_merged_death() {
     ));
 }
 
+/// CR 603.7b + CR 730.3: the merged permanent has one departure, offered to
+/// Death Frenzy's unpinned duration watcher before closing its occurrence.
+#[test]
+fn murdering_a_merged_creature_fires_death_frenzy_once() {
+    let db = CardDatabase::from_integration_fixture_typing_faces_on_read().unwrap();
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.with_mana_pool(
+        P0,
+        [ManaType::Green; 7]
+            .into_iter()
+            .chain([ManaType::Black; 2])
+            .map(|color| ManaUnit::new(color, ObjectId(0), false, vec![]))
+            .collect(),
+    );
+    let host = scenario
+        .add_creature(P0, "Grizzly Bears", 2, 2)
+        .with_subtypes(vec!["Beast"])
+        .id();
+    scenario.with_counter(host, engine::types::counter::CounterType::Plus1Plus1, 2);
+    let gemrazer = scenario.add_real_card(P0, "Gemrazer", Zone::Hand, &db);
+    let frenzy = scenario.add_real_card(P0, "Death Frenzy", Zone::Hand, &db);
+    let murder = add_free_spell(&mut scenario, P0, "Murder", "Destroy target creature.");
+    let mut runner = scenario.build();
+    engine::game::rehydrate_game_from_card_db(runner.state_mut(), &db);
+    mutate_gemrazer_under(&mut runner, gemrazer, host);
+    runner.cast(frenzy).resolve();
+    assert_eq!(
+        only_delayed(&runner)
+            .ability
+            .context
+            .delayed_watch_incarnation,
+        None
+    );
+    let life = runner.state().players[0].life;
+    runner.cast(murder).target_object(host).commit();
+    runner.act(GameAction::PassPriority).unwrap();
+    runner.act(GameAction::PassPriority).unwrap();
+    assert_eq!(zone(&runner, host), Zone::Graveyard);
+    assert_eq!(zone(&runner, gemrazer), Zone::Graveyard);
+    assert_eq!(
+        runner
+            .state()
+            .stack
+            .iter()
+            .filter(|entry| entry.source_id == frenzy)
+            .count(),
+        1
+    );
+    runner.advance_until_stack_empty();
+    assert_eq!(runner.state().players[0].life, life + 1);
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::Priority { .. }
+    ));
+}
+
 #[test]
 fn rootless_mana_payment_preserves_suppression_of_a_merged_death() {
     let db = CardDatabase::from_integration_fixture_typing_faces_on_read()
@@ -1420,23 +1541,30 @@ fn together_forever_merged_death(with_scarblades_malice: bool) {
         Some(watched),
         "the firing must see the watched departure"
     );
+    if matches!(runner.state().waiting_for, WaitingFor::OrderTriggers { .. }) {
+        engine::game::triggers::drain_order_triggers_with_identity(runner.state_mut());
+    }
     if let Some(spell) = scarblades_malice {
         assert!(
             runner
                 .state()
-                .delayed_triggers
+                .stack
                 .iter()
-                .any(|delayed| delayed.source_id == spell),
-            "the legacy watcher must remain installed, as it did before the merged-death handoff"
+                .any(|entry| entry.source_id == spell),
+            "Scarblade's Malice's trigger is on the stack"
         );
     }
     assert_eq!(
         runner.state().stack.len(),
-        1,
-        "death leaves the return on the stack; waiting for {:?}",
+        1 + usize::from(scarblades_malice.is_some()),
+        "death leaves every collected trigger on the stack; waiting for {:?}",
         runner.state().waiting_for
     );
-    assert_eq!(runner.state().stack[0].source_id, watcher);
+    assert!(runner
+        .state()
+        .stack
+        .iter()
+        .any(|entry| entry.source_id == watcher));
 
     cast_and_resolve_only(&mut runner, cremate, TargetRef::Object(host));
     assert_eq!(zone(&runner, host), Zone::Exile);
@@ -1446,15 +1574,25 @@ fn together_forever_merged_death(with_scarblades_malice: bool) {
     // CR 400.7e + CR 730.3c + CR 609.3: each still-findable arrival returns.
     assert_eq!(zone(&runner, host), Zone::Exile);
     assert!(runner.state().players[0].hand.contains(&gemrazer));
-    assert!(!runner.state().battlefield.iter().any(|id| {
-        let object = &runner.state().objects[id];
-        object.is_token
-            && object
-                .card_types
-                .subtypes
-                .iter()
-                .any(|subtype| subtype == "Elf")
-    }));
+    let elves = runner
+        .state()
+        .battlefield
+        .iter()
+        .filter(|id| {
+            let object = &runner.state().objects[id];
+            object.is_token
+                && object
+                    .card_types
+                    .subtypes
+                    .iter()
+                    .any(|subtype| subtype == "Elf")
+        })
+        .count();
+    assert_eq!(
+        elves,
+        usize::from(scarblades_malice.is_some()),
+        "the unpinned watcher fires once for the merged death"
+    );
     assert!(runner.state().stack.is_empty());
     assert!(matches!(
         runner.state().waiting_for,

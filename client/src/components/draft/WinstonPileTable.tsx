@@ -113,7 +113,7 @@
  * surface's own stored value.
  */
 
-import { useRef, useState, type PointerEvent } from "react";
+import { useId, useRef, useState, type PointerEvent } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ResponsiveDraftLayout } from "./workspace/workspacePreferences";
@@ -135,6 +135,8 @@ import {
   DRAFT_WORKSPACE_PILE_SCALE_STEP,
   repairDraftWorkspacePileScale,
 } from "./workspace/workspacePreferences";
+import { CardFoilImage } from "../animation/cardVfx/CardFoilOverlay";
+import { CardSupportBadge } from "./CardSupportBadge";
 import { useDraftCardFace } from "./DraftCardFace.tsx";
 
 /**
@@ -286,8 +288,11 @@ function RevealedCard({
   lifted: boolean;
   onLiftChange: (next: boolean) => void;
 }) {
+  const supportBadgeId = useId();
   const sourcePrinting = { setCode: card.set_code, collectorNumber: card.collector_number };
-  const { src, isLoading, displayName } = useDraftCardFace(card.name, sourcePrinting);
+  const { src, isLoading, displayName, ownerFace, advanceFailedSource } = useDraftCardFace(
+    card.name, sourcePrinting, card.printing,
+  );
   // A covered card shows one strip of itself, so hovering over that strip or
   // tabbing to the card has to raise it out of the stack. A `z-index` lift and
   // not a transform, because off desktop `[data-winston-pile-list]` takes
@@ -364,10 +369,12 @@ function RevealedCard({
       // behaviour this repo cannot observe. `shrink-0` is for
       // `ForcedDrawNotice`, whose parent is a flex row; in the block stack it
       // is inert.
-      className={`relative shrink-0 max-w-full overflow-hidden rounded-md ring-1 ring-white/15 focus-visible:outline focus-visible:outline-2 focus-visible:outline-amber-300/70 ${
-        lifted ? "z-10" : ""
-      }`}
+      className={`relative shrink-0 max-w-full ${lifted ? "z-10" : ""}`}
       style={{ width, aspectRatio: CARD_ASPECT, marginTop: stackMarginTop(stackIndex, spread) }}
+    >
+      <div
+        data-winston-card-lift={card.instance_id}
+        className="h-full w-full overflow-hidden rounded-md ring-1 ring-white/15 focus-visible:outline focus-visible:outline-2 focus-visible:outline-amber-300/70"
       // Keyboard parity with the decision buttons below, which are real
       // `<button>`s: a player who tabs to Take must be able to reach what they
       // are taking. `role="button"` and the Enter/Space handler below are for
@@ -395,6 +402,7 @@ function RevealedCard({
       role="button"
       tabIndex={0}
       aria-label={card.name}
+      aria-describedby={supportBadgeId}
       aria-pressed={lifted}
       onKeyDown={(event) => {
         if (event.key !== "Enter" && event.key !== " ") return;
@@ -471,8 +479,18 @@ function RevealedCard({
           {card.name}
         </span>
       ) : (
-        <img src={src} alt={displayName} draggable={false} className="h-full w-full object-contain" />
+        <CardFoilImage
+          key={src}
+          src={src}
+          ownerFace={ownerFace}
+          alt={displayName}
+          draggable={false}
+          onError={() => advanceFailedSource?.(src)}
+          className="h-full w-full object-contain"
+        />
       )}
+      </div>
+      <CardSupportBadge cardName={card.name} id={supportBadgeId} />
     </div>
   );
 }

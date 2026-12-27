@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use crate::game::ability_utils::build_resolved_from_def;
 use crate::game::players;
 use crate::types::ability::{
-    AbilityDefinition, ChooseOneOfKind, Effect, EffectError, EffectKind, ResolvedAbility,
-    TargetFilter, TargetRef,
+    AbilityDefinition, ChooseOneOfKind, Effect, EffectError, EffectKind, ParentTargetMissingReason,
+    ResolvedAbility, TargetFilter, TargetRef,
 };
 use crate::types::events::GameEvent;
 use crate::types::game_state::{
@@ -14,20 +14,39 @@ use crate::types::identifiers::ObjectId;
 use crate::types::player::PlayerId;
 use crate::types::proposed_event::AppliedReplacementKey;
 
-/// CR 701.55a-b + CR 608.2d: Prompt the instructed player to choose one
-/// branch at resolution. The branch itself is not pre-validated for
-/// possibility; the chosen instructions perform as much as possible.
+/// Prompts the instructed player to choose one branch at resolution.
+/// CR 608.2d: Ordinary choices exclude impossible options. This resolver
+/// checks source availability for hand-or-top reveals.
+/// CR 701.55a-b: Villainous choices may include impossible options.
 pub fn resolve(
     state: &mut GameState,
     ability: &ResolvedAbility,
     events: &mut Vec<GameEvent>,
 ) -> Result<(), EffectError> {
-    let (chooser, branches) = match &ability.effect {
+    let (chooser, mut branches) = match &ability.effect {
         Effect::ChooseOneOf {
             chooser, branches, ..
         } => (chooser, branches.clone()),
         _ => return Err(EffectError::MissingParam("ChooseOneOf".to_string())),
     };
+
+    // CR 608.2d: an empty zone can't supply the card. Whether the card then
+    // meets a later condition doesn't make the reveal impossible.
+    if crate::types::ability::is_hand_or_top_reveal(&ability.effect) {
+        let hand = &state.players[ability.controller.0 as usize].hand;
+        let library = state.library_of(ability.controller);
+        branches.retain(|branch| match *branch.effect {
+            Effect::RevealTop { .. } => !library.is_empty(),
+            Effect::ChooseFromZone { .. } => !hand.is_empty(),
+            _ => true,
+        });
+        if branches.is_empty() {
+            // CR 608.2c: nothing was revealed, so the next instruction must not
+            // read an earlier target or reveal instead.
+            super::publish_reveal_result(state, Vec::new());
+            state.last_parent_target_missing_reason = Some(ParentTargetMissingReason::Dig);
+        }
+    }
 
     if branches.is_empty() {
         events.push(GameEvent::EffectResolved {
@@ -51,6 +70,8 @@ pub fn resolve(
     // context ONCE at prompt time — the pause below destroys
     // resolution-scoped context, and at branch time the event is already None.
     let trigger_context = ResolvingTriggerContext::capture(state);
+    let mut context = ability.context.clone();
+    context.branch_instruction_card_type = ability.instruction_card_type;
     prompt_next(
         state,
         PromptRequest {
@@ -58,7 +79,7 @@ pub fn resolve(
             source_id: ability.source_id,
             branches,
             parent_occurrences: ParentTargetOccurrences::of(ability),
-            context: ability.context.clone(),
+            context,
             continuation: ability.sub_ability.clone(),
             replacement_applied: ability.replacement_applied.clone(),
             players,
@@ -103,7 +124,7 @@ pub(crate) fn prompt_next(state: &mut GameState, request: PromptRequest) {
     };
     players.remove(0);
     let branch_descriptions = branch_descriptions(&branches);
-    state.waiting_for = WaitingFor::ChooseOneOfBranch {
+    state.set_waiting_for(WaitingFor::ChooseOneOfBranch {
         player,
         controller,
         source_id,
@@ -119,7 +140,7 @@ pub(crate) fn prompt_next(state: &mut GameState, request: PromptRequest) {
         // `resume_pending` at priority time, where a fresh capture returns
         // None and would discard the carry).
         trigger_context,
-    };
+    });
     // `priority_player` routing to the chooser is owned by the centralized
     // post-apply sync (`public_state::sync_priority_player_from_waiting_for`),
     // which maps `WaitingFor::ChooseOneOfBranch { player, .. }` through
@@ -213,6 +234,10 @@ pub(crate) fn resolve_branch(
 
     let mut resolved = build_resolved_from_def(branch, source_id, controller);
     resolved.context = context;
+    let instruction_card_type = resolved.context.branch_instruction_card_type.take();
+    if resolved.instruction_card_type.is_some() {
+        resolved.instruction_card_type = instruction_card_type.or(resolved.instruction_card_type);
+    }
     // CR 400.7: the branch inherits the parent's OCCURRENCES, pins included.
     // CR 608.2d: a branch that makes its own resolution-time choice ("they
     // shuffle another creature they own into their library") is not bound by

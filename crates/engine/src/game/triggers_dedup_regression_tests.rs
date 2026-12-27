@@ -1,4 +1,5 @@
 use super::*;
+use crate::game::object_reads::Reader;
 use crate::game::zones::create_object;
 use crate::types::ability::AttackRelationReading;
 use crate::types::ability::{
@@ -50,10 +51,10 @@ fn make_creature(
     let obj = state.objects.get_mut(&id).unwrap();
     obj.card_types.core_types.push(CoreType::Creature);
     obj.base_card_types = obj.card_types.clone();
-    obj.base_power = Some(power);
-    obj.base_toughness = Some(toughness);
-    obj.power = Some(power);
-    obj.toughness = Some(toughness);
+    obj.set_copiable_base_power(Some(power));
+    obj.set_copiable_base_toughness(Some(toughness));
+    obj.set_power(Some(power));
+    obj.set_toughness(Some(toughness));
     id
 }
 
@@ -194,7 +195,7 @@ fn singleton_attack_events_retain_duplicate_declaration_records() {
     let attacker = make_creature(&mut state, PlayerId(0), "Attacker", 2, 2);
     let first = state.objects[&attacker].snapshot_for_attack_declaration(attacker);
     let mut second = first.clone();
-    second.lki.power = Some(4);
+    second.lki.power = (Some(4)).into();
 
     let events = singleton_attack_events(
         PlayerId(1),
@@ -215,7 +216,7 @@ fn singleton_attack_events_retain_duplicate_declaration_records() {
     assert_eq!(
         declaration_records
             .iter()
-            .map(|record| record.lki.power)
+            .map(|record| record.lki.power.read(Reader::Outside))
             .collect::<Vec<_>>(),
         vec![Some(2), Some(4)],
         "record-level filtering must not deduplicate declarations by object id"
@@ -248,6 +249,7 @@ fn spell_cast_observer_fires_once_per_event() {
         cast_mana_value: None,
         cast_mana_spent: None,
         cast_incarnation: None,
+        linked_exile: Vec::new(),
     };
 
     process_triggers(&mut state, &[event]);
@@ -307,12 +309,14 @@ fn ezio_combat_damage_trigger_does_not_fire_when_damaged_player_above_10() {
 
     // Synthesize the combat damage event Ezio observes.
     let event = GameEvent::DamageDealt {
+        damage_batch_id: Default::default(),
         source_id: ezio,
         target: TargetRef::Player(PlayerId(1)),
         amount: 4,
         is_combat: true,
         excess: 0,
         source_incarnation: None,
+        target_incarnation: None,
     };
     process_triggers(&mut state, &[event]);
 
@@ -391,12 +395,14 @@ fn ezio_combat_damage_trigger_fires_when_damaged_player_at_or_below_10() {
     state.trigger_index.add(ezio, &defs, false);
 
     let event = GameEvent::DamageDealt {
+        damage_batch_id: Default::default(),
         source_id: ezio,
         target: TargetRef::Player(PlayerId(1)),
         amount: 4,
         is_combat: true,
         excess: 0,
         source_incarnation: None,
+        target_incarnation: None,
     };
     process_triggers(&mut state, &[event]);
     super::drain_order_triggers_with_identity(&mut state);
@@ -461,12 +467,14 @@ fn ezio_verbatim_oracle_text_does_not_eliminate_damaged_player_above_10_life() {
     state.trigger_index.add(ezio, &defs, false);
 
     let event = GameEvent::DamageDealt {
+        damage_batch_id: Default::default(),
         source_id: ezio,
         target: TargetRef::Player(PlayerId(1)),
         amount: 4,
         is_combat: true,
         excess: 0,
         source_incarnation: None,
+        target_incarnation: None,
     };
     process_triggers(&mut state, &[event]);
     super::drain_order_triggers_with_identity(&mut state);
@@ -581,12 +589,14 @@ fn ezio_verbatim_oracle_text_eliminates_damaged_player_when_optional_paid() {
     state.trigger_index.add(ezio, &defs, false);
 
     let event = GameEvent::DamageDealt {
+        damage_batch_id: Default::default(),
         source_id: ezio,
         target: TargetRef::Player(PlayerId(1)),
         amount: 4,
         is_combat: true,
         excess: 0,
         source_incarnation: None,
+        target_incarnation: None,
     };
     process_triggers(&mut state, &[event]);
     super::drain_order_triggers_with_identity(&mut state);
@@ -695,12 +705,14 @@ fn vanilla_creature_combat_damage_does_not_seed_freerunning_ledger() {
     );
 
     let event = GameEvent::DamageDealt {
+        damage_batch_id: Default::default(),
         source_id: vanilla,
         target: TargetRef::Player(PlayerId(1)),
         amount: 2,
         is_combat: true,
         excess: 0,
         source_incarnation: None,
+        target_incarnation: None,
     };
     process_triggers(&mut state, &[event]);
 
@@ -746,12 +758,14 @@ fn assassin_creature_combat_damage_seeds_freerunning_ledger() {
     }
 
     let event = GameEvent::DamageDealt {
+        damage_batch_id: Default::default(),
         source_id: assassin,
         target: TargetRef::Player(PlayerId(1)),
         amount: 1,
         is_combat: true,
         excess: 0,
         source_incarnation: None,
+        target_incarnation: None,
     };
     process_triggers(&mut state, &[event]);
 
@@ -785,12 +799,14 @@ fn typed_creature_combat_damage_seeds_prowl_creature_type_ledger() {
     }
 
     let event = GameEvent::DamageDealt {
+        damage_batch_id: Default::default(),
         source_id: rogue,
         target: TargetRef::Player(PlayerId(1)),
         amount: 1,
         is_combat: true,
         excess: 0,
         source_incarnation: None,
+        target_incarnation: None,
     };
     process_triggers(&mut state, &[event]);
 
@@ -819,12 +835,14 @@ fn noncombat_damage_does_not_seed_prowl_ledger() {
     }
 
     let event = GameEvent::DamageDealt {
+        damage_batch_id: Default::default(),
         source_id: rogue,
         target: TargetRef::Player(PlayerId(1)),
         amount: 1,
         is_combat: false,
         excess: 0,
         source_incarnation: None,
+        target_incarnation: None,
     };
     process_triggers(&mut state, &[event]);
 
@@ -858,12 +876,14 @@ fn damage_observer_fires_once_per_event() {
         .push(CoreType::Creature);
 
     let event = GameEvent::DamageDealt {
+        damage_batch_id: Default::default(),
         source_id: source,
         target: TargetRef::Player(PlayerId(1)),
         amount: 3,
         is_combat: false,
         excess: 0,
         source_incarnation: None,
+        target_incarnation: None,
     };
 
     process_triggers(&mut state, &[event]);
@@ -903,6 +923,7 @@ fn sacrifice_observer_fires_once_per_event() {
     let event = GameEvent::PermanentSacrificed {
         object_id: victim,
         player_id: PlayerId(0),
+        incarnation: None,
     };
 
     process_triggers(&mut state, &[event]);
@@ -963,6 +984,7 @@ fn landfall_fires_once_per_land_etb() {
         from: Some(Zone::Hand),
         to: Zone::Battlefield,
         record: Box::new(ZoneChangeRecord {
+            departed_face_down: None,
             name: "Mountain".to_string(),
             core_types: vec![CoreType::Land],
             subtypes: vec!["Mountain".to_string()],
@@ -1013,7 +1035,14 @@ fn panharmonicon_still_doubles_after_dedup() {
         obj.static_definitions.push(
             crate::types::ability::StaticDefinition::new(StaticMode::DoubleTriggers {
                 cause: TriggerCause::EntersBattlefield {
-                    core_types: vec![CoreType::Artifact, CoreType::Creature],
+                    entrant_filter: crate::types::ability::TargetFilter::Typed(
+                        crate::types::ability::TypedFilter::new(
+                            crate::types::ability::TypeFilter::AnyOf(vec![
+                                crate::types::ability::TypeFilter::Artifact,
+                                crate::types::ability::TypeFilter::Creature,
+                            ]),
+                        ),
+                    ),
                     entrant: crate::types::statics::CausingObject::Any,
                 },
             })
@@ -1044,6 +1073,7 @@ fn panharmonicon_still_doubles_after_dedup() {
         from: Some(Zone::Hand),
         to: Zone::Battlefield,
         record: Box::new(ZoneChangeRecord {
+            departed_face_down: None,
             name: "Entering Creature".to_string(),
             core_types: vec![CoreType::Creature],
             ..ZoneChangeRecord::test_minimal(new_etb, Some(Zone::Hand), Zone::Battlefield)
@@ -1133,6 +1163,7 @@ fn gandalf_doubles_legendary_etb_triggers() {
         from: Some(Zone::Exile),
         to: Zone::Battlefield,
         record: Box::new(ZoneChangeRecord {
+            departed_face_down: None,
             name: "Norin the Wary".to_string(),
             core_types: vec![CoreType::Creature],
             supertypes: vec![Supertype::Legendary],
@@ -1186,6 +1217,7 @@ fn gandalf_doubles_artifact_etb_triggers() {
         from: Some(Zone::Hand),
         to: Zone::Battlefield,
         record: Box::new(ZoneChangeRecord {
+            departed_face_down: None,
             name: "Genesis Chamber".to_string(),
             core_types: vec![CoreType::Artifact],
             ..ZoneChangeRecord::test_minimal(genesis, Some(Zone::Hand), Zone::Battlefield)
@@ -1238,6 +1270,7 @@ fn gandalf_does_not_double_ordinary_creature_etb_triggers() {
         from: Some(Zone::Hand),
         to: Zone::Battlefield,
         record: Box::new(ZoneChangeRecord {
+            departed_face_down: None,
             name: "Gala Greeters".to_string(),
             core_types: vec![CoreType::Creature],
             ..ZoneChangeRecord::test_minimal(greeter, Some(Zone::Hand), Zone::Battlefield)
@@ -1335,6 +1368,7 @@ fn isshin_does_not_double_etb_triggers() {
         from: Some(Zone::Hand),
         to: Zone::Battlefield,
         record: Box::new(ZoneChangeRecord {
+            departed_face_down: None,
             name: "Entering Creature".to_string(),
             core_types: vec![CoreType::Creature],
             ..ZoneChangeRecord::test_minimal(new_etb, Some(Zone::Hand), Zone::Battlefield)
@@ -1372,7 +1406,14 @@ fn panharmonicon_does_not_double_attack_triggers() {
     let _panh = install_doubler(
         &mut state,
         TriggerCause::EntersBattlefield {
-            core_types: vec![CoreType::Artifact, CoreType::Creature],
+            entrant_filter: crate::types::ability::TargetFilter::Typed(
+                crate::types::ability::TypedFilter::new(crate::types::ability::TypeFilter::AnyOf(
+                    vec![
+                        crate::types::ability::TypeFilter::Artifact,
+                        crate::types::ability::TypeFilter::Creature,
+                    ],
+                )),
+            ),
             entrant: crate::types::statics::CausingObject::Any,
         },
     );
@@ -1439,6 +1480,7 @@ fn veyran_doubles_trigger_caused_by_controller_casting_instant() {
         cast_mana_value: None,
         cast_mana_spent: None,
         cast_incarnation: None,
+        linked_exile: Vec::new(),
     };
 
     process_triggers(&mut state, &[event]);
@@ -1539,6 +1581,7 @@ fn veyran_does_not_double_opponent_cast_trigger() {
         cast_mana_value: None,
         cast_mana_spent: None,
         cast_incarnation: None,
+        linked_exile: Vec::new(),
     };
 
     process_triggers(&mut state, &[event]);
@@ -1794,8 +1837,8 @@ fn delney_parsed_static_doubles_low_power_creature_trigger() {
     {
         let obj = state.objects.get_mut(&observer).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(2);
-        obj.toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
     }
 
     let _delney = install_delney(&mut state);
@@ -1831,8 +1874,8 @@ fn delney_parsed_static_does_not_double_high_power_creature_trigger() {
     {
         let obj = state.objects.get_mut(&observer).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
-        obj.power = Some(4);
-        obj.toughness = Some(4);
+        obj.set_power(Some(4));
+        obj.set_toughness(Some(4));
     }
 
     let _delney = install_delney(&mut state);
@@ -1914,7 +1957,14 @@ fn isshin_and_panharmonicon_only_isshin_matches_attack_event() {
     let _panh = install_doubler(
         &mut state,
         TriggerCause::EntersBattlefield {
-            core_types: vec![CoreType::Artifact, CoreType::Creature],
+            entrant_filter: crate::types::ability::TargetFilter::Typed(
+                crate::types::ability::TypedFilter::new(crate::types::ability::TypeFilter::AnyOf(
+                    vec![
+                        crate::types::ability::TypeFilter::Artifact,
+                        crate::types::ability::TypeFilter::Creature,
+                    ],
+                )),
+            ),
             entrant: crate::types::statics::CausingObject::Any,
         },
     );
@@ -1979,6 +2029,7 @@ fn drivnod_doubles_dies_triggers() {
         from: Some(Zone::Battlefield),
         to: Zone::Graveyard,
         record: Box::new(ZoneChangeRecord {
+            departed_face_down: None,
             name: "Dying Creature".to_string(),
             core_types: vec![CoreType::Creature],
             ..ZoneChangeRecord::test_minimal(dying, Some(Zone::Battlefield), Zone::Graveyard)
@@ -2035,12 +2086,14 @@ fn wayta_doubles_damage_caused_triggers() {
     );
 
     let event = GameEvent::DamageDealt {
+        damage_batch_id: Default::default(),
         source_id: source,
         target: TargetRef::Object(damaged),
         amount: 2,
         is_combat: false,
         excess: 0,
         source_incarnation: None,
+        target_incarnation: None,
     };
 
     process_triggers(&mut state, &[event]);
@@ -2630,6 +2683,7 @@ fn issue_451_who_controls_sacrifice_trigger_gates_at_runtime() {
     let sac_event = GameEvent::PermanentSacrificed {
         object_id: ObjectId(777),
         player_id: sacrificer,
+        incarnation: None,
     };
 
     // No one controls an artifact → the who-controls intervening-if fails.
@@ -3420,6 +3474,7 @@ fn order_triggers_distinct_event_context_still_prompt() {
             description: Some("Twin: draw a card.".to_string()),
             may_trigger_origin: None,
             subject_match_count: Some(count),
+            damage_total: None,
             die_result: None,
             provenance: None,
         })
@@ -3473,6 +3528,7 @@ fn order_triggers_event_context_ability_still_prompts_on_distinct_events() {
             distribute: None,
             trigger_event: Some(GameEvent::PermanentTapped {
                 object_id: event_object,
+                player: None,
                 caused_by: None,
                 incarnation: None,
             }),
@@ -3481,6 +3537,7 @@ fn order_triggers_event_context_ability_still_prompts_on_distinct_events() {
             description: Some("Twin: tap the triggering source.".to_string()),
             may_trigger_origin: None,
             subject_match_count: None,
+            damage_total: None,
             die_result: None,
             provenance: None,
         })
@@ -3533,6 +3590,7 @@ fn archenemy_hero_team_orders_triggers_from_multiple_heroes_together() {
             description: Some(description.to_string()),
             may_trigger_origin: None,
             subject_match_count: None,
+            damage_total: None,
             die_result: None,
             provenance: None,
         })
@@ -3797,6 +3855,7 @@ fn queued_context_for(event: GameEvent) -> PendingTriggerContext {
         description: None,
         may_trigger_origin: None,
         subject_match_count: None,
+        damage_total: None,
         die_result: None,
         provenance: None,
     })
@@ -3825,6 +3884,7 @@ fn deferred_zone_change_witness_does_not_alias_the_next_turns_ledger_index() {
     let old_event = recorded_zone_change_event(&mut state, ObjectId(7));
     state
         .deferred_triggers
+        .projection_mut()
         .push(queued_context_for(old_event.clone()));
 
     assert!(
@@ -3932,7 +3992,10 @@ fn owner_collected_filter_consumes_one_witness_per_queued_context() {
     let mut state = setup();
     let event = zone_change_event(ObjectId(7));
     let events = vec![event.clone(), event.clone()];
-    state.deferred_triggers.push(queued_context_for(event));
+    state
+        .deferred_triggers
+        .projection_mut()
+        .push(queued_context_for(event));
 
     assert_eq!(
         zone_change_count(&events),
@@ -3989,13 +4052,16 @@ fn owner_collected_filter_never_drops_non_zone_change_events() {
     let mut state = setup();
     let zone_change = zone_change_event(ObjectId(7));
     let life = GameEvent::LifeChanged {
+        position: Default::default(),
         player_id: PlayerId(0),
         amount: -1,
         new_total: crate::types::events::LifeTotalReading::default(),
+        damage_source: Default::default(),
     };
     let events = vec![zone_change.clone(), life.clone()];
     state
         .deferred_triggers
+        .projection_mut()
         .push(queued_context_for(zone_change));
 
     let survivors = filter_already_collected_trigger_events_from(&state, &events, 0, &[]);
@@ -4047,8 +4113,12 @@ fn owner_collected_filter_counts_contexts_not_occurrences() {
     let events = vec![event.clone(), event.clone()];
     state
         .deferred_triggers
+        .projection_mut()
         .push(queued_context_for(event.clone()));
-    state.deferred_triggers.push(queued_context_for(event));
+    state
+        .deferred_triggers
+        .projection_mut()
+        .push(queued_context_for(event));
 
     assert_eq!(
         zone_change_count(&events),
@@ -4110,6 +4180,7 @@ fn occurrence_exact_witness_consumes_the_occurrence_its_witness_names() {
         from: Some(Zone::Library),
         to: Zone::Battlefield,
         record: Box::new(ZoneChangeRecord {
+            departed_face_down: None,
             turn_zone_change_index: 0,
             ..ZoneChangeRecord::test_minimal(ObjectId(7), Some(Zone::Library), Zone::Battlefield)
         }),
@@ -4119,6 +4190,7 @@ fn occurrence_exact_witness_consumes_the_occurrence_its_witness_names() {
         from: Some(Zone::Library),
         to: Zone::Battlefield,
         record: Box::new(ZoneChangeRecord {
+            departed_face_down: None,
             turn_zone_change_index: 1,
             ..ZoneChangeRecord::test_minimal(ObjectId(7), Some(Zone::Library), Zone::Battlefield)
         }),
@@ -4153,6 +4225,7 @@ fn occurrence_exact_witness_consumes_the_occurrence_its_witness_names() {
     // The witness names the SECOND occurrence.
     state
         .deferred_triggers
+        .projection_mut()
         .push(queued_context_for(second_event.clone()));
 
     let survivors = filter_already_collected_trigger_events_from(&state, &events, 0, &[]);
@@ -4209,6 +4282,7 @@ fn continuation_pending(
         description: Some(description.to_string()),
         may_trigger_origin: None,
         subject_match_count: None,
+        damage_total: None,
         die_result: None,
         provenance: None,
     }
@@ -4483,9 +4557,10 @@ fn begin_empty_continuation_batch(state: &mut GameState, ordinary: PendingTrigge
         outcome.fired,
         "the ordinary trigger fixture must reach trigger construction"
     );
-    state.waiting_for = crate::game::engine::begin_pending_trigger_target_selection(state)
-        .expect("a real pending trigger must begin construction")
-        .expect("the interactive trigger fixture must surface its public prompt");
+    state.waiting_for =
+        crate::game::engine::begin_pending_trigger_target_selection(state, &mut events)
+            .expect("a real pending trigger must begin construction")
+            .expect("the interactive trigger fixture must surface its public prompt");
     assert!(
         state.deferred_triggers.is_empty(),
         "the empty-tail control must begin with no deferred context"

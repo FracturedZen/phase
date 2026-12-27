@@ -104,10 +104,10 @@ fn creature_on_battlefield(
     let obj = state.objects.get_mut(&id).unwrap();
     obj.card_types.core_types.push(CoreType::Creature);
     obj.base_card_types = obj.card_types.clone();
-    obj.power = Some(2);
-    obj.toughness = Some(2);
-    obj.base_power = Some(2);
-    obj.base_toughness = Some(2);
+    obj.set_power(Some(2));
+    obj.set_toughness(Some(2));
+    obj.set_copiable_base_power(Some(2));
+    obj.set_copiable_base_toughness(Some(2));
     obj.base_characteristics_initialized = true;
     id
 }
@@ -890,21 +890,17 @@ mod resolution_choices_route_to_the_live_controller {
             vec![],
         );
         let target = creature_on_battlefield(&mut state, P1, "Mutate Target", 50);
-        state
-            .objects
-            .get_mut(&spell)
-            .unwrap()
-            .card_types
-            .core_types
-            .push(CoreType::Creature);
-        // Rebuild the ability with the mutate target now that it exists.
+        let object = state.objects.get_mut(&spell).unwrap();
+        object.card_types.core_types = vec![CoreType::Creature];
+        object.base_card_types = object.card_types.clone();
+        // Supplemental mutate fixture: Gemrazer's targeting/merge is keyword
+        // work, not an unimplemented spell instruction.
+        let mut resolved =
+            ResolvedAbility::new(Effect::NoOp, vec![TargetRef::Object(target)], spell, P1);
+        // CR 601.2c + CR 400.7: capture the announced target before resolution.
+        resolved.announce_target_pins(&state);
         if let StackEntryKind::Spell { ability, .. } = &mut state.stack.back_mut().unwrap().kind {
-            *ability = Some(Box::new(ResolvedAbility::new(
-                Effect::unimplemented("test", "mutate fixture"),
-                vec![TargetRef::Object(target)],
-                spell,
-                P1,
-            )));
+            *ability = Some(Box::new(resolved));
         }
         if let StackEntryKind::Spell {
             casting_variant, ..
@@ -1121,6 +1117,7 @@ mod resolution_choices_route_to_the_live_controller {
                 description: None,
                 source_name: "Trigger Source".to_string(),
                 subject_match_count: None,
+                damage_total: None,
                 die_result: None,
                 provenance: None,
             },
@@ -1137,46 +1134,33 @@ mod resolution_choices_route_to_the_live_controller {
 }
 
 // ---------------------------------------------------------------------------
-// V5c — the by-default sites still answer the CR 112.2 caster
+// V5c — mutate target ownership is independent of the spell's live controller
 // ---------------------------------------------------------------------------
 
-/// `by_default_stack_entry_controller_sites_still_answer_the_caster` — mutate's
-/// target recheck (`FilterContext::from_source_with_controller(entry.id,
-/// entry.controller)`) is a by-default (`entry.controller`) site that P1.5
-/// deliberately does NOT route to `live_controller`. REVERT-FAILING: route
-/// this site to `live_controller` and BOTH sub-cases below flip — a target
-/// owned by the THIEF would become legal, and a target owned by the CASTER
-/// would become illegal, once the spell is stolen.
-///
-/// (The recheck's own approximation of CR 702.140a's true owner axis —
-/// `entry.controller` rather than `state.objects[&entry.id].owner` — is a
-/// separate, pre-existing `KNOWN LIMITATION` this row does not exercise; it
-/// is annotated at the site itself, not fixed by this run.)
+/// CR 702.140a: Gemrazer's "target non-Human creature you own" means a
+/// creature with the same owner as the spell, not the spell's controller.
+/// These supplemental pinned-target fixtures hold owner == caster while
+/// changing live control. The Siphon Insight production witness in
+/// `spell_resolution_final_part_after_paused_instruction` also separates
+/// owner from caster.
 #[test]
-fn mutate_recheck_stays_anchored_to_entry_controller_after_a_steal() {
+fn mutate_recheck_stays_anchored_to_spell_owner_after_a_steal() {
     let caster = P1;
     let thief = P0;
 
-    // Sub-case A: a target owned by the CASTER remains LEGAL after the steal
-    // (the recheck still reads `entry.controller`, unaffected by the thief's
-    // live control).
+    // Sub-case A: a target owned by the spell's owner remains LEGAL after
+    // the spell's controller changes.
     {
         let mut state = new_state();
         let spell = spell_object(&mut state, caster, "Stolen Mutate Spell A", 1, Zone::Stack);
-        state
-            .objects
-            .get_mut(&spell)
-            .unwrap()
-            .card_types
-            .core_types
-            .push(CoreType::Creature);
+        let object = state.objects.get_mut(&spell).unwrap();
+        object.card_types.core_types = vec![CoreType::Creature];
+        object.base_card_types = object.card_types.clone();
         let target = creature_on_battlefield(&mut state, caster, "Caster-Owned Target", 2);
-        let ability = ResolvedAbility::new(
-            Effect::unimplemented("test", "mutate recheck fixture A"),
-            vec![TargetRef::Object(target)],
-            spell,
-            caster,
-        );
+        let mut ability =
+            ResolvedAbility::new(Effect::NoOp, vec![TargetRef::Object(target)], spell, caster);
+        // CR 601.2c + CR 400.7: pin at announcement, before the steal.
+        ability.announce_target_pins(&state);
         push_spell_entry(
             &mut state,
             spell,
@@ -1195,8 +1179,8 @@ fn mutate_recheck_stays_anchored_to_entry_controller_after_a_steal() {
         resolve_top(&mut state, &mut events);
         assert!(
             matches!(state.waiting_for, WaitingFor::MutateMergeChoice { .. }),
-            "a caster-owned target must remain LEGAL after the steal (recheck still \
-             reads entry.controller, not live_controller)"
+            "a spell-owner-owned target must remain LEGAL after the steal \
+             regardless of live_controller"
         );
     }
 
@@ -1206,20 +1190,14 @@ fn mutate_recheck_stays_anchored_to_entry_controller_after_a_steal() {
     {
         let mut state = new_state();
         let spell = spell_object(&mut state, caster, "Stolen Mutate Spell B", 1, Zone::Stack);
-        state
-            .objects
-            .get_mut(&spell)
-            .unwrap()
-            .card_types
-            .core_types
-            .push(CoreType::Creature);
+        let object = state.objects.get_mut(&spell).unwrap();
+        object.card_types.core_types = vec![CoreType::Creature];
+        object.base_card_types = object.card_types.clone();
         let target = creature_on_battlefield(&mut state, thief, "Thief-Owned Target", 2);
-        let ability = ResolvedAbility::new(
-            Effect::unimplemented("test", "mutate recheck fixture B"),
-            vec![TargetRef::Object(target)],
-            spell,
-            caster,
-        );
+        let mut ability =
+            ResolvedAbility::new(Effect::NoOp, vec![TargetRef::Object(target)], spell, caster);
+        // CR 601.2c + CR 400.7: retain the announced incarnation on recheck.
+        ability.announce_target_pins(&state);
         push_spell_entry(
             &mut state,
             spell,
@@ -1457,6 +1435,7 @@ fn that_spells_controller_follows_a_control_change() {
         cast_mana_value: None,
         cast_mana_spent: None,
         cast_incarnation: None,
+        linked_exile: Vec::new(),
     });
     let ability = ResolvedAbility::new(Effect::unimplemented("test", "V7"), vec![], spell, caster);
 
@@ -1487,6 +1466,7 @@ fn that_spells_owner_does_not_follow_a_control_change() {
         cast_mana_value: None,
         cast_mana_spent: None,
         cast_incarnation: None,
+        linked_exile: Vec::new(),
     });
     let ability = ResolvedAbility::new(Effect::unimplemented("test", "V7"), vec![], spell, caster);
     let owner_target = resolved_targets(&ability, &TargetFilter::TriggeringSpellOwner, &state);
@@ -1518,6 +1498,7 @@ fn triggering_spell_controller_and_owner_diverge_for_a_gonti_class_cast() {
         cast_mana_value: None,
         cast_mana_spent: None,
         cast_incarnation: None,
+        linked_exile: Vec::new(),
     });
     let ability = ResolvedAbility::new(Effect::unimplemented("test", "V7"), vec![], spell, caster);
     let controller_target =
@@ -1928,8 +1909,8 @@ fn cr603_10d_delayed_specific_object_shape_still_attributes_to_its_own_source() 
         obj.card_types = engine::types::card_type::CardType::default();
         obj.card_types.core_types.push(CoreType::Artifact);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = None;
-        obj.toughness = None;
+        obj.set_power(None);
+        obj.set_toughness(None);
     }
     {
         let st = runner.state_mut();
@@ -2096,6 +2077,7 @@ fn announcement_window_display_uses_the_stack_entry_controller() {
             std::sync::Arc::make_mut(&mut obj.base_abilities).push(pump);
             obj.casting_permissions.push(
                 engine::types::ability::CastingPermission::PlayFromExile {
+                    graveyard_replacement: None,
                     provenance: engine::types::ability::PlayFromExileProvenance::Impulse,
                     duration: Duration::UntilEndOfTurn,
                     granted_to: caster,
@@ -2103,6 +2085,7 @@ fn announcement_window_display_uses_the_stack_entry_controller() {
                     frequency: engine::types::statics::CastFrequency::Unlimited,
                     source_id: None,
                     invalidation: None,
+                    source_name: None,
                     exiled_by_ability_controller: None,
                     mana_spend_permission: None,
                     card_filter: None,
@@ -2112,6 +2095,7 @@ fn announcement_window_display_uses_the_stack_entry_controller() {
                     alt_ability_cost: None,
                     without_paying_mana_cost: false,
                     land_enter_tapped: engine::types::zones::EtbTapState::Unspecified,
+                    play_window: None,
                 },
             );
             obj.mana_cost = ManaCost::zero();
@@ -2623,10 +2607,10 @@ mod paused_permanent_spell_keeps_the_cast_time_controller_for_keep_riders {
             let obj = state.objects.get_mut(&spell).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
             obj.base_card_types = obj.card_types.clone();
-            obj.power = Some(2);
-            obj.toughness = Some(2);
-            obj.base_power = Some(2);
-            obj.base_toughness = Some(2);
+            obj.set_power(Some(2));
+            obj.set_toughness(Some(2));
+            obj.set_copiable_base_power(Some(2));
+            obj.set_copiable_base_toughness(Some(2));
             obj.keywords.push(Keyword::Warp(ManaCost::Cost {
                 shards: vec![ManaCostShard::Red],
                 generic: 0,
