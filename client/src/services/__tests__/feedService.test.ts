@@ -39,6 +39,7 @@ import {
 import { _resetFeedCacheForTests, setCachedFeed } from "../feedPersistence";
 import {
   STORAGE_KEY_PREFIX,
+  loadSavedDeck,
   ACTIVE_DECK_KEY,
   FEED_SUBSCRIPTIONS_KEY,
   bumpProfileReplacementGeneration,
@@ -46,7 +47,7 @@ import {
 import { set as idbSet, entries as idbEntries } from "idb-keyval";
 import { useConnectivityStore } from "../../stores/connectivityStore";
 import { FEED_REGISTRY } from "../../data/feedRegistry";
-import type { FeedSubscription } from "../../types/feed";
+import type { FeedDeck, FeedSubscription } from "../../types/feed";
 import {
   SavedDeckLibraryBusyError,
   setSavedDeckTxnLockWaitForTests,
@@ -232,6 +233,32 @@ describe("feedDeckToParsedDeck", () => {
     expect(deck.commander).toEqual(["Y'shtola, Night's Blessed"]);
     expect(deck.main).toEqual([{ count: 1, name: "Sol Ring" }]);
     expect(deck.sideboard).toEqual([{ count: 1, name: "Krenko, Mob Boss" }]);
+  });
+
+  it("keeps set-only printings and binds the commander's to its declaration", () => {
+    const deck = feedDeckToParsedDeck({
+      name: "Krenko, Mob Boss",
+      colors: ["R"],
+      commander: null,
+      main: [
+        { count: 1, name: "Krenko, Mob Boss", sourcePrinting: { setCode: "ddt" } },
+        { count: 1, name: "Goblin King", sourcePrinting: { setCode: "10e" }, finishIntent: "foil" },
+        { count: 30, name: "Mountain", sourcePrinting: { setCode: "10e", collectorNumber: "376" } },
+      ],
+      sideboard: [],
+    });
+
+    expect(deck.commander).toEqual([{ name: "Krenko, Mob Boss", sourcePrinting: { setCode: "ddt" } }]);
+    expect(deck.main).toEqual([
+      { count: 1, name: "Goblin King", sourcePrinting: { setCode: "10e" }, finishIntent: "foil" },
+      { count: 30, name: "Mountain", sourcePrinting: { setCode: "10e", collectorNumber: "376" } },
+    ]);
+  });
+
+  it("accepts a declared commander whose printing names only a set", () => {
+    const commander = [{ name: "Krenko, Mob Boss", sourcePrinting: { setCode: "ddt" } }];
+    expect(feedDeckToParsedDeck({ name: "Goblins", colors: ["R"], commander, main: [], sideboard: [] }).commander)
+      .toEqual(commander);
   });
 });
 
@@ -688,6 +715,56 @@ describe("subscribe", () => {
     const deck = JSON.parse(raw);
     expect(deck.commander).toEqual(["Zimone, Infinite Analyst"]);
     expect(deck.main).toEqual([{ count: 1, name: "Sol Ring" }]);
+  });
+
+  it.each([null, undefined, ["The Wandering Minstrel"], [{ wrong: "name" }]].map((commander) => ({ commander })))(
+    "captures the consumed printing across remote, cache, publication and refresh (%j)",
+    async ({ commander }) => {
+      const name = "The Wandering Minstrel";
+      const selected = { name, sourcePrinting: { setCode: "fin", collectorNumber: "403" }, finishIntent: "foil" };
+      const forest = { count: 48, name: "Forest" };
+      const island = { count: 48, name: "Island" };
+      const competing = { count: 1, name, sourcePrinting: { setCode: "fin", collectorNumber: "249" } };
+      const bare = { count: 1, name };
+      const sideboard = [{ count: 1, name: "Lightning Bolt", sourcePrinting: { setCode: "m11", collectorNumber: "149" } }];
+      const feed = {
+        id: "minstrel-feed", name: "Minstrel feed", format: "commander", version: 1, updated: "2026-12-01",
+        decks: [{ name, colors: ["G", "U"], main: [forest, { count: 1, ...selected }, island, competing, bare], sideboard, commander }],
+      };
+      const url = "https://example.com/minstrel.json";
+      mockFetch(feed);
+      const remote = await subscribe(url);
+      expect(JSON.stringify(remote.decks[0].main)).toBe(JSON.stringify([forest, island, competing, bare]));
+      expect(remote.decks[0].commander).toEqual([selected]);
+      expect(getCachedFeed(feed.id)?.decks[0]).toEqual(remote.decks[0]);
+      const getRaw = () => JSON.parse(localStorage.getItem(STORAGE_KEY_PREFIX + name)!);
+      expect(JSON.stringify(getRaw().main)).toBe(JSON.stringify([forest, island, bare]));
+      expect(JSON.stringify(getRaw().sideboard)).toBe(JSON.stringify(sideboard));
+      expect(loadSavedDeck(name)?.commander).toEqual([selected]);
+      expect(JSON.stringify(loadSavedDeck(name)?.main)).toBe(JSON.stringify([forest, island]));
+      expect(getDeckFeedOrigin(name)).toBe(feed.id);
+      mockFetch({ ...feed, version: 2 });
+      await refreshFeed(feed.id);
+      expect(getRaw().commander).toEqual([selected]);
+      expect(JSON.stringify(getRaw().main)).toBe(JSON.stringify([forest, island, bare]));
+    },
+  );
+
+  it("uses the same positive-copy binding for legacy cached feed entries", async () => {
+    const name = "The Wandering Minstrel";
+    const selected = { name, sourcePrinting: { setCode: "fin", collectorNumber: "403" }, finishIntent: "foil" as const };
+    const cached: FeedDeck = {
+      name, colors: ["G", "U"], commander: [`${name} (F)`], sideboard: [],
+      main: [{ count: 1, ...selected }, { count: 99, name: "Forest" }],
+    };
+    await setCachedFeed("legacy-minstrel", {
+      id: "legacy-minstrel", name: "Legacy Minstrel", version: 1, updated: "2026-12-01", decks: [cached],
+    });
+    const restored = getCachedFeed("legacy-minstrel")!.decks[0];
+    expect(restored.commander).toEqual([`${name} (F)`]);
+    const projected = feedDeckToParsedDeck(restored);
+    expect(projected.commander).toEqual([selected]);
+    expect(JSON.stringify(projected.main)).toBe('[{"count":99,"name":"Forest"}]');
   });
 
   it("fetches, caches, and seeds decks for a remote URL", async () => {

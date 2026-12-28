@@ -1,5 +1,5 @@
 import type { TFunction } from "i18next";
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 
 import type {
@@ -13,21 +13,33 @@ import type {
   InteractionResponse,
   InteractionResponseSpec,
   InteractionShortcutDecision,
+  InteractionShortcutObjectChangeKind,
   InteractionShortcutOutcomeKind,
+  InteractionShortcutPeriod,
   InteractionShortcutPin,
   InteractionShortcutPoint,
   InteractionShortcutPreview,
+  InteractionShortcutPreviewEntry,
   InteractionSubmission,
   PreviewRequestId,
   ViewerInteraction,
 } from "../../adapter/generated/interaction";
-import type { IterationCount, ResourceAxis, WaitingFor } from "../../adapter/types.ts";
-import { dispatchInteraction, previewInteractionResponse } from "../../game/dispatch.ts";
+import type { IterationCount, PlayerId, ResourceAxis, WaitingFor } from "../../adapter/types.ts";
+import {
+  dispatchInteraction,
+  isDispatchIdle,
+  previewInteractionResponse,
+  subscribeDispatchIdle,
+} from "../../game/dispatch.ts";
+import { GAME_Z_LAYER } from "../../constants/ui.ts";
+import { useGameDispatch } from "../../hooks/useGameDispatch.ts";
 import { useCanActForWaitingState } from "../../hooks/usePlayerId.ts";
 import { useGameStore } from "../../stores/gameStore.ts";
 import { assertNever } from "../../utils/assertNever.ts";
+import { formatCounterType } from "../../viewmodel/cardProps.ts";
 import { familyOf, UNBOUNDED_FAMILY_LABEL_KEY, UnboundedBadge } from "../hud/HudBadges.tsx";
 import { AmountInput, parseAmount } from "../mana/AmountInput.tsx";
+import { ManaSymbol } from "../mana/ManaSymbol.tsx";
 import { DialogShell } from "./DialogShell.tsx";
 
 /**
@@ -276,25 +288,124 @@ function PreviewLines({ preview }: { preview: InteractionShortcutPreview }) {
         {t("comboShortcut.previewTitle", { count: preview.count })}
       </p>
       {preview.entries.map((entry, index) => (
-        <p
-          key={`${entry.family}-${entry.player ?? "all"}-${index}`}
-          className="text-sm text-slate-200 tabular-nums"
-        >
-          {entry.player === null
-            ? t("comboShortcut.previewEntry", {
-                amount: entry.amount,
-                resource: t(UNBOUNDED_FAMILY_LABEL_KEY[entry.family]),
-              })
-            : t("comboShortcut.previewEntryPlayer", {
-                amount: entry.amount,
-                resource: t(UNBOUNDED_FAMILY_LABEL_KEY[entry.family]),
-                // Seat display numbering, the same +1 formatting `LifeTotal` uses on the engine's
-                // seat id. Formatting, not derivation.
-                player: t("lifeTotal.playerLabel", { seat: entry.player + 1 }),
-              })}
-        </p>
+        <EntryLine key={`${entry.family}-${entry.player ?? "all"}-${index}`} entry={entry} />
       ))}
     </div>
+  );
+}
+
+/** One engine-published magnitude, signed and already multiplied. */
+function EntryLine({ entry }: { entry: InteractionShortcutPreviewEntry }) {
+  const { t } = useTranslation("game");
+  return (
+    <p className="text-sm text-slate-200 tabular-nums">
+      {entry.player === null
+        ? t("comboShortcut.previewEntry", {
+            amount: entry.amount,
+            resource: t(UNBOUNDED_FAMILY_LABEL_KEY[entry.family]),
+          })
+        : t("comboShortcut.previewEntryPlayer", {
+            amount: entry.amount,
+            resource: t(UNBOUNDED_FAMILY_LABEL_KEY[entry.family]),
+            // Seat display numbering, the same +1 formatting `LifeTotal` uses on the engine's
+            // seat id. Formatting, not derivation.
+            player: t("lifeTotal.playerLabel", { seat: entry.player + 1 }),
+          })}
+    </p>
+  );
+}
+
+/** An object surface's label: its card name raw, else its published reference. */
+function objectLabel(surface: InteractionPresentationSurface): string {
+  return surface.type === "object" ? (surface.data.name ?? surface.data.reference) : "";
+}
+
+/**
+ * CR 732.2a: what one repetition does, as the engine states it — its net change (absent when the
+ * offer states no per-repetition signature), the objects it changes and the cards whose abilities
+ * make it up.
+ */
+type PeriodTitle =
+  | "comboShortcut.periodTitle"
+  | "comboShortcut.periodTitleSuggested"
+  | "comboShortcut.periodTitleSuggestedDefender";
+
+function PeriodLines({ period, title }: { period: InteractionShortcutPeriod; title: PeriodTitle }) {
+  const { t } = useTranslation("game");
+  return (
+    <div className="flex flex-col gap-1 rounded-lg bg-white/5 px-3 py-2">
+      <p className="text-xs font-semibold tracking-wide text-slate-400 uppercase">{t(title)}</p>
+      {period.entries?.map((entry, index) => (
+        <EntryLine key={`${entry.family}-${entry.player ?? "all"}-${index}`} entry={entry} />
+      ))}
+      {period.entries?.length === 0 && period.changes.length === 0 && (
+        <p className="text-sm text-slate-200">{t("comboShortcut.periodNoChange")}</p>
+      )}
+      {period.changes.map((changed, index) => (
+        <p key={index} className="text-sm text-slate-200 tabular-nums">
+          {changeText(t, objectLabel(changed.object), changed.change)}
+        </p>
+      ))}
+      {period.sources.length > 0 && (
+        <p className="flex flex-wrap gap-x-2 text-sm text-slate-300">
+          <span>{t("comboShortcut.periodSources")}</span>
+          {period.sources.map((source, index) => (
+            <span key={index}>{objectLabel(source)}</span>
+          ))}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function changeText(
+  t: TFunction<"game">,
+  name: string,
+  change: InteractionShortcutObjectChangeKind,
+): string {
+  switch (change.type) {
+    case "damageMarked":
+      return t("comboShortcut.periodDamageMarked", { name, amount: change.data.amount });
+    case "counters":
+      return t("comboShortcut.periodCounters", {
+        name,
+        count: change.data.amount,
+        counter: formatCounterType(change.data.counterType),
+      });
+    case "remade":
+      return t("comboShortcut.periodRemade", { name });
+    default:
+      return assertNever(change);
+  }
+}
+
+/** CR 732.2a: the recorded mana color each read-only color point repeats. */
+function ManaColorLines({
+  points,
+  candidates,
+}: {
+  points: InteractionShortcutPoint[];
+  candidates: InteractionChoice[];
+}) {
+  const { t } = useTranslation("game");
+  const colorPoints = points.filter((p) => p.readOnly && p.kind === "manaColor");
+  return (
+    <>
+      {colorPoints.map((point) => (
+        <p key={point.group} className="flex items-center gap-1 text-sm text-slate-300">
+          <span>{t("comboShortcut.manaColor")}</span>
+          {point.candidateIds.flatMap((id) =>
+            (candidates.find((c) => c.id === id)?.surfaces ?? []).flatMap((surface) =>
+              surface.type === "mana"
+                ? surface.data.symbols.map((symbol, index) => (
+                    <ManaSymbol key={`${id}-${index}`} shard={symbol} size="sm" />
+                  ))
+                : [],
+            ),
+          )}
+        </p>
+      ))}
+    </>
   );
 }
 
@@ -342,7 +453,7 @@ function DeclareShortcutOffer({
   spec: ShortcutSpec | null;
 }) {
   const { t } = useTranslation("game");
-  const dispatch = useGameStore((s) => s.dispatch);
+  const dispatch = useGameDispatch();
   // Read here rather than passed down: the routing rule and the submission's `interactionId` both
   // need it, and the parent already reads it for the `key`.
   const offerId = useGameStore((s) => shortcutInteractionId(s.viewerInteraction));
@@ -355,8 +466,9 @@ function DeclareShortcutOffer({
   // `ShortcutSpec | null`.
   const points = spec?.points ?? [];
   const previewElements = spec?.preview ?? [];
-  // CR 601.2c: the announced-target point the allocation is stated over.
-  const allocationPoint = points.find((p) => p.kind === "targets") ?? null;
+  // CR 601.2c + CR 508.1b: the announced-target or defender point the allocation is stated over.
+  const allocationPoint =
+    points.find((p) => p.kind === "targets" || p.kind === "defender") ?? null;
   // Computed AFTER `allocationPoint` and null whenever it is absent, so no arm can name a control
   // with no candidate list to stand on.
   const targetsControl: TargetsControl | null =
@@ -371,6 +483,7 @@ function DeclareShortcutOffer({
         // answerable whether or not the offer also publishes a `targets` point.
         return p.candidateIds.length > 0;
       case "targets":
+      case "defender":
         return (
           targetsControl !== null &&
           p.group === targetsControl.point.group &&
@@ -590,6 +703,15 @@ function DeclareShortcutOffer({
     previewed === undefined &&
     authored?.count !== chosen;
 
+  // The offer's statement is its suggested allocation's, so a split the player authored away
+  // from it is labelled.
+  const authoredSplit = custom && !unsampled;
+  const periodTitle: PeriodTitle = !authoredSplit
+    ? "comboShortcut.periodTitle"
+    : targetsControl?.point.kind === "defender"
+      ? "comboShortcut.periodTitleSuggestedDefender"
+      : "comboShortcut.periodTitleSuggested";
+
   // The player's OWN entries at the chosen count. NOT the effective split: the rows now derive
   // that from the answer, so a key reading it would move the moment an answer landed and issue a
   // second request for the same settled state.
@@ -646,7 +768,7 @@ function DeclareShortcutOffer({
   const convokeTappable = schema.convoke_tappable_count;
 
   const footer = (
-    <div className="flex flex-col gap-3 sm:flex-row sm:justify-end">
+    <div className="dialog-actions flex flex-col gap-3 sm:flex-row sm:justify-end">
       <button
         onClick={handleConfirm}
         disabled={confirmDisabled}
@@ -698,7 +820,11 @@ function DeclareShortcutOffer({
         {pinRoute && targetsControl?.kind === "allocation" && chosen !== null && (
           <div className="flex flex-col gap-2 rounded-lg bg-white/5 px-3 py-2">
             <p className="text-xs font-semibold tracking-wide text-slate-400 uppercase">
-              {t("comboShortcut.allocationTitle")}
+              {t(
+                targetsControl.point.kind === "defender"
+                  ? "comboShortcut.allocationTitleDefender"
+                  : "comboShortcut.allocationTitle",
+              )}
             </p>
             {targetsControl.point.candidateIds.map((id) => {
               const subject = candidateLabel(t, candidates, id);
@@ -775,8 +901,14 @@ function DeclareShortcutOffer({
           (authoredPreview?.entries.length ? (
             <PreviewLines preview={authoredPreview} />
           ) : (
-            <p className="text-sm text-slate-300">{t("comboShortcut.customDistribution")}</p>
+            authoredSplit && (
+              <p className="text-sm text-slate-300">{t("comboShortcut.customDistribution")}</p>
+            )
           ))}
+        {/* Outside the `showPreviewLines` and `custom` gates: these state one repetition, not the
+            picked count. */}
+        {spec?.period && <PeriodLines period={spec.period} title={periodTitle} />}
+        <ManaColorLines points={points} candidates={candidates} />
         {/* Outside the `showPreviewLines` gate deliberately: the invariant families state a family
             and no magnitude, so they survive a custom distribution. */}
         <FamilyBadges axes={certificate.unbounded} />
@@ -813,13 +945,65 @@ export function RespondToShortcutModal() {
   return <RespondToShortcut key={replyId ?? "no-reply"} data={waitingFor.data} />;
 }
 
-function RespondToShortcut({
-  data,
-}: {
-  data: Extract<WaitingFor, { type: "RespondToShortcut" }>["data"];
-}) {
+type RespondData = Extract<WaitingFor, { type: "RespondToShortcut" }>["data"];
+
+function seatLabel(t: TFunction<"game">, player: PlayerId): string {
+  return t("lifeTotal.playerLabel", { seat: player + 1 });
+}
+
+/** Permanently mounted, so assistive technology announces the text when it appears. */
+function DispatchStatus({ idle }: { idle: boolean }) {
   const { t } = useTranslation("game");
-  const dispatch = useGameStore((s) => s.dispatch);
+  return (
+    <p role="status" aria-live="polite" className="min-h-5 text-sm text-cyan-300">
+      {idle ? "" : t("comboShortcut.inFlight")}
+    </p>
+  );
+}
+
+/** Mount outside `DialogHost`: after a peek, the host's leftover transform paints its children below the board. */
+export function RespondToShortcutWatchOverlay() {
+  const canAct = useCanActForWaitingState();
+  const waitingFor = useGameStore((s) => s.waitingFor);
+  if (waitingFor?.type !== "RespondToShortcut" || canAct) return null;
+  return <RespondToShortcutWatch data={waitingFor.data} />;
+}
+
+/** CR 732.2b: the proposal as every seat that cannot answer it sees it, read-only. */
+function RespondToShortcutWatch({ data }: { data: RespondData }) {
+  const { t } = useTranslation("game");
+  const idle = useSyncExternalStore(subscribeDispatchIdle, isDispatchIdle);
+  const { proposal } = data;
+  // No backdrop: a seat that cannot answer keeps the board and the game menu.
+  return (
+    <div className={`pointer-events-none game-board-x fixed inset-y-0 ${GAME_Z_LAYER.modal} flex items-start justify-center`}>
+      <section className="pointer-events-auto mt-24 flex w-[min(28rem,calc(100%-2rem))] flex-col gap-3 rounded-lg border border-cyan-300/20 bg-black/80 px-4 py-3 text-cyan-100 shadow-2xl backdrop-blur-sm">
+        <div>
+          <h2 className="text-sm font-semibold">{t("comboShortcut.respondTitle")}</h2>
+          <p className="mt-1 text-xs text-cyan-100/80">
+            {t("comboShortcut.watchSubtitle", {
+              proposer: seatLabel(t, proposal.proposer),
+              responder: seatLabel(t, data.player),
+            })}
+          </p>
+        </div>
+        <CountLine count={proposal.count} />
+        <FamilyBadges axes={proposal.unbounded} />
+        {proposal.shortened_by !== undefined && (
+          <p className="text-sm text-slate-300">
+            {t("comboShortcut.shortenedBy", { player: seatLabel(t, proposal.shortened_by) })}
+          </p>
+        )}
+        <DispatchStatus idle={idle} />
+      </section>
+    </div>
+  );
+}
+
+function RespondToShortcut({ data }: { data: RespondData }) {
+  const { t } = useTranslation("game");
+  const dispatch = useGameDispatch();
+  const idle = useSyncExternalStore(subscribeDispatchIdle, isDispatchIdle);
   // Both selectors return a reference INTO store state (or null), so both are `Object.is`-stable.
   const spec = useGameStore((s) => shortcutReplySpec(s.viewerInteraction));
   const publishedCandidates = useGameStore((s) => shortcutReplyCandidates(s.viewerInteraction));
@@ -841,6 +1025,7 @@ function RespondToShortcut({
   // it will drive is refused at the responder's seam with the window intact, so the responder is
   // told and can answer again. This modal holds no budget of its own.
   const chosen = offersShorten ? parseAmount(raw, minIteration, maxIteration) : null;
+  const canShorten = chosen !== null && idle;
 
   const handleAccept = useCallback(() => {
     dispatch({ type: "RespondToShortcut", data: { response: "Accept" } });
@@ -851,7 +1036,7 @@ function RespondToShortcut({
     // the footer button's `onClick`, and the box's Enter (`onSubmit`, which `AmountInput` calls
     // unconditionally and deliberately does not re-guard). It reads the same predicate the
     // button's `disabled` reads, so the guard and the button state cannot drift.
-    if (chosen === null) return;
+    if (chosen === null || !canShorten) return;
     dispatch({
       type: "RespondToShortcut",
       data: { response: { Shorten: { at_iteration: chosen } } },
@@ -871,7 +1056,9 @@ function RespondToShortcut({
   // states its order — reading only the first would show the responder half the proposal.
   const allocationGroup = spec?.allocationGroup ?? null;
   const orderPoints = points.filter(
-    (p) => (p.kind === "targets" && p.group !== allocationGroup) || p.kind === "order",
+    (p) =>
+      ((p.kind === "targets" || p.kind === "defender") && p.group !== allocationGroup) ||
+      p.kind === "order",
   );
   const allocation = declared?.allocation ?? [];
   // One authority for whether a may row exists, so the panel's predicate and its render cannot
@@ -902,10 +1089,13 @@ function RespondToShortcut({
     mayRows.length > 0;
 
   const footer = (
-    <div className="flex flex-col gap-3 sm:flex-row sm:justify-end">
+    <div className="dialog-actions flex flex-col gap-3 sm:flex-row sm:justify-end">
       <button
         onClick={handleAccept}
-        className="min-h-11 rounded-[16px] bg-cyan-500 px-6 py-2 font-semibold text-slate-950 shadow-[0_14px_34px_rgba(6,182,212,0.28)] transition hover:bg-cyan-400"
+        disabled={!idle}
+        className={`min-h-11 rounded-[16px] bg-cyan-500 px-6 py-2 font-semibold text-slate-950 shadow-[0_14px_34px_rgba(6,182,212,0.28)] transition hover:bg-cyan-400 ${
+          idle ? "" : "cursor-not-allowed opacity-50 hover:bg-cyan-500"
+        }`}
       >
         {t("comboShortcut.accept")}
       </button>
@@ -913,9 +1103,9 @@ function RespondToShortcut({
       {offersShorten && (
         <button
           onClick={handleShorten}
-          disabled={chosen === null}
+          disabled={!canShorten}
           className={`min-h-11 rounded-[16px] border border-white/8 bg-white/5 px-6 py-2 font-semibold text-slate-200 transition hover:bg-white/8 ${
-            chosen === null ? "cursor-not-allowed opacity-50 hover:bg-white/5" : ""
+            canShorten ? "" : "cursor-not-allowed opacity-50 hover:bg-white/5"
           }`}
         >
           {t("comboShortcut.shorten")}
@@ -973,6 +1163,10 @@ function RespondToShortcut({
             {mayRows}
           </div>
         )}
+        {/* CR 732.2b + CR 732.2c: what naming a place commits the responder to. */}
+        {offersShorten && (
+          <p className="text-xs text-slate-400">{t("comboShortcut.shortenExplain")}</p>
+        )}
         {/* CR 732.2b: the place the responder names, over the engine's published range. The three
             aria labels are the count picker's own: the named place becomes the proposal's new
             count, so the number in this box IS a number of iterations. No `setMaximum` label, so
@@ -991,6 +1185,7 @@ function RespondToShortcut({
             }}
           />
         )}
+        <DispatchStatus idle={idle} />
       </div>
     </DialogShell>
   );

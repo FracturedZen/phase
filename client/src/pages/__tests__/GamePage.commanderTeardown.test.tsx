@@ -43,6 +43,7 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { MotionGlobalConfig } from "framer-motion";
 
 import { GamePage } from "../GamePage";
+import { useAnimationStore } from "../../stores/animationStore";
 import { useMultiplayerDraftStore } from "../../stores/multiplayerDraftStore";
 import { usePreferencesStore } from "../../stores/preferencesStore";
 import { useUiStore } from "../../stores/uiStore";
@@ -63,6 +64,7 @@ const { mockMultiplayerState, mockUseMultiplayerStore } = vi.hoisted(() => {
   const mockMultiplayerState = {
     serverInfo: null,
     activePlayerId: 0,
+    disconnectedPlayers: new Set<number>(),
     playerNames: new Map<string, string>(),
     playerAvatars: new Map<string, string>(),
     connectionStatus: "disconnected",
@@ -112,28 +114,35 @@ vi.mock("../../game/dispatch.ts", () => ({
   currentSnapshot: new Map(),
 }));
 
-vi.mock("../../stores/gameStore", async () => ({
+vi.mock("../../stores/gameStore", async () => {
+  const snapshot = (): Record<string, unknown> => ({
+    gameState: storeOverrides.gameState,
+    gameMode: null,
+    waitingFor: storeOverrides.waitingFor,
+    gameSessionGeneration: 0,
+    pendingUndoId: null,
+    gameId: "pod-game-1",
+    legalActions: [],
+    endContinuousEffectOffers: [],
+    autoPassRecommended: false,
+    spellCosts: {},
+    legalActionsByObject: {},
+    activationBlockReasons: {},
+    events: [],
+    eventHistory: [],
+    logHistory: [],
+    adapter: null,
+    lobbyProgress: null,
+  });
+  return {
   useGameStore: Object.assign(
-    vi.fn((selector: (s: Record<string, unknown>) => unknown) =>
-      selector({
-        gameState: storeOverrides.gameState,
-        gameMode: null,
-        waitingFor: storeOverrides.waitingFor,
-        gameId: "pod-game-1",
-        legalActions: [],
-        endContinuousEffectOffers: [],
-        autoPassRecommended: false,
-        spellCosts: {},
-        legalActionsByObject: {},
-        activationBlockReasons: {},
-        events: [],
-        eventHistory: [],
-        logHistory: [],
-        adapter: null,
-        lobbyProgress: null,
-      }),
-    ),
-    { setState: mockSetGameState },
+    vi.fn((selector: (s: Record<string, unknown>) => unknown) => selector(snapshot())),
+    {
+      getState: snapshot,
+      setState: mockSetGameState,
+      // Snapshot-only fixture: no store publications, but subscriptions can be released.
+      subscribe: vi.fn(() => vi.fn()),
+    },
   ),
   clearGame: vi.fn(),
   hasRemoteHumans: (
@@ -150,7 +159,8 @@ vi.mock("../../stores/gameStore", async () => ({
   clearActiveGame: vi.fn(),
   loadGame: vi.fn(() => Promise.resolve(null)),
   loadCheckpoints: vi.fn(() => Promise.resolve([])),
-}));
+  };
+});
 
 // SYNCHRONOUS factory, as in the sibling suite: an async one reorders module
 // evaluation and the real `dispatch.ts` top-level runs before happy-dom exists.
@@ -161,15 +171,22 @@ vi.mock("../../stores/multiplayerStore", () => ({
   FORMAT_DEFAULTS: new Proxy({}, { get: (_target, key) => ({ format: String(key) }) }),
 }));
 
-vi.mock("../../hooks/usePlayerId", () => ({
-  usePlayerId: () => 0,
-  usePerspectivePlayerId: () => 0,
-  useCanActForWaitingState: () => true,
-  waitingPlayer: () => null,
-  // The mounted priority-attention controller reads the local seat for the
-  // authorized-submitter check.
-  getPlayerId: () => 0,
-}));
+vi.mock("../../hooks/usePlayerId", async (importOriginal) => {
+  // Spread the real module so pure helpers added later (e.g.
+  // resolveDeclareAttackersOwner, consumed by the attacker controls) keep
+  // working; only the seat/authorization reads stay mocked.
+  const actual = await importOriginal<typeof import("../../hooks/usePlayerId")>();
+  return {
+    ...actual,
+    usePlayerId: () => 0,
+    usePerspectivePlayerId: () => 0,
+    useCanActForWaitingState: () => true,
+    waitingPlayer: () => null,
+    // The mounted priority-attention controller reads the local seat for the
+    // authorized-submitter check.
+    getPlayerId: () => 0,
+  };
+});
 
 vi.mock("../../hooks/useIsMobile", () => ({
   useIsMobile: () => false,
@@ -192,6 +209,8 @@ vi.mock("../../components/stack/StackDisplay", () => ({ StackDisplay: () => null
 vi.mock("../../components/debug/DebugPanel", () => ({ DebugPanel: () => null }));
 vi.mock("../../components/hud/HUD", () => ({ HUD: () => null }));
 vi.mock("../../components/board/GameBoard", () => ({ GameBoard: () => null }));
+// The slim bar mounts the local HUD under GamePage itself; the HUD has its own tests.
+vi.mock("../../components/hud/PlayerHud", () => ({ PlayerHud: () => null }));
 vi.mock("../../components/modal/EngineLostModal", () => ({ EngineLostModal: () => null }));
 vi.mock("../../components/modal/CardDataMissingModal", () => ({
   CardDataMissingModal: () => null,
@@ -434,6 +453,39 @@ describe("GamePage — game-over life summary", () => {
     // REVERT-FAILING: restore the prior life formatter in the result screen
     // and this reds with "Opponent: 100".
     expect(await screen.findByText(/You:/)).toHaveTextContent("You: 24 / Opponent: Library (12 cards)");
+  });
+});
+
+const realReportActiveMatchGameResult = useMultiplayerDraftStore.getState().reportActiveMatchGameResult;
+
+describe("GamePage — game-over results after the ending is shown", () => {
+  afterEach(() => {
+    MotionGlobalConfig.skipAnimations = false;
+    useAnimationStore.setState({ isPlaying: false });
+    cleanup();
+    useMultiplayerDraftStore.setState({ reportActiveMatchGameResult: realReportActiveMatchGameResult });
+  });
+
+  // An online, P2P or native game writes GameOver into the store while the lethal update is still playing.
+  // REVERT-FAILING: drop `endingPresented` from the screen's condition and the results show mid-swing.
+  it("holds the results until the board has finished playing the lethal update", async () => {
+    MotionGlobalConfig.skipAnimations = true;
+    storeOverrides.gameState = gameStateFactory.withPlayers(0, 1).build();
+    storeOverrides.waitingFor = { type: "GameOver", data: { winner: 0 } };
+    mockMultiplayerState.activePlayerId = 0;
+    useAnimationStore.setState({ isPlaying: true });
+    const report = vi.fn<(winner: number | null) => Promise<void>>(() => Promise.resolve());
+    useMultiplayerDraftStore.setState({ reportActiveMatchGameResult: report });
+
+    renderGameOver();
+    // Reach guard: the page itself rendered, so the absence below is the gate, not an empty tree.
+    expect(await screen.findByRole("button", { name: "Game menu" })).toBeInTheDocument();
+    expect(screen.queryByText(/You:/)).toBeNull();
+    // Only the drawing waits: the pod match's result is handed over at once, so leaving mid-animation loses nothing.
+    expect(report).toHaveBeenCalledWith(0);
+
+    act(() => useAnimationStore.setState({ isPlaying: false }));
+    expect(await screen.findByText(/You:/)).toBeInTheDocument();
   });
 });
 

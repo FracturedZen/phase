@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -8,8 +9,10 @@ import type {
   InteractionId,
   ViewerInteraction,
 } from "../../../adapter/generated/interaction";
+import { PHASING_SWEEP_MS, usePhasingCues } from "../../../animation/phasingCues.ts";
 import { dispatchAction, dispatchInteraction } from "../../../game/dispatch.ts";
 import { useGameStore } from "../../../stores/gameStore.ts";
+import { usePreferencesStore } from "../../../stores/preferencesStore.ts";
 import { useUiStore } from "../../../stores/uiStore.ts";
 import { buildEngineAdapterMock } from "../../../test/factories/engineAdapterFactory.ts";
 import { buildGameObject, buildObjectMap } from "../../../test/factories/gameObjectFactory.ts";
@@ -98,7 +101,12 @@ function makeObject(overrides: Partial<GameObject>): GameObject {
   });
 }
 
-function makeState(options: { attachments?: number[]; freedAbilities?: unknown[] } = {}): GameState {
+function makeState(options: {
+  attachments?: number[];
+  freedAbilities?: unknown[];
+  freedOverrides?: Partial<GameObject>;
+  players?: GameState["players"];
+} = {}): GameState {
   const attachments = options.attachments ?? [FREED_ID];
   const host = makeObject({
     id: HOST_ID,
@@ -117,6 +125,7 @@ function makeState(options: { attachments?: number[]; freedAbilities?: unknown[]
       { effect: { type: "Tap" } },
       { effect: { type: "Untap" } },
     ]) as GameObject["abilities"],
+    ...options.freedOverrides,
   });
   const boots = makeObject({
     id: BOOTS_ID,
@@ -127,7 +136,7 @@ function makeState(options: { attachments?: number[]; freedAbilities?: unknown[]
   });
 
   return buildGameState({
-    players: buildPlayers([0, 1]),
+    players: options.players ?? buildPlayers([0, 1]),
     objects: buildObjectMap(host, freed, boots),
     battlefield: [HOST_ID, FREED_ID, BOOTS_ID],
     exile: [],
@@ -141,12 +150,16 @@ function seed(options: {
   waitingFor?: WaitingFor;
   attachments?: number[];
   freedAbilities?: unknown[];
+  freedOverrides?: Partial<GameObject>;
+  players?: GameState["players"];
   viewerInteraction?: ViewerInteraction | null;
 } = {}) {
   const attachments = options.attachments ?? [FREED_ID];
   const gameState = makeState({
     attachments,
     freedAbilities: options.freedAbilities,
+    freedOverrides: options.freedOverrides,
+    players: options.players,
   });
   const waitingFor = options.waitingFor ?? gameState.waiting_for;
   gameState.waiting_for = waitingFor;
@@ -244,6 +257,68 @@ function projection(
     availability: { type: "inputRequired" },
   } as ViewerInteraction;
 }
+
+describe("AttachmentFan phasing", () => {
+  const style = document.createElement("style");
+  beforeEach(() => {
+    style.textContent = readFileSync("src/components/board/phasingDecoration.css", "utf8");
+    document.head.append(style);
+  });
+  afterEach(() => {
+    cleanup();
+    style.remove();
+    usePhasingCues.setState(new Map(), true);
+    useUiStore.setState({ attachmentFanHostId: null });
+  });
+
+  function phase(direction: "out" | "in", startedAt: number | null) {
+    const gameState = useGameStore.getState().gameState!;
+    const objects = { ...gameState.objects };
+    const ids = [HOST_ID, FREED_ID];
+    for (const id of ids) {
+      objects[id] = { ...objects[id], phase_status: direction === "out"
+        ? { status: "PhasedOut", cause: id === HOST_ID ? "Directly" : "Indirectly" }
+        : { status: "PhasedIn" } };
+    }
+    act(() => {
+      useGameStore.setState({ gameState: { ...gameState, objects } });
+      usePhasingCues.setState(new Map(ids.map((id) => [id, {
+        seq: 1, direction, incarnation: objects[id].incarnation ?? 0, startedAt, durationMs: PHASING_SWEEP_MS,
+      }])), true);
+    });
+  }
+
+  it.each(["out", "in"] as const)("sweeps the host and Aura together on phase-%s", (direction) => {
+    seed();
+    const cards = [fanCard("Kilo, Apogee Mind"), fanCard("Freed from the Real")];
+    phase(direction, null);
+    for (const card of cards) {
+      expect(!!card.querySelector("[data-phased-out]")).toBe(direction === "in");
+    }
+    phase(direction, performance.now());
+    for (const card of cards) {
+      expect(card).not.toHaveAttribute("data-permanent-card");
+      const sweep = card.querySelector(`[data-phasing-sweep="${direction}"]`)!;
+      expect(getComputedStyle(sweep).animationName).toBe("permanent-phasing-sweep");
+      expect(card.querySelector("[data-phased-out]")).toBeNull();
+    }
+    act(() => usePhasingCues.setState(new Map(), true));
+    for (const card of cards) {
+      expect(!!card.querySelector("[data-phased-out]")).toBe(direction === "out");
+    }
+  });
+
+  it("dismisses mid-sweep without cancelling the board's cues", () => {
+    seed();
+    phase("out", performance.now() - PHASING_SWEEP_MS / 2);
+    const cues = usePhasingCues.getState();
+    const sweep = fanCard("Freed from the Real").querySelector("[data-phasing-sweep]");
+    expect(sweep).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(sweep).not.toBeInTheDocument();
+    expect(usePhasingCues.getState()).toBe(cues);
+  });
+});
 
 describe("AttachmentFan mode 2 — the permanent's own legal actions", () => {
   beforeEach(() => {
@@ -454,9 +529,14 @@ describe("AttachmentFan mode 2 — the permanent's own legal actions", () => {
     expect(isSelectable("Swiftfoot Boots")).toBe(true);
   });
 
-  it.each(["stale", "applied"] as const)(
-    "reports a %s same-session snapshot through the real dispatcher and preserves the fan contract",
-    async (status) => {
+  it.each([
+    ["stale", undefined],
+    ["stale", "advanced"],
+    ["applied", undefined],
+    ["applied", "advanced"],
+  ] as const)(
+    "reports a %s same-session snapshot (delivery %s) through the real dispatcher and preserves the fan contract",
+    async (status, delivery) => {
       useGameStore.getState().reset();
       vi.mocked(dispatchInteraction).mockImplementation(actualDispatch.dispatchInteraction);
       const oldSnapshot: EngineSnapshot = {
@@ -467,6 +547,7 @@ describe("AttachmentFan mode 2 — the permanent's own legal actions", () => {
         seq: nextSnapshotSeq(),
       };
       const result: SubmitResult = {
+        ...(delivery ? { delivery } : {}),
         events: [{ type: "LifeChanged", data: { player_id: 0, amount: 1 } }],
         log_entries: [{
           seq: 99,
@@ -531,7 +612,8 @@ describe("AttachmentFan mode 2 — the permanent's own legal actions", () => {
       expect(useGameStore.getState().gameSessionGeneration).toBe(generation);
       expect(useGameStore.getState().events).toEqual(result.events);
       expect(useGameStore.getState().eventHistory).toEqual(result.events);
-      expect(useGameStore.getState().logHistory).toEqual([{ ...result.log_entries![0], seq: 0 }]);
+      expect(useGameStore.getState().logHistory.filter((entry) => entry.category !== "Debug"))
+        .toEqual([{ ...result.log_entries![0], seq: 0 }]);
 
       if (status === "stale") {
         expect(useUiStore.getState().attachmentFanHostId).toBe(HOST_ID);
@@ -629,5 +711,76 @@ describe("AttachmentFan mode 2 — the permanent's own legal actions", () => {
     seed({ attachments: [FREED_ID, BOOTS_ID], viewerInteraction: null });
 
     expect(document.querySelector("[data-attachment-fan]")).toBeNull();
+  });
+});
+
+describe("AttachmentFan activation confirmation", () => {
+  beforeEach(() => {
+    vi.mocked(dispatchAction).mockReset();
+    vi.mocked(dispatchAction).mockResolvedValue(undefined);
+    usePreferencesStore.setState({ confirmActivations: false });
+  });
+
+  afterEach(() => {
+    cleanup();
+    usePreferencesStore.setState({ confirmActivations: false });
+    useUiStore.setState({ attachmentFanHostId: null, pendingAbilityChoice: null });
+  });
+
+  it.each([false, true])("routes Ocular Halo with confirmation %s and closes the fan", (confirmActivations) => {
+    usePreferencesStore.setState({ confirmActivations });
+    const affected = {
+      type: "Typed", type_filters: ["Creature"], controller: null,
+      properties: [{ type: "EnchantedBy" }],
+    };
+    seed({
+      players: buildPlayers([{
+        id: 0, mana_pool: { mana: [
+          { color: "White", source_id: 1, pip_id: 1, snow: false, restrictions: [] },
+        ] },
+      }, 1]),
+      freedOverrides: {
+        name: "Ocular Halo",
+        mana_cost: { type: "Cost", shards: ["Blue"], generic: 3 },
+        color: ["Blue"], base_color: ["Blue"],
+        keywords: [{ Enchant: { type: "Typed", type_filters: ["Creature"], controller: null, properties: [] } }],
+        abilities: [{
+          kind: "Activated",
+          cost: { type: "Mana", cost: { type: "Cost", shards: ["White"], generic: 0 } },
+          description: "{W}: Enchanted creature gains vigilance until end of turn.",
+          effect: {
+            type: "GenericEffect", duration: "UntilEndOfTurn", target: null,
+            static_abilities: [{
+              mode: "Continuous", affected, modifications: [{ type: "AddKeyword", keyword: "Vigilance" }],
+              description: "gain vigilance",
+            }],
+          },
+        }],
+        static_definitions: [{
+          mode: "Continuous", affected,
+          modifications: [{
+            type: "GrantAbility", definition: {
+              kind: "Activated", cost: { type: "Tap" }, description: "{T}: Draw a card.",
+              effect: { type: "Draw", count: { type: "Fixed", value: 1 }, target: { type: "Controller" } },
+            },
+          }],
+          description: 'Enchanted creature has "{T}: Draw a card."',
+        }],
+      },
+      legalActionsByObject: { [String(FREED_ID)]: [FREED_TAP] },
+    });
+
+    fireEvent.click(fanCard("Ocular Halo"));
+
+    expect(document.querySelector("[data-attachment-fan]")).toBeNull();
+    if (confirmActivations) {
+      expect(dispatchAction).not.toHaveBeenCalled();
+      expect(useUiStore.getState().pendingAbilityChoice).toEqual({
+        objectId: FREED_ID, actions: [FREED_TAP],
+      });
+    } else {
+      expect(dispatchAction).toHaveBeenCalledExactlyOnceWith(FREED_TAP);
+      expect(useUiStore.getState().pendingAbilityChoice).toBeNull();
+    }
   });
 });

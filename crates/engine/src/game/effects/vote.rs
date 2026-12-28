@@ -15,31 +15,34 @@
 //! reaching back into the source ability), and stashes only the parent's
 //! post-Vote sub_ability on a pending continuation. The
 //! `engine_resolution_choices.rs` handler tallies each vote, advances voters
-//! in APNAP order, and finally calls `resolve_tally` to fan out the per-choice
+//! in APNAP order, and finally calls `resolve_tally_step` to fan out the per-choice
 //! sub-effects.
 
 use crate::types::ability::{
     AbilityDefinition, ControllerRef, Effect, EffectError, EffectKind, QuantityExpr,
-    ResolvedAbility, TargetRef, TieResolution, VoteSubject, VoteTally, VoterScope,
+    ResolvedAbility, TargetFilter, TargetRef, TieResolution, VoteSubject, VoteTally, VoterScope,
 };
 use crate::types::events::GameEvent;
 use crate::types::game_state::{
     GameState, PendingContinuation, PendingVoteBallotIteration, VoteActor, WaitingFor,
+    ZoneOpponentChooserPurpose,
 };
 use crate::types::identifiers::ObjectId;
 use crate::types::player::PlayerId;
 use crate::types::resolution::ChildStackDepth;
 
-use super::resolve_ability_chain;
+use super::{
+    choose_from_zone, resolve_ability_chain, resolve_ability_chain_step, ResolutionProgress,
+};
 #[cfg(test)]
 use crate::game::ability_utils::build_resolved_from_def;
 use crate::game::ability_utils::build_resolved_from_def_with_chain_root;
+use crate::game::players;
 
 /// CR 701.38a + CR 101.4: Initiate a vote. Builds the APNAP voter queue
 /// starting from `starting_with` (resolved against the ability controller),
-/// computes each voter's total votes (1 + extra-vote grants from
-/// `Player::extra_votes_per_session`), and parks on `WaitingFor::VoteChoice`
-/// for the first voter.
+/// computes each voter's total votes ([`votes_due`]), and parks on
+/// `WaitingFor::VoteChoice` for the first voter.
 pub fn resolve(
     state: &mut GameState,
     ability: &ResolvedAbility,
@@ -110,23 +113,8 @@ pub fn resolve(
                 // controller's perspective). CR 608.2c: with no eligible
                 // objects there is nothing to vote for, so the effect does as
                 // much as possible — no vote occurs.
-                let ctx = crate::game::filter::FilterContext::from_source_with_controller(
-                    ability.source_id,
-                    controller,
-                );
-                let candidates: Vec<ObjectId> = state
-                    .battlefield
-                    .iter()
-                    .copied()
-                    .filter(|id| {
-                        crate::game::filter::matches_target_filter(
-                            state,
-                            *id,
-                            candidate_filter,
-                            &ctx,
-                        )
-                    })
-                    .collect();
+                let candidates =
+                    vote_candidates(state, ability.source_id, controller, candidate_filter);
                 if candidates.is_empty() {
                     events.push(GameEvent::EffectResolved {
                         kind: EffectKind::Vote,
@@ -137,13 +125,7 @@ pub fn resolve(
                 }
                 let option_labels: Vec<String> = candidates
                     .iter()
-                    .map(|id| {
-                        state
-                            .objects
-                            .get(id)
-                            .map(|o| o.name.clone())
-                            .unwrap_or_default()
-                    })
+                    .map(|id| candidate_label(state, *id))
                     .collect();
                 let options: Vec<String> = option_labels.iter().map(|n| n.to_lowercase()).collect();
                 let candidate_objects: crate::im::Vector<ObjectId> =
@@ -165,20 +147,12 @@ pub fn resolve(
     // voter queue. If every opponent has left the game, the queue is empty
     // and the resolver emits `EffectResolved` with no tally so the chain
     // continues — there is no choice for the controller to delegate.
-    let voters_in_order: Vec<PlayerId> = apnap_order_from(state, starting_player)
+    let voter_queue: Vec<(PlayerId, u32)> = apnap_order_from(state, starting_player)
         .into_iter()
-        .filter(|pid| match scope {
-            VoterScope::AllPlayers => true,
-            VoterScope::EachOpponent | VoterScope::AnOpponent => *pid != controller,
-            // CR 101.4: `ControllerLabels` cycles the SUBJECT (labeled player)
-            // through every non-eliminated player in APNAP order from the
-            // controller. The ACTOR is always the controller; that gets pinned
-            // via the `actor` field on the WaitingFor below (invariant:
-            // `actor != player` except on the controller's own labeling step).
-            VoterScope::ControllerLabels => true,
-        })
+        .map(|voter| (voter, votes_due(state, scope, controller, voter)))
+        .filter(|(_, votes)| *votes > 0)
         .collect();
-    if voters_in_order.is_empty() {
+    if voter_queue.is_empty() {
         // No eligible voters (e.g., everyone eliminated, or `EachOpponent`
         // in a 1-player game). Emit EffectResolved and let the chain continue.
         events.push(GameEvent::EffectResolved {
@@ -188,18 +162,6 @@ pub fn resolve(
         });
         return Ok(());
     }
-
-    // `ControllerLabels` gives each labeled player exactly one choice
-    // (no extra-vote stacking — labels are not votes per CR 701.38d).
-    // Other scopes honor the `GrantsExtraVote` static via
-    // `votes_per_session_for`.
-    let voter_queue: Vec<(PlayerId, u32)> = voters_in_order
-        .into_iter()
-        .map(|pid| match scope {
-            VoterScope::ControllerLabels => (pid, 1),
-            _ => (pid, votes_per_session_for(state, pid)),
-        })
-        .collect();
 
     let (first_player, first_votes) = voter_queue[0];
     let remaining_voters = voter_queue[1..].to_vec();
@@ -219,7 +181,14 @@ pub fn resolve(
         }
     };
 
-    state.waiting_for = WaitingFor::VoteChoice {
+    let candidate_filter = match subject {
+        VoteSubject::Named => None,
+        VoteSubject::Objects {
+            candidate_filter, ..
+        } => Some(Box::new(candidate_filter.clone())),
+    };
+
+    state.set_waiting_for(WaitingFor::VoteChoice {
         player: first_player,
         remaining_votes: first_votes,
         options,
@@ -243,12 +212,15 @@ pub fn resolve(
         // per-choice/outcome sub-effect still resolves against the live
         // chain-root target once the tally fans out.
         chain_root_targets: ability.context.chain_root_targets.clone(),
-    };
+        voter_scope: scope,
+        candidate_filter,
+        withdrawn_candidates: Vec::new(),
+    });
 
     // Stash the parent's sub_ability tail so it resumes after the tally fans
     // out. The Vote effect itself does NOT belong on the continuation — the
     // tally handler in engine_resolution_choices.rs explicitly calls
-    // `resolve_tally`, then drains this continuation to run any post-Vote
+    // `resolve_tally_step`, then drains this continuation (when an outcome parked a choice, once that choice is answered) to run any post-Vote
     // chained effects. Mirrors clash::stash_sub.
     if let Some(sub) = ability.sub_ability.as_ref() {
         state.park_ability_continuation(PendingContinuation::new(sub.clone(), state));
@@ -257,18 +229,72 @@ pub fn resolve(
     Ok(())
 }
 
+/// CR 701.38b: the permanents an object-pool vote may name, relative to the
+/// vote's controller ("a nonland permanent you don't control").
+pub(crate) fn vote_candidates(
+    state: &GameState,
+    source_id: ObjectId,
+    controller: PlayerId,
+    candidate_filter: &TargetFilter,
+) -> Vec<ObjectId> {
+    let ctx =
+        crate::game::filter::FilterContext::from_source_with_controller(source_id, controller);
+    state
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|id| crate::game::filter::matches_target_filter(state, *id, candidate_filter, &ctx))
+        .collect()
+}
+
+/// The display label of an object-pool vote candidate.
+pub(crate) fn candidate_label(state: &GameState, id: ObjectId) -> String {
+    state
+        .objects
+        .get(&id)
+        .map(|object| object.name.clone())
+        .unwrap_or_default()
+}
+
+/// CR 109.5 + CR 800.4a: the player a resolving vote means by "you" now.
+/// `recorded` was read when the vote opened. When that player leaves, a control
+/// effect they had over the spell (Commandeer) ends with them, and the spell's
+/// instructions are its controller's again. The result is a player who has left
+/// only when nobody still in the game controls the object; CR 800.4g then names
+/// who makes the choices it asks of its controller.
+pub(crate) fn live_vote_controller(
+    state: &GameState,
+    source_id: ObjectId,
+    recorded: PlayerId,
+) -> PlayerId {
+    if players::is_alive(state, recorded) {
+        return recorded;
+    }
+    state
+        .resolving_stack_entry
+        .as_ref()
+        .filter(|entry| entry.source_id == source_id)
+        .map_or(recorded, |entry| {
+            crate::game::stack::resolving_object_controller(state, entry)
+        })
+}
+
 /// CR 701.38: After every voter has cast all their votes, fan out the per-choice
 /// sub-effects. For each `i`, `per_choice_effect[i]` is resolved once per vote
 /// tallied for `choices[i]`. Sub-effect resolutions inherit the source object
 /// and controller of the originating Vote ability.
 ///
-/// Called from `engine_resolution_choices.rs` once the voter queue empties.
+/// `engine_resolution_choices.rs` calls `resolve_tally_step` instead once the voter queue empties.
 ///
 /// CR 608.2c: Before fan-out, snapshot `ballots` into
 /// `state.last_vote_ballots` so per-choice sub-effects whose `player_scope`
 /// is `PlayerFilter::VotedFor { choice_index }` can route to the recorded
 /// voters. The snapshot lifetime mirrors `last_zone_changed_ids` — cleared
 /// at chain depth 0 in `resolve_ability_chain`.
+///
+/// Discards the tally's progress; in-crate callers that must not grant
+/// priority over a parked choice use `resolve_tally_step` (as
+/// `resolve_ability_chain` / `resolve_ability_chain_step`).
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_tally(
     state: &mut GameState,
@@ -284,6 +310,45 @@ pub fn resolve_tally(
     chain_root_targets: &[TargetRef],
     events: &mut Vec<GameEvent>,
 ) -> Result<(), EffectError> {
+    resolve_tally_step(
+        state,
+        source_id,
+        controller,
+        options,
+        per_choice_effect,
+        tallies,
+        ballots,
+        tally_mode,
+        candidate_objects,
+        outcome_template,
+        chain_root_targets,
+        events,
+    )
+    .map(|_| ())
+}
+
+/// CR 701.38: [`resolve_tally`] that also reports the tally's resolution
+/// progress.
+///
+/// CR 608.2d + CR 117.2e: An outcome that parks a player's choice (an optional
+/// "may" offer, a zone choice, a per-ballot prompt) leaves the tally
+/// `Waiting`, and the caller must return that choice rather than grant
+/// priority.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_tally_step(
+    state: &mut GameState,
+    source_id: crate::types::identifiers::ObjectId,
+    controller: PlayerId,
+    options: &[String],
+    per_choice_effect: &[Box<AbilityDefinition>],
+    tallies: &[u32],
+    ballots: &crate::im::Vector<(PlayerId, u32)>,
+    tally_mode: VoteTally,
+    candidate_objects: &[ObjectId],
+    outcome_template: Option<&AbilityDefinition>,
+    chain_root_targets: &[TargetRef],
+    events: &mut Vec<GameEvent>,
+) -> Result<ResolutionProgress, EffectError> {
     // For named votes the per-choice slots are parallel to `options`; object
     // votes carry an empty `per_choice_effect` (winners drive
     // `outcome_template` instead), so only assert the parallel invariant when
@@ -332,6 +397,9 @@ pub fn resolve_tally(
     // resolution; the parent's depth-0 entry handled all top-level resets.
     state.last_vote_ballots = ballots.clone();
 
+    // CR 608.2d + CR 117.2e: an outcome that parks a player's choice leaves the
+    // tally pending; no player receives priority until it is answered.
+    let mut progress = ResolutionProgress::Complete;
     for (idx, votes) in tallies.iter().enumerate() {
         if *votes == 0 {
             continue;
@@ -357,14 +425,15 @@ pub fn resolve_tally(
         let per_choice_player_scope = per_choice_effect[idx].player_scope.clone();
         if per_choice_player_scope.is_some() {
             // player_scope path — single dispatch, fan-out handled by
-            // resolve_ability_chain's player_scope driver.
+            // the chain resolver's player_scope driver.
             let chain = build_resolved_from_def_with_chain_root(
                 &per_choice_effect[idx],
                 source_id,
                 controller,
                 chain_root_targets.to_vec(),
             );
-            resolve_ability_chain(state, &chain, events, 1)?;
+            progress =
+                progress.combined_with(resolve_ability_chain_step(state, &chain, events, 1)?);
         } else if per_choice_effect[idx]
             .effect
             .count_expr()
@@ -381,7 +450,8 @@ pub fn resolve_tally(
                 controller,
                 chain_root_targets.to_vec(),
             );
-            resolve_ability_chain(state, &chain, events, 1)?;
+            progress =
+                progress.combined_with(resolve_ability_chain_step(state, &chain, events, 1)?);
         } else {
             // CR 701.38d + CR 608.2c: Per-ballot iteration. Each ballot that
             // chose this option triggers one resolution of the sub-effect.
@@ -421,6 +491,7 @@ pub fn resolve_tally(
                         state,
                         PendingVoteBallotIteration {
                             ability_template: Box::new(per_choice_effect[idx].as_ref().clone()),
+                            current_voter: Some(voter),
                             remaining_voters,
                             source_id,
                             controller,
@@ -428,7 +499,7 @@ pub fn resolve_tally(
                         },
                         stack_depth_before_ballot,
                     );
-                    return Ok(());
+                    return Ok(ResolutionProgress::Waiting);
                 }
             }
         }
@@ -439,7 +510,7 @@ pub fn resolve_tally(
         source_id,
         subject: None,
     });
-    Ok(())
+    Ok(progress)
 }
 
 /// CR 701.38a: Resolve a top-tally vote (`VoteTally::TopVotes`). The vote
@@ -461,6 +532,10 @@ pub fn resolve_tally(
 /// Each winning sub-effect is controller-performed (it runs once, not per
 /// ballot or per voter). The ballot ledger is published to
 /// `state.last_vote_ballots` for parity with `resolve_tally`.
+///
+/// CR 608.2d + CR 117.2e: Returns the merged progress of the winning
+/// outcomes, so a winner that parks a player's choice leaves the tally
+/// `Waiting` for the caller.
 #[allow(clippy::too_many_arguments)]
 fn resolve_top_votes_tally(
     state: &mut GameState,
@@ -474,12 +549,13 @@ fn resolve_top_votes_tally(
     outcome_template: Option<&AbilityDefinition>,
     chain_root_targets: &[TargetRef],
     events: &mut Vec<GameEvent>,
-) -> Result<(), EffectError> {
+) -> Result<ResolutionProgress, EffectError> {
     state.last_vote_ballots = ballots.clone();
+    let mut progress = ResolutionProgress::Complete;
 
-    // CR 701.38a: `max()` over the tally yields the top count. The
+    // CR 701.38a: the greatest tally is the top count. The
     // strict-majority/tie rule below is card-defined, not a CR subrule.
-    let top = tallies.iter().copied().max().unwrap_or(0);
+    let top = crate::game::extremum::greatest(tallies.iter().copied()).unwrap_or(0);
 
     match tie {
         // Card-defined "...or the vote is tied": exactly one winner. A unique
@@ -506,7 +582,9 @@ fn resolve_top_votes_tally(
                 // winning ObjectId as the template's single target so the sole
                 // winner is exiled (not a battlefield rescan).
                 Some(template) => {
-                    if let Some(&winner_obj) = candidate_objects.get(winner as usize) {
+                    if let Some(winner_obj) =
+                        winning_permanent(state, candidate_objects, winner as usize)
+                    {
                         let mut chain = build_resolved_from_def_with_chain_root(
                             template,
                             source_id,
@@ -514,7 +592,8 @@ fn resolve_top_votes_tally(
                             chain_root_targets.to_vec(),
                         );
                         chain.set_unpinned_targets(vec![TargetRef::Object(winner_obj)]);
-                        resolve_ability_chain(state, &chain, events, 1)?;
+                        progress = progress
+                            .combined_with(resolve_ability_chain_step(state, &chain, events, 1)?);
                     }
                 }
                 // Named vote: `per_choice_effect` is populated.
@@ -526,7 +605,8 @@ fn resolve_top_votes_tally(
                             controller,
                             chain_root_targets.to_vec(),
                         );
-                        resolve_ability_chain(state, &chain, events, 1)?;
+                        progress = progress
+                            .combined_with(resolve_ability_chain_step(state, &chain, events, 1)?);
                     }
                 }
             }
@@ -549,7 +629,9 @@ fn resolve_top_votes_tally(
                         // exiles exactly the tied winners (not a battlefield
                         // rescan).
                         Some(template) => {
-                            if let Some(&winner_obj) = candidate_objects.get(idx) {
+                            if let Some(winner_obj) =
+                                winning_permanent(state, candidate_objects, idx)
+                            {
                                 let mut chain = build_resolved_from_def_with_chain_root(
                                     template,
                                     source_id,
@@ -557,7 +639,9 @@ fn resolve_top_votes_tally(
                                     chain_root_targets.to_vec(),
                                 );
                                 chain.set_unpinned_targets(vec![TargetRef::Object(winner_obj)]);
-                                resolve_ability_chain(state, &chain, events, 1)?;
+                                progress = progress.combined_with(resolve_ability_chain_step(
+                                    state, &chain, events, 1,
+                                )?);
                             }
                         }
                         // Named vote: `per_choice_effect` is populated.
@@ -569,7 +653,9 @@ fn resolve_top_votes_tally(
                                     controller,
                                     chain_root_targets.to_vec(),
                                 );
-                                resolve_ability_chain(state, &chain, events, 1)?;
+                                progress = progress.combined_with(resolve_ability_chain_step(
+                                    state, &chain, events, 1,
+                                )?);
                             }
                         }
                     }
@@ -583,7 +669,22 @@ fn resolve_top_votes_tally(
         source_id,
         subject: None,
     });
-    Ok(())
+    Ok(progress)
+}
+
+/// CR 701.38b + CR 400.7: the object a winning ballot index names, if it is
+/// still the permanent that was voted for. Votes for a permanent whose owner has
+/// since left the game still count toward "the most votes" (CR 800.4i), but the
+/// outcome finds nothing to act on.
+fn winning_permanent(
+    state: &GameState,
+    candidate_objects: &[ObjectId],
+    index: usize,
+) -> Option<ObjectId> {
+    candidate_objects
+        .get(index)
+        .copied()
+        .filter(|id| state.battlefield.contains(id))
 }
 
 /// CR 701.38a: Resolve `ControllerRef::You` (and friends) to the concrete
@@ -627,15 +728,47 @@ fn apnap_order_from(state: &GameState, start: PlayerId) -> Vec<PlayerId> {
         .collect()
 }
 
+/// How many ballots a round of `scope` asks of `voter` on the board as it is
+/// now: 0 for a player it doesn't ask. The single authority for who takes part
+/// and how often, read when the round opens and again after each departure
+/// (`VoteRoundState::reconcile_after_departure`).
+pub(crate) fn votes_due(
+    state: &GameState,
+    scope: VoterScope,
+    controller: PlayerId,
+    voter: PlayerId,
+) -> u32 {
+    let takes_part = match scope {
+        VoterScope::AllPlayers => true,
+        // CR 109.5: "each opponent" means the opponents of the player who
+        // controls the spell or ability.
+        VoterScope::EachOpponent | VoterScope::AnOpponent => voter != controller,
+        // `ControllerLabels` visits each living subject. The spell's controller
+        // starts as the labeler, and a substitute can take over (CR 800.4g).
+        // The labeler may also be the subject.
+        VoterScope::ControllerLabels => true,
+    };
+    // CR 800.4a: a player who left the game isn't asked.
+    if !takes_part || !players::is_alive(state, voter) {
+        return 0;
+    }
+    // CR 701.38c + CR 701.38d: "While voting, you may vote an additional time"
+    // (`GrantsExtraVote`) applies to an actual vote only. A friend-or-foe label
+    // or an "each opponent chooses" pick is made once.
+    if scope.is_vote() {
+        votes_per_session_for(state, voter)
+    } else {
+        1
+    }
+}
+
 /// CR 701.38d: A player's total votes for one Council's dilemma session is
 /// 1 plus the count of `StaticMode::GrantsExtraVote` permanents the player
 /// currently controls (Tivit, Seller of Secrets — "While voting, you may vote
 /// an additional time").
 ///
-/// Snapshotted once at vote-session start (CR 701.38d: extra votes happen at
-/// the same time the player would otherwise have voted), so granting
-/// permanents that enter or leave mid-session do not retroactively change
-/// vote counts.
+/// CR 611.3b: the static ability applies only while its permanent is on the
+/// battlefield, so [`votes_due`] counts again after a departure.
 fn votes_per_session_for(state: &GameState, player: PlayerId) -> u32 {
     use crate::game::functioning_abilities::active_static_definitions;
     use crate::types::statics::StaticMode;
@@ -752,6 +885,7 @@ pub(crate) fn drain_active_vote_ballot(state: &mut GameState, events: &mut Vec<G
                 state,
                 PendingVoteBallotIteration {
                     ability_template: template,
+                    current_voter: Some(voter),
                     remaining_voters,
                     source_id,
                     controller,
@@ -769,6 +903,117 @@ pub(crate) fn drain_active_vote_ballot(state: &mut GameState, events: &mut Vec<G
         source_id,
         subject: None,
     });
+}
+
+/// CR 109.5 + CR 800.4a + CR 800.4g: after a departure, keep the per-ballot
+/// bodies of a finished vote, and the zone choice the current ballot has open,
+/// with players still in the game.
+///
+/// * Every parked iteration, and the open ballot's own remaining instructions,
+///   go to the resolving object's controller now ([`live_vote_controller`]).
+/// * An open choice of "you" is put to that controller. When nobody in the game
+///   is "you", or the choice belonged to someone else who left, or a pending
+///   election lost its elector or a candidate, a substitute is seated
+///   ([`choose_from_zone::seat_living_chooser`]).
+///
+/// The candidates on the open choice are pruned separately, by the zone
+/// choice's own departure settlement. Returns the player to answer an open
+/// election with when it leaves nothing to decide: one candidate is left, or
+/// nothing is left to choose from (CR 608.2d).
+pub(crate) fn reseat_ballot_choice_after_departure(state: &mut GameState) -> Option<PlayerId> {
+    let mut rebound: Vec<(PlayerId, PlayerId)> = Vec::new();
+    let recorded: Vec<(ObjectId, PlayerId)> = state
+        .resolution_stack
+        .vote_ballots_mut()
+        .map(|frame| (frame.source_id, frame.controller))
+        .collect();
+    for (source_id, controller) in recorded {
+        let live = live_vote_controller(state, source_id, controller);
+        if live == controller {
+            continue;
+        }
+        rebound.push((controller, live));
+        for frame in state.resolution_stack.vote_ballots_mut() {
+            if frame.source_id == source_id && frame.controller == controller {
+                frame.controller = live;
+            }
+        }
+    }
+
+    // The open ballot parks its remaining instructions directly above the frame
+    // that owns the ballots after it.
+    let frame = state
+        .resolution_stack
+        .vote_ballot_below_active_continuation()
+        .cloned()?;
+    let chain = state
+        .active_ability_continuation_frame_mut()
+        .map(|parked| parked.pending.chain.as_mut())
+        .filter(|chain| chain.source_id == frame.source_id)?;
+    let was = chain.controller;
+    let reverted = rebound
+        .iter()
+        .any(|(from, to)| *from == was && *to == frame.controller);
+    if reverted {
+        chain.set_controller_recursive(frame.controller);
+    }
+    let voter = frame.current_voter?;
+    if !matches!(
+        frame.ability_template.effect.as_ref(),
+        Effect::ChooseFromZone { .. }
+    ) {
+        return None;
+    }
+
+    let ballot = build_per_ballot_ability(
+        &frame.ability_template,
+        voter,
+        frame.source_id,
+        frame.controller,
+        &frame.chain_root_targets,
+    );
+    match &state.waiting_for {
+        WaitingFor::ChooseFromZoneChoice { player, .. } if !players::is_alive(state, *player) => {
+            let chooser = if reverted && *player == was {
+                frame.controller
+            } else {
+                *player
+            };
+            if let Some(seat) = choose_from_zone::seat_living_chooser(state, &ballot, chooser) {
+                state.edit_waiting_for(|waiting| {
+                    if let WaitingFor::ChooseFromZoneChoice { player, .. } = waiting {
+                        *player = seat;
+                    }
+                });
+                return None;
+            }
+        }
+        WaitingFor::ChooseFromZoneOpponentChooser {
+            purpose: ZoneOpponentChooserPurpose::SubstituteChooser,
+            suspended_vote: None,
+            ..
+        } => {
+            // The only election a ballot raises is for its departed "you".
+            let election =
+                choose_from_zone::substitute_zone_chooser(state, &ballot, frame.controller);
+            state.edit_waiting_for(|waiting| {
+                if let WaitingFor::ChooseFromZoneOpponentChooser {
+                    player, candidates, ..
+                } = waiting
+                {
+                    *player = election.elector;
+                    *candidates = election.candidates;
+                }
+            });
+        }
+        _ => return None,
+    }
+    let WaitingFor::ChooseFromZoneOpponentChooser { candidates, .. } = &state.waiting_for else {
+        return None;
+    };
+    let settled =
+        candidates.len() == 1 || !choose_from_zone::zone_choice_has_candidates(state, &ballot);
+    candidates.first().copied().filter(|_| settled)
 }
 
 /// Park the remaining ballot work either above its existing parent or below the
@@ -799,8 +1044,7 @@ mod tests {
     use super::*;
     use crate::game::zones::create_object;
     use crate::types::ability::{
-        AbilityKind, CardSelectionMode, Chooser, PerPlayerScope, TargetFilter, VoteVisibility,
-        ZoneOwner,
+        AbilityKind, CardSelectionMode, Chooser, PerPlayerScope, VoteVisibility, ZoneOwner,
     };
     use crate::types::actions::GameAction;
     use crate::types::identifiers::{CardId, ObjectId};
@@ -863,7 +1107,9 @@ mod tests {
             coin_branches: None,
             declares_chosen_group: None,
             reads_chosen_group: None,
+            linked_exile_role: None,
             declares_return_result: None,
+            instruction_card_type: None,
             reads_return_result: None,
             detached_remainder: crate::types::ability::DetachedRemainder::NoProducer,
             effect: Effect::Vote {
@@ -905,6 +1151,8 @@ mod tests {
             context: Default::default(),
             optional_targeting: false,
             optional: false,
+            printed_clause: Default::default(),
+            accepted_counter_placement: None,
             optional_player: None,
             optional_for: None,
             multi_target: None,
@@ -1003,7 +1251,9 @@ mod tests {
             coin_branches: None,
             declares_chosen_group: None,
             reads_chosen_group: None,
+            linked_exile_role: None,
             declares_return_result: None,
+            instruction_card_type: None,
             reads_return_result: None,
             detached_remainder: crate::types::ability::DetachedRemainder::NoProducer,
             effect: Effect::Vote {
@@ -1045,6 +1295,8 @@ mod tests {
             context: Default::default(),
             optional_targeting: false,
             optional: false,
+            printed_clause: Default::default(),
+            accepted_counter_placement: None,
             optional_player: None,
             optional_for: None,
             multi_target: None,
@@ -1508,7 +1760,9 @@ mod tests {
             coin_branches: None,
             declares_chosen_group: None,
             reads_chosen_group: None,
+            linked_exile_role: None,
             declares_return_result: None,
+            instruction_card_type: None,
             reads_return_result: None,
             detached_remainder: crate::types::ability::DetachedRemainder::NoProducer,
             effect: (*parsed_def.effect).clone(),
@@ -1542,6 +1796,8 @@ mod tests {
             context: Default::default(),
             optional_targeting: false,
             optional: false,
+            printed_clause: Default::default(),
+            accepted_counter_placement: None,
             optional_player: None,
             optional_for: None,
             multi_target: None,
@@ -1697,7 +1953,9 @@ mod tests {
             coin_branches: None,
             declares_chosen_group: None,
             reads_chosen_group: None,
+            linked_exile_role: None,
             declares_return_result: None,
+            instruction_card_type: None,
             reads_return_result: None,
             detached_remainder: crate::types::ability::DetachedRemainder::NoProducer,
             effect: Effect::Vote {
@@ -1739,6 +1997,8 @@ mod tests {
             context: Default::default(),
             optional_targeting: false,
             optional: false,
+            printed_clause: Default::default(),
+            accepted_counter_placement: None,
             optional_player: None,
             optional_for: None,
             multi_target: None,
@@ -1863,6 +2123,9 @@ mod tests {
             outcome_template: None,
             visibility: VoteVisibility::Open,
             chain_root_targets: Vec::new(),
+            voter_scope: VoterScope::ControllerLabels,
+            candidate_filter: None,
+            withdrawn_candidates: Vec::new(),
         };
         let err = apply(
             &mut state,
@@ -1907,6 +2170,9 @@ mod tests {
             outcome_template: None,
             visibility: VoteVisibility::Open,
             chain_root_targets: Vec::new(),
+            voter_scope: VoterScope::ControllerLabels,
+            candidate_filter: None,
+            withdrawn_candidates: Vec::new(),
         };
         assert_eq!(state.waiting_for.acting_player(), Some(controller));
     }
@@ -2006,7 +2272,7 @@ mod tests {
 
         // Call resolve_tally with the parsed per_choice_effect.
         let mut events = Vec::new();
-        resolve_tally(
+        let progress = resolve_tally_step(
             &mut state,
             ObjectId(1),
             controller,
@@ -2021,6 +2287,9 @@ mod tests {
             &mut events,
         )
         .expect("resolve_tally succeeds");
+        // CR 608.2d + CR 117.2e: the parked ballot prompt leaves the tally
+        // pending, so the caller must return it instead of granting priority.
+        assert_eq!(progress, ResolutionProgress::Waiting);
 
         // After resolve_tally, the first money ballot (controller's) should
         // have paused at ChooseFromZoneChoice.
@@ -2115,7 +2384,7 @@ mod tests {
         let ballots = crate::im::Vector::new();
         let mut events = Vec::new();
 
-        resolve_tally(
+        let progress = resolve_tally_step(
             &mut state,
             ObjectId(1),
             controller,
@@ -2132,6 +2401,7 @@ mod tests {
             &mut events,
         )
         .expect("threshold tally resolves");
+        assert_eq!(progress, ResolutionProgress::Complete);
 
         assert_eq!(
             state.monarch,
@@ -2346,7 +2616,7 @@ mod tests {
         let tallies = vec![2u32, 2, 1];
         let ballots = crate::im::Vector::new();
         let mut events = Vec::new();
-        resolve_tally(
+        let progress = resolve_tally_step(
             &mut state,
             ObjectId(1),
             controller,
@@ -2363,6 +2633,7 @@ mod tests {
             &mut events,
         )
         .expect("all-tied tally resolves");
+        assert_eq!(progress, ResolutionProgress::Complete);
         assert_eq!(clues(&state), 2, "both tied winners' effects resolve once");
     }
 

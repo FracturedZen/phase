@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, HashSet};
+
 use engine::types::player::PlayerId;
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +11,14 @@ use crate::types::*;
 // public surface, but this phase must not edit that file.
 use engine::game::deck_validation::GrantableCommanderFiller;
 use engine::types::match_config::MatchConfig;
+
+/// CR 903.13e: the most commander fillers a view's
+/// `grantable_commander_fillers` holds. The grants come from the engine's
+/// concession table, deduplicated by card name -- two cards today (The
+/// Prismatic Piper, Faceless One) -- and a P2P guest refuses a view that lists
+/// more (`draftProtocol.ts`), so a peer cannot hand the deck workspace an
+/// unbounded list. The headroom is for a future CR-named set.
+pub const MAX_VIEW_GRANTABLE_COMMANDER_FILLERS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FifoProgressView {
@@ -436,9 +446,17 @@ impl DraftPoolGroups {
     /// Builds the engine-owned ordering, grouping, and duplicate counts for a
     /// limited pool display.
     pub fn from_pool(pool: &[DraftCardInstance], source: &DraftSource) -> Self {
+        Self::from_pool_with_distribution(pool, source, None)
+    }
+
+    fn from_pool_with_distribution(
+        pool: &[DraftCardInstance],
+        source: &DraftSource,
+        distribution: Option<PackDistribution>,
+    ) -> Self {
         let (rarity_groups, rarity_group_order) = match source {
             DraftSource::Set { .. } => (
-                source_order_groups_for(pool, &RARITY_GROUP_ORDER, rarity_group),
+                PoolGroupingKey::Rarity.groups(pool, distribution),
                 Some(RARITY_CAPABILITY_ORDER.to_vec()),
             ),
             DraftSource::Cube { .. } => (Vec::new(), None),
@@ -454,9 +472,9 @@ impl DraftPoolGroups {
         }
 
         Self {
-            color_groups: groups_for(pool, &COLOR_GROUP_ORDER, color_group, true),
-            type_groups: groups_for(pool, &TYPE_GROUP_ORDER, type_group, true),
-            cmc_groups: groups_for(pool, &CMC_GROUP_ORDER, mana_value_group, false),
+            color_groups: PoolGroupingKey::Color.groups(pool, distribution),
+            type_groups: PoolGroupingKey::Type.groups(pool, distribution),
+            cmc_groups: PoolGroupingKey::ManaValue.groups(pool, distribution),
             rarity_groups,
             type_filter_options: type_filter_options(pool),
             color_filter_options: color_filter_options(pool),
@@ -484,6 +502,15 @@ pub struct PoolFilter {
     pub colors: Vec<DraftPoolGroupKind>,
     #[serde(default)]
     pub rarities: Vec<DraftPoolGroupKind>,
+    #[serde(default)]
+    pub mana_value: Option<ManaValueRange>,
+}
+
+/// Inclusive mana-value bounds, with no upper bound when `max` is absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManaValueRange {
+    pub min: u8,
+    pub max: Option<u8>,
 }
 
 impl PoolFilter {
@@ -492,6 +519,7 @@ impl PoolFilter {
             || !self.types.is_empty()
             || !self.colors.is_empty()
             || !self.rarities.is_empty()
+            || self.mana_value.is_some()
     }
 }
 
@@ -513,30 +541,221 @@ fn axis_matches(selected: &[DraftPoolGroupKind], kind: DraftPoolGroupKind) -> bo
 /// (review round 3). Classification is total (every axis has a residual
 /// bucket), so an unclassifiable listing entry cannot exist.
 pub fn filter_pool_listing(listing: &[DraftCardInstance], filter: &PoolFilter) -> Vec<String> {
-    if !filter.is_active() {
-        return listing
-            .iter()
-            .map(|card| card.instance_id.clone())
-            .collect();
-    }
-    let query = filter.query.trim().to_lowercase();
-
+    let matcher = PoolFilterMatcher::new(filter);
     listing
         .iter()
-        .filter(|card| {
-            (query.is_empty() || card.name.to_lowercase().contains(&query))
-                && (filter.types.is_empty()
-                    || type_memberships(card)
-                        .iter()
-                        .any(|kind| filter.types.contains(kind)))
-                && (filter.colors.is_empty()
-                    || color_memberships(card)
-                        .iter()
-                        .any(|kind| filter.colors.contains(kind)))
-                && axis_matches(&filter.rarities, rarity_group(card))
-        })
+        .filter(|card| matcher.matches(card))
         .map(|card| card.instance_id.clone())
         .collect()
+}
+
+/// `filter` prepared once for a listing: the per-card test every filtering
+/// path shares.
+struct PoolFilterMatcher<'a> {
+    filter: &'a PoolFilter,
+    query: String,
+}
+
+impl<'a> PoolFilterMatcher<'a> {
+    fn new(filter: &'a PoolFilter) -> Self {
+        Self {
+            filter,
+            query: filter.query.trim().to_lowercase(),
+        }
+    }
+
+    /// CR 205.2b + CR 105.2: a card matches a type or color selection through
+    /// any of its memberships, not only its exclusive presentation bucket.
+    fn matches(&self, card: &DraftCardInstance) -> bool {
+        let filter = self.filter;
+        (self.query.is_empty() || card.name.to_lowercase().contains(&self.query))
+            && (filter.types.is_empty()
+                || type_memberships(card)
+                    .iter()
+                    .any(|kind| filter.types.contains(kind)))
+            && (filter.colors.is_empty()
+                || color_memberships(card)
+                    .iter()
+                    .any(|kind| filter.colors.contains(kind)))
+            && axis_matches(&filter.rarities, rarity_group(card))
+            && filter.mana_value.as_ref().is_none_or(|range| {
+                card.cmc >= range.min && range.max.is_none_or(|max| card.cmc <= max)
+            })
+    }
+}
+
+/// Order requested by a limited-pool display within each primary group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolOrderKey {
+    ManaValue,
+    Color,
+    Type,
+    Rarity,
+    Name,
+}
+
+/// The primary grouping a limited-pool display requests: one of the four
+/// engine pool axes, each card in exactly one of its groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolGroupingKey {
+    ManaValue,
+    Color,
+    Type,
+    Rarity,
+}
+
+impl PoolGroupingKey {
+    fn groups(
+        self,
+        pool: &[DraftCardInstance],
+        distribution: Option<PackDistribution>,
+    ) -> Vec<DraftPoolGroup> {
+        let (order, classify) = self.axis();
+        match self {
+            Self::Type => {
+                let same_entry: fn(&DraftCardInstance, &DraftCardInstance) -> bool =
+                    match distribution {
+                        Some(PackDistribution::AllAtOnce) => same_card_printing,
+                        Some(
+                            PackDistribution::PickAndPass
+                            | PackDistribution::SharedStackPiles { .. },
+                        )
+                        | None => same_card_name,
+                    };
+                groups_for(pool, order, classify, true, same_entry)
+            }
+            Self::Color => groups_for(pool, order, classify, true, same_card_name),
+            Self::ManaValue => groups_for(pool, order, classify, false, same_card_name),
+            Self::Rarity => source_order_groups_for(pool, order, classify),
+        }
+    }
+
+    fn axis(
+        self,
+    ) -> (
+        &'static [DraftPoolGroupKind],
+        fn(&DraftCardInstance) -> DraftPoolGroupKind,
+    ) {
+        match self {
+            Self::ManaValue => (&CMC_GROUP_ORDER, mana_value_group),
+            Self::Color => (&COLOR_GROUP_ORDER, color_group),
+            Self::Type => (&TYPE_GROUP_ORDER, type_group),
+            Self::Rarity => (&RARITY_GROUP_ORDER, rarity_group),
+        }
+    }
+}
+
+/// What a limited-pool display asks of a listing of physical copies: its
+/// primary grouping, an optional secondary order within each group, and a
+/// filter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolListingRequest {
+    /// Use the player view's distribution. Standalone pools group by name.
+    #[serde(default)]
+    pub distribution: Option<PackDistribution>,
+    pub grouping: PoolGroupingKey,
+    #[serde(default)]
+    pub order: Option<PoolOrderKey>,
+    #[serde(default)]
+    pub filter: PoolFilter,
+}
+
+/// One primary group of a projected listing, its copies in final order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolListingGroup {
+    pub kind: DraftPoolGroupKind,
+    pub instance_ids: Vec<String>,
+}
+
+/// The engine's final projection of a listing for one display request: the
+/// copies the filter keeps, by primary group in engine group order, each group
+/// in its final order; and the matching and total counts of the listing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolListingProjection {
+    /// Non-empty groups only.
+    pub groups: Vec<PoolListingGroup>,
+    /// Copies of the listing the filter keeps.
+    pub matching: usize,
+    /// Copies in the listing.
+    pub total: usize,
+}
+
+/// The single ordering and filtering authority for a limited-pool display:
+/// every listing copy the filter keeps, grouped by the requested axis (the
+/// exclusive presentation groups, in engine group order), and ordered within
+/// its group by the secondary key — or, without one, in the group's own
+/// engine order (mana value then name under color and type, name under mana
+/// value, listing order under rarity, as [`DraftPoolGroups`] orders them).
+/// Name and instance id break ties under a secondary key. The display renders
+/// exactly this order and these counts; virtual additions are not physical
+/// copies and stay outside it.
+pub fn project_pool_listing(
+    listing: &[DraftCardInstance],
+    request: &PoolListingRequest,
+) -> PoolListingProjection {
+    let (group_order, classify) = request.grouping.axis();
+    let matcher = PoolFilterMatcher::new(&request.filter);
+    let group_rank = |order: &[DraftPoolGroupKind], group| {
+        order
+            .iter()
+            .position(|&kind| kind == group)
+            .expect("the group order includes every classifier result")
+    };
+    let matching = listing.iter().filter(|card| matcher.matches(card));
+    let Some(key) = request.order else {
+        // Reuse the published order, including Sealed's first-seen printing
+        // order within each name under Type.
+        let kept: Vec<_> = matching.cloned().collect();
+        let groups = request
+            .grouping
+            .groups(&kept, request.distribution)
+            .into_iter()
+            .map(|group| PoolListingGroup {
+                kind: group.kind,
+                instance_ids: group
+                    .cards
+                    .into_iter()
+                    .flat_map(|entry| entry.instance_ids)
+                    .collect(),
+            })
+            .collect();
+        return PoolListingProjection {
+            groups,
+            matching: kept.len(),
+            total: listing.len(),
+        };
+    };
+    let mut kept: Vec<_> = matching.collect();
+    kept.sort_by_cached_key(|&card| {
+        let group = group_rank(group_order, classify(card));
+        let rank = match key {
+            PoolOrderKey::ManaValue => usize::from(card.cmc),
+            PoolOrderKey::Color => group_rank(&COLOR_GROUP_ORDER, color_group(card)),
+            PoolOrderKey::Type => group_rank(&TYPE_GROUP_ORDER, type_group(card)),
+            PoolOrderKey::Rarity => group_rank(&RARITY_GROUP_ORDER, rarity_group(card)),
+            PoolOrderKey::Name => 0,
+        };
+        (group, rank, card.name.as_str(), card.instance_id.as_str())
+    });
+
+    let mut groups: Vec<PoolListingGroup> = Vec::new();
+    for card in &kept {
+        let kind = classify(card);
+        match groups.last_mut() {
+            Some(group) if group.kind == kind => group.instance_ids.push(card.instance_id.clone()),
+            _ => groups.push(PoolListingGroup {
+                kind,
+                instance_ids: vec![card.instance_id.clone()],
+            }),
+        }
+    }
+    PoolListingProjection {
+        groups,
+        matching: kept.len(),
+        total: listing.len(),
+    }
 }
 
 /// The live state of a [`PackDistribution::SharedStackPiles`] turn, projected
@@ -691,6 +910,76 @@ pub struct SharedStackDecisionView {
     pub refusal: Option<SharedStackRefusal>,
 }
 
+/// Engine-authoritative visibility state for [`DraftLogView`].
+///
+/// Published directly by `draft_log_for_player` so display surfaces never infer
+/// hidden seats from `seats.len()` (which misclassifies a completed session
+/// whose pre-feature snapshot recorded only one seat's final pick).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DraftLogVisibility {
+    /// Only the viewer's own seat is exposed until the draft session completes.
+    OwnSeatUntilComplete,
+    /// Only the viewer's own seat is exposed because post-draft multiplayer
+    /// play occurs outside the draft session (e.g. Commander Draft), so
+    /// opponents' picks must stay hidden rather than leaking before that game.
+    OwnSeatOnly,
+    /// Every seat with recorded picks is exposed.
+    AllSeats,
+}
+
+/// One card inside a recorded pack snapshot in [`DraftLogPickView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftLogPackCardView {
+    pub instance_id: String,
+    pub picked: bool,
+}
+
+/// One display-ready pick step projected inside [`DraftLogPackGroupView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftLogPickView {
+    pub pack_number: u8,
+    pub pick_number: u8,
+    /// Every card present in the pack before this pick, in pack order,
+    /// annotated with whether this seat picked it on this step.
+    pub pack_cards: Vec<DraftLogPackCardView>,
+    /// Instance IDs picked on this step, in pick order.
+    pub picked_instance_ids: Vec<String>,
+}
+
+/// One pack's picks for a seat, grouped by `pack_number` in encounter order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftLogPackGroupView {
+    pub pack_number: u8,
+    pub picks: Vec<DraftLogPickView>,
+}
+
+/// One seat's recorded pick history exposed in [`DraftLogView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatDraftLogView {
+    pub seat_index: u8,
+    pub packs: Vec<DraftLogPackGroupView>,
+}
+
+/// Engine-projected pick history for a player view.
+///
+/// Visibility rule (single authority in `draft_log_visibility` / `draft_log_for_player`):
+/// - For procedures with `DraftLaunchCapability::CommanderMultiplayer`,
+///   `DraftStatus::Complete` is reached before the multiplayer Commander game
+///   begins, so `visibility` stays `OwnSeatOnly` and `seats` exposes ONLY the
+///   viewer's own seat.
+/// - For all other multi-seat procedures, `visibility` is
+///   `OwnSeatUntilComplete` before `DraftStatus::Complete` (exposing ONLY the
+///   viewer's own seat) and `AllSeats` at `DraftStatus::Complete` (exposing
+///   every seat with recorded picks).
+/// - `cards` contains metadata ONLY for instance IDs referenced by visible
+///   entries in `seats` — never any unseen card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftLogView {
+    pub visibility: DraftLogVisibility,
+    pub seats: Vec<SeatDraftLogView>,
+    pub cards: BTreeMap<String, DraftCardInstance>,
+}
+
 /// Filtered draft state for a specific player. Built from scratch (not a reference
 /// into DraftSession) to prevent accidental hidden state leakage.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -760,6 +1049,11 @@ pub struct DraftPlayerView {
     /// than inferring it from local state it may have lost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submitted_companion: Option<String>,
+    /// The owner's accepted main deck and its optional canonical printing rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_main_deck: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_main_printings: Option<Vec<engine::types::card_printing::DeckPrinting>>,
     /// Drafted cards whose effects can be activated during a later pick.
     pub draft_effects: Vec<DraftCardInstance>,
     /// Engine-defined groups for displaying the viewer's pool without client-side
@@ -818,7 +1112,8 @@ pub struct DraftPlayerView {
     /// derived: the client must never re-derive it from the set codes.
     /// Rendered by `PoolPanel` (the grant lines) and by `LimitedDeckBuilder`
     /// (the addable list); the caps and the CR 903.13e commander-condition stay
-    /// engine-enforced in `validate_limited_deck`.
+    /// engine-enforced in `validate_limited_deck`. At most
+    /// [`MAX_VIEW_GRANTABLE_COMMANDER_FILLERS`] entries.
     pub grantable_commander_fillers: Vec<GrantableCommanderFiller>,
     /// CR 903.13f(3): every set this draft was latched to, as OPAQUE courier
     /// tokens for the engine functions that map contained sets to a
@@ -855,6 +1150,11 @@ pub struct DraftPlayerView {
     pub tournament_format: TournamentFormat,
     /// Pod policy from config.
     pub pod_policy: PodPolicy,
+    /// Effective pick-clock classification when known to the authority
+    /// publishing the view. Absent (`None`) when omitted by an older peer or
+    /// when a legacy-barrier core session does not own an external host timer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick_clock: Option<PickClockClassification>,
     /// What the session does once every seat has submitted a deck: an
     /// in-session tournament, or completion with play arranged outside it
     /// (CR 903.13a: Commander Draft). Published for the same reason as
@@ -911,6 +1211,16 @@ pub struct DraftPlayerView {
     /// apply it as they do at a physical table, and the UI says so in words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub play_first_chooser: Option<u8>,
+    /// Pick-by-pick draft log visible to this player.
+    ///
+    /// Before `DraftStatus::Complete`, contains only the viewer's own recorded
+    /// picks so no hidden information leaks during play. Once
+    /// `DraftStatus::Complete`, contains every seat with recorded picks, except
+    /// in Commander Draft, where it still contains only the viewer's.
+    /// `None` when no visible picks exist (Lobby, Sealed, Winston, before Pick 1,
+    /// or pre-log snapshots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_log: Option<DraftLogView>,
 }
 
 /// Re-export view-facing types from `types` for convenience.
@@ -1050,21 +1360,42 @@ fn source_view_for_spectator(session: &DraftSession) -> DraftSourceView {
     }
 }
 
+/// View-safe source metadata for a pre-start lobby (`DraftStatus::Lobby`),
+/// applying the same Chaos assignment redaction as [`filter_for_player`].
+pub fn lobby_source_view(source: &DraftSource) -> DraftSourceView {
+    match source {
+        DraftSource::Set { layout } => DraftSourceView::Set {
+            layout: set_source_view_for_player(layout, DraftStatus::Lobby, 0, 0, None),
+        },
+        DraftSource::Cube { id, name } => DraftSourceView::Cube {
+            id: id.clone(),
+            name: name.clone(),
+        },
+    }
+}
+
 /// Legacy progress metadata that remains safe for every viewer.
 ///
-/// Uniform drafts expose their round sequence as before. Chaos intentionally
-/// returns no sequence: callers must use `DraftSourceView`'s scoped values
-/// instead of accidentally treating seat zero's schedule as public.
-fn visible_pack_set_codes(session: &DraftSession) -> Vec<String> {
-    match &session.config.source {
+/// Uniform drafts expose their round sequence by expanding via
+/// [`DraftSource::set_code_for_pack`], cubes repeat their cube id, and Chaos
+/// intentionally returns no sequence so callers use `DraftSourceView`'s scoped
+/// values instead of treating seat zero's schedule as public.
+pub fn visible_pack_set_codes_for_source(source: &DraftSource, pack_count: u8) -> Vec<String> {
+    match source {
         DraftSource::Set {
             layout: SetLayout::UniformByRound { .. },
         }
-        | DraftSource::Cube { .. } => session.pack_set_code_sequence(),
+        | DraftSource::Cube { .. } => (0..pack_count)
+            .map(|pack| source.set_code_for_pack(pack))
+            .collect(),
         DraftSource::Set {
             layout: SetLayout::Chaos { .. },
         } => Vec::new(),
     }
+}
+
+fn visible_pack_set_codes(session: &DraftSession) -> Vec<String> {
+    visible_pack_set_codes_for_source(&session.config.source, session.config.pack_count)
 }
 
 fn visible_chaos_concessions(session: &DraftSession) -> bool {
@@ -1311,6 +1642,7 @@ pub fn filter_for_spectator(
     visibility: SpectatorVisibility,
 ) -> SpectatorDraftView {
     let is_drafting = session.status == DraftStatus::Drafting;
+    let distribution = session.kind.procedure().distribution;
 
     let seats = session
         .seats
@@ -1353,7 +1685,7 @@ pub fn filter_for_spectator(
                 // never by this.
                 active_pack_count: active_pack_count(session, i as u8),
                 drafted_card_count: session.pools[i].len(),
-                face_up_draft_cards: face_up_draft_cards(&session.pools[i]),
+                face_up_draft_cards: face_up_draft_cards(distribution, &session.pools[i]),
             }
         })
         .collect();
@@ -1490,20 +1822,21 @@ pub fn filter_for_player(session: &DraftSession, seat_index: u8) -> DraftPlayerV
         });
 
     let pool = session.pools.get(idx).cloned().unwrap_or_default();
-    let draft_effects = face_up_draft_cards(&pool);
+    let distribution = session.kind.procedure().distribution;
+    let draft_effects = face_up_draft_cards(distribution, &pool);
     // Only an all-at-once kind has unopened packs to project onto the view; a
     // pick-and-pass kind's pool is not chunked into packs. The split follows the
     // per-pack sizes the session recorded rather than a single uniform chunk
     // width, because a multi-set event's boosters differ in size.
-    let sealed_packs = match session.kind.procedure().distribution {
+    let sealed_packs = match distribution {
         PackDistribution::AllAtOnce => Some(split_by_pack_size(&pool, session)),
-        PackDistribution::PickAndPass => None,
-        // A shared stack is not chunked into per-seat boosters at all: the
-        // packs are opened without looking and shuffled into one stack, so
-        // there is nothing per-seat to project.
-        PackDistribution::SharedStackPiles { .. } => None,
+        PackDistribution::PickAndPass | PackDistribution::SharedStackPiles { .. } => None,
     };
-    let pool_groups = DraftPoolGroups::from_pool(&pool, &session.config.source);
+    let pool_groups = DraftPoolGroups::from_pool_with_distribution(
+        &pool,
+        &session.config.source,
+        Some(distribution),
+    );
 
     let is_drafting = session.status == DraftStatus::Drafting;
 
@@ -1548,7 +1881,7 @@ pub fn filter_for_player(session: &DraftSession, seat_index: u8) -> DraftPlayerV
                 // never by this.
                 active_pack_count: active_pack_count(session, i as u8),
                 drafted_card_count: session.pools[i].len(),
-                face_up_draft_cards: face_up_draft_cards(&session.pools[i]),
+                face_up_draft_cards: face_up_draft_cards(distribution, &session.pools[i]),
             }
         })
         .collect();
@@ -1559,11 +1892,8 @@ pub fn filter_for_player(session: &DraftSession, seat_index: u8) -> DraftPlayerV
     // Compute pairings for the current round
     let pairings = compute_pairing_views(session);
 
-    let submitted_companion = match session.seats.get(idx) {
-        Some(DraftSeat::Human { player_id, .. }) => session
-            .submitted_decks
-            .get(player_id)
-            .and_then(|submission| submission.companion.clone()),
+    let submission = match session.seats.get(idx) {
+        Some(DraftSeat::Human { player_id, .. }) => session.submitted_decks.get(player_id),
         Some(DraftSeat::Bot { .. }) | None => None,
     };
 
@@ -1574,7 +1904,7 @@ pub fn filter_for_player(session: &DraftSession, seat_index: u8) -> DraftPlayerV
         kind: session.kind,
         source: source_view_for_player(session, seat_index),
         launch_capability: session.kind.procedure().launch_capability(),
-        distribution: session.kind.procedure().distribution,
+        distribution,
         commanders_required: session.kind.procedure().commanders_required,
         current_pack_number: session.current_pack_number,
         pick_number: session.pick_number,
@@ -1587,7 +1917,9 @@ pub fn filter_for_player(session: &DraftSession, seat_index: u8) -> DraftPlayerV
         },
         pick_selection_mode: session.kind.procedure().pick_selection_mode,
         pool,
-        submitted_companion,
+        submitted_companion: submission.and_then(|deck| deck.companion.clone()),
+        submitted_main_deck: submission.map(|deck| deck.main_deck.clone()),
+        submitted_main_printings: submission.and_then(|deck| deck.main_printings.clone()),
         draft_effects,
         pool_groups,
         sealed_packs,
@@ -1633,20 +1965,200 @@ pub fn filter_for_player(session: &DraftSession, seat_index: u8) -> DraftPlayerV
         next_pairing_round: session.next_pairing_round(),
         tournament_format: session.config.tournament_format,
         pod_policy: session.config.pod_policy,
+        pick_clock: match distribution {
+            PackDistribution::AllAtOnce => Some(PickClockClassification::Inapplicable),
+            PackDistribution::PickAndPass | PackDistribution::SharedStackPiles { .. } => {
+                match session.config.flow {
+                    DraftFlow::FifoAsync => {
+                        Some(PickClockClassification::from_distribution_and_policy(
+                            distribution,
+                            session.config.clock_policy.pick,
+                        ))
+                    }
+                    DraftFlow::LegacyBarrier => None,
+                }
+            }
+        },
         post_draft_play: session.kind.procedure().post_draft_play,
         deck_submission_open: session.deck_submission_open(),
         pairings,
         match_config: session.kind.match_config(),
         shared_stack: shared_stack_view_for(session, is_drafting, Some(seat_index)),
         play_first_chooser: play_first_chooser(session),
+        draft_log: draft_log_for_player(session, seat_index),
     }
 }
 
-fn face_up_draft_cards(pool: &[DraftCardInstance]) -> Vec<DraftCardInstance> {
-    pool.iter()
-        .filter(|card| card.draft_effect.is_some())
-        .cloned()
-        .collect()
+/// Engine-authoritative visibility for `DraftPlayerView::draft_log`.
+///
+/// Exhaustive over [`DraftLaunchCapability`] and [`DraftStatus`] so any new
+/// capability or status requires an explicit information-hiding decision.
+/// Procedures with `CommanderMultiplayer` reach `DraftStatus::Complete` before
+/// the multiplayer Commander game begins, so opponents' picks stay hidden
+/// (`OwnSeatOnly`) instead of leaking before play.
+fn draft_log_visibility(session: &DraftSession) -> DraftLogVisibility {
+    if session.seats.len() <= 1 {
+        return DraftLogVisibility::AllSeats;
+    }
+    match session.kind.procedure().launch_capability() {
+        DraftLaunchCapability::CommanderMultiplayer => DraftLogVisibility::OwnSeatOnly,
+        DraftLaunchCapability::None => match session.status {
+            DraftStatus::Complete => DraftLogVisibility::AllSeats,
+            DraftStatus::Lobby
+            | DraftStatus::Drafting
+            | DraftStatus::Review
+            | DraftStatus::Paused
+            | DraftStatus::Deckbuilding
+            | DraftStatus::Pairing
+            | DraftStatus::MatchInProgress
+            | DraftStatus::RoundComplete
+            | DraftStatus::Abandoned => DraftLogVisibility::OwnSeatUntilComplete,
+        },
+    }
+}
+
+fn project_seat_draft_log(seat_index: u8, entries: &[DraftPickLogEntry]) -> SeatDraftLogView {
+    let mut packs: Vec<DraftLogPackGroupView> = Vec::new();
+    for entry in entries {
+        let pack_cards = entry
+            .pack_instance_ids
+            .iter()
+            .map(|instance_id| DraftLogPackCardView {
+                instance_id: instance_id.clone(),
+                picked: entry.picked_instance_ids.iter().any(|id| id == instance_id),
+            })
+            .collect();
+        let pick_view = DraftLogPickView {
+            pack_number: entry.pack_number,
+            pick_number: entry.pick_number,
+            pack_cards,
+            picked_instance_ids: entry.picked_instance_ids.clone(),
+        };
+        if let Some(group) = packs
+            .iter_mut()
+            .find(|group| group.pack_number == entry.pack_number)
+        {
+            group.picks.push(pick_view);
+        } else {
+            packs.push(DraftLogPackGroupView {
+                pack_number: entry.pack_number,
+                picks: vec![pick_view],
+            });
+        }
+    }
+    SeatDraftLogView { seat_index, packs }
+}
+
+fn draft_log_for_player(session: &DraftSession, seat_index: u8) -> Option<DraftLogView> {
+    if session.pick_log.is_empty() {
+        return None;
+    }
+
+    let visibility = draft_log_visibility(session);
+    let seats: Vec<SeatDraftLogView> = match visibility {
+        DraftLogVisibility::AllSeats => session
+            .pick_log
+            .iter()
+            .enumerate()
+            .take(session.seats.len())
+            .filter(|(_, picks)| !picks.is_empty())
+            .filter_map(|(idx, picks)| {
+                u8::try_from(idx)
+                    .ok()
+                    .map(|idx| project_seat_draft_log(idx, picks))
+            })
+            .collect(),
+        DraftLogVisibility::OwnSeatUntilComplete | DraftLogVisibility::OwnSeatOnly => session
+            .pick_log
+            .get(usize::from(seat_index))
+            .filter(|picks| !picks.is_empty())
+            .map(|picks| vec![project_seat_draft_log(seat_index, picks)])
+            .unwrap_or_default(),
+    };
+
+    if seats.is_empty() {
+        return None;
+    }
+
+    let referenced_ids: HashSet<&str> = seats
+        .iter()
+        .flat_map(|seat| seat.packs.iter())
+        .flat_map(|group| group.picks.iter())
+        .flat_map(|pick| {
+            pick.pack_cards
+                .iter()
+                .map(|card| card.instance_id.as_str())
+                .chain(pick.picked_instance_ids.iter().map(String::as_str))
+        })
+        .collect();
+
+    let mut cards: BTreeMap<String, DraftCardInstance> = BTreeMap::new();
+    let all_session_cards = session
+        .pools
+        .iter()
+        .flatten()
+        .chain(
+            session
+                .current_pack
+                .iter()
+                .flatten()
+                .flat_map(|pack| pack.0.iter()),
+        )
+        .chain(
+            session
+                .packs_by_seat
+                .iter()
+                .flatten()
+                .flat_map(|pack| pack.0.iter()),
+        )
+        .chain(
+            session
+                .fifo
+                .as_ref()
+                .into_iter()
+                .flat_map(|fifo| fifo.seats.iter())
+                .flat_map(|seat| seat.queue.iter())
+                .flat_map(|queued| queued.pack.0.iter()),
+        )
+        .chain(session.removed_pick_log_cards.iter())
+        .chain(
+            session
+                .fifo
+                .as_ref()
+                .into_iter()
+                .flat_map(|fifo| fifo.cards.values().map(|prov| &prov.card)),
+        );
+
+    for card in all_session_cards {
+        if referenced_ids.contains(card.instance_id.as_str())
+            && !cards.contains_key(&card.instance_id)
+        {
+            cards.insert(card.instance_id.clone(), card.clone());
+            if cards.len() == referenced_ids.len() {
+                break;
+            }
+        }
+    }
+
+    Some(DraftLogView {
+        visibility,
+        seats,
+        cards,
+    })
+}
+
+fn face_up_draft_cards(
+    distribution: PackDistribution,
+    pool: &[DraftCardInstance],
+) -> Vec<DraftCardInstance> {
+    match distribution {
+        PackDistribution::AllAtOnce | PackDistribution::SharedStackPiles { .. } => Vec::new(),
+        PackDistribution::PickAndPass => pool
+            .iter()
+            .filter(|card| card.draft_effect.is_some())
+            .cloned()
+            .collect(),
+    }
 }
 
 const COLOR_GROUP_ORDER: [DraftPoolGroupKind; 7] = [
@@ -1701,6 +2213,7 @@ fn groups_for(
     order: &[DraftPoolGroupKind],
     classify: fn(&DraftCardInstance) -> DraftPoolGroupKind,
     sort_by_cmc: bool,
+    same_entry: fn(&DraftCardInstance, &DraftCardInstance) -> bool,
 ) -> Vec<DraftPoolGroup> {
     order
         .iter()
@@ -1714,7 +2227,7 @@ fn groups_for(
             (!cards.is_empty()).then(|| DraftPoolGroup {
                 kind: *kind,
                 total,
-                cards: sorted_entries(cards, sort_by_cmc),
+                cards: sorted_entries(cards, sort_by_cmc, same_entry),
             })
         })
         .collect()
@@ -1775,7 +2288,21 @@ fn set_pack_in_rarity_order(pack: &[DraftCardInstance]) -> Vec<DraftCardInstance
         .collect()
 }
 
-fn sorted_entries(mut cards: Vec<DraftCardInstance>, sort_by_cmc: bool) -> Vec<DraftPoolEntry> {
+fn same_card_name(left: &DraftCardInstance, right: &DraftCardInstance) -> bool {
+    left.name == right.name
+}
+
+fn same_card_printing(left: &DraftCardInstance, right: &DraftCardInstance) -> bool {
+    left.printing == right.printing
+        && left.set_code == right.set_code
+        && left.collector_number == right.collector_number
+}
+
+fn sorted_entries(
+    mut cards: Vec<DraftCardInstance>,
+    sort_by_cmc: bool,
+    same_entry: fn(&DraftCardInstance, &DraftCardInstance) -> bool,
+) -> Vec<DraftPoolEntry> {
     cards.sort_by(|left, right| {
         if sort_by_cmc {
             left.cmc
@@ -1789,8 +2316,10 @@ fn sorted_entries(mut cards: Vec<DraftCardInstance>, sort_by_cmc: bool) -> Vec<D
     let mut entries: Vec<DraftPoolEntry> = Vec::new();
     for card in cards {
         if let Some(entry) = entries
-            .last_mut()
-            .filter(|entry| entry.card.name == card.name)
+            .iter_mut()
+            .rev()
+            .take_while(|entry| same_card_name(&entry.card, &card))
+            .find(|entry| same_entry(&entry.card, &card))
         {
             entry.count += 1;
             entry.instance_ids.push(card.instance_id.clone());
@@ -2113,6 +2642,17 @@ mod tests {
 
     use engine::types::player::PlayerId;
 
+    // CR 903.13e: every set the rule names, contained in one draft, concedes
+    // its fillers; the view's cap holds them all, so no guest refuses a view a
+    // host can build.
+    #[test]
+    fn every_conceded_filler_fits_the_view_cap() {
+        let conceded =
+            engine::game::deck_validation::draft_set_concessions_for(["CMR", "CMM", "CLB"]);
+        assert!(!conceded.fillers.is_empty());
+        assert!(conceded.fillers.len() <= MAX_VIEW_GRANTABLE_COMMANDER_FILLERS);
+    }
+
     fn test_session(pod_size: u8) -> (DraftSession, FixturePackSource) {
         let config = DraftConfig {
             flow: crate::types::DraftFlow::LegacyBarrier,
@@ -2168,10 +2708,12 @@ mod tests {
             name: name.to_string(),
             set_code: "TST".to_string(),
             collector_number: "1".to_string(),
+            printing: None,
             rarity: "common".to_string(),
             colors: colors.iter().map(ToString::to_string).collect(),
             cmc,
             type_line: type_line.to_string(),
+            land_kind: None,
             draft_effect: None,
         }
     }
@@ -2211,10 +2753,12 @@ mod tests {
             name: "Cogwork Librarian".to_string(),
             set_code: "CNS".to_string(),
             collector_number: "58".to_string(),
+            printing: None,
             rarity: "common".to_string(),
             colors: Vec::new(),
             cmc: 4,
             type_line: "Artifact Creature — Construct".to_string(),
+            land_kind: None,
             draft_effect: Some(engine::types::card::DraftEffect::AdditionalPick),
         };
         let hidden = draft_card("Hidden Pool Card", &[], 2, "Creature");
@@ -2226,6 +2770,84 @@ mod tests {
         assert!(view.draft_effects.is_empty());
         let json = serde_json::to_string(&view).unwrap();
         assert!(!json.contains(&hidden.instance_id));
+    }
+
+    #[test]
+    fn cogwork_librarian_is_public_after_a_pick_but_private_in_sealed() {
+        use crate::pack_source::PackSource;
+        use engine::types::card::DraftEffect;
+        use engine::types::card_printing::CardPrinting;
+
+        struct ConspiracyPack;
+
+        impl PackSource for ConspiracyPack {
+            fn generate_pack(&self, _: &mut dyn rand::RngCore, seat: u8, pack: u8) -> DraftPack {
+                let mut card =
+                    draft_card("Cogwork Librarian", &[], 4, "Artifact Creature — Construct");
+                card.instance_id = format!("cns-58-{seat}-{pack}");
+                card.set_code = "CNS".into();
+                card.collector_number = "58".into();
+                card.rarity = "common".into();
+                card.draft_effect = Some(DraftEffect::AdditionalPick);
+                card.printing = Some(CardPrinting {
+                    finish: Some(serde_json::json!({"foil":"standard"})),
+                    ..CardPrinting::owner("CNS", "58")
+                });
+                DraftPack(vec![card])
+            }
+        }
+
+        for kind in [DraftKind::Sealed, DraftKind::Premier] {
+            let (mut session, _) = test_session(2);
+            session.kind = kind;
+            session.set_code = "CNS".into();
+            session.config.kind = kind;
+            session.config.set_code = "CNS".into();
+            session.config.source = DraftSource::single_set("CNS");
+            session.config.pack_count = kind.procedure().packs_per_player;
+            session.config.cards_per_pack = 1;
+            session::apply(&mut session, DraftAction::StartDraft, Some(&ConspiracyPack)).unwrap();
+            if kind == DraftKind::Premier {
+                session::apply(
+                    &mut session,
+                    DraftAction::Pick {
+                        seat: 1,
+                        card_instance_ids: vec!["cns-58-1-0".into()],
+                    },
+                    None,
+                )
+                .unwrap();
+            } else {
+                assert_eq!(session.status, DraftStatus::Deckbuilding);
+            }
+
+            let owner = filter_for_player(&session, 1);
+            let opened = owner
+                .pool
+                .iter()
+                .find(|card| card.instance_id == "cns-58-1-0")
+                .unwrap();
+            let printing = opened.printing.as_ref().unwrap();
+            assert_eq!(printing.set_code, "CNS");
+            assert_eq!(printing.collector_number, "58");
+            assert_eq!(
+                printing.finish,
+                Some(serde_json::json!({"foil":"standard"}))
+            );
+
+            let opponent = filter_for_player(&session, 0);
+            let spectator = filter_for_spectator(&session, SpectatorVisibility::Public);
+            for seats in [&owner.seats, &opponent.seats, &spectator.seats] {
+                if kind == DraftKind::Sealed {
+                    assert!(seats.iter().all(|seat| seat.face_up_draft_cards.is_empty()));
+                } else {
+                    assert_eq!(
+                        seats[1].face_up_draft_cards.as_slice(),
+                        std::slice::from_ref(opened)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2244,6 +2866,46 @@ mod tests {
         assert_eq!(sealed_packs.len(), 6);
         assert!(sealed_packs.iter().all(|pack| pack.len() == 14));
         assert_eq!(sealed_packs.concat(), view.pool);
+    }
+
+    #[test]
+    fn sealed_review_distinguishes_retro_and_ordinary_printings_in_both_orders() {
+        use engine::types::card_printing::CardPrinting;
+
+        let (mut session, _) = test_session(2);
+        session.kind = DraftKind::Sealed;
+        session.set_code = "DMR".into();
+        session.config.kind = session.kind;
+        session.config.set_code = session.set_code.clone();
+        session.config.source = DraftSource::single_set("DMR");
+        session.config.pack_count = DraftKind::Sealed.procedure().packs_per_player;
+        session.status = DraftStatus::Deckbuilding;
+        let mut ordinary = draft_card("Tormod's Crypt", &[], 0, "Artifact");
+        ordinary.instance_id = "dmr-388-ordinary".into();
+        ordinary.set_code = "DMR".into();
+        ordinary.collector_number = "388".into();
+        ordinary.printing = Some(CardPrinting::owner("DMR", "388"));
+
+        let mut foil = ordinary.clone();
+        foil.instance_id = "dmr-388-retro".into();
+        foil.printing.as_mut().unwrap().finish = Some(serde_json::json!({"foil":"retro"}));
+
+        for physical in [
+            [ordinary.clone(), foil.clone()],
+            [foil.clone(), ordinary.clone()],
+        ] {
+            session.pools[0] = physical.to_vec();
+            let view = filter_for_player(&session, 0);
+            let groups = &view.pool_groups.type_groups;
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].total, 2);
+            let shown: Vec<_> = groups[0]
+                .cards
+                .iter()
+                .map(|entry| (&entry.card, entry.count))
+                .collect();
+            assert_eq!(shown, [(&physical[0], 1), (&physical[1], 1)]);
+        }
     }
 
     #[test]
@@ -2451,6 +3113,349 @@ mod tests {
             cube_view.pool_groups.workspace_row_classification,
             set_view.pool_groups.workspace_row_classification
         );
+    }
+
+    /// Every copy of a listing ordered by each secondary key, inside one
+    /// primary group (all the copies share a rarity, so grouping by rarity
+    /// leaves a single group); name and instance id break ties.
+    #[test]
+    fn project_pool_listing_orders_a_group_by_each_secondary_key() {
+        let mut adept = draft_card("Adept", &["W"], 7, "Artifact Creature — Wizard");
+        adept.instance_id = "adept-2".to_string();
+        let mut copy = adept.clone();
+        copy.instance_id = "adept-1".to_string();
+        let mut rare = adept.clone();
+        rare.instance_id = "adept-rare".to_string();
+        rare.rarity = "rare".to_string();
+        let mut relic = draft_card("Relic", &[], 8, "Artifact");
+        relic.rarity.clear();
+        let mut alpha = draft_card("Alpha", &["W", "U"], 8, "Sorcery");
+        alpha.rarity = "mythic".to_string();
+        let mut pool = vec![
+            adept,
+            relic,
+            alpha,
+            rare,
+            draft_card("Zenith", &["W"], 6, "Creature"),
+            draft_card("Basin", &[], 0, "Land"),
+            copy,
+        ];
+        // Same color, different rarities. Name and id alone put the rare
+        // copy after both common copies.
+        let by_rarity = project_pool_listing(
+            &pool,
+            &PoolListingRequest {
+                distribution: None,
+                grouping: PoolGroupingKey::Color,
+                order: Some(PoolOrderKey::Rarity),
+                filter: PoolFilter::default(),
+            },
+        );
+        let white = by_rarity
+            .groups
+            .iter()
+            .find(|group| group.kind == DraftPoolGroupKind::White)
+            .unwrap();
+        assert_eq!(
+            white.instance_ids,
+            ["adept-rare", "adept-1", "adept-2", "Zenith"]
+        );
+
+        for card in &mut pool {
+            card.rarity = "cube".to_string();
+        }
+        let ordered = |order: PoolOrderKey| -> Vec<String> {
+            let projection = project_pool_listing(
+                &pool,
+                &PoolListingRequest {
+                    distribution: None,
+                    grouping: PoolGroupingKey::Rarity,
+                    order: Some(order),
+                    filter: PoolFilter::default(),
+                },
+            );
+            assert_eq!(projection.groups.len(), 1, "{order:?}");
+            assert_eq!((projection.matching, projection.total), (7, 7));
+            projection
+                .groups
+                .into_iter()
+                .flat_map(|group| group.instance_ids)
+                .collect()
+        };
+
+        for (key, expected) in [
+            (
+                PoolOrderKey::ManaValue,
+                [
+                    "Basin",
+                    "Zenith",
+                    "adept-1",
+                    "adept-2",
+                    "adept-rare",
+                    "Alpha",
+                    "Relic",
+                ],
+            ),
+            (
+                PoolOrderKey::Color,
+                [
+                    "adept-1",
+                    "adept-2",
+                    "adept-rare",
+                    "Zenith",
+                    "Alpha",
+                    "Basin",
+                    "Relic",
+                ],
+            ),
+            (
+                PoolOrderKey::Type,
+                [
+                    "adept-1",
+                    "adept-2",
+                    "adept-rare",
+                    "Zenith",
+                    "Alpha",
+                    "Relic",
+                    "Basin",
+                ],
+            ),
+            (
+                PoolOrderKey::Name,
+                [
+                    "adept-1",
+                    "adept-2",
+                    "adept-rare",
+                    "Alpha",
+                    "Basin",
+                    "Relic",
+                    "Zenith",
+                ],
+            ),
+        ] {
+            assert_eq!(ordered(key), expected, "{key:?}");
+        }
+    }
+
+    /// The final order is the primary group first (engine group order), then
+    /// the secondary key within each group: a combined order no display has
+    /// to assemble.
+    #[test]
+    fn project_pool_listing_groups_first_then_orders_within_each_group() {
+        let pool = [
+            draft_card("Wall", &["W"], 4, "Creature"),
+            draft_card("Bolt", &["R"], 1, "Instant"),
+            draft_card("Angel", &["W"], 5, "Creature"),
+            draft_card("Ponder", &["U"], 1, "Sorcery"),
+            draft_card("Ogre", &["R"], 3, "Creature"),
+            draft_card("Island", &[], 0, "Basic Land — Island"),
+            draft_card("Seat of the Synod", &[], 0, "Artifact Land"),
+        ];
+        let projection = project_pool_listing(
+            &pool,
+            &PoolListingRequest {
+                distribution: None,
+                grouping: PoolGroupingKey::Type,
+                order: Some(PoolOrderKey::Name),
+                filter: PoolFilter::default(),
+            },
+        );
+        let groups: Vec<(DraftPoolGroupKind, Vec<&str>)> = projection
+            .groups
+            .iter()
+            .map(|group| {
+                (
+                    group.kind,
+                    group.instance_ids.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (DraftPoolGroupKind::Creature, vec!["Angel", "Ogre", "Wall"]),
+                (DraftPoolGroupKind::Instant, vec!["Bolt"]),
+                (DraftPoolGroupKind::Sorcery, vec!["Ponder"]),
+                // The exclusive presentation bucket of an artifact land is Artifact.
+                (DraftPoolGroupKind::Artifact, vec!["Seat of the Synod"]),
+                (DraftPoolGroupKind::Land, vec!["Island"]),
+            ]
+        );
+    }
+
+    /// Without a secondary key each group keeps the order the pool groups
+    /// publish, on every axis, so the boards and the lists agree.
+    #[test]
+    fn project_pool_listing_without_an_order_matches_the_published_group_order() {
+        let mut pool = vec![
+            draft_card("Wall", &["W"], 4, "Creature"),
+            draft_card("Bolt", &["R"], 1, "Instant"),
+            draft_card("Angel", &["W"], 5, "Creature"),
+            draft_card("Ponder", &["U"], 1, "Sorcery"),
+            draft_card("Ogre", &["R"], 3, "Creature"),
+            draft_card("Bear", &["G"], 2, "Creature"),
+            draft_card("Bear", &["G"], 2, "Creature"),
+        ];
+        pool[6].instance_id = "Bear-2".to_string();
+        pool[1].rarity = "rare".to_string();
+        pool[4].rarity = "mythic".to_string();
+        let groups = DraftPoolGroups::from_pool(&pool, &DraftSource::single_set("TST"));
+        assert_default_listing_order(&pool, &groups, None);
+    }
+
+    fn interleaved_printings_view(kind: DraftKind) -> DraftPlayerView {
+        use engine::types::card_printing::CardPrinting;
+
+        let (mut session, _) = test_session(2);
+        session.kind = kind;
+        session.config.kind = session.kind;
+        session.status = DraftStatus::Deckbuilding;
+        session.pools[0] = [("ELD", "59"), ("DOM", "60"), ("ELD", "59")]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (set, number))| {
+                let mut card = draft_card("Opt", &["U"], 1, "Instant");
+                card.instance_id = format!("{set}-{index}");
+                card.set_code = set.into();
+                card.collector_number = number.into();
+                card.printing = Some(CardPrinting::owner(set, number));
+                card
+            })
+            .collect();
+        filter_for_player(&session, 0)
+    }
+
+    #[test]
+    fn pick_and_pass_listing_matches_published_groups_for_interleaved_printings() {
+        let view = interleaved_printings_view(DraftKind::Premier);
+        assert_eq!(
+            view.pool_groups.type_groups[0].cards[0].instance_ids,
+            ["ELD-0", "DOM-1", "ELD-2"]
+        );
+        assert_default_listing_order(&view.pool, &view.pool_groups, Some(view.distribution));
+    }
+
+    #[test]
+    fn sealed_listing_matches_published_groups_for_interleaved_printings() {
+        let view = interleaved_printings_view(DraftKind::Sealed);
+        assert_eq!(
+            view.pool_groups.type_groups[0].cards[0].instance_ids,
+            ["ELD-0", "ELD-2"]
+        );
+        assert_default_listing_order(&view.pool, &view.pool_groups, Some(view.distribution));
+    }
+
+    fn assert_default_listing_order(
+        pool: &[DraftCardInstance],
+        groups: &DraftPoolGroups,
+        distribution: Option<PackDistribution>,
+    ) {
+        for (grouping, published) in [
+            (PoolGroupingKey::Color, &groups.color_groups),
+            (PoolGroupingKey::Type, &groups.type_groups),
+            (PoolGroupingKey::ManaValue, &groups.cmc_groups),
+            (PoolGroupingKey::Rarity, &groups.rarity_groups),
+        ] {
+            let projection = project_pool_listing(
+                pool,
+                &PoolListingRequest {
+                    distribution,
+                    grouping,
+                    order: None,
+                    filter: PoolFilter::default(),
+                },
+            );
+            let expected: Vec<PoolListingGroup> = published
+                .iter()
+                .map(|group| PoolListingGroup {
+                    kind: group.kind,
+                    instance_ids: group
+                        .cards
+                        .iter()
+                        .flat_map(|entry| entry.instance_ids.clone())
+                        .collect(),
+                })
+                .collect();
+            assert_eq!(projection.groups, expected, "{grouping:?}");
+        }
+    }
+
+    /// The filter narrows the projection, which reports how many copies of
+    /// the listing match and how many it holds.
+    #[test]
+    fn project_pool_listing_filters_and_counts_the_listing() {
+        let pool = [
+            draft_card("Oak Six", &["G"], 6, "Creature"),
+            draft_card("Oak Seven", &["G"], 7, "Creature"),
+            draft_card("Ash Eight", &["G", "W"], 8, "Artifact Creature"),
+            draft_card("Oak Black", &["B"], 8, "Creature"),
+        ];
+        let projection = project_pool_listing(
+            &pool,
+            &serde_json::from_str(
+                r#"{"grouping":"color","order":"name","filter":{"colors":["green"],"mana_value":{"min":7,"max":null}}}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            projection,
+            PoolListingProjection {
+                groups: vec![
+                    PoolListingGroup {
+                        kind: DraftPoolGroupKind::Green,
+                        instance_ids: vec!["Oak Seven".to_string()],
+                    },
+                    PoolListingGroup {
+                        kind: DraftPoolGroupKind::Multicolor,
+                        instance_ids: vec!["Ash Eight".to_string()],
+                    },
+                ],
+                matching: 2,
+                total: 4,
+            }
+        );
+        // An unfiltered request on an empty listing is empty.
+        let empty = project_pool_listing(
+            &[],
+            &serde_json::from_str(r#"{"grouping":"mana_value"}"#).unwrap(),
+        );
+        assert_eq!(empty, PoolListingProjection::default());
+    }
+
+    #[test]
+    fn filter_pool_listing_combines_mana_value_bounds_with_other_axes() {
+        let pool = [
+            draft_card("Oak Six", &["G"], 6, "Creature"),
+            draft_card("Oak Seven", &["G"], 7, "Creature"),
+            draft_card("Oak Eight", &["G", "W"], 8, "Artifact Creature"),
+            draft_card("Oak Black", &["B"], 8, "Creature"),
+            draft_card("Oak Relic", &["G"], 8, "Artifact"),
+            draft_card("Ash Eight", &["G"], 8, "Creature"),
+            DraftCardInstance {
+                rarity: "rare".to_string(),
+                ..draft_card("Oak Rare", &["G"], 8, "Creature")
+            },
+        ];
+        let mut filter: PoolFilter =
+            serde_json::from_str(r#"{"mana_value":{"min":6,"max":7}}"#).unwrap();
+        assert!(filter.is_active());
+        assert_eq!(
+            filter_pool_listing(&pool, &filter),
+            ["Oak Six", "Oak Seven"]
+        );
+
+        filter.mana_value = Some(ManaValueRange { min: 7, max: None });
+        filter.query = "OAK".to_string();
+        filter.types = vec![DraftPoolGroupKind::Creature];
+        filter.colors = vec![DraftPoolGroupKind::Green];
+        filter.rarities = vec![DraftPoolGroupKind::Common];
+        assert_eq!(
+            filter_pool_listing(&pool, &filter),
+            ["Oak Seven", "Oak Eight"]
+        );
+
+        let legacy_filter: PoolFilter = serde_json::from_str("{}").unwrap();
+        assert!(!legacy_filter.is_active());
     }
 
     #[test]
@@ -3237,10 +4242,12 @@ mod tests {
                 name: format!("Card {i}"),
                 set_code: "TST".to_string(),
                 collector_number: format!("{i}"),
+                printing: None,
                 rarity: "common".to_string(),
                 colors: Vec::new(),
                 cmc: 0,
                 type_line: String::new(),
+                land_kind: None,
                 draft_effect: None,
             })
             .collect();
@@ -3256,6 +4263,7 @@ mod tests {
                 main_deck,
                 commanders: Vec::new(),
                 companion: Some("Card 41".to_string()),
+                copy_selection: None,
                 printings: Vec::new(),
             },
             None,
@@ -3285,10 +4293,12 @@ mod tests {
                 name: format!("Card {i}"),
                 set_code: "TST".to_string(),
                 collector_number: format!("{i}"),
+                printing: None,
                 rarity: "common".to_string(),
                 colors: Vec::new(),
                 cmc: 0,
                 type_line: String::new(),
+                land_kind: None,
                 draft_effect: None,
             })
             .collect();
@@ -3305,6 +4315,7 @@ mod tests {
                 main_deck: main_deck.clone(),
                 commanders: Vec::new(),
                 companion: None,
+                copy_selection: None,
                 printings: serde_json::from_value(serde_json::json!([{
                     "section":"main_deck", "name":"Secret annotation", "count":1,
                     "printing":{"set_code":"secret-set","collector_number":"001"}
@@ -4947,5 +5958,513 @@ mod tests {
             .collect();
         assert_eq!(statuses, vec![PickStatus::Pending; 4]);
         assert!(!statuses.contains(&PickStatus::Waiting));
+    }
+
+    #[test]
+    fn pick_clock_classification_covers_all_distributions_and_policies() {
+        assert_eq!(
+            PickClockClassification::for_p2p(DraftKind::Traditional, PodPolicy::Competitive),
+            PickClockClassification::Timed
+        );
+        assert_eq!(
+            PickClockClassification::for_p2p(DraftKind::Traditional, PodPolicy::Casual),
+            PickClockClassification::Untimed
+        );
+        assert_eq!(
+            PickClockClassification::for_p2p(DraftKind::Winston, PodPolicy::Competitive),
+            PickClockClassification::Timed
+        );
+        assert_eq!(
+            PickClockClassification::for_p2p(DraftKind::Winston, PodPolicy::Casual),
+            PickClockClassification::Untimed
+        );
+        assert_eq!(
+            PickClockClassification::for_p2p(DraftKind::Sealed, PodPolicy::Competitive),
+            PickClockClassification::Inapplicable
+        );
+        assert_eq!(
+            PickClockClassification::for_p2p(DraftKind::Sealed, PodPolicy::Casual),
+            PickClockClassification::Inapplicable
+        );
+        assert_eq!(
+            PickClockClassification::from_distribution_and_policy(
+                PackDistribution::PickAndPass,
+                PickClockPolicy::Fixed {
+                    duration_ms: 75_000
+                }
+            ),
+            PickClockClassification::Timed
+        );
+        assert_eq!(
+            PickClockClassification::from_distribution_and_policy(
+                PackDistribution::PickAndPass,
+                PickClockPolicy::Off
+            ),
+            PickClockClassification::Untimed
+        );
+    }
+
+    #[test]
+    fn filter_for_player_publishes_pick_clock_for_fifo_and_sealed_and_omits_legacy_pick_phase() {
+        // Legacy PickAndPass: reducer does not own an external timer -> None.
+        let (legacy, _) = test_session(4);
+        assert_eq!(filter_for_player(&legacy, 0).pick_clock, None);
+
+        // Sealed (AllAtOnce): always Inapplicable.
+        let (mut sealed, _) = test_session(4);
+        sealed.kind = DraftKind::Sealed;
+        sealed.config.kind = DraftKind::Sealed;
+        assert_eq!(
+            filter_for_player(&sealed, 0).pick_clock,
+            Some(PickClockClassification::Inapplicable)
+        );
+
+        // FIFO timed (Fixed) vs untimed (Off).
+        let (mut fifo_timed, _) = test_session(4);
+        fifo_timed.config.flow = DraftFlow::FifoAsync;
+        fifo_timed.config.clock_policy = DraftClockPolicy::native(Some(60), 0).unwrap();
+        assert_eq!(
+            filter_for_player(&fifo_timed, 0).pick_clock,
+            Some(PickClockClassification::Timed)
+        );
+
+        let (mut fifo_untimed, _) = test_session(4);
+        fifo_untimed.config.flow = DraftFlow::FifoAsync;
+        fifo_untimed.config.clock_policy = DraftClockPolicy::native(Some(0), 0).unwrap();
+        assert_eq!(
+            filter_for_player(&fifo_untimed, 0).pick_clock,
+            Some(PickClockClassification::Untimed)
+        );
+    }
+
+    #[test]
+    fn lobby_source_view_and_visible_pack_set_codes_redact_chaos_and_expand_uniform() {
+        let uniform = DraftSource::Set {
+            layout: SetLayout::UniformByRound {
+                codes: vec!["ISD".to_string(), "DKA".to_string()],
+            },
+        };
+        assert_eq!(
+            lobby_source_view(&uniform),
+            DraftSourceView::Set {
+                layout: SetLayoutView::UniformByRound {
+                    codes: vec!["ISD".to_string(), "DKA".to_string()],
+                },
+            }
+        );
+        assert_eq!(
+            visible_pack_set_codes_for_source(&uniform, 3),
+            vec!["ISD", "DKA", "DKA"]
+        );
+
+        let chaos = DraftSource::Set {
+            layout: SetLayout::Chaos {
+                candidate_codes: vec!["CMR".to_string(), "CLB".to_string()],
+                assignments: vec![vec!["CMR".to_string(); 3]],
+            },
+        };
+        assert_eq!(
+            lobby_source_view(&chaos),
+            DraftSourceView::Set {
+                layout: SetLayoutView::Chaos {
+                    candidate_codes: vec!["CMR".to_string(), "CLB".to_string()],
+                    current_pack_code: None,
+                    completed_own_pack_codes: None,
+                    actual_set_codes: None,
+                },
+            }
+        );
+        assert!(visible_pack_set_codes_for_source(&chaos, 3).is_empty());
+
+        let cube = DraftSource::Cube {
+            id: "custom-cube".to_string(),
+            name: "Vintage Cube".to_string(),
+        };
+        assert_eq!(
+            visible_pack_set_codes_for_source(&cube, 4),
+            vec!["custom-cube"; 4]
+        );
+    }
+
+    #[test]
+    fn draft_log_hides_other_seats_during_play_and_exposes_all_at_complete() {
+        let (base, _) = test_session(2);
+        let mut config = base.config;
+        config.pod_size = 2;
+        config.pack_count = 1;
+        config.cards_per_pack = 2;
+        let seats = vec![
+            DraftSeat::Human {
+                player_id: PlayerId(0),
+                display_name: "Alice".to_string(),
+            },
+            DraftSeat::Bot {
+                name: "Bot 1".to_string(),
+            },
+        ];
+        let mut session = DraftSession::new(config, seats, "LOGVIS".to_string());
+        let source = FixturePackSource {
+            set_code: "TST".to_string(),
+            cards_per_pack: 2,
+        };
+        // Lobby: no draft_log yet.
+        assert!(filter_for_player(&session, 0).draft_log.is_none());
+
+        session::apply(&mut session, DraftAction::StartDraft, Some(&source)).unwrap();
+        // Before Pick 1: still None.
+        assert!(filter_for_player(&session, 0).draft_log.is_none());
+
+        // Only seat 1 picks first — seat 0 must still get None (no leak!).
+        let seat1_card0 = session.current_pack[1].as_ref().unwrap().0[0]
+            .instance_id
+            .clone();
+        let seat1_pack0_ids: Vec<String> = session.current_pack[1]
+            .as_ref()
+            .unwrap()
+            .0
+            .iter()
+            .map(|c| c.instance_id.clone())
+            .collect();
+        session::apply(
+            &mut session,
+            DraftAction::Pick {
+                seat: 1,
+                card_instance_ids: vec![seat1_card0],
+            },
+            None,
+        )
+        .unwrap();
+        assert!(
+            filter_for_player(&session, 0).draft_log.is_none(),
+            "seat 0 has no picks yet and must not see seat 1's log"
+        );
+
+        // Seat 0 picks from its own pack — now seat 0 sees ONLY seat 0's pick and cards.
+        let seat0_pack0_ids: Vec<String> = session.current_pack[0]
+            .as_ref()
+            .unwrap()
+            .0
+            .iter()
+            .map(|c| c.instance_id.clone())
+            .collect();
+        session::apply(
+            &mut session,
+            DraftAction::Pick {
+                seat: 0,
+                card_instance_ids: vec![seat0_pack0_ids[0].clone()],
+            },
+            None,
+        )
+        .unwrap();
+
+        // Check every non-Complete status hides seat 1's log from seat 0.
+        for status in DraftStatus::ALL {
+            if status == DraftStatus::Complete {
+                continue;
+            }
+            let mut probe = session.clone();
+            probe.status = status;
+            let view = filter_for_player(&probe, 0);
+            let log = view
+                .draft_log
+                .expect("seat 0 has made a pick so its own log is visible");
+            assert_eq!(
+                log.visibility,
+                DraftLogVisibility::OwnSeatUntilComplete,
+                "status {status:?} must publish OwnSeatUntilComplete visibility"
+            );
+            assert_eq!(
+                log.seats.iter().map(|s| s.seat_index).collect::<Vec<_>>(),
+                vec![0],
+                "status {status:?} must expose only viewer's own seat"
+            );
+            let first_pack = &log.seats[0].packs[0];
+            assert_eq!(first_pack.pack_number, 0);
+            assert_eq!(first_pack.picks.len(), 1);
+            assert_eq!(
+                first_pack.picks[0].pack_cards,
+                vec![
+                    DraftLogPackCardView {
+                        instance_id: seat0_pack0_ids[0].clone(),
+                        picked: true,
+                    },
+                    DraftLogPackCardView {
+                        instance_id: seat0_pack0_ids[1].clone(),
+                        picked: false,
+                    },
+                ]
+            );
+            for seat1_only_id in &seat1_pack0_ids {
+                assert!(
+                    !log.cards.contains_key(seat1_only_id),
+                    "status {status:?} must not leak seat 1's unseen card {seat1_only_id} in cards catalog"
+                );
+            }
+            for seat0_id in &seat0_pack0_ids {
+                assert!(
+                    log.cards.contains_key(seat0_id),
+                    "seat 0's own pack card {seat0_id} must resolve"
+                );
+            }
+        }
+
+        // Complete the remaining pick, then mark Complete: all seats are exposed.
+        for seat in 0..2u8 {
+            let id = session.current_pack[usize::from(seat)].as_ref().unwrap().0[0]
+                .instance_id
+                .clone();
+            session::apply(
+                &mut session,
+                DraftAction::Pick {
+                    seat,
+                    card_instance_ids: vec![id],
+                },
+                None,
+            )
+            .unwrap();
+        }
+        assert_eq!(session.status, DraftStatus::Deckbuilding);
+        let deckbuilding_log = filter_for_player(&session, 0).draft_log.unwrap();
+        assert_eq!(
+            deckbuilding_log.visibility,
+            DraftLogVisibility::OwnSeatUntilComplete
+        );
+        assert_eq!(
+            deckbuilding_log.seats.len(),
+            1,
+            "Deckbuilding still exposes only viewer's own seat"
+        );
+
+        session.status = DraftStatus::Complete;
+        let complete_view = filter_for_player(&session, 0);
+        let complete_log = complete_view
+            .draft_log
+            .expect("Complete view exposes full pod draft_log");
+        assert_eq!(complete_log.visibility, DraftLogVisibility::AllSeats);
+        assert_eq!(
+            complete_log
+                .seats
+                .iter()
+                .map(|s| s.seat_index)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert_eq!(complete_log.seats[0].packs.len(), 1);
+        assert_eq!(complete_log.seats[0].packs[0].picks.len(), 2);
+        assert_eq!(complete_log.seats[1].packs.len(), 1);
+        assert_eq!(complete_log.seats[1].packs[0].picks.len(), 2);
+        for id in seat0_pack0_ids.iter().chain(&seat1_pack0_ids) {
+            assert!(
+                complete_log.cards.contains_key(id),
+                "Complete view must resolve every card {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn completed_partial_legacy_log_publishes_all_seats_visibility_with_one_seat() {
+        // Resumed pre-feature two-seat snapshot where only seat 0 made a pick
+        // after upgrade and then the session completed: `seats.len() == 1`, yet
+        // `visibility` is `AllSeats` so the UI does not falsely promise unlock.
+        let (base, _) = test_session(2);
+        let mut config = base.config;
+        config.pod_size = 2;
+        config.pack_count = 1;
+        config.cards_per_pack = 2;
+        let mut session = DraftSession::new(config, base.seats, "PARTLOG".to_string());
+        let source = FixturePackSource {
+            set_code: "TST".to_string(),
+            cards_per_pack: 2,
+        };
+        session::apply(&mut session, DraftAction::StartDraft, Some(&source)).unwrap();
+        // Simulate pre-feature picks already done before upgrade: seat 1 has no log entries,
+        // seat 0 records one final pick, then session reaches Complete.
+        let card_id = session.current_pack[0].as_ref().unwrap().0[0]
+            .instance_id
+            .clone();
+        session::apply(
+            &mut session,
+            DraftAction::Pick {
+                seat: 0,
+                card_instance_ids: vec![card_id],
+            },
+            None,
+        )
+        .unwrap();
+        session.status = DraftStatus::Complete;
+
+        let log = filter_for_player(&session, 0)
+            .draft_log
+            .expect("partial completed log is still projected");
+        assert_eq!(log.seats.len(), 1);
+        assert_eq!(log.visibility, DraftLogVisibility::AllSeats);
+    }
+
+    #[test]
+    fn commander_draft_complete_hides_opponent_picks_before_multiplayer_game() {
+        let (base, _) = test_session(4);
+        let mut config = base.config;
+        config.kind = DraftKind::CommanderDraft;
+        config.pod_size = 4;
+        config.pack_count = 1;
+        config.cards_per_pack = 4;
+        let seats = (0..4u8)
+            .map(|i| DraftSeat::Human {
+                player_id: PlayerId(i),
+                display_name: format!("Player {i}"),
+            })
+            .collect();
+        let mut session = DraftSession::new(config, seats, "CMDRLOG".to_string());
+        let source = FixturePackSource {
+            set_code: "TST".to_string(),
+            cards_per_pack: 4,
+        };
+        session::apply(&mut session, DraftAction::StartDraft, Some(&source)).unwrap();
+
+        let seat1_pack_ids: Vec<String> = session.current_pack[1]
+            .as_ref()
+            .unwrap()
+            .0
+            .iter()
+            .map(|c| c.instance_id.clone())
+            .collect();
+        // Every seat picks 2 cards (CR 903.13b) so every seat has recorded entries.
+        for seat in 0..4u8 {
+            let chosen: Vec<String> = session.current_pack[usize::from(seat)]
+                .as_ref()
+                .unwrap()
+                .0
+                .iter()
+                .take(2)
+                .map(|c| c.instance_id.clone())
+                .collect();
+            session::apply(
+                &mut session,
+                DraftAction::Pick {
+                    seat,
+                    card_instance_ids: chosen,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        // CommanderDraft transitions straight to Complete after deck submission,
+        // BEFORE the multiplayer Commander game is played.
+        session.status = DraftStatus::Complete;
+
+        let log = filter_for_player(&session, 0)
+            .draft_log
+            .expect("viewer still sees own picks in CommanderDraft Complete");
+        assert_eq!(log.visibility, DraftLogVisibility::OwnSeatOnly);
+        assert_eq!(
+            log.seats.iter().map(|s| s.seat_index).collect::<Vec<_>>(),
+            vec![0],
+            "CommanderDraft Complete must not expose opponents' pick logs before play"
+        );
+        for opp_id in &seat1_pack_ids {
+            assert!(
+                !log.cards.contains_key(opp_id),
+                "CommanderDraft Complete must not leak seat 1's unseen card {opp_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn fifo_draft_log_falls_back_to_retained_fifo_cards_when_removed_ledger_lacks_entry() {
+        let (base, _) = test_session(2);
+        let mut config = base.config;
+        config.flow = DraftFlow::FifoAsync;
+        config.pod_size = 2;
+        config.pack_count = 1;
+        config.cards_per_pack = 3;
+        config.selection_policy = DraftSelectionPolicy {
+            burns_per_pick: 1,
+            discard_threshold: 1,
+        };
+        let mut session = DraftSession::new_fifo(
+            config,
+            base.seats,
+            "FIFOCAT".to_string(),
+            DraftSessionId("fifo-cat".to_string()),
+        )
+        .unwrap();
+        let source = FixturePackSource {
+            set_code: "TST".to_string(),
+            cards_per_pack: 3,
+        };
+        session::apply_at(&mut session, DraftAction::StartDraft, Some(&source), 1_000).unwrap();
+
+        let prompt_id = session.fifo.as_ref().unwrap().seats[0]
+            .prompt
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+        let pack_ids: Vec<String> = session
+            .head_pack(0)
+            .unwrap()
+            .0
+            .iter()
+            .map(|c| c.instance_id.clone())
+            .collect();
+        let seat1_pack_ids: Vec<String> = session
+            .head_pack(1)
+            .unwrap()
+            .0
+            .iter()
+            .map(|c| c.instance_id.clone())
+            .collect();
+        session::apply_at(
+            &mut session,
+            DraftAction::Select {
+                seat: 0,
+                prompt_id,
+                picked_card_instance_ids: vec![pack_ids[0].clone()],
+                burned_card_instance_ids: vec![pack_ids[1].clone()],
+                effect_card_instance_ids: Vec::new(),
+            },
+            None,
+            1_100,
+        )
+        .unwrap();
+        // Simulate removed_pick_log_cards hitting capacity and omitting a removed card.
+        session.removed_pick_log_cards.clear();
+
+        let log = filter_for_player(&session, 0)
+            .draft_log
+            .expect("seat 0 log resolves via fifo.cards");
+        for id in &pack_ids {
+            assert!(
+                log.cards.contains_key(id),
+                "referenced card {id} must resolve from fifo.cards even when omitted from removed_pick_log_cards"
+            );
+        }
+        for unseen_id in &seat1_pack_ids {
+            assert!(
+                !log.cards.contains_key(unseen_id),
+                "unreferenced card {unseen_id} from fifo.cards must never leak"
+            );
+        }
+    }
+
+    #[test]
+    fn non_pick_and_pass_formats_omit_draft_log() {
+        let winston = started_winston(2, 6);
+        assert!(filter_for_player(&winston, 0).draft_log.is_none());
+
+        let (base, _) = test_session(2);
+        let mut sealed_config = base.config;
+        sealed_config.kind = DraftKind::Sealed;
+        sealed_config.pack_count = 6;
+        sealed_config.cards_per_pack = 14;
+        sealed_config.source = DraftSource::single_set("TST");
+        let mut sealed = DraftSession::new(sealed_config, base.seats, "SEALEDLOG".to_string());
+        let source = FixturePackSource {
+            set_code: "TST".to_string(),
+            cards_per_pack: 14,
+        };
+        session::apply(&mut sealed, DraftAction::StartDraft, Some(&source)).unwrap();
+        sealed.status = DraftStatus::Complete;
+        assert!(filter_for_player(&sealed, 0).draft_log.is_none());
     }
 }

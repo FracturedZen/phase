@@ -39,6 +39,7 @@ use engine::analysis::decision_template::{
 };
 use engine::analysis::resource::{AnnouncedLead, ChargeBound, PeriodicDelta, ResourceVector};
 use engine::game::engine::apply;
+use engine::game::object_reads::Reader;
 use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
 use engine::types::game_state::{GameState, PersistedGameState, StackEntryKind, WaitingFor};
@@ -123,12 +124,12 @@ fn gunzip(gz: &[u8]) -> String {
 /// `decode_restored_game_state` funnel through it) — never a bare `GameState` decode, which
 /// would skip `reject_legacy_raw_prompt_authority` and `decode_persisted_resolution_state`.
 ///
-/// The chokepoint now rehydrates the `#[serde(skip)]` ChaCha20 stream, which it did not always:
+/// The chokepoint now rehydrates the ChaCha20 stream, which it did not always:
 /// the repair lived only in `engine-wasm`'s `restore_game_state`, so a load that ENDED at the
 /// chokepoint — as `load_f4` does — left the live stream rewound to word 0 under a saved
 /// `rng_word_pos` of 379. Every caller now inherits it and WASM's own call became an idempotent
 /// repeat. It does NOT make the shipped load paths identical: `server-core`'s
-/// `GameSession::from_persisted` re-seeds afterwards and zeroes `rng_word_pos` with it, so the
+/// `GameSession::from_persisted` re-seeds afterwards, which zeroes the high-water, so the
 /// server deliberately DISCARDS the saved position instead of resuming it as `load_f4` does.
 ///
 /// The dump was captured with the detector OFF; every row here is about the CR 732.2a
@@ -164,7 +165,11 @@ fn load_f4() -> GameState {
 /// `Commander` here. Piping the raw member straight through does not merely miss the digest; it
 /// yields a fixture `PersistedGameState` cannot deserialize, so `load_dump`'s
 /// `.expect("gameState deserializes through the production decoder")` aborts — a red test on a
-/// green engine. MODE2 below was captured the same day and needs the same migration.
+/// green engine. The pre-0.129 `QuantityRef` tag must also be renamed
+/// (`"type":"SpellsCastThisTurn"` → `"type":"SpellsCast"`), which the decoder no longer accepts
+/// (the removed `LEGACY_SPELLS_CAST_LAST_TURN_2026Q4` shim in `docs/LEGACY-COMPAT.md`); that
+/// rename was applied in place after the digest above was recorded. MODE2 below was captured the
+/// same day and needs the same migration.
 ///
 /// Its distinguishing field is `may_trigger_auto_choices`: it carries the user's stored
 /// "always take" for Sue's CR 603.5 `may`, so guard (b) withholds that pin slot and gate (6)
@@ -178,8 +183,8 @@ fn load_mode1() -> GameState {
 /// **MODE2** — the user's own 2026-08-03 capture of the board where the offer DID fire, the
 /// declaration WAS accepted, and the drive then committed **nothing** and re-offered
 /// (`f4-offer-fires-no-ff.zip`, `game-state-turn-5-…19-56-54-597Z.json`), derived by the same
-/// `jq -c '{gameState}' … | gzip -9 -n` plus the same U5 `deck_size` migration MODE1
-/// documents, plus the #6373 `AdditionalPhase.after` anchor migration (in place, scratch
+/// `jq -c '{gameState}' … | gzip -9 -n` plus the same U5 `deck_size` migration and legacy-tag
+/// rename MODE1 documents, plus the #6373 `AdditionalPhase.after` anchor migration (in place, scratch
 /// migrator) (968,153 B, sha256
 /// `b93dfb178565ee61f316e6bbbb62028b0dd0c7dfc3ba40cd7f697f8cd0aa8663`).
 ///
@@ -206,7 +211,7 @@ fn commit_axes(state: &GameState) -> (Vec<i32>, Vec<usize>, u32, usize) {
         .iter()
         .filter_map(|id| state.objects.get(id))
         .find(|o| o.name == THING)
-        .map(|o| o.counters.values().copied().sum::<u32>())
+        .map(|o| o.counters(Reader::Outside).values().copied().sum::<u32>())
         .unwrap_or(u32::MAX);
     let tokens = state
         .battlefield
@@ -507,14 +512,8 @@ fn f4_allocation_template(
 /// (it walks source). Stated as loaders rather than as a count, because a count rots on the next
 /// row added and this sentence has already been false once. Scope: this row measures the CHOKEPOINT's
 /// postcondition, which is not every shipped ingress's postcondition — `server-core`'s
-/// `GameSession::from_persisted` re-seeds after the chokepoint and zeroes `rng_word_pos` with it,
+/// `GameSession::from_persisted` re-seeds after the chokepoint, which zeroes the high-water,
 /// ending at an agreed live-0 / high-water-0 pair rather than at this row's resumed position.
-///
-/// Two-sided on one axis, like its Dina sibling: the restored stream is AT the high-water and the
-/// capture is legal; the same board with the live position rewound to 0 — the exact pre-fix decode
-/// state — still panics (`c0_the_unrehydrated_tracked_f4_dump_still_panics`). Revert-probe:
-/// deleting `state.rehydrate_rng()` from `PersistedGameState::into_game_state` reds the
-/// `get_word_pos() == rng_word_pos` assertion with `0 != 379`.
 #[test]
 fn c0_the_tracked_f4_dump_restores_a_coherent_rng_stream() {
     let mut state = load_f4();
@@ -522,29 +521,22 @@ fn c0_the_tracked_f4_dump_restores_a_coherent_rng_stream() {
     // Reach-guard: the real board, carrying a NON-ZERO saved high-water.
     assert_eq!(state.players.len(), 4, "the real 4p board must have loaded");
     assert_eq!(
-        state.rng_word_pos, 379,
+        state.rng.high_water(),
+        379,
         "the tracked F4 dump's captured ChaCha20 high-water",
     );
     assert_eq!(
         state.rng.get_word_pos(),
-        state.rng_word_pos,
+        state.rng.high_water(),
         "into_game_state must fast-forward the live stream on the TRACKED dump too",
     );
 
     state.capture_rng_word_pos();
     assert_eq!(
-        state.rng_word_pos, 379,
+        state.rng.high_water(),
+        379,
         "a capture at the restored position must not move the high-water",
     );
-}
-
-/// The negative control for the row above: without the rehydrate the same board panics.
-#[test]
-#[should_panic(expected = "HighWaterRegression")]
-fn c0_the_unrehydrated_tracked_f4_dump_still_panics() {
-    let mut state = load_f4();
-    state.rng.set_word_pos(0);
-    state.capture_rng_word_pos();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────
@@ -693,10 +685,16 @@ fn r1_the_bounded_offer_fires_on_the_real_f4_dump() {
     let life_before: Vec<i64> = state.players.iter().map(|p| p.life as i64).collect();
     let libs_before: Vec<usize> = state.players.iter().map(|p| p.library.len()).collect();
 
+    let walks = engine::game::perf_counters::defender_walk_runs();
     let beat = drive_f4_to_offer(&mut state, 400).expect(
         "CR 732.2a: the bounded offer must FIRE on this real 4p board. A failure here is the \
          offer never being raised, not a fixture accident — the pre-5d baseline drove 400 \
          beats on this same dump and reached zero LoopShortcut beats",
+    );
+    // CR 104.1: the kept run reaches its count without a win, so the defender walk still runs.
+    assert!(
+        engine::game::perf_counters::defender_walk_runs() > walks,
+        "a kept run that does not win is walked"
     );
     let (proposer, certificate, schema) = offer_parts(&state);
 
@@ -1543,7 +1541,8 @@ fn d1p_provenance_at_seat(aimed: PlayerId) {
 // ─────────────────────────────────────────────────────────────────────────────────────────
 
 /// **Row D6 — WIRE / POSITIVE.** At the real F4 bounded offer the AI candidate generator now
-/// emits `DeclareShortcut { Fixed(capacity), Some(declaration) }` beside the decline, and
+/// emits `DeclareShortcut { Fixed(n), Some(declaration) }` beside the decline, `n` being the
+/// suggestion less the card its next draw step takes, never above the suggestion, and
 /// the `template` it carries IS THE OFFER'S OWN published declaration — not one the AI built.
 ///
 /// ⚠ **THIS ROW'S PREVIOUS CLAIM WAS THE OPPOSITE, AND IT IS SUPERSEDED, NOT BROKEN.** As
@@ -1604,8 +1603,14 @@ fn d6_the_ai_declare_candidate_carries_the_offers_own_published_declaration() {
     let declaration = offer_declaration(&state).expect(
         "reach-guard: the offer PUBLISHES a declaration — that is the generator's new input",
     );
+    // CR 504.1: the dump stands in P0's draw step, so its next draw is its next turn's: buffer 1.
+    assert_eq!(state.library_of(P0).len(), 88);
+    assert_eq!(state.active_player, P0);
+    assert!(state.phase >= engine::types::phase::Phase::Draw);
+    assert_eq!(published_suggestion(&schema), 88);
+    let buffered = 87;
 
-    // CR 732.2a: the candidate declares the offer's suggestion, the witness over the observation.
+    // CR 732.2a: the candidate carries the offer's suggested declaration.
     let suggested = schema
         .suggestion(Some(&declaration))
         .cloned()
@@ -1617,12 +1622,11 @@ fn d6_the_ai_declare_candidate_carries_the_offers_own_published_declaration() {
         actions,
         vec![
             GameAction::DeclareShortcut {
-                // THE SUGGESTION, not the capacity. The candidate has to be an action the declare
-                // handler accepts AND the consumption seam's drivability gate then admits, and
-                // the gate re-derives the cascade under the declaration this candidate carries —
-                // the offer's own. A candidate at the capacity would open the CR 732.2b window and
-                // then commit zero cycles, i.e. the engine refusing its own candidate.
-                count: IterationCount::Fixed(published_suggestion(&schema)),
+                // The suggestion less the card its next draw step takes, never above the
+                // suggestion. The candidate has to be an action the declare handler accepts AND
+                // the consumption seam's drivability gate then admits, and the gate re-derives the
+                // cascade under the declaration this candidate carries — the offer's own.
+                count: IterationCount::Fixed(buffered),
                 template: Some(suggested.clone()),
             },
             GameAction::DeclineShortcut,
@@ -1640,7 +1644,7 @@ fn d6_the_ai_declare_candidate_carries_the_offers_own_published_declaration() {
             GameAction::DeclareShortcut {
                 count: IterationCount::Fixed(n),
                 template: Some(t),
-            } if *n == published_suggestion(&schema) && *t == suggested
+            } if *n == buffered && *t == suggested
         )),
         "the candidate's template is the offer's own declaration, VALUE-EQUAL — a fabricated \
          template of the same shape would fail here and pass an `is_some()` check"
@@ -3297,8 +3301,10 @@ fn u2_the_recorded_take_performs_its_re_aim_whatever_the_published_victim_domain
         if stage_to_proposer {
             match &mut state.waiting_for {
                 WaitingFor::LoopShortcut { certificate, .. } => {
-                    let Some(engine::analysis::resource::PeriodSignature::EveryRepetition(pc)) =
-                        certificate.per_cycle.as_mut()
+                    let Some(engine::analysis::resource::PeriodSignature {
+                        period: pc,
+                        scope: engine::analysis::resource::SignatureScope::EveryRepetition,
+                    }) = certificate.per_cycle.as_mut()
                     else {
                         panic!("the signature the reach-guards above just read");
                     };
@@ -4002,7 +4008,7 @@ fn t3_the_published_token_rate_is_delivered_by_the_accepted_drive() {
         .expect("a bounded offer publishes its per-period signature");
     let schema = schema.clone();
 
-    let token_rate = per_cycle.delta.tokens_created;
+    let token_rate = per_cycle.delta.tokens_created_by_any_controller();
     assert!(
         token_rate > 0,
         "the published per-cycle token rate must be strictly positive — a ZERO rate FAILS this \
@@ -4135,10 +4141,6 @@ fn t3_the_published_token_rate_is_delivered_by_the_accepted_drive() {
 /// PASS AT BASE BY DESIGN and are REACH-GUARDS — (b) is the containment this phase must not
 /// break (a bounded offer publishes nothing to the unbounded-resource channel), and (c) is the
 /// reducer property that containment argument quantifies over.
-///
-/// The take routes on the offer's confirmed period, so (b) asserts the bounded offer carries one
-/// with a published per-period signature: its accepted cycles perform the period rather than
-/// reach the mark route.
 ///
 /// # Discrimination
 ///
@@ -4340,9 +4342,22 @@ struct F4Allocation {
 ///
 /// A test function composing real-board drives pays at most three of them, at most two of them accepts.
 fn f4_allocation_offer(state: &mut GameState) -> F4Allocation {
-    use engine::analysis::decision_template::{
-        AnnouncementSubject, PinnedDecision, TargetPin, TargetSchedule,
-    };
+    use engine::analysis::decision_template::{TargetPin, TargetSchedule};
+    f4_allocation_offer_aimed(state, |pins| match pins {
+        Some([TargetPin::Scheduled(TargetSchedule::Constant(ranking))]) => ranking.clone(),
+        other => panic!("the declaration pins one scheduled constant seat, got {other:?}"),
+    })
+}
+
+/// [`f4_allocation_offer`], reading the pre-announced seat as the head of the ranking `aim` takes
+/// from the published declaration's pins at the `Targets` slot.
+fn f4_allocation_offer_aimed(
+    state: &mut GameState,
+    aim: impl FnOnce(
+        Option<&[engine::analysis::decision_template::TargetPin]>,
+    ) -> engine::analysis::decision_template::Ranking,
+) -> F4Allocation {
+    use engine::analysis::decision_template::{AnnouncementSubject, PinnedDecision};
     use engine::game::interaction::{bind_interaction_authority, derive_viewer_interaction};
     use engine::game::visibility::filter_state_for_viewer;
     use engine::types::interaction::{
@@ -4381,17 +4396,15 @@ fn f4_allocation_offer(state: &mut GameState) -> F4Allocation {
     // "the seat that lost one extra cycle" would make every sum leg below unfalsifiable.
     let target_slot = &schema.points[target_group].slot;
     let declaration = offer_declaration(state).expect("the offer publishes a declaration");
-    let preannounced = match declaration.decisions.iter().find_map(|pin| match pin {
+    let ranking = aim(declaration.decisions.iter().find_map(|pin| match pin {
         PinnedDecision::Targets { slot, targets } if slot == target_slot => {
             Some(targets.as_slice())
         }
         _ => None,
-    }) {
-        Some([TargetPin::Scheduled(TargetSchedule::Constant(ranking))]) => match ranking.head() {
-            AnnouncementSubject::Seat(seat) => *seat,
-            other => panic!("the announced pin is a seat, got {other:?}"),
-        },
-        other => panic!("the declaration pins one scheduled constant seat, got {other:?}"),
+    }));
+    let preannounced = match ranking.head() {
+        AnnouncementSubject::Seat(seat) => *seat,
+        other => panic!("the announced pin is a seat, got {other:?}"),
     };
     let rate = -per_cycle
         .delta
@@ -6552,7 +6565,7 @@ fn the_published_offer_the_authored_edit_and_the_committed_drive_are_one_chain()
 
     // ── (b) THE RATES, asserted BEFORE anything multiplies by them, so no product below can
     //    meet its clause as `0 == 0 * n`.
-    let token_rate = per_cycle.delta.tokens_created;
+    let token_rate = per_cycle.delta.tokens_created_by_any_controller();
     assert!(
         token_rate > 0,
         "ANTI-VACUITY: a ZERO published token rate FAILS this row rather than satisfying it. \
@@ -8129,9 +8142,10 @@ fn the_f4_offer_suggests_the_most_repetitions_its_proposer_survives() {
                 (77, seat(P3)),
             ]))]
     )));
+    // CR 504.1: the AI's declare leaves the card its next turn's draw step takes.
     let ai = engine::ai_support::legal_actions(&state);
     assert!(ai.contains(&GameAction::DeclareShortcut {
-        count: IterationCount::Fixed(88),
+        count: IterationCount::Fixed(87),
         template: Some(suggestion),
     }));
 
@@ -8275,28 +8289,118 @@ fn a_proposer_who_survives_no_repetition_is_offered_no_shortcut() {
     );
 }
 
-/// CR 121.1 + CR 704.5b: the paired control — one card left at the offer beat is one repetition
-/// offered, and taking it leaves P0 in the game.
+/// CR 504.1 + CR 704.5b + CR 732.2a: one card left at the offer beat is one repetition offered,
+/// which a human proposer takes and survives; the AI's take would leave no card for its next draw
+/// step, so it is shown only the decline.
 #[test]
-fn a_proposer_with_one_card_left_is_offered_one_repetition() {
-    let mut state = f4_library_at_offer(1);
-    let (_, _, schema) = offer_parts(&state);
+fn a_proposer_with_one_card_left_is_offered_one_repetition_the_ai_declines() {
+    use engine::analysis::resource::SignatureScope;
+    use engine::game::interaction::{bind_interaction_authority, derive_viewer_interaction};
+    use engine::game::visibility::filter_state_for_viewer;
+    use engine::types::interaction::{
+        InteractionOpportunityResponse, InteractionResponseSpec, InteractionSessionId,
+        InteractionShortcutCountSpec,
+    };
+    use engine::types::phase::Phase;
+
+    let state = f4_library_at_offer(1);
+    let (_, certificate, schema) = offer_parts(&state);
+    let signature = certificate
+        .per_cycle
+        .as_ref()
+        .expect("the counted offer states its repetition");
+    assert_eq!(signature.scope, SignatureScope::OneRepetition);
+    assert_eq!(signature.period.delta.library_delta.get(&P0), Some(&-1));
     assert_eq!(schema.iteration_count, IterationCount::Fixed(1));
-    let declares: Vec<GameAction> = engine::ai_support::legal_actions(&state)
+    assert_eq!((state.phase, state.active_player), (Phase::Draw, P0));
+    assert_eq!(
+        engine::ai_support::legal_actions(&state),
+        vec![GameAction::DeclineShortcut]
+    );
+
+    let mut human = state.clone();
+    bind_interaction_authority(
+        &mut human,
+        InteractionSessionId("f4-one-card-picker".to_string()),
+    )
+    .expect("bind the interaction authority over the live offer");
+    let filtered = filter_state_for_viewer(&human, P0);
+    let view = derive_viewer_interaction(&human, &filtered, P0);
+    let InteractionOpportunityResponse::Schema {
+        spec: InteractionResponseSpec::Shortcut { count, .. },
+        ..
+    } = &view.opportunities[0].response
+    else {
+        panic!("the loop shortcut offer uses a shortcut schema");
+    };
+    let InteractionShortcutCountSpec::Fixed { max, suggested, .. } = *count else {
+        panic!("a bounded offer projects a `Fixed` count window, got {count:?}");
+    };
+    assert_eq!((suggested, max), (1, 2));
+
+    let template = match &state.waiting_for {
+        WaitingFor::LoopShortcut {
+            schema,
+            declaration,
+            ..
+        } => schema.suggestion(declaration.as_ref()).cloned(),
+        _ => unreachable!("offer_parts read the offer"),
+    };
+    let mut human = state.clone();
+    apply(
+        &mut human,
+        P0,
+        GameAction::DeclareShortcut {
+            count: IterationCount::Fixed(1),
+            template,
+        },
+    )
+    .expect("the human's declaration of the offered count is dispatched");
+    assert!(
+        accept_all_opponents(&mut human) > 0,
+        "the respond window opens"
+    );
+    assert!(!f4_eliminated(&human, P0));
+    assert_eq!(human.library_of(P0).len(), 0);
+}
+
+/// CR 504.1 + CR 704.5b: with two cards left the AI declares one repetition, leaving the card its
+/// next draw step takes.
+#[test]
+fn the_ai_declares_one_repetition_of_two_and_keeps_its_next_draw() {
+    use engine::analysis::resource::SignatureScope;
+    use engine::types::phase::Phase;
+
+    let mut state = f4_library_at_offer(2);
+    let (_, certificate, schema) = offer_parts(&state);
+    assert_eq!(
+        certificate
+            .per_cycle
+            .as_ref()
+            .map(|signature| signature.scope),
+        Some(SignatureScope::EveryRepetition)
+    );
+    assert_eq!(schema.iteration_count, IterationCount::Fixed(2));
+    assert_eq!((state.phase, state.active_player), (Phase::Draw, P0));
+    assert_eq!(take_the_ai_declare(&mut state), IterationCount::Fixed(1));
+    assert!(!f4_eliminated(&state, P0));
+    assert_eq!(state.library_of(P0).len(), 1);
+}
+
+/// Dispatches the AI's one declare candidate at `state`'s offer with every opponent accepting,
+/// returning its count.
+fn take_the_ai_declare(state: &mut GameState) -> IterationCount {
+    let declares: Vec<GameAction> = engine::ai_support::legal_actions(state)
         .into_iter()
         .filter(|action| matches!(action, GameAction::DeclareShortcut { .. }))
         .collect();
     let [declare @ GameAction::DeclareShortcut { count, .. }] = declares.as_slice() else {
         panic!("the AI has one bounded declare candidate, got {declares:?}");
     };
-    assert_eq!(*count, IterationCount::Fixed(1));
-    apply(&mut state, P0, declare.clone()).expect("the AI's candidate is dispatched");
-    assert!(
-        accept_all_opponents(&mut state) > 0,
-        "the respond window opens"
-    );
-    assert!(!f4_eliminated(&state, P0));
-    assert_eq!(state.library_of(P0).len(), 0);
+    let count = count.clone();
+    apply(state, P0, declare.clone()).expect("the AI's candidate is dispatched");
+    assert!(accept_all_opponents(state) > 0, "the respond window opens");
+    count
 }
 
 /// CR 121.1 + CR 704.5b: with two cards left both replayed cycles come round, so the offer
@@ -8348,24 +8452,14 @@ fn a_life_total_the_library_cannot_reach_bounds_the_suggestion_at_the_last_card(
     assert_eq!(state.library_of(P0).len(), 0);
 }
 
-/// CR 704.5b: the AI's bounded declare candidate is the count its proposer survives.
+/// CR 504.1 + CR 704.5b: the AI's declare candidate leaves its proposer the card its next turn's
+/// draw step takes.
 #[test]
-fn the_ai_declare_candidate_stops_at_the_proposers_last_card() {
+fn the_ai_declare_candidate_leaves_the_card_its_next_draw_takes() {
     let mut state = f4_library_at_offer(30);
-    let declares: Vec<GameAction> = engine::ai_support::legal_actions(&state)
-        .into_iter()
-        .filter(|action| matches!(action, GameAction::DeclareShortcut { .. }))
-        .collect();
-    let [declare @ GameAction::DeclareShortcut { count, .. }] = declares.as_slice() else {
-        panic!("the AI has one bounded declare candidate, got {declares:?}");
-    };
-    assert_eq!(*count, IterationCount::Fixed(30));
-    apply(&mut state, P0, declare.clone()).expect("the AI's candidate is dispatched");
-    assert!(
-        accept_all_opponents(&mut state) > 0,
-        "the respond window opens"
-    );
+    assert_eq!(take_the_ai_declare(&mut state), IterationCount::Fixed(29));
     assert!(!f4_eliminated(&state, P0));
+    assert_eq!(state.library_of(P0).len(), 1);
 }
 
 /// CR 704.5b: where no suggestion is published, the count the offer publishes is its own
@@ -8676,21 +8770,96 @@ fn kraken_at_offer(accept: bool) -> GameState {
 
 /// CR 118.3 + CR 603.12 + CR 603.3b + CR 732.2a: paying Kraken's {1} each time it can be paid, P0
 /// stacks Kraken's trigger above Human Torch's, which takes its sole legal target once two
-/// opponents are gone; accepting an unpayable {1} does nothing and its "when you do" trigger never
-/// fires, so the offer counts the 87 cards left, not the repetition where Torch was not asked.
+/// opponents are gone. The 88-card frame is offered because Torch's second trigger in a replayed
+/// repetition, which the record answered once, is answered with the pin the record gave Torch's
+/// source in that repetition (CR 603.3d + CR 601.2c). The take draws through the library and stops
+/// at its last card, so P0 survives (CR 121.4 + CR 704.5b).
 #[test]
 fn a_kraken_paid_while_it_can_be_is_offered_the_library_it_draws_through() {
+    use engine::analysis::decision_template::{
+        AnnouncementSubject, PinnedDecision, Ranking, TargetPin, TargetSchedule,
+    };
+    use engine::game::interaction::resolve_interaction_response;
+    use engine::types::interaction::{
+        InteractionResponse, InteractionShortcutDecision, InteractionShortcutPin,
+        InteractionSubmission,
+    };
     let mut state = kraken_at_offer(true);
     assert_eq!(
         state.library_of(P0).len(),
-        87,
+        88,
         "reach-guard: the offer frame"
     );
     let (_, _, schema) = offer_parts(&state);
-    assert_eq!(schema.iteration_count, IterationCount::Fixed(87));
-    f4_accept_suggested(&mut state);
+    assert_eq!(schema.iteration_count, IterationCount::Fixed(70));
+    let torch_slot = schema
+        .points
+        .iter()
+        .find(|point| matches!(point.kind, DecisionPointKind::Targets { .. }))
+        .expect("reach-guard: Torch's Targets point")
+        .slot
+        .clone();
+    let torch_pin = |decisions: &[PinnedDecision]| {
+        decisions
+            .iter()
+            .find_map(|pin| match pin {
+                PinnedDecision::Targets { slot, targets } if *slot == torch_slot => {
+                    Some(targets.clone())
+                }
+                _ => None,
+            })
+            .expect("the template pins Torch")
+    };
+    let seat = |player| Ranking::one(AnnouncementSubject::Seat(player));
+    let declared = torch_pin(&offer_declaration(&state).expect("a declaration").decisions);
+    assert_eq!(
+        declared,
+        vec![TargetPin::Scheduled(TargetSchedule::Piecewise(vec![
+            (0, seat(P1)),
+            (19, seat(P2)),
+        ]))]
+    );
+    let offer = f4_allocation_offer_aimed(&mut state, |pins| match pins {
+        Some([TargetPin::Scheduled(TargetSchedule::Piecewise(segments))]) => segments[0].1.clone(),
+        other => panic!("the declaration pins Torch piecewise, got {other:?}"),
+    });
+    let mut pins = offer.other_pins.clone();
+    pins.push(InteractionShortcutPin {
+        group: offer.target_group,
+        choice_ids: Vec::new(),
+        amounts: Vec::new(),
+    });
+    let action = resolve_interaction_response(
+        &state,
+        offer.proposer,
+        &InteractionSubmission {
+            interaction_id: offer.interaction_id.clone(),
+            response: InteractionResponse::Shortcut {
+                decision: InteractionShortcutDecision::AcceptSuggested,
+                pins,
+            },
+        },
+    )
+    .expect("AcceptSuggested with an empty Torch pin is admitted");
+    let GameAction::DeclareShortcut {
+        count: IterationCount::Fixed(70),
+        template: Some(template),
+    } = &action
+    else {
+        panic!("expected a declaration of 70, got {action:?}");
+    };
+    assert_eq!(torch_pin(&template.decisions), declared);
+    apply(&mut state, offer.proposer, action).expect("the declaration is dispatched");
+    assert!(
+        accept_all_opponents(&mut state) > 0,
+        "the reply window opens"
+    );
     assert_eq!(state.library_of(P0).len(), 0);
     assert!(!f4_eliminated(&state, P0));
+    assert_eq!(
+        state.players.iter().map(|p| p.life).collect::<Vec<_>>(),
+        vec![40, 0, 0, 29]
+    );
 }
 
 /// CR 603.5 + CR 732.2a: declining Kraken's "may" leaves the 88-card period's count.
@@ -8704,4 +8873,129 @@ fn a_kraken_declined_is_offered_the_library_it_draws_through() {
     );
     let (_, _, schema) = offer_parts(&state);
     assert_eq!(schema.iteration_count, IterationCount::Fixed(88));
+}
+
+/// The repetitions a performed take of `count` from the offer captures.
+fn f4_performed_captures(count: u32) -> Vec<engine::game::perf_counters::RepetitionCapture> {
+    let mut state = f4_at_offer();
+    let (proposer, _, schema) = offer_parts(&state);
+    let template = f4_pin_template(schema, proposer, count);
+    engine::game::perf_counters::take_repetition_captures();
+    engine::game::perf_counters::arm_repetition_capture();
+    let _every = engine::game::period_batch::PerformEveryRepetition::enter();
+    apply(
+        &mut state,
+        proposer,
+        GameAction::DeclareShortcut {
+            count: IterationCount::Fixed(count),
+            template: Some(template),
+        },
+    )
+    .expect("the declaration is dispatched");
+    accept_all_opponents(&mut state);
+    engine::game::perf_counters::take_repetition_captures()
+}
+
+/// A repetition that crosses Invisible Woman's and Mister Fantastic's "may" prompts re-applies
+/// command by command: the prompt writes and the answer are journaled, so each frame transition
+/// meets the prompt the live run had (CR 603.5).
+#[test]
+fn a_prompt_crossing_slice_re_applies_through_the_frame_precondition() {
+    use engine::types::resolution::FrameKind;
+    use engine::types::resolved_commands::{
+        ResolvedFrameTransition, ResolvedPromptTransition, ResolvedRulesCommand,
+    };
+    let captures = f4_performed_captures(1);
+    let capture = captures.first().expect("the take performs a repetition");
+    let slice: Vec<ResolvedRulesCommand> = capture
+        .end
+        .resolved_rules_journal
+        .entries_since(capture.start.resolved_rules_journal.entries().len())
+        .iter()
+        .filter_map(|entry| entry.command.clone())
+        .collect();
+    let transition = |command: &ResolvedRulesCommand| match command {
+        ResolvedRulesCommand::PromptTransition(command) => Some(command.transition.clone()),
+        _ => None,
+    };
+    let answer = slice
+        .iter()
+        .position(|command| {
+            matches!(
+                transition(command),
+                Some(ResolvedPromptTransition::Answer {
+                    answer: GameAction::DecideOptionalEffect { .. },
+                    ..
+                })
+            )
+        })
+        .expect("reach: the slice answers the optional effect");
+    let leaving = slice
+        .iter()
+        .position(|command| {
+            matches!(
+                transition(command),
+                Some(ResolvedPromptTransition::Prompt {
+                    expected_old: WaitingFor::OptionalEffectChoice { .. },
+                    ..
+                })
+            )
+        })
+        .expect("reach: the slice leaves the optional-effect prompt");
+    assert!(slice.iter().any(|command| matches!(
+        transition(command),
+        Some(ResolvedPromptTransition::Prompt {
+            resulting: WaitingFor::OptionalEffectChoice { .. },
+            ..
+        })
+    )));
+    assert!(slice.iter().any(|command| matches!(command,
+    ResolvedRulesCommand::FrameTransition(frame) if matches!(
+        frame.transition,
+        ResolvedFrameTransition::PopExpected { kind: FrameKind::OptionalEffect }
+    ))));
+    let (
+        Some(ResolvedPromptTransition::Answer { prompt, .. }),
+        Some(ResolvedPromptTransition::Prompt { expected_old, .. }),
+    ) = (transition(&slice[answer]), transition(&slice[leaving]))
+    else {
+        unreachable!("both positions hold their transitions");
+    };
+    assert!(
+        answer < leaving,
+        "the answer precedes the prompt it answers leaving"
+    );
+    assert_eq!(prompt, expected_old);
+
+    let mut replay = capture.start.clone();
+    for command in &slice {
+        crate::support::try_apply_resolved_command(&mut replay, command)
+            .unwrap_or_else(|error| panic!("{command:?} refused: {error}"));
+    }
+    assert_eq!(replay.waiting_for, capture.end.waiting_for);
+    assert_eq!(
+        replay.resolution_stack.iter().collect::<Vec<_>>(),
+        capture.end.resolution_stack.iter().collect::<Vec<_>>()
+    );
+}
+
+/// Fantastic Four's repetitions certify: the first, advanced, is the second, and re-applied to the
+/// second's start it reaches the third's.
+#[test]
+fn the_fantastic_four_repetitions_certify() {
+    use engine::analysis::repetition_delta::{
+        condition_two_residual_for_tests, probe_certification_for_tests,
+    };
+    let captures = f4_performed_captures(3);
+    let frames = [&captures[0].start, &captures[1].start, &captures[2].start];
+    let probe = probe_certification_for_tests(frames, GameState::clone, PlayerId(0), |_| {})
+        .expect("one shape");
+    assert!(probe.condition_one);
+    let residual: Vec<String> =
+        condition_two_residual_for_tests(frames, GameState::clone, PlayerId(0))
+            .expect("the repetitions measure and re-apply")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+    assert_eq!(residual, Vec::<String>::new());
 }

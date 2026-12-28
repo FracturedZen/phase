@@ -6,6 +6,7 @@ use engine::game::game_object::GameObject;
 use engine::game::interaction::{
     bind_interaction_authority, derive_viewer_interaction, submit_interaction,
 };
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::game::visibility::filter_state_for_viewer;
@@ -379,20 +380,19 @@ fn combat_assignment_board(board: CombatBoard) -> (GameState, ObjectId, Vec<Obje
         Zone::Battlefield,
         db,
     );
-    // Build these blockers directly, with printed Oracle text for the banding case.
     let blockers = match board {
-        CombatBoard::LoneWolfBlocked => vec![scenario.add_creature(P1, "Horned Turtle", 1, 4).id()],
+        CombatBoard::LoneWolfBlocked => {
+            vec![scenario.add_real_card(P1, "Horned Turtle", Zone::Battlefield, db)]
+        }
         CombatBoard::BearsDoubleBlocked => (0..2)
-            .map(|_| scenario.add_creature(P1, "Horned Turtle", 1, 4).id())
+            .map(|_| scenario.add_real_card(P1, "Horned Turtle", Zone::Battlefield, db))
             .collect(),
-        CombatBoard::LastBlockerGone => vec![scenario.add_real_card(P1, "Grizzly Bears", Zone::Battlefield, db)],
-        CombatBoard::BandingBlocker => vec![scenario
-            .add_creature(P1, "Benalish Hero", 1, 1)
-            .from_oracle_text_with_keywords(
-                &["Banding"],
-                "Banding (Any creatures with banding, and up to one without, can attack in a band. Bands are blocked as a group. If any creatures with banding you control are blocking or being blocked by a creature, you divide that creature's combat damage, not its controller, among any of the creatures it's being blocked by or is blocking.)",
-            )
-            .id()],
+        CombatBoard::LastBlockerGone => {
+            vec![scenario.add_real_card(P1, "Grizzly Bears", Zone::Battlefield, db)]
+        }
+        CombatBoard::BandingBlocker => {
+            vec![scenario.add_real_card(P1, "Benalish Hero", Zone::Battlefield, db)]
+        }
     };
     let bolt = (board == CombatBoard::LastBlockerGone).then(|| {
         scenario.add_real_card(P0, "Mountain", Zone::Battlefield, db);
@@ -459,19 +459,44 @@ fn assert_combat_result(
     match board {
         CombatBoard::LoneWolfBlocked => {
             assert_eq!(
-                state.objects.get(&blockers[0]).unwrap().damage_marked,
+                state
+                    .objects
+                    .get(&blockers[0])
+                    .unwrap()
+                    .damage_marked(Reader::Outside),
                 if bypass { 0 } else { 2 }
             );
             // CR 510.1d + CR 609.4: assigning as though unblocked leaves the blocker's damage intact.
-            assert_eq!(state.objects.get(&attacker).unwrap().damage_marked, 1);
+            assert_eq!(
+                state
+                    .objects
+                    .get(&attacker)
+                    .unwrap()
+                    .damage_marked(Reader::Outside),
+                1
+            );
         }
         CombatBoard::BearsDoubleBlocked => {
             for blocker in blockers {
-                assert_eq!(state.objects.get(blocker).unwrap().damage_marked, 1);
+                assert_eq!(
+                    state
+                        .objects
+                        .get(blocker)
+                        .unwrap()
+                        .damage_marked(Reader::Outside),
+                    1
+                );
             }
         }
         CombatBoard::LastBlockerGone => {
-            assert_eq!(state.objects.get(&attacker).unwrap().damage_marked, 0);
+            assert_eq!(
+                state
+                    .objects
+                    .get(&attacker)
+                    .unwrap()
+                    .damage_marked(Reader::Outside),
+                0
+            );
         }
         CombatBoard::BandingBlocker => {
             assert_eq!(
@@ -482,7 +507,14 @@ fn assert_combat_result(
                     Zone::Graveyard
                 }
             );
-            assert_eq!(state.objects.get(&attacker).unwrap().damage_marked, 1);
+            assert_eq!(
+                state
+                    .objects
+                    .get(&attacker)
+                    .unwrap()
+                    .damage_marked(Reader::Outside),
+                1
+            );
         }
     }
 }
@@ -520,6 +552,35 @@ fn waiting_for_fixture_matches_curated_client_contract() {
         }
         other => panic!("wrong variant: {other:?}"),
     }
+}
+
+#[test]
+fn dig_choice_mode_round_trips_and_defaults_for_legacy_payloads() {
+    use engine::types::game_state::DigChoiceMode;
+
+    let mut wire: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/adapter-contract/waiting_for_dig_choice.json"
+    ))
+    .unwrap();
+    let prompt: WaitingFor = serde_json::from_value(wire.clone()).unwrap();
+    assert!(matches!(
+        prompt,
+        WaitingFor::DigChoice {
+            mode: DigChoiceMode::ReorderAllToLibraryTop,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(prompt).unwrap(), wire);
+
+    wire["data"].as_object_mut().unwrap().remove("mode");
+    let prompt: WaitingFor = serde_json::from_value(wire).unwrap();
+    assert!(matches!(
+        prompt,
+        WaitingFor::DigChoice {
+            mode: DigChoiceMode::Select,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -634,6 +695,6 @@ fn game_object_fixture_matches_curated_client_contract() {
     assert_eq!(parsed.name, "Fixture Bear");
     assert_eq!(parsed.id.0, 1);
     assert_eq!(parsed.card_id.0, 100);
-    assert_eq!(parsed.power, Some(2));
-    assert_eq!(parsed.toughness, Some(2));
+    assert_eq!(parsed.power(Reader::Outside), Some(2));
+    assert_eq!(parsed.toughness(Reader::Outside), Some(2));
 }

@@ -130,6 +130,9 @@ fn arm_declare_attackers_against(
     state.waiting_for = WaitingFor::DeclareAttackers {
         player: P1,
         valid_attacker_ids: attackers.to_vec(),
+        declarer_valid_attacker_ids: vec![],
+        valid_attacker_ids_by_owner: Default::default(),
+        reopened_reason: None,
         valid_attack_targets: defenders
             .iter()
             .copied()
@@ -248,10 +251,10 @@ fn requirement_binds_a_creature_that_enters_after_resolution() {
             .core_types
             .push(engine::types::CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(2);
-        obj.toughness = Some(2);
-        obj.base_power = Some(2);
-        obj.base_toughness = Some(2);
+        obj.set_power(Some(2));
+        obj.set_toughness(Some(2));
+        obj.set_copiable_base_power(Some(2));
+        obj.set_copiable_base_toughness(Some(2));
         obj.entered_battlefield_turn = Some(entered_turn);
         obj.summoning_sick = false;
         obj.timestamp = ts;

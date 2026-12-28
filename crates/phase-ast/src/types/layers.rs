@@ -145,6 +145,9 @@ impl ContinuousModification {
             // ability-adding effect (Layer 6), beside GrantTrigger.
             | ContinuousModification::GrantReplacement { .. }
             | ContinuousModification::RemoveAllAbilities
+            // CR 613.1f: removing ONE named printed ability is an
+            // ability-removing effect, the same layer as the total wipe.
+            | ContinuousModification::RemoveSourceAbility { .. }
             | ContinuousModification::AddStaticMode { .. }
             | ContinuousModification::GrantStaticAbility { .. } => Layer::Ability,
             // CR 613.1d (Layer 4): type-changing effects cover an object's card
@@ -194,7 +197,7 @@ impl ContinuousModification {
             | ContinuousModification::AddChosenColor { .. } => Layer::Color,
             // CR 613.4d: Switch P/T is applied in layer 7d.
             ContinuousModification::SwitchPowerToughness => Layer::SwitchPT,
-            ContinuousModification::AssignDamageFromToughness
+            ContinuousModification::AssignDamageFrom { .. }
             | ContinuousModification::AssignDamageAsThoughUnblocked
             | ContinuousModification::AssignNoCombatDamage => unreachable!(
                 "combat-damage assignment rule modifications are applied after layer evaluation"
@@ -265,6 +268,11 @@ pub struct ActiveContinuousEffect {
     pub bound_actor: Option<PlayerId>,
     /// CR 702.16n: the rider of the definition that produced this effect.
     pub protection_rider: Option<ProtectionRiderGrant>,
+    /// CR 611.2c: For broadcast transient effects, the affected set fixed at
+    /// resolution time. When `Some`, this set is used instead of evaluating
+    /// `affected_filter` each layer pass. Stored as `ObjectIncarnationRef` to
+    /// respect CR 400.7 (incarnation identity).
+    pub fixed_affected_set: Option<Vec<ObjectIncarnationRef>>,
 }
 
 /// CR 702.16n + CR 702.16p: the "this effect doesn't remove …" rider of the
@@ -353,6 +361,7 @@ mod tests {
                     card_types: crate::types::card_type::CardType::default(),
                     power: None,
                     toughness: None,
+                    perpetual_base_pt: None,
                     loyalty: None,
                     printed_loyalty: None,
                     keywords: vec![],
@@ -363,6 +372,7 @@ mod tests {
                     static_definitions: Default::default(),
                     room_halves: None,
                     prepare_face: None,
+                    solve_condition: None,
                     name_origin: Default::default(),
                 }),
                 display: Default::default(),

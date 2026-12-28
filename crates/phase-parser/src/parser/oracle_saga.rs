@@ -138,7 +138,12 @@ fn strip_chapter_title(effect: &str) -> &str {
     // flavor title. Keep it, so a same-line modal chapter ("I — Choose one —
     // • … • …") reaches the modal dispatch with its header, as a multi-line one
     // does. `parse_modal_header_ast` is the authority on what a modal header is.
-    if crate::parser::oracle_modal::parse_modal_header_ast(title).is_some() {
+    if crate::parser::oracle_modal::parse_modal_header_ast(
+        title,
+        Some(crate::types::ability::StackAbilityKind::Triggered),
+    )
+    .is_some()
+    {
         return effect;
     }
     let normalized_title = title.trim_end_matches(['!', '?']).trim_end();
@@ -1139,7 +1144,8 @@ mod tests {
                     target,
                     ..
                 } => {
-                    assert_eq!(target, &Some(TargetFilter::SelfRef));
+                    assert_eq!(target, &None);
+                    assert_eq!(static_abilities[0].affected, Some(TargetFilter::Controller));
                     let ContinuousModification::GrantStaticAbility { definition } =
                         &static_abilities[0].modifications[0]
                     else {

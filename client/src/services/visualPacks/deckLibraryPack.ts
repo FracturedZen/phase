@@ -1,7 +1,7 @@
 import { buildDeckCatalog } from "../deckCatalog.ts";
-import { expandParsedDeck } from "../deckParser.ts";
+import { commanderDeckEntry, expandParsedDeck } from "../deckParser.ts";
 import { getCachedFeed, listSubscriptions } from "../feedService.ts";
-import { loadPrintingsData, loadScryfallData, resolveOracleIdSync } from "../scryfall.ts";
+import { loadPrintingsData, loadScryfallData, resolveOracleIdSync, warmPrintingsShards } from "../scryfall.ts";
 import { loadPreconDeckMap } from "../../hooks/useDecks.ts";
 import {
   usePreferencesStore,
@@ -60,6 +60,8 @@ function resolvedDeckMembershipInputs(
       ...expanded.commander,
       ...expanded.planar_deck,
       ...expanded.scheme_deck,
+      ...expanded.attraction_deck,
+      ...expanded.contraption_deck,
       ...expanded.sticker_sheets,
       ...expanded.signature_spell,
       ...expanded.companion,
@@ -69,13 +71,14 @@ function resolvedDeckMembershipInputs(
       if (oracleId) includedOracleIds.add(oracleId);
     }
 
-    for (const entry of [...candidate.deck.main, ...candidate.deck.sideboard]) {
+    const { main, sideboard, commander } = candidate.deck;
+    for (const entry of [...main, ...sideboard, ...(commander ?? []).map(commanderDeckEntry)]) {
       if (!entry.sourcePrinting) continue;
       const oracleId = resolveOracleIdSync(entry.name);
       if (!oracleId) continue;
       const source = entry.sourcePrinting;
       deckPrintings.set(
-        `${oracleId.toLowerCase()}\t${source.setCode}\t${source.collectorNumber}`,
+        `${oracleId.toLowerCase()}\t${source.setCode}\t${source.collectorNumber ?? ""}`,
         { oracleId, source },
       );
     }
@@ -84,8 +87,8 @@ function resolvedDeckMembershipInputs(
   return {
     includedOracleIds,
     deckPrintings: [...deckPrintings.values()].sort((left, right) => {
-      const leftKey = `${left.oracleId.toLowerCase()}\t${left.source.setCode}\t${left.source.collectorNumber}`;
-      const rightKey = `${right.oracleId.toLowerCase()}\t${right.source.setCode}\t${right.source.collectorNumber}`;
+      const leftKey = `${left.oracleId.toLowerCase()}\t${left.source.setCode}\t${left.source.collectorNumber ?? ""}`;
+      const rightKey = `${right.oracleId.toLowerCase()}\t${right.source.setCode}\t${right.source.collectorNumber ?? ""}`;
       return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
     }),
   };
@@ -93,13 +96,18 @@ function resolvedDeckMembershipInputs(
 
 async function planMembership(key: DeckLibraryPlanKey): Promise<CuratedMembership> {
   try {
-    const [cards, printings, preconDecks] = await Promise.all([
+    // Planning is where an installed pack's printings reach the service-worker
+    // cache for offline play; `getCardPrintings` reads per-oracle shards, so
+    // warm the whole family beside the full catalog. Only a transient failure
+    // fails the plan: a family the server does not serve reads `[]` online too.
+    const [cards, printings, preconDecks, shardsWarm] = await Promise.all([
       loadScryfallData(),
       loadPrintingsData(),
       loadPreconDeckMap(),
+      warmPrintingsShards(),
     ]);
     // No detail: network has a translated user-facing message already.
-    if (!cards || !printings || !preconDecks) throw new VisualPackBackendError("network");
+    if (!cards || !printings || !preconDecks || shardsWarm === "failed") throw new VisualPackBackendError("network");
     if (listSubscriptions().some((subscription) => !getCachedFeed(subscription.sourceId))) {
       throw new VisualPackBackendError("network");
     }

@@ -1,3 +1,4 @@
+use engine::analysis::repetition_delta::slice_between;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::ability::TargetRef;
@@ -12,10 +13,10 @@ use engine::types::keywords::{Keyword, ProtectionTarget};
 use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::resolved_commands::ResolvedRulesCommand;
 use engine::types::zones::Zone;
 
 const DISPLAY: &str = "This spell can't be copied.\nCopy any number of target instant and/or sorcery spells. You may choose new targets for the copies.";
-const STAFF: &str = "If you would copy a spell one or more times, instead copy it that many times plus an additional time. You may choose new targets for the additional copy.\n{7}, {T}: Copy target instant or sorcery spell you control. You may choose new targets for the copy.";
 
 struct Board {
     runner: GameRunner,
@@ -50,6 +51,7 @@ fn board(with_staff: bool) -> Board {
 }
 
 fn build_board(mut scenario: GameScenario, with_staff: bool) -> Board {
+    let db = crate::support::shared_card_db().expect("printed copy-board fixtures");
     scenario.at_phase(Phase::PreCombatMain);
     for _ in 0..8 {
         scenario.add_card_to_library_top(P0, "Island");
@@ -104,24 +106,12 @@ fn build_board(mut scenario: GameScenario, with_staff: bool) -> Board {
             vec![ManaCostShard::Blue; 2],
         )
     });
-    let creature = scenario.add_creature(P1, "Ancient Brontodon", 9, 9).id();
-    let grizzly_bears = scenario.add_creature(P1, "Grizzly Bears", 2, 2).id();
-    let silver_knight = scenario
-        .add_creature(P1, "Silver Knight", 2, 2)
-        .from_oracle_text_with_keywords(
-            &["first strike", "protection"],
-            "First strike, protection from red",
-        )
-        .with_mana_cost(ManaCost::Cost {
-            shards: vec![ManaCostShard::White; 2],
-            generic: 0,
-        })
-        .id();
-    let bell = scenario
-        .add_artifact_from_oracle(P0, "Ghoulcaller's Bell", "{T}: Each player mills a card.")
-        .id();
+    let creature = scenario.add_real_card(P1, "Ancient Brontodon", Zone::Battlefield, db);
+    let grizzly_bears = scenario.add_real_card(P1, "Grizzly Bears", Zone::Battlefield, db);
+    let silver_knight = scenario.add_real_card(P1, "Silver Knight", Zone::Battlefield, db);
+    let bell = scenario.add_real_card(P0, "Ghoulcaller's Bell", Zone::Battlefield, db);
     if with_staff {
-        scenario.add_artifact_from_oracle(P0, "Twinning Staff", STAFF);
+        scenario.add_real_card(P0, "Twinning Staff", Zone::Battlefield, db);
     }
     scenario.with_mana_pool(
         P0,
@@ -304,6 +294,7 @@ fn copies_only_selected_spells_in_chosen_order_with_independent_retargets() {
         &[b.divination, b.bolt, b.shock],
         &[b.bolt, b.shock],
     );
+    let s0 = b.runner.state().clone();
     resolve_display(&mut b.runner, b.display);
     choose_copy(&mut b.runner, &[b.bolt, b.shock], b.shock);
     retarget(&mut b.runner, GameAction::KeepAllCopyTargets);
@@ -322,7 +313,47 @@ fn copies_only_selected_spells_in_chosen_order_with_independent_retargets() {
         ],
     );
     assert_eq!(b.runner.state().stack.len(), 5);
+    assert_copy_births_replay(&s0, b.runner.state());
     finish(&mut b.runner);
+}
+
+/// CR 707.10: each copy's birth is journaled once, and replaying the journal
+/// slice from `s0` rebuilds every copy body and the object-id high-water.
+fn assert_copy_births_replay(s0: &GameState, s1: &GameState) {
+    let copy_ids: Vec<ObjectId> = s1
+        .stack
+        .iter()
+        .map(|entry| entry.id)
+        .filter(|id| !s0.objects.contains_key(id))
+        .collect();
+    assert_eq!(copy_ids.len(), 2);
+    let slice = slice_between(s0, s1).expect("s1's journal extends s0's");
+    let mut births: Vec<ObjectId> = slice
+        .entries
+        .iter()
+        .filter_map(|entry| match &entry.command {
+            Some(ResolvedRulesCommand::CopyCreation(command)) => Some(command.body.id),
+            _ => None,
+        })
+        .collect();
+    births.sort();
+    let mut expected = copy_ids.clone();
+    expected.sort();
+    assert_eq!(births, expected);
+
+    let mut replayed = s0.clone();
+    for command in slice
+        .entries
+        .iter()
+        .filter_map(|entry| entry.command.as_ref())
+    {
+        crate::support::try_apply_resolved_command(&mut replayed, command)
+            .unwrap_or_else(|error| panic!("replay refused {command:?}: {error}"));
+    }
+    for id in &copy_ids {
+        assert_eq!(replayed.objects.get(id), s1.objects.get(id), "copy {id:?}");
+    }
+    assert_eq!(replayed.next_object_id, s1.next_object_id);
 }
 
 #[test]
@@ -1548,9 +1579,8 @@ fn display_recounts_copies_when_a_concession_returns_twinning_staff() {
     let mut scenario = GameScenario::new_n_player(3, 42);
     scenario.at_phase(Phase::End);
     scenario.add_card_to_library_top(P1, "Island");
-    let staff = scenario
-        .add_artifact_from_oracle(P0, "Twinning Staff", STAFF)
-        .id();
+    let db = crate::support::shared_card_db().expect("integration card fixture");
+    let staff = scenario.add_real_card(P0, "Twinning Staff", Zone::Battlefield, db);
     let display = spell(
         &mut scenario,
         "Display of Power",
@@ -1578,7 +1608,6 @@ fn display_recounts_copies_when_a_concession_returns_twinning_staff() {
             generic: 0,
         })
         .id();
-    let db = crate::support::shared_card_db().expect("integration card fixture");
     let steal = scenario.add_real_card(P1, "Steal Artifact", Zone::Hand, db);
     for (player, color, count) in [
         (P0, ManaColor::Red, 3),
