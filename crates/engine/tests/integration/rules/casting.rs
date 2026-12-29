@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use engine::game::object_reads::Reader;
 use std::sync::Arc;
 
 use engine::types::ability::{
@@ -124,7 +125,7 @@ fn optional_cost_paid_sets_flag() {
     use engine::types::counter::CounterType;
     assert_eq!(
         runner.state().objects[&blight_target_id]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Minus1Minus1)
             .copied()
             .unwrap_or(0),
@@ -1149,7 +1150,7 @@ fn pitch_full_casting_flow() {
     );
 }
 
-/// CR 601.2 + CR 733.1: `CancelCast` from `ExileForCost` (Hand) rolls the cast back —
+/// CR 601.2 + CR 734.1: `CancelCast` from `ExileForCost` (Hand) rolls the cast back —
 /// no cards exiled, spell back in hand, priority restored.
 #[test]
 fn pitch_cancel_returns_to_priority() {
@@ -2101,6 +2102,7 @@ fn tamiyo_emblem_allows_free_cast_from_hand() {
     .expect("Tamiyo emblem static should parse");
     let ability = engine::types::ability::ResolvedAbility::new(
         Effect::CreateEmblem {
+            kind: Default::default(),
             statics: vec![emblem_static],
             triggers: Vec::new(),
         },

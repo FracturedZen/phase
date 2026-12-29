@@ -534,8 +534,8 @@ pub struct PolicyPenalties {
     #[serde(default = "default_untap_untapped_penalty")]
     pub untap_untapped_penalty: f64,
     /// Penalty for non-lethal removal aimed at a tapped opponent creature during
-    /// the pre-combat main phase — a tapped creature can't block, so there is no
-    /// urgency advantage over waiting. Consumed by `AntiSelfHarmPolicy`.
+    /// the pre-combat main phase — unless a static lets it block while tapped, it
+    /// can't block, so there is no urgency advantage over waiting. Consumed by `AntiSelfHarmPolicy`.
     #[serde(default = "default_tapped_removal_no_urgency_penalty")]
     pub tapped_removal_no_urgency_penalty: f64,
     /// CR 119.4: Per-point cost of a self-inflicted pay-life activation cost,
@@ -609,7 +609,7 @@ pub struct PolicyPenalties {
     /// `SelfCostValuePolicy`.
     #[serde(default = "default_self_cost_counter_replacement_prevented_penalty")]
     pub self_cost_counter_replacement_prevented_penalty: f64,
-    /// CR 732.2a: bonus for declaring a count within a bounded offer's `deliverable_capacity`,
+    /// CR 733.2a: bonus for declaring a count within a bounded offer's `deliverable_capacity`,
     /// committed board progress whose eliminations the cascade predicted.
     /// Game-deciding ⇒ the default lands in the `critical` band (5.0, 15.0]. Consumed by
     /// `LoopShortcutPolicy`; fed through `PolicyVerdict::score`, which auto-bands and clamps to
@@ -689,6 +689,14 @@ pub struct PolicyPenalties {
     /// options with equal presence. Consumed by `CreatureTypeChoicePolicy`.
     #[serde(default = "default_creature_type_tribe_bonus")]
     pub creature_type_tribe_bonus: f64,
+    /// Score swing between a card name certain to do what the AI needs at a
+    /// "choose a card name, then reveal your library until that name" prompt
+    /// (Demonic Consultation) and one certain not to. A wrong answer exiles the
+    /// whole library, and the next draw loses the game (CR 121.4), or fails to
+    /// win, so it sits in the strong band.
+    /// Consumed by `RevealUntilNameChoicePolicy`.
+    #[serde(default = "default_reveal_until_name_choice_weight")]
+    pub reveal_until_name_choice_weight: f64,
     /// Card-equivalent value of ONE colored pip the AI's near-term
     /// hand demands, that its battlefield lands cannot yet produce, and that the
     /// land being played does produce. Counted per unmet color and capped by the
@@ -700,8 +708,9 @@ pub struct PolicyPenalties {
     /// land being played — an unconditional "enters tapped" replacement, or an
     /// ETB "sacrifice it unless you pay" trigger — charged only while an
     /// alternative land with neither rider is also playable this turn. A land
-    /// carrying both riders (Gateway Plaza) is charged twice. Consumed by
-    /// `LandSequencingPolicy`, which subtracts this magnitude.
+    /// carrying both riders (Gateway Plaza) is charged twice. A land ranked by
+    /// the root's land preference is charged once instead, when it is below the
+    /// best. Consumed by `LandSequencingPolicy`, which subtracts this magnitude.
     #[serde(default = "default_land_tempo_rider_penalty")]
     pub land_tempo_rider_penalty: f64,
     /// Pay-life COUNT at or above which a self-cost activation whose payoff is
@@ -809,6 +818,7 @@ impl Default for PolicyPenalties {
             graveyard_authority_idle_slot: default_graveyard_authority_idle_slot(),
             graveyard_authority_destination: default_graveyard_authority_destination(),
             creature_type_tribe_bonus: default_creature_type_tribe_bonus(),
+            reveal_until_name_choice_weight: default_reveal_until_name_choice_weight(),
             land_color_demand_unit: default_land_color_demand_unit(),
             land_tempo_rider_penalty: default_land_tempo_rider_penalty(),
             self_cost_material_life: default_self_cost_material_life(),
@@ -866,6 +876,13 @@ fn default_creature_type_presence_unit() -> f64 {
 /// `Default` and `#[serde(default)]` for the same artifact-compatibility reason.
 fn default_creature_type_tribe_bonus() -> f64 {
     0.25
+}
+
+/// Three cards of swing each way: strong band, because naming a card that
+/// misses exiles the library. Shared by `Default` and `#[serde(default)]`
+/// so a tuning artifact written before this field existed still deserializes.
+fn default_reveal_until_name_choice_weight() -> f64 {
+    3.0
 }
 
 /// Half a card per unmet color the land covers, so the capped
@@ -968,17 +985,10 @@ fn default_self_cost_counter_replacement_prevented_penalty() -> f64 {
     3.0
 }
 
-/// 8.0 = mid-`critical` band. Sized for the HEURISTIC branch, which adds the tactical score RAW:
-/// it turns the measured 0.5-vs-0.4 coinflip on a GUARANTEED win into ~88% declare at VeryEasy
-/// (T = 4.0) and ~98% at Easy (T = 2.0). That is the branch where nothing else can differentiate
-/// the two candidates.
-///
-/// On the SEARCH branch (Medium and up) the score is multiplied by `tactical_weight`: 0.1 at a
-/// quiesced `LoopShortcut` node, or 0.35 if an opponent's object is on the stack (the offer is
-/// raised at a priority window, which does not imply an empty stack). So this becomes a
-/// +0.8..+2.8 move-ordering / tie-break nudge on top of the beam's own continuation value, which
-/// already sees the CR 104.2a crown. It is deliberately NOT sized to dominate that value, and
-/// deliberately NOT saturated to `CRITICAL_MAX`: a VeryEasy AI is allowed to miss a free win.
+/// 8.0 = mid-`critical` band. A proposer answers its own offer by the best admitted score on
+/// every difficulty (`search.rs`'s `proposer_loop_answer`), so any positive bonus makes a
+/// winning declare outrank the neutral decline there; the magnitude matters only where the
+/// scorer folds the policy into a wider score (beam interior nodes, rollout priors).
 ///
 /// The symmetric losing case is a `Reject` (`-inf`), which is temperature- AND weight-IMMUNE
 /// (`-inf * 0.1 == -inf * 0.35 == -inf`; `exp(-inf / T) == 0` for every T > 0) — no difficulty
@@ -1375,6 +1385,10 @@ pub const UNTUNED_POLICY_PENALTY_FIELDS: &[(&str, &str)] = &[
     (
         "creature_type_tribe_bonus",
         "CreatureTypeChoicePolicy dominant-tribe tiebreak; must stay strictly below creature_type_presence_unit, and no paired-seed calibration exists — the duel suite never raises a creature-type prompt",
+    ),
+    (
+        "reveal_until_name_choice_weight",
+        "RevealUntilNameChoicePolicy name weight; load-bearing for correctness (a wrong name exiles the library and loses the game), and the duel suite never raises a Demonic Consultation name prompt, so ai-gate carries no gradient for it",
     ),
     (
         "land_color_demand_unit",

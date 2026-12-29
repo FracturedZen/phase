@@ -29,15 +29,17 @@ pub(crate) fn parse_typed_you_control(
             // subject. A well-formed single-subject predicate always starts with
             // a verb (get/gets/has/have/gain/gains) right after "you control ",
             // never the conjunction "and" — so a leading "and " means this
-            // positional split guessed wrong and the real subject is compound
-            // (Dune Chanter: "Lands you control and land cards you own that
-            // aren't on the battlefield are Deserts..."). Decline so dispatch
-            // falls through to a handler that resolves the whole compound
-            // subject correctly (`parse_contextual_continuous_subject_static` for
-            // get/has predicates, `parse_subject_additive_type_static` for
-            // are/is predicates) instead of treating the second conjunct as
-            // unparsed predicate noise that `parse_continuous_gets_has`'s lenient
-            // `parse_additive_type_clause_modifications` fallback can scan past
+            // positional split guessed wrong and the real subject is compound.
+            // (Dune Chanter's "Lands you control and land cards you own that
+            // aren't on the battlefield are Deserts..." has this shape, but
+            // `parse_compound_owned_card_type_static` takes it earlier in
+            // dispatch.) Decline so dispatch falls through to a handler that
+            // resolves the whole compound subject correctly
+            // (`parse_contextual_continuous_subject_static` for get/has
+            // predicates, `parse_subject_additive_type_static` for are/is
+            // predicates) instead of treating the second conjunct as unparsed
+            // predicate noise that `parse_continuous_gets_has`'s lenient
+            // `parse_additive_type_clause` fallback can scan past
             // and silently drop.
             if tag::<_, _, OracleError<'_>>("and ")
                 .parse(after_prefix.trim_start())
@@ -95,10 +97,6 @@ pub(crate) fn parse_typed_you_control(
             let typed_filter = if extra_props.is_empty() {
                 // No combat-status prefix — use original dispatch path
                 if let Some(filter) = parse_modified_creature_subject_filter(full_subject) {
-                    filter
-                } else if let Some(filter) =
-                    parse_attachment_creatures_you_control_descriptor(descriptor)
-                {
                     filter
                 } else if let Some(color) = parse_named_color(descriptor) {
                     TargetFilter::Typed(
@@ -242,7 +240,18 @@ pub(crate) fn parse_typed_you_control(
         let (before, after) = tp.split_at(yc_pos);
         let descriptor = before.original.trim();
         if !descriptor.is_empty() {
-            let after_prefix = &after.original[" you control ".len()..];
+            let suffix = after.split_at(" you control ".len()).1;
+            let (attachment_props, after_prefix) =
+                match parse_attachment_static_boundary(&suffix).ok()? {
+                    Some((props, rest)) => (Some(props), rest),
+                    None if alt((tag::<_, _, OracleError<'_>>("that "), tag("that's ")))
+                        .parse(suffix.lower)
+                        .is_ok() =>
+                    {
+                        return None;
+                    }
+                    None => (None, suffix.original),
+                };
             // CR 611.3: same compound-subject guard as the "creatures you
             // control" branch above — see its comment for the full rationale.
             if tag::<_, _, OracleError<'_>>("and ")
@@ -265,6 +274,10 @@ pub(crate) fn parse_typed_you_control(
             if let Some(compound_filter) =
                 try_parse_compound_subtypes(desc_remaining, &extra_props, is_other)
             {
+                let compound_filter = match attachment_props {
+                    Some(props) => add_properties(compound_filter, props),
+                    None => compound_filter,
+                };
                 // CR 122.1 + CR 208.4b: "with" qualifier (counter or base-P/T designation)
                 let (compound_filter, after_prefix) =
                     if let Some((props, rest)) = strip_with_qualifier_prefix(after_prefix) {
@@ -324,10 +337,17 @@ pub(crate) fn parse_typed_you_control(
                 } else if let Some(base) = bulk_type_subject_base(descriptor) {
                     TargetFilter::Typed(base.controller(ControllerRef::You))
                 } else if is_capitalized_words(descriptor) {
+                    // CR 109.2: a leading "Each"/"All" ranges over the permanents of
+                    // the subtype and is no part of its name (Depala, Pilot
+                    // Exemplar: "Each Vehicle you control").
+                    let descriptor_tp = TextPair::new(descriptor, &desc_lower);
+                    let noun = nom_tag_tp(&descriptor_tp, "each ")
+                        .or_else(|| nom_tag_tp(&descriptor_tp, "all "))
+                        .map_or(descriptor, |rest_tp| rest_tp.original);
                     // CR 205.3m: Normalize plural subtypes to canonical singular form
-                    let subtype_name = parse_subtype(descriptor)
+                    let subtype_name = parse_subtype(noun)
                         .map(|(canonical, _)| canonical)
-                        .unwrap_or_else(|| descriptor.trim_end_matches('s').to_string());
+                        .unwrap_or_else(|| noun.trim_end_matches('s').to_string());
                     TargetFilter::Typed(
                         typed_filter_for_subtype(&subtype_name).controller(ControllerRef::You),
                     )
@@ -351,6 +371,10 @@ pub(crate) fn parse_typed_you_control(
                 )
             } else {
                 return None;
+            };
+            let typed_filter = match attachment_props {
+                Some(props) => add_properties(typed_filter, props),
+                None => typed_filter,
             };
             // CR 122.1 + CR 208.4b: "with" qualifier (counter or base-P/T designation)
             let (typed_filter, after_prefix) =
@@ -376,34 +400,39 @@ pub(crate) fn parse_typed_you_control(
     None
 }
 
-/// CR 611.3a + CR 109.5 + CR 301.5a: Peel a leading "During your turn, as long
-/// as &lt;condition&gt;, " prefix and attach it — as an intrinsic conditional
-/// gate (CR 611.3a, re-evaluated each layer recompute) — to the
-/// recursively-parsed remainder static. Cloud, Planet's Champion:
-/// "During your turn, as long as ~ is equipped, it has double strike and
-/// indestructible" → the double-strike/indestructible static gains
-/// `condition: And { [DuringYourTurn, SourceIsEquipped] }`.
+/// CR 611.3a + CR 109.5 + CR 500.1: Peel a leading "During your ..." window
+/// and attach it, as an intrinsic conditional gate re-evaluated each layer
+/// recompute, to the recursively-parsed remainder static.
 ///
-/// Both prefixes are REQUIRED. Bare "As long as X, Y" statics are already owned
-/// by `parse_conditional_static` (later in dispatch), and plain "During your
-/// turn, Y" statics by the dedicated during-your-turn handler; requiring the
-/// full compound keeps both untouched (no shadowing of either class). When the
-/// remainder does not parse to a clean subject static (the counter-animation
-/// "…, it's a P/T and has …" form), returns `None` so the dispatcher's
-/// `parse_compound_turn_counter_animation` still claims it.
+/// - "During your turn, as long as <condition>, " (Cloud, Planet's Champion:
+///   "During your turn, as long as ~ is equipped, it has double strike and
+///   indestructible") gains `And([DuringYourTurn, <condition>])`. Both prefixes
+///   are required: bare "As long as X, Y" belongs to `parse_conditional_static`
+///   and plain "During your turn, Y" to the dedicated during-your-turn handler.
+/// - "During your <step or phase>, " (Zurgo, Thunder's Decree: "During your end
+///   step, Warrior tokens you control have ...") gains
+///   `And([DuringYourTurn, CurrentPhaseIs { phases }])`.
+///
+/// When the remainder doesn't parse to a clean subject static (the
+/// counter-animation "…, it's a P/T and has …" form), returns `None` so the
+/// dispatcher's `parse_compound_turn_counter_animation` still claims it.
 fn parse_leading_condition_peel(tp: &TextPair) -> Option<StaticDefinition> {
-    let after_turn = nom_tag_tp(tp, "during your turn, ")?;
-    let after_gate = nom_tag_tp(&after_turn, "as long as ")?;
-    // First-comma split: "<condition>, <remainder>".
-    let (body_tp, remainder_tp) = after_gate.split_around(", ")?;
-    // CR 109.5: "during your turn" binds to the source object's controller.
-    let condition = parse_static_condition(body_tp.original.trim())?;
-    let leading = StaticCondition::And {
-        conditions: vec![StaticCondition::DuringYourTurn, condition],
+    let window = nom_tag_tp(tp, "during your ")?;
+    let (leading, remainder) = if let Some(gate) = nom_tag_tp(&window, "turn, as long as ") {
+        let (_, (body, remainder)) = nom_primitives::split_once_on(gate.original, ", ").ok()?;
+        let condition = parse_static_condition(body.trim())?;
+        (
+            StaticCondition::And {
+                conditions: vec![StaticCondition::DuringYourTurn, condition],
+            },
+            remainder,
+        )
+    } else {
+        nom_on_lower(tp.original, tp.lower, |input| {
+            terminated(nom_condition::parse_inner_condition, tag(", ")).parse(input)
+        })?
     };
-
-    // Recurse on the remainder; on failure return None so specialized parsers run.
-    let mut def = parse_subject_continuous_static(remainder_tp.original.trim())?;
+    let mut def = parse_subject_continuous_static(remainder.trim())?;
     // CR 611.3a: compose with any condition the remainder itself carried rather
     // than dropping one (mirrors `parse_conditional_static`).
     def.condition = Some(match def.condition.take() {
@@ -420,11 +449,9 @@ pub(crate) fn parse_subject_continuous_static(text: &str) -> Option<StaticDefini
     let lower = text.to_lowercase();
     let tp = TextPair::new(text, &lower);
 
-    // CR 611.3a + CR 109.5 + CR 301.5a: peel a leading "During your turn, as long
-    // as <cond>, " condition prefix onto the recursively-parsed remainder static
-    // (Cloud, Planet's Champion). Runs first so the intrinsic conditional gate is
-    // attached; the counter-animation remainder form returns None and falls
-    // through to `parse_compound_turn_counter_animation`.
+    // CR 611.3a + CR 109.5: peel a leading "During your ..." window onto the
+    // recursively-parsed remainder static. Runs first so the intrinsic gate is
+    // attached; a counter-animation remainder returns None and falls through.
     if let Some(def) = parse_leading_condition_peel(&tp) {
         return Some(def);
     }
@@ -680,7 +707,10 @@ pub(crate) fn parse_animation_modifications(text: &str) -> Vec<ContinuousModific
     // Parse keywords from keyword part
     if let Some(kw_text) = keyword_part {
         for part in split_keyword_list(kw_text.trim().trim_end_matches('.')) {
-            if let Some(kw) = map_keyword(part.trim().trim_end_matches('.')) {
+            // CR 205.3 + CR 613.1d: "all creature types" is a layer-4 type grant.
+            if is_all_creature_types_phrase(part.as_ref()) {
+                modifications.push(ContinuousModification::AddAllCreatureTypes);
+            } else if let Some(kw) = map_keyword(part.trim().trim_end_matches('.')) {
                 modifications.push(ContinuousModification::AddKeyword { keyword: kw });
             }
         }
@@ -1255,7 +1285,8 @@ pub(crate) fn parse_continuous_gets_has(
         }
     }
 
-    let modifications = parse_continuous_modifications(text);
+    let modifications =
+        super::keyword_grant::parse_continuous_modifications_for(text, Some(&affected));
 
     if modifications.is_empty() {
         return None;
@@ -1465,6 +1496,7 @@ fn split_x_and_y_where_clause(wx: &str) -> Option<(String, String)> {
 pub(crate) fn parse_dynamic_pt_in_text(
     lower: &str,
     where_x_expression: Option<&str>,
+    affected: Option<&TargetFilter>,
 ) -> Option<Vec<ContinuousModification>> {
     // Find "get " or "gets " followed by a variable P/T pattern via nom combinator
     let gets_pos = lower.find("gets ").or_else(|| lower.find("get "))?; // allow-noncombinator: moved legacy static parser code; refactor-only split preserves behavior.
@@ -1522,7 +1554,21 @@ pub(crate) fn parse_dynamic_pt_in_text(
     // clause is split on " and y is " and each half is parsed independently.
     // CR 107.1b: X is clamped at 0 before the sign applies, so -X never adds.
     let resolve_quantity = |wx: &str| {
-        parse_cda_quantity(wx)
+        // CR 301.5f + CR 303.4m + CR 613.4c: The attachment's host supplies the
+        // recipient when its controller is named in the P/T binding.
+        let attachment_quantity = affected
+            .filter(|filter| filter.contains_source_attachment_host())
+            .and_then(|_| {
+                let lower = wx.trim().to_lowercase();
+                crate::parser::oracle_nom::quantity::parse_recipient_controller_graveyard_count(
+                    &lower,
+                )
+                .ok()
+                .filter(|(after, _)| after.is_empty())
+                .map(|(_, qty)| QuantityExpr::Ref { qty })
+            });
+        attachment_quantity
+            .or_else(|| parse_cda_quantity(wx))
             .or_else(|| parse_event_context_quantity(wx))
             .map(|x| super::oracle_effect::WhereXSlot::PtAdjustment.bind(x))
     };
@@ -1690,6 +1736,178 @@ pub(crate) fn parse_base_pt_dynamic(
                 base_pt_side_to_expr(t_side, &x_ref),
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod attachment_subject_tests {
+    use super::*;
+    use crate::types::ability::SourceExclusion;
+
+    fn controlled_with_attachment(base: TypedFilter, kind: AttachmentKind) -> TargetFilter {
+        TargetFilter::Typed(base.controller(ControllerRef::You).properties(vec![
+            FilterProp::HasAttachment {
+                kind,
+                controller: None,
+                exclude_source: SourceExclusion::Include,
+            },
+        ]))
+    }
+
+    /// SHAPE — CR 301.5a + CR 205.3m: being equipped qualifies the Warrior type.
+    #[test]
+    fn kor_blademaster_grants_double_strike_to_equipped_warriors() {
+        let parsed = crate::parser::oracle::parse_oracle_text(
+            "Double strike\nEquipped Warriors you control have double strike.",
+            "Kor Blademaster",
+            &["Double strike".into()],
+            &["Creature".into()],
+            &["Kor".into(), "Warrior".into()],
+        );
+        let [grant] = parsed.statics.as_slice() else {
+            panic!("expected one static grant, got {:?}", parsed.statics);
+        };
+        let expected = controlled_with_attachment(
+            TypedFilter::creature().subtype("Warrior".into()),
+            AttachmentKind::Equipment,
+        );
+        assert_eq!(grant.mode, StaticMode::Continuous);
+        assert_eq!(grant.affected.as_ref(), Some(&expected));
+        assert_eq!(grant.condition, None);
+        // CR 113.10: "have" adds the ability to each matching creature.
+        assert_eq!(
+            grant.modifications,
+            [ContinuousModification::AddKeyword {
+                keyword: Keyword::DoubleStrike,
+            }]
+        );
+        assert!(parsed.abilities.is_empty());
+        assert_eq!(
+            parse_continuous_subject_filter("Equipped Warriors you control"),
+            Some(expected)
+        );
+    }
+
+    /// SHAPE — CR 301.5a + CR 303.4b: either adjective can qualify creatures generally.
+    #[test]
+    fn controlled_attachment_anthems_keep_their_attachment_kind() {
+        for (line, kind, value) in [
+            (
+                "Equipped creatures you control get +1/+1.",
+                AttachmentKind::Equipment,
+                1,
+            ),
+            (
+                "Enchanted creatures you control get +2/+2.",
+                AttachmentKind::Aura,
+                2,
+            ),
+        ] {
+            let grant = parse_static_line(line).expect(line);
+            assert_eq!(
+                grant.affected,
+                Some(controlled_with_attachment(TypedFilter::creature(), kind))
+            );
+            // CR 613.4c: each anthem adds its printed bonus.
+            assert_eq!(
+                grant.modifications,
+                [
+                    ContinuousModification::AddPower { value },
+                    ContinuousModification::AddToughness { value },
+                ]
+            );
+        }
+
+        // CR 301.5f: Bonesplitter's singular subject points to its own host.
+        let host = parse_static_line("Equipped creature gets +2/+0.").unwrap();
+        assert_eq!(
+            host.affected,
+            Some(TargetFilter::Typed(
+                TypedFilter::creature().properties(vec![FilterProp::EquippedBy])
+            ))
+        );
+        assert_eq!(
+            host.modifications,
+            [
+                ContinuousModification::AddPower { value: 2 },
+                ContinuousModification::AddToughness { value: 0 },
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod subject_descriptor_tests {
+    use super::*;
+
+    fn assert_affects_controlled(line: &str, subject: TypedFilter) -> StaticDefinition {
+        let parsed = parse_static_line(line).expect(line);
+        assert_eq!(
+            parsed.affected,
+            Some(TargetFilter::Typed(subject.controller(ControllerRef::You))),
+            "{line}"
+        );
+        parsed
+    }
+
+    /// SHAPE — CR 109.2: "Each"/"All" ranges over the permanents of a subtype and
+    /// is no part of its name (Ekthi, Contaminator Priest; Skeletal Swarming; Rin
+    /// and Seri, Inseparabler; Depala, Pilot Exemplar).
+    #[test]
+    fn quantified_subtype_subjects_name_the_bare_subtype() {
+        for (line, subject) in [
+            (
+                "Each Equipment you control has living weapon.",
+                TypedFilter::new(TypeFilter::Artifact).subtype("Equipment".into()),
+            ),
+            (
+                "Each Skeleton you control has trample, attacks each combat if able, and gets +X/+0, where X is the number of other Skeletons you control.",
+                TypedFilter::creature().subtype("Skeleton".into()),
+            ),
+            (
+                "All Cats you control are Dogs in addition to their other types.",
+                TypedFilter::creature().subtype("Cat".into()),
+            ),
+        ] {
+            assert_affects_controlled(line, subject);
+        }
+
+        let depala = assert_affects_controlled(
+            "Each Vehicle you control gets +1/+1 as long as it's a creature.",
+            TypedFilter::new(TypeFilter::Artifact).subtype("Vehicle".into()),
+        );
+        assert_eq!(
+            depala.condition,
+            Some(StaticCondition::RecipientMatchesFilter {
+                filter: TargetFilter::Typed(TypedFilter::creature()),
+            })
+        );
+    }
+
+    /// SHAPE — CR 205.3b + CR 205.3m: two creature types named back to back are two
+    /// requirements (Broodwarden); "Time Lord" is one type of two words.
+    #[test]
+    fn adjacent_subtypes_are_separate_requirements() {
+        assert_eq!(
+            typed_filter_for_subtype("Time Lord"),
+            TypedFilter::creature().subtype("Time Lord".into())
+        );
+        assert_affects_controlled(
+            "Eldrazi Spawn creatures you control get +2/+1.",
+            TypedFilter::creature()
+                .subtype("Eldrazi".into())
+                .subtype("Spawn".into()),
+        );
+    }
+
+    /// SHAPE — CR 700.6: historic is a quality, not a subtype (On the Shoulders of
+    /// Giants).
+    #[test]
+    fn historic_subject_is_a_quality() {
+        assert_affects_controlled(
+            "Historic creatures you control have flying.",
+            TypedFilter::creature().properties(vec![FilterProp::Historic]),
+        );
     }
 }
 

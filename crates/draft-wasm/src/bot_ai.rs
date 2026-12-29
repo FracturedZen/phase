@@ -762,10 +762,12 @@ mod tests {
                 name: format!("Card {i}"),
                 set_code: "TST".to_string(),
                 collector_number: format!("{i}"),
+                printing: None,
                 rarity: "common".to_string(),
                 colors: Vec::new(),
                 cmc: 0,
                 type_line: String::new(),
+                land_kind: None,
                 draft_effect: None,
             })
             .collect()
@@ -777,10 +779,12 @@ mod tests {
             name: name.to_string(),
             set_code: "TST".to_string(),
             collector_number: "1".to_string(),
+            printing: None,
             rarity: "common".to_string(),
             colors: colors.iter().map(|c| c.to_string()).collect(),
             cmc: 2,
             type_line: "Creature".to_string(),
+            land_kind: None,
             draft_effect: None,
         }
     }
@@ -997,10 +1001,12 @@ mod tests {
             name: name.to_string(),
             set_code: "TST".to_string(),
             collector_number: "1".to_string(),
+            printing: None,
             rarity: rarity.to_string(),
             colors: colors.iter().map(|c| (*c).to_string()).collect(),
             cmc,
             type_line: String::new(),
+            land_kind: None,
             draft_effect: None,
         }
     }
@@ -1042,10 +1048,12 @@ mod tests {
             name: name.to_string(),
             set_code: set_code.to_string(),
             collector_number: "1".to_string(),
+            printing: None,
             rarity: "common".to_string(),
             colors: Vec::new(),
             cmc,
             type_line: String::new(),
+            land_kind: None,
             draft_effect: None,
         };
         (
@@ -1141,10 +1149,12 @@ mod tests {
                 name: self.name.to_string(),
                 set_code: "CHK".to_string(),
                 collector_number: "1".to_string(),
+                printing: None,
                 rarity: "common".to_string(),
                 colors: vec!["B".to_string()],
                 cmc: self.mana_value,
                 type_line: self.type_line.to_string(),
+                land_kind: None,
                 draft_effect: None,
             }
         }
@@ -1357,10 +1367,12 @@ mod tests {
             name: "Terror".to_string(),
             set_code: "MRD".to_string(),
             collector_number: "1".to_string(),
+            printing: None,
             rarity: "common".to_string(),
             colors: vec!["B".to_string()],
             cmc: 2,
             type_line: "Instant".to_string(),
+            land_kind: None,
             draft_effect: None,
         };
         let skyhunter_card = DraftCardInstance {
@@ -1368,10 +1380,12 @@ mod tests {
             name: "Leonin Skyhunter".to_string(),
             set_code: "MRD".to_string(),
             collector_number: "2".to_string(),
+            printing: None,
             rarity: "common".to_string(),
             colors: vec!["W".to_string()],
             cmc: 2,
             type_line: "Creature".to_string(),
+            land_kind: None,
             draft_effect: None,
         };
         let filler_card = |i: usize| DraftCardInstance {
@@ -1379,10 +1393,12 @@ mod tests {
             name: "Filler Artifact".to_string(),
             set_code: "MRD".to_string(),
             collector_number: format!("{}", i + 10),
+            printing: None,
             rarity: "common".to_string(),
             colors: Vec::new(),
             cmc: 3,
             type_line: "Artifact".to_string(),
+            land_kind: None,
             draft_effect: None,
         };
 

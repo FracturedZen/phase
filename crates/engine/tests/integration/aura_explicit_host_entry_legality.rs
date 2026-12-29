@@ -10,7 +10,9 @@
 //!
 //! Scope: these rows cover a specified host that is bound at the entry and that
 //! the Aura can't legally enchant. The rule's undefined host (the named object
-//! is gone, or is now a new object, CR 400.7) is not covered here: #11713.
+//! is gone, or is now a new object, CR 400.7) is not covered here: #11713. The
+//! targeted "attached to that creature" / "attached to enchanted creature"
+//! returns detect it; their rows are in `unfinished_business_attach_host.rs`.
 //! The rows also pin that the Aura is judged as it would exist on the
 //! battlefield (CR 614.12), with a specified host or with a chosen one.
 //!
@@ -488,7 +490,7 @@ fn gift_of_immortality_reattaches_to_unprotected_host() {
 /// target opponent."; back: "Enchant player / Creatures enchanted player
 /// controls enter tapped."
 ///
-/// CR 614.12 + CR 712.14a: the host is judged against the permanent as it will
+/// CR 614.12 + CR 712.11a: the host is judged against the permanent as it will
 /// exist on the battlefield, Radiant Restraints' "Enchant player", not the face
 /// it is leaving ("Enchant creature", which a player can't satisfy).
 ///
@@ -544,7 +546,7 @@ fn radiant_grace_return_ability_resolves_attached_to_opponent() {
     );
     let returned = &runner.state().objects[&grace];
     assert_eq!(returned.zone, Zone::Battlefield);
-    assert!(returned.transformed, "CR 712.14a: it returns transformed");
+    assert!(returned.transformed, "CR 712.11a: it returns transformed");
     assert_eq!(returned.name, "Radiant Restraints");
     assert_eq!(
         returned.attached_to,
@@ -812,6 +814,7 @@ fn parked_hosts(runner: &GameRunner) -> Vec<AttachTarget> {
             | ResolutionFrame::MutateMerge(_)
             | ResolutionFrame::CipherEncode(_)
             | ResolutionFrame::EntryAttackSeat(_)
+            | ResolutionFrame::UnlessCompletion(_)
             | ResolutionFrame::PostReplacement(_) => None,
         })
         .collect()
@@ -1143,6 +1146,7 @@ fn pick_frame_host(runner: &GameRunner, source: ObjectId) -> Option<Option<Attac
             | ResolutionFrame::MutateMerge(_)
             | ResolutionFrame::CipherEncode(_)
             | ResolutionFrame::EntryAttackSeat(_)
+            | ResolutionFrame::UnlessCompletion(_)
             | ResolutionFrame::PostReplacement(_) => None,
         })
 }

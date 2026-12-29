@@ -512,7 +512,7 @@ fn route_activated_modes(
                 source_id,
                 player,
                 Some(crate::types::events::Targeter::Ability(
-                    crate::types::ability::StackAbilityKind::Activated,
+                    crate::types::events::AbilityTargeter::announced_activation(),
                 )),
                 events,
             );
@@ -798,6 +798,7 @@ fn handle_triggered_mode_choice(
         trigger.trigger_event.as_ref(),
         &trigger_event_batch,
         trigger.subject_match_count,
+        trigger.damage_total,
     );
     // CR 700.2 / CR 700.2b: slots + per-mode labels built together (Finding 4).
     let (target_slots, mode_labels) = match build_target_slots_labelled(

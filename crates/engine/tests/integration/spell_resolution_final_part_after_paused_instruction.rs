@@ -20,7 +20,7 @@
 //!   rebound (exile, with its upkeep cast), an Adventure (exile, with the
 //!   creature castable), buyback (its owner's hand), and a CR 616.1 ordering of
 //!   two graveyard replacements.
-//! * CR 724.1b / CR 724.2b: a spell whose own end procedure exiles it is exiled
+//! * CR 725.1b / CR 725.2b: a spell whose own end procedure exiles it is exiled
 //!   at that step, and finishes resolving from exile (CR 608.2m) when a later
 //!   instruction pauses.
 //! * CR 800.4a: a player who leaves the game while their spell is paused takes
@@ -108,7 +108,7 @@ fn stack_resolved_count(events: &[GameEvent], spell: ObjectId) -> usize {
     events
         .iter()
         .filter(
-            |event| matches!(event, GameEvent::StackResolved { object_id } if *object_id == spell),
+            |event| matches!(event, GameEvent::StackResolved { object_id, .. } if *object_id == spell),
         )
         .count()
 }
@@ -485,7 +485,7 @@ fn a_rebound_spell_paused_on_its_search_is_exiled_with_its_upkeep_cast() {
     assert_settled(state);
 }
 
-/// CR 715.3d + CR 608.2n: an Adventure spell is exiled instead of going to the
+/// CR 716.3d + CR 608.2n: an Adventure spell is exiled instead of going to the
 /// graveyard as it resolves, and its creature may then be cast from exile —
 /// also when the Adventure's own search paused the resolution.
 #[test]
@@ -509,14 +509,14 @@ fn an_adventure_paused_on_its_search_is_exiled_with_its_creature_castable() {
     assert_eq!(
         state.objects[&giant].zone,
         Zone::Exile,
-        "CR 715.3d: the Adventure spell is exiled as it resolves"
+        "CR 716.3d: the Adventure spell is exiled as it resolves"
     );
     assert!(
         state.objects[&giant]
             .casting_permissions
             .iter()
             .any(|permission| matches!(permission, CastingPermission::AdventureCreature)),
-        "CR 715.3d: its controller may cast the creature from exile"
+        "CR 716.3d: its controller may cast the creature from exile"
     );
     assert_eq!(stack_resolved_count(&events, giant), 1);
     assert_settled(state);
@@ -574,47 +574,64 @@ fn a_replacement_ordering_choice_on_the_deferred_move_is_asked_and_completed() {
     scenario.with_library_top(P0, &["Draw One", "Draw Two", "Pad"]);
     scenario.with_mana_pool(P0, mana(ManaType::Red, 1));
     let mut runner = scenario.build();
-
     runner.cast(looting).commit();
-    let mut ordered_the_spells_own_move = false;
-    let events = run_until_settled(&mut runner, |state| {
-        matches!(state.waiting_for, WaitingFor::ReplacementChoice { .. }).then(|| {
-            // Once the discards are delivered, the question left is the
-            // spell's own final part.
-            if state.objects[&looting].zone == Zone::Stack
-                && [discard_a, discard_b]
-                    .iter()
-                    .all(|card| state.objects[card].zone == Zone::Exile)
-            {
-                ordered_the_spells_own_move = true;
-                // The final part has run and parked its own CR 616.1 question:
-                // it is no longer owed, but its carrier stays until answered.
-                assert!(
-                    state.owed_spell_final_part().is_none(),
-                    "a final part that parked its own question is no longer owed"
-                );
-                assert_eq!(
-                    state.resolving_stack_entry.as_ref().map(|entry| entry.id),
-                    Some(looting),
-                    "the carrier stays installed until the parked question is answered"
-                );
-            }
-            GameAction::ChooseReplacement { index: 0 }
+    runner.act(GameAction::PassPriority).unwrap();
+    let prompt = runner.act(GameAction::PassPriority).unwrap();
+    assert!(matches!(
+        prompt.waiting_for,
+        WaitingFor::DiscardChoice { .. }
+    ));
+    assert_eq!(stack_resolved_count(&prompt.events, looting), 0);
+    let selection = runner
+        .act(GameAction::SelectCards {
+            cards: vec![discard_a, discard_b],
         })
-    });
-
-    assert!(
-        ordered_the_spells_own_move,
-        "CR 616.1: the deferred move asks its replacement-ordering question"
+        .unwrap();
+    assert!(matches!(
+        selection.waiting_for,
+        WaitingFor::ReplacementChoice { .. }
+    ));
+    assert_eq!(stack_resolved_count(&selection.events, looting), 0);
+    let mut all = prompt.events;
+    all.extend(selection.events);
+    for _ in 0..2 {
+        let answer = runner
+            .act(GameAction::ChooseReplacement { index: 0 })
+            .unwrap();
+        assert!(matches!(
+            answer.waiting_for,
+            WaitingFor::ReplacementChoice { .. }
+        ));
+        assert_eq!(stack_resolved_count(&answer.events, looting), 0);
+        all.extend(answer.events);
+    }
+    assert_eq!(runner.state().objects[&discard_a].zone, Zone::Exile);
+    assert_eq!(runner.state().objects[&discard_b].zone, Zone::Exile);
+    assert_eq!(runner.state().objects[&looting].zone, Zone::Stack);
+    assert!(runner.state().owed_spell_final_part().is_none());
+    assert_eq!(
+        runner.state().resolving_stack_entry.as_ref().unwrap().id,
+        looting
     );
-    let state = runner.state();
-    assert_eq!(state.objects[&looting].zone, Zone::Exile);
-    assert!(graveyard(state, P0).is_empty());
-    assert_eq!(stack_resolved_count(&events, looting), 1);
-    assert_settled(state);
+    let final_answer = runner
+        .act(GameAction::ChooseReplacement { index: 0 })
+        .unwrap();
+    let exit = final_answer.events.iter().position(|event| matches!(event,
+        GameEvent::ZoneChanged { object_id, from: Some(Zone::Stack), to: Zone::Exile, .. } if *object_id == looting)).unwrap();
+    assert_eq!(
+        stack_resolved_count(&final_answer.events[..exit], looting),
+        0
+    );
+    assert_eq!(
+        stack_resolved_count(&final_answer.events[exit + 1..], looting),
+        1
+    );
+    all.extend(final_answer.events);
+    assert_eq!(stack_resolved_count(&all, looting), 1);
+    assert_settled(runner.state());
 }
 
-/// CR 724.2b + CR 608.2m: "end the combat phase" exiles every object on the
+/// CR 725.2b + CR 608.2m: "end the combat phase" exiles every object on the
 /// stack, including the resolving one — when the procedure ran during combat.
 /// The spell is exiled at that step, so when its later discard pauses the
 /// resolution after combat has ended it is already in exile and its final part
@@ -644,7 +661,7 @@ fn an_end_the_combat_phase_spell_paused_after_combat_ended_is_still_exiled() {
             assert_eq!(
                 state.objects[&interrupt].zone,
                 Zone::Exile,
-                "CR 724.2b: exiled by its own procedure before its discard"
+                "CR 725.2b: exiled by its own procedure before its discard"
             );
         }
         None
@@ -658,7 +675,7 @@ fn an_end_the_combat_phase_spell_paused_after_combat_ended_is_still_exiled() {
     assert_eq!(
         state.objects[&interrupt].zone,
         Zone::Exile,
-        "CR 724.2b: the resolving object is exiled by the end-of-combat procedure"
+        "CR 725.2b: the resolving object is exiled by the end-of-combat procedure"
     );
     assert_eq!(graveyard(state, P0).len(), 2, "only the discards");
     assert_eq!(stack_resolved_count(&events, interrupt), 1);
@@ -1493,7 +1510,7 @@ fn a_spell_that_exiled_itself_and_is_not_cast_again_stays_in_exile() {
     assert_eq!(stack_resolved_count(&events, spell), 1);
 }
 
-/// CR 400.7 + CR 601.2a + CR 715.3d: a spell cast as an Adventure that exiled
+/// CR 400.7 + CR 601.2a + CR 716.3d: a spell cast as an Adventure that exiled
 /// itself and whose card was cast again. The first resolution's final part
 /// must not run the Adventure's stack-exit bookkeeping on the new spell: the
 /// permission to cast the creature lasts only "for as long as that card
@@ -1576,7 +1593,7 @@ fn an_adventure_cast_again_after_exiling_itself_gains_no_adventure_permission_fr
             WaitingFor::CastOffer { player, kind: CastOfferKind::Adventure { .. } }
                 if *player == P0
         ),
-        "reach guard: CR 715.3 asks which half to cast, got {:?}",
+        "reach guard: CR 716.3 asks which half to cast, got {:?}",
         runner.state().waiting_for
     );
     events.extend(
@@ -1628,7 +1645,7 @@ fn an_adventure_cast_again_after_exiling_itself_gains_no_adventure_permission_fr
     assert_eq!(stack_resolved_count(&accept_events, card), 1);
     assert!(
         !has_adventure_permission(state),
-        "CR 715.3d + CR 400.7: the new spell gains no permission from the first resolution"
+        "CR 716.3d + CR 400.7: the new spell gains no permission from the first resolution"
     );
 }
 
@@ -2889,19 +2906,15 @@ fn an_exile_return_in_the_final_parts_pass_joins_the_resolutions_batch() {
 // CR 800.4a: a spell whose final part ran and parked its own question.
 // ---------------------------------------------------------------------------
 
-/// "Plain Draw" ("Draw a card.") cast by P0 in a three-player game where P1
-/// controls Rest in Peace and Leyline of the Void: its move off the stack asks
-/// P0 to order the two replacements (CR 616.1). The final part has run (the
-/// spell is reported resolved), but the spell is still on the stack and its
-/// carrier installed.
+/// Reach Through Mists draws before its final move's replacement question.
+/// Publication remains owed until delivery, including across departure.
 fn plain_draw_parked_on_its_own_moves_ordering() -> (GameRunner, ObjectId, Vec<GameEvent>) {
     let mut scenario = GameScenario::new_n_player(3, 42);
     scenario.at_phase(Phase::PreCombatMain);
     scenario.add_real_card(P1, "Rest in Peace", Zone::Battlefield, db());
     scenario.add_real_card(P1, "Leyline of the Void", Zone::Battlefield, db());
-    let spell = scenario
-        .add_spell_to_hand_from_oracle(P0, "Plain Draw", false, "Draw a card.")
-        .id();
+    let spell = scenario.add_real_card(P0, "Reach Through Mists", Zone::Hand, db());
+    scenario.with_mana_pool(P0, mana(ManaType::Blue, 1));
     scenario.with_library_top(P0, &["Draw One", "Pad"]);
     let mut runner = scenario.build();
 
@@ -2923,12 +2936,11 @@ fn plain_draw_parked_on_its_own_moves_ordering() -> (GameRunner, ObjectId, Vec<G
         state.resolving_stack_entry.as_ref().map(|entry| entry.id),
         Some(spell)
     );
+    assert_eq!(stack_resolved_count(&events, spell), 0);
     (runner, spell, events)
 }
 
-/// CR 800.4a: the spell is still an object on the stack, owned by P0, so it
-/// leaves the game with P0 rather than being stranded in the stack zone. It
-/// was reported resolved once, when its final part ran.
+/// CR 800.4a: an owner's departure cancels an undelivered final move.
 #[test]
 fn a_spell_whose_final_part_parked_its_own_question_leaves_the_game_with_its_owner() {
     let (mut runner, spell, mut events) = plain_draw_parked_on_its_own_moves_ordering();
@@ -2944,7 +2956,7 @@ fn a_spell_whose_final_part_parked_its_own_question_leaves_the_game_with_its_own
 
     events.extend(run_until_settled(&mut runner, |_| None));
     assert_settled(runner.state());
-    assert_eq!(stack_resolved_count(&events, spell), 1);
+    assert_eq!(stack_resolved_count(&events, spell), 0);
 }
 
 /// CR 800.4a affects only the departing player's objects: P0's question
@@ -3333,7 +3345,7 @@ fn cast_into_the_cleanup_mana_order(
     (runner, spell)
 }
 
-/// CR 724.1b + CR 724.1d: Time Stop ("End the turn.") exiles every object on
+/// CR 725.1b + CR 725.1d: Time Stop ("End the turn.") exiles every object on
 /// the stack, including the resolving Time Stop, before the turn skips to the
 /// cleanup step; the ordering prompt belongs to that transition, so Time Stop
 /// is already in exile when it is asked, not on the stack beside it.
@@ -3350,7 +3362,7 @@ fn time_stop_is_exiled_before_the_cleanup_mana_order_prompt() {
     assert_eq!(
         runner.state().objects[&stop].zone,
         Zone::Exile,
-        "CR 724.1b: Time Stop was exiled by its own procedure before the prompt"
+        "CR 725.1b: Time Stop was exiled by its own procedure before the prompt"
     );
 
     runner
@@ -3367,7 +3379,7 @@ including this card. The player whose turn it is discards down to their maximum 
 Damage wears off, and \"this turn\" and \"until end of turn\" effects end.)\n\
 At the beginning of your next end step, you lose the game.";
 
-/// CR 724.1b + CR 608.2m: Glorious End ("End the turn. ... At the beginning of
+/// CR 725.1b + CR 608.2m: Glorious End ("End the turn. ... At the beginning of
 /// your next end step, you lose the game.") is exiled by its own end procedure
 /// before the cleanup ordering prompt, even though an instruction follows it;
 /// it then finishes resolving from exile and creates its delayed trigger once.
@@ -3385,7 +3397,7 @@ fn glorious_end_is_exiled_before_the_cleanup_mana_order_prompt() {
     assert_eq!(
         state.objects[&glorious].zone,
         Zone::Exile,
-        "CR 724.1b: Glorious End was exiled by its own procedure before the prompt"
+        "CR 725.1b: Glorious End was exiled by its own procedure before the prompt"
     );
 
     runner
@@ -3426,7 +3438,7 @@ const LEYLINE_OF_ANTICIPATION: &str = "If this card is in your opening hand, you
 game with it on the battlefield.\nYou may cast spells as though they had flash.";
 const LIBRARY: [&str; 9] = ["L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8", "L9"];
 
-/// CR 724.1b + CR 608.2m: Day's Undoing's end procedure, reached only after its
+/// CR 725.1b + CR 608.2m: Day's Undoing's end procedure, reached only after its
 /// shuffle-and-draw instruction, exiles the resolving Day's Undoing before the
 /// cleanup ordering prompt, and it finishes resolving from exile.
 #[test]
@@ -3444,7 +3456,7 @@ fn days_undoing_on_its_controllers_turn_is_exiled_by_its_own_end_procedure() {
     assert_eq!(
         runner.state().objects[&undoing].zone,
         Zone::Exile,
-        "CR 724.1b: Day's Undoing was exiled by its own procedure before the prompt"
+        "CR 725.1b: Day's Undoing was exiled by its own procedure before the prompt"
     );
 
     let mut events = runner
@@ -3460,7 +3472,7 @@ fn days_undoing_on_its_controllers_turn_is_exiled_by_its_own_end_procedure() {
     assert_settled(state);
 }
 
-/// CR 724.1b: an "end the turn" spell whose resolution never pauses is exiled
+/// CR 725.1b: an "end the turn" spell whose resolution never pauses is exiled
 /// by its own procedure, not put into the graveyard.
 #[test]
 fn an_end_the_turn_spell_with_no_pause_is_exiled() {
@@ -3494,14 +3506,14 @@ fn an_end_the_turn_spell_with_no_pause_is_exiled() {
         assert_eq!(
             state.objects[&spell].zone,
             Zone::Exile,
-            "CR 724.1b: {name} is exiled by its own procedure"
+            "CR 725.1b: {name} is exiled by its own procedure"
         );
         assert_eq!(stack_resolved_count(&events, spell), 1);
         assert_settled(state);
     }
 }
 
-/// CR 724.2b: Mandate of Peace, cast during combat, is exiled by its own
+/// CR 725.2b: Mandate of Peace, cast during combat, is exiled by its own
 /// "end the combat phase" procedure.
 #[test]
 fn mandate_of_peace_is_exiled_by_ending_the_combat_phase() {
@@ -3558,7 +3570,7 @@ fn days_undoing_on_an_opponents_turn_is_not_exiled() {
     assert!(graveyard(state, P1).contains(&undoing));
 }
 
-/// CR 724.2g: "end the combat phase" outside combat does nothing, so the
+/// CR 725.2g: "end the combat phase" outside combat does nothing, so the
 /// resolving spell is not exiled and goes to the graveyard.
 #[test]
 fn ending_the_combat_phase_outside_combat_does_nothing() {
@@ -3783,10 +3795,14 @@ fn markerless_rest(rest: TerminalRest, core_type: CoreType, zone: Zone) -> (Game
                 source: None,
                 applied: Default::default(),
                 event_source: None,
+                event_source_incarnation: None,
                 event_target: None,
                 event_amount: None,
+                damage_offered: None,
                 controller: None,
+                enclosing_discard_receipt: None,
                 parked_entrants: Vec::new(),
+                interrupted_draw: None,
             },
             ResidentDrainPolicy::Replace,
         );
@@ -3889,20 +3905,14 @@ fn a_terminal_rest_naming_a_spell_that_has_left_the_stack_still_settles() {
     }
 }
 
-const HARSH_MERCY: &str =
-    "Each player chooses a creature type. Destroy all creatures that aren't of \
-    a type chosen this way. They can't be regenerated.";
-
 /// Harsh Mercy cast by P0 in a three-player game, paused on a creature-type
-/// choice owned by `owner`. Returns the runner and the spell.
-fn harsh_mercy_paused_on_a_choice_of(owner: PlayerId) -> (GameRunner, ObjectId) {
+/// choice owned by `owner`. Returns the runner, the spell, and the Elf.
+fn harsh_mercy_paused_on_a_choice_of(owner: PlayerId) -> (GameRunner, ObjectId, ObjectId) {
     let mut scenario = GameScenario::new_n_player(3, 42);
     scenario.at_phase(Phase::PreCombatMain);
-    let mercy = scenario
-        .add_spell_to_hand_from_oracle(P0, "Harsh Mercy", false, HARSH_MERCY)
-        .with_mana_cost(ManaCost::generic(1))
-        .id();
-    scenario.with_mana_pool(P0, mana(ManaType::White, 1));
+    let mercy = scenario.add_real_card(P0, "Harsh Mercy", Zone::Hand, db());
+    let elves = scenario.add_real_card(PlayerId(2), "Llanowar Elves", Zone::Battlefield, db());
+    scenario.with_mana_pool(P0, mana(ManaType::White, 3));
     let mut runner = scenario.build();
 
     runner.cast(mercy).commit();
@@ -3917,7 +3927,8 @@ fn harsh_mercy_paused_on_a_choice_of(owner: PlayerId) -> (GameRunner, ObjectId) 
             WaitingFor::NamedChoice {
                 player, options, ..
             } if *player != owner => {
-                let choice = options.first().expect("a creature type is offered").clone();
+                let choice = "Goblin".to_string();
+                assert!(options.contains(&choice));
                 runner
                     .act(GameAction::ChooseOption { choice })
                     .expect("the earlier player names a creature type");
@@ -3947,20 +3958,38 @@ fn harsh_mercy_paused_on_a_choice_of(owner: PlayerId) -> (GameRunner, ObjectId) 
         Zone::Stack,
         "reach guard: the paused sorcery is still on the stack"
     );
-    (runner, mercy)
+    (runner, mercy, elves)
 }
 
 /// CR 608.2n + CR 800.4a: the sorcery's controller is not the player who
 /// leaves. P1, who owns one of Harsh Mercy's creature-type choices, concedes;
-/// the choice is abandoned with its resolution, and the spell, which is
-/// P0's and stays in the game, is put into its owner's graveyard as its final
-/// part, exactly once, instead of being stranded in the stack zone.
+/// CR 800.4g: P0 designates P2 to answer P1's outstanding choice. Once P2
+/// also makes their own choice, the spell finishes into P0's graveyard once.
 #[test]
 fn a_spell_whose_non_controller_prompt_owner_leaves_finishes_into_its_owners_graveyard() {
-    let (mut runner, mercy) = harsh_mercy_paused_on_a_choice_of(P1);
+    const P2: PlayerId = PlayerId(2);
+    let (mut runner, mercy, _) = harsh_mercy_paused_on_a_choice_of(P1);
 
     let mut events = concede(&mut runner, P1);
-    events.extend(run_until_settled(&mut runner, |_| None));
+    events.extend(run_until_settled(&mut runner, |state| {
+        match &state.waiting_for {
+            WaitingFor::NamedChoice {
+                substituted_quality: Some(_),
+                player: P0,
+                ..
+            } => Some(GameAction::ChooseOption {
+                choice: P2.0.to_string(),
+            }),
+            WaitingFor::NamedChoice {
+                player: P2,
+                options,
+                ..
+            } => Some(GameAction::ChooseOption {
+                choice: options[0].clone(),
+            }),
+            _ => None,
+        }
+    }));
 
     let state = runner.state();
     assert_eq!(
@@ -3977,14 +4006,37 @@ fn a_spell_whose_non_controller_prompt_owner_leaves_finishes_into_its_owners_gra
     assert_settled(state);
 }
 
-/// Control: the leaver is the sorcery's controller (and owner), the existing
-/// CR 800.4a path. The spell leaves the game with them and is never reported
-/// resolved; nothing is stranded.
+/// CR 608.2m + CR 800.4a + CR 800.4g: after its owner leaves, the spell
+/// continues resolving with a substitute for the owner's outstanding answer.
 #[test]
 fn a_spell_whose_controller_owns_the_prompt_and_leaves_goes_with_them() {
-    let (mut runner, mercy) = harsh_mercy_paused_on_a_choice_of(P0);
+    let (mut runner, mercy, elves) = harsh_mercy_paused_on_a_choice_of(P0);
+    const P2: PlayerId = PlayerId(2);
+    assert_eq!(runner.state().objects[&elves].zone, Zone::Battlefield);
 
     let mut events = concede(&mut runner, P0);
+    for (chooser, seat, answer) in [
+        (P1, P0, P2.0.to_string()),
+        (P2, P0, "Goblin".to_string()),
+        (P1, P1, "Merfolk".to_string()),
+        (P2, P2, "Wizard".to_string()),
+    ] {
+        assert!(
+            matches!(
+                &runner.state().waiting_for,
+                WaitingFor::NamedChoice { player, persist_player: Some(bound_seat), .. }
+                    if (*player, *bound_seat) == (chooser, seat)
+            ),
+            "expected {chooser:?} to answer for {seat:?}, got {:?}",
+            runner.state().waiting_for
+        );
+        events.extend(
+            runner
+                .act(GameAction::ChooseOption { choice: answer })
+                .unwrap()
+                .events,
+        );
+    }
     events.extend(run_until_settled(&mut runner, |_| None));
 
     let state = runner.state();
@@ -3994,21 +4046,26 @@ fn a_spell_whose_controller_owns_the_prompt_and_leaves_goes_with_them() {
         "CR 800.4a: the departed player's spell leaves the game with them"
     );
     assert!(graveyard(state, P0).is_empty());
-    assert_eq!(stack_resolved_count(&events, mercy), 0);
+    assert_eq!(state.objects[&elves].zone, Zone::Graveyard);
+    // CR 608.2m: the instructions finish after the card leaves the game
+    // under CR 800.4a, so the engine reports a completed resolution once.
+    assert_eq!(
+        stack_resolved_count(&events, mercy),
+        1,
+        "the completed instructions are reported once even after the card left the stack"
+    );
     assert_settled(state);
 }
 
 /// Harsh Mercy cast by P0 and stolen with Commandeer by P1 in a three-player
 /// game, paused on P2's creature-type choice while P1 controls the spell.
-fn commandeered_harsh_mercy_paused_on_p2s_choice() -> (GameRunner, ObjectId) {
+fn commandeered_harsh_mercy_paused_on_p2s_choice() -> (GameRunner, ObjectId, ObjectId) {
     let mut scenario = GameScenario::new_n_player(3, 42);
     scenario.at_phase(Phase::PreCombatMain);
-    let mercy = scenario
-        .add_spell_to_hand_from_oracle(P0, "Harsh Mercy", false, HARSH_MERCY)
-        .with_mana_cost(ManaCost::generic(1))
-        .id();
+    let mercy = scenario.add_real_card(P0, "Harsh Mercy", Zone::Hand, db());
+    let elves = scenario.add_real_card(PlayerId(2), "Llanowar Elves", Zone::Battlefield, db());
     let commandeer = scenario.add_real_card(P1, "Commandeer", Zone::Hand, db());
-    scenario.with_mana_pool(P0, mana(ManaType::White, 1));
+    scenario.with_mana_pool(P0, mana(ManaType::White, 3));
     scenario.with_mana_pool(P1, mana(ManaType::Blue, 7));
     let mut runner = scenario.build();
 
@@ -4033,7 +4090,8 @@ fn commandeered_harsh_mercy_paused_on_p2s_choice() -> (GameRunner, ObjectId) {
             WaitingFor::NamedChoice {
                 player, options, ..
             } if *player != PlayerId(2) => {
-                let choice = options.first().expect("a creature type is offered").clone();
+                let choice = "Goblin".to_string();
+                assert!(options.contains(&choice));
                 runner
                     .act(GameAction::ChooseOption { choice })
                     .expect("the earlier player names a creature type");
@@ -4064,7 +4122,7 @@ fn commandeered_harsh_mercy_paused_on_p2s_choice() -> (GameRunner, ObjectId) {
         "reach guard: the paused sorcery owes its final part"
     );
     assert_eq!(runner.state().objects[&mercy].zone, Zone::Stack);
-    (runner, mercy)
+    (runner, mercy, elves)
 }
 
 /// CR 800.4a: the thief of a paused spell leaves while another player is
@@ -4073,9 +4131,32 @@ fn commandeered_harsh_mercy_paused_on_p2s_choice() -> (GameRunner, ObjectId) {
 /// owner's graveyard, reported resolved once.
 #[test]
 fn a_commandeered_paused_spell_whose_thief_leaves_reverts_to_its_owner_and_finishes() {
-    let (mut runner, mercy) = commandeered_harsh_mercy_paused_on_p2s_choice();
+    let (mut runner, mercy, elves) = commandeered_harsh_mercy_paused_on_p2s_choice();
+    const P2: PlayerId = PlayerId(2);
+    assert_eq!(runner.state().objects[&elves].zone, Zone::Battlefield);
 
     let mut events = concede(&mut runner, P1);
+    assert_eq!(runner.state().objects[&mercy].controller, P0);
+    assert!(
+        matches!(
+            &runner.state().waiting_for,
+            WaitingFor::NamedChoice {
+                player: P2,
+                persist_player: Some(P2),
+                ..
+            }
+        ),
+        "P2 still owes an answer, got {:?}",
+        runner.state().waiting_for
+    );
+    events.extend(
+        runner
+            .act(GameAction::ChooseOption {
+                choice: "Wizard".into(),
+            })
+            .unwrap()
+            .events,
+    );
     events.extend(run_until_settled(&mut runner, |_| None));
 
     let state = runner.state();
@@ -4085,6 +4166,148 @@ fn a_commandeered_paused_spell_whose_thief_leaves_reverts_to_its_owner_and_finis
         "CR 800.4a: the reverted spell is not exiled; it finishes into its owner's graveyard"
     );
     assert_eq!(graveyard(state, P0), vec![mercy]);
+    assert_eq!(state.objects[&elves].zone, Zone::Graveyard);
     assert_eq!(stack_resolved_count(&events, mercy), 1);
     assert_settled(state);
+}
+
+#[test]
+fn mutate_uses_the_exiled_cards_owner_not_the_siphon_insight_caster() {
+    use engine::game::merge::MergeSide;
+    let mut s = GameScenario::new();
+    s.at_phase(Phase::PreCombatMain);
+    let insight = s.add_real_card(P0, "Siphon Insight", Zone::Hand, db());
+    let gemrazer = s.add_real_card(P1, "Gemrazer", Zone::Library, db());
+    s.with_library_top(P1, &["Island"]);
+    let host = s.add_real_card(P1, "Grizzly Bears", Zone::Battlefield, db());
+    let other_host = s.add_real_card(P1, "Runeclaw Bear", Zone::Battlefield, db());
+    let decoy = s.add_real_card(P0, "Runeclaw Bear", Zone::Battlefield, db());
+    s.with_mana_pool(
+        P0,
+        [
+            mana(ManaType::Black, 1),
+            mana(ManaType::Blue, 1),
+            mana(ManaType::Green, 3),
+        ]
+        .concat(),
+    );
+    let mut r = s.build();
+    r.cast(insight).target_player(P1).commit();
+    run_until_settled(&mut r, |state| {
+        matches!(state.waiting_for, WaitingFor::DigChoice { .. }).then(|| GameAction::SelectCards {
+            cards: vec![gemrazer],
+        })
+    });
+    assert_eq!(r.state().objects[&gemrazer].zone, Zone::Exile);
+    // CR 118.9b + CR 702.140a: Insight grants a normal-cost route, so the
+    // cheaper mutate alternative remains legal with only three mana left.
+    assert!(engine::game::casting::can_cast_object_now(
+        r.state(),
+        P0,
+        gemrazer
+    ));
+    let card_id = r.state().objects[&gemrazer].card_id;
+    let announced = r
+        .act(GameAction::CastSpell {
+            object_id: gemrazer,
+            card_id,
+            targets: vec![],
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .unwrap();
+    let WaitingFor::TargetSelection { target_slots, .. } = &announced.waiting_for else {
+        panic!(
+            "mutate must offer the spell owner's creatures: {:?}",
+            announced.waiting_for
+        );
+    };
+    assert_eq!(target_slots.len(), 1);
+    assert!(target_slots[0]
+        .legal_targets
+        .contains(&TargetRef::Object(host)));
+    assert!(target_slots[0]
+        .legal_targets
+        .contains(&TargetRef::Object(other_host)));
+    assert!(!target_slots[0]
+        .legal_targets
+        .contains(&TargetRef::Object(decoy)));
+    r.act(GameAction::ChooseTarget {
+        target: Some(TargetRef::Object(host)),
+    })
+    .unwrap();
+    assert_eq!(r.state().objects[&gemrazer].mana_spent_to_cast_amount, 3);
+    assert_eq!(
+        (
+            r.state().objects[&gemrazer].owner,
+            r.state().objects[&gemrazer].controller
+        ),
+        (P1, P0)
+    );
+    pass_until_a_prompt(&mut r);
+    assert!(
+        matches!(r.state().waiting_for, WaitingFor::MutateMergeChoice { player: P0, merging_id, target_id } if merging_id == gemrazer && target_id == host)
+    );
+    let done = r
+        .act(GameAction::ChooseMutateMergeSide {
+            side: MergeSide::Bottom,
+        })
+        .unwrap();
+    assert_eq!(r.state().objects[&host].merged_components, [host, gemrazer]);
+    assert!(r.state().objects[&decoy].merged_components.is_empty());
+    assert_eq!(stack_resolved_count(&done.events, gemrazer), 1);
+}
+
+#[test]
+fn nonrepresentative_owns_the_final_move_but_not_a_report_on_team_concession() {
+    let mut s = GameScenario::new_with_format(FormatConfig::two_headed_giant(), 4, 42);
+    s.at_phase(Phase::PreCombatMain);
+    for _ in 0..2 {
+        s.add_real_card(PlayerId(2), "Rest in Peace", Zone::Battlefield, db());
+    }
+    let spell = s.add_real_card(P1, "Reach Through Mists", Zone::Hand, db());
+    let drawn = s.add_real_card(P1, "Island", Zone::Library, db());
+    s.with_mana_pool(P1, mana(ManaType::Blue, 1));
+    let mut r = s.build();
+    let card_id = r.state().objects[&spell].card_id;
+    apply(
+        r.state_mut(),
+        P1,
+        GameAction::CastSpell {
+            object_id: spell,
+            card_id,
+            targets: vec![],
+            payment_mode: CastPaymentMode::Auto,
+        },
+    )
+    .unwrap();
+    let mut prefix = r.pass_holding_team().unwrap();
+    prefix.extend(r.pass_holding_team().unwrap());
+    assert_eq!(r.state().objects[&drawn].zone, Zone::Hand);
+    assert!(matches!(
+        r.state().waiting_for,
+        WaitingFor::ReplacementChoice { player: P1, .. }
+    ));
+    assert_eq!(stack_resolved_count(&prefix, spell), 0);
+    let mut restored = PersistedGameState::capture(r.state().clone())
+        .into_game_state()
+        .unwrap();
+    assert!(apply(
+        &mut restored,
+        P0,
+        GameAction::ChooseReplacement { index: 0 }
+    )
+    .is_err());
+    let answer = apply(
+        &mut restored,
+        P1,
+        GameAction::ChooseReplacement { index: 0 },
+    )
+    .unwrap();
+    assert_eq!(restored.objects[&spell].zone, Zone::Exile);
+    assert_eq!(stack_resolved_count(&answer.events, spell), 1);
+    let after = apply(&mut restored, P1, GameAction::Concede { player_id: P1 }).unwrap();
+    assert_eq!(stack_resolved_count(&after.events, spell), 0);
+    let abandoned = concede(&mut r, P1);
+    assert!(matches!(r.state().waiting_for, WaitingFor::GameOver { .. }));
+    assert_eq!(stack_resolved_count(&abandoned, spell), 0);
 }

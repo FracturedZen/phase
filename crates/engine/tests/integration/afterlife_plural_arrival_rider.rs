@@ -1,3 +1,4 @@
+use engine::game::object_reads::Reader;
 use std::sync::Arc;
 
 use engine::game::layers::flush_layers;
@@ -7,7 +8,7 @@ use engine::types::ability::{ChoiceType, ContinuousEffectOnset, TargetFilter, Ta
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
 use engine::types::counter::parse_counter_type;
-use engine::types::events::GameEvent;
+use engine::types::events::{GameEvent, StackResolutionOutcome};
 use engine::types::game_state::{
     CastPaymentMode, ConvokeMode, WaitingFor, ZoneOpponentChooserPurpose,
 };
@@ -163,9 +164,15 @@ fn finish(runner: &mut GameRunner, events: &mut Vec<GameEvent>, servant: ObjectI
 }
 
 fn resolved(events: &[GameEvent], entry: ObjectId) -> bool {
-    events
-        .iter()
-        .any(|event| matches!(event, GameEvent::StackResolved { object_id } if *object_id == entry))
+    events.iter().any(|event| {
+        matches!(
+            event,
+            GameEvent::StackResolved {
+                object_id,
+                outcome: StackResolutionOutcome::Resolved,
+            } if *object_id == entry
+        )
+    })
 }
 
 fn assert_resolution(events: &[GameEvent], entry: ObjectId, triggers: usize, expected: usize) {
@@ -460,7 +467,7 @@ fn activate_grimoire(priest: bool) -> (GameRunner, ObjectId, ObjectId, ObjectId,
         .objects
         .get_mut(&source)
         .unwrap()
-        .counters
+        .counters_mut(Reader::Outside)
         .insert(study, 3);
     runner
         .act(GameAction::ActivateAbility {

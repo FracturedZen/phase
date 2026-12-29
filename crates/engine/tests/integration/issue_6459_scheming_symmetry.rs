@@ -580,7 +580,7 @@ fn scheming_symmetry_opposition_agent_exiles_every_opponents_find() {
             [(P1, p1_pick), (P2, other_pick)]
         } {
             assert_search(&runner, seat);
-            // CR 723.5: the Agent's controller submits each opponent's find.
+            // CR 724.5: the Agent's controller submits each opponent's find.
             assert_eq!(
                 engine::game::turn_control::authorized_submitter_for_player(runner.state(), seat),
                 P0
@@ -723,7 +723,7 @@ fn scheming_symmetry_shape_resolves_from_deceptive_divinations_chaos_trigger() {
         assert_eq!(runner.state().library_of(seat).front(), Some(&pick));
     }
     assert_eq!(shuffled_seats(&events), [P0, P1]);
-    assert_eq!(events.iter().filter(|event| matches!(event, GameEvent::StackResolved { object_id } if *object_id == trigger)).count(), 1);
+    assert_eq!(events.iter().filter(|event| matches!(event, GameEvent::StackResolved { object_id, .. } if *object_id == trigger)).count(), 1);
     assert_completion(&runner, plane, &events);
 }
 
