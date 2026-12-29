@@ -10,11 +10,75 @@ import {
   formatAbilityCost,
   formatBlightCost,
   formatCost,
+  formatKnownCost,
+  formatTapOneCost,
   spellCostDisplay,
   stripLoyaltyCostPrefix,
   unlessDrawCostLabel,
   unlessPaymentCanBeDeclined,
 } from "../costLabel.ts";
+
+it("labels tap and untap directions with truthful descriptors", () => {
+  expect(formatTapOneCost({ type: "Creature" })).toBe(
+    "Tap an untapped creature",
+  );
+  expect(formatTapOneCost({ type: "Creature" }, { type: "Untap" })).toBe(
+    "Untap a tapped creature",
+  );
+  expect(formatTapOneCost(
+    { type: "ControlledSubtype", subtype: "Citizen" },
+    { type: "Untap" },
+  )).toBe("Untap a tapped Citizen you control");
+  expect(formatKnownCost({
+    type: "TapCreatures",
+    tap_display: { type: "Creature" },
+    direction: { type: "Untap" },
+  })).toBe("Untap a tapped creature");
+  // Tap direction and a legacy absent direction stay on the tap copy.
+  expect(formatKnownCost({
+    type: "TapCreatures",
+    tap_display: { type: "Creature" },
+  })).toBe("Tap an untapped creature");
+  // An opponent-land untap descriptor is not emitted by the engine; no
+  // false creature label is synthesized here.
+  expect(formatKnownCost({
+    type: "TapCreatures",
+    direction: { type: "Untap" },
+  })).toBeNull();
+  // Explosive Singularity: the engine's requirement tag tells the two labels apart.
+  expect(formatKnownCost({
+    type: "TapCreatures",
+    requirement: { requirement: "any_number" },
+    tap_display: { type: "Creature" },
+  })).toBe("Tap any number of untapped creatures");
+  // Additional-cost choice labels carry the direction through the localized
+  // cost template without frontend inference.
+  const untapCost: AdditionalCost = {
+    type: "Optional",
+    data: {
+      cost: {
+        type: "TapCreatures",
+        tap_display: { type: "Creature" },
+        direction: { type: "Untap" },
+      },
+    },
+  };
+  const tapCost: AdditionalCost = {
+    type: "Optional",
+    data: {
+      cost: {
+        type: "TapCreatures",
+        tap_display: { type: "Creature" },
+      },
+    },
+  };
+  expect(additionalCostChoices(untapCost).options[0].label).toBe(
+    "Pay Untap a tapped creature",
+  );
+  expect(additionalCostChoices(tapCost).options[0].label).toBe(
+    "Pay Tap an untapped creature",
+  );
+});
 
 it("labels fixed zero and announced Blight X without a default amount", () => {
   expect(formatAbilityCost({ type: "Blight", count: 0 })).toBe("Blight 0");
@@ -480,7 +544,8 @@ describe("additionalCostChoices — option ids are engine option indices", () =>
       ],
     };
 
-    const { options } = additionalCostChoices(threeWay);
+    const { title, options } = additionalCostChoices(threeWay);
+    expect(title).toBe("Choose a cost");
 
     expect(options.map((o) => o.id)).toEqual(["0", "1", "2"]);
   });
@@ -494,6 +559,53 @@ describe("additionalCostChoices — option ids are engine option indices", () =>
     const { options } = additionalCostChoices(required);
 
     expect(options.map((o) => o.id)).toEqual(["0"]);
+  });
+});
+
+describe("additionalCostChoices — engine-interpreted exile count tags (F1-T3)", () => {
+  // Exact production wire shape from F1-T1 (March of Otherworldly Light's
+  // Optional offer), with the post-serde "any-number" tag in `count`.
+  // `formatFilteredCard` ignores filter properties (pre-existing gap), so
+  // the white-card filter renders the generic "cards" noun.
+  const marchOffer: AdditionalCost = {
+    type: "Optional",
+    data: {
+      cost: {
+        type: "Exile",
+        count: "any-number",
+        zone: "Hand",
+        filter: {
+          type: "Typed",
+          type_filters: ["Card"],
+          controller: "You",
+          properties: [
+            { type: "HasColor", color: "White" },
+            { type: "InZone", zone: "Hand" },
+          ],
+        },
+      },
+    },
+  };
+
+  it("reads 'any number' in the offer prompt, never the raw sentinel", () => {
+    const { title, options } = additionalCostChoices(marchOffer, 0);
+    expect(title).toContain("any number");
+    expect(title).not.toContain("4294967294");
+    expect(title).not.toContain("undefined");
+    expect(options.find((o) => o.id === "0")?.label).toContain("any number");
+  });
+
+  it("renders the Harvest Pyre X-tag projection as 'X'", () => {
+    // Post-serde projection of Harvest Pyre's export record
+    // (`Required Exile{count: 4294967295, zone: Graveyard, filter: null}`).
+    expect(
+      formatAbilityCost({
+        type: "Exile",
+        count: "X",
+        zone: "Graveyard",
+        filter: null,
+      }),
+    ).toBe("Exile X cards from your graveyard");
   });
 });
 
@@ -567,6 +679,26 @@ describe("formatAbilityCost", () => {
     expect(formatAbilityCost({
       type: "Exile",
       count: { type: "Fixed", value: 2 },
+      zone: "Graveyard",
+      filter: { type: "Typed", type_filters: ["Creature"], controller: null, properties: [] },
+    })).toBe("Exile 2 Creature cards from your graveyard");
+  });
+
+  // F1-T2: the engine sends Exile counts as raw numbers, not QuantityExpr
+  // objects — these rows feed that exact emitted shape.
+  it("formats a raw-number singular exile count", () => {
+    expect(formatAbilityCost({
+      type: "Exile",
+      count: 1,
+      zone: "Graveyard",
+      filter: { type: "Typed", type_filters: ["Creature"], controller: null, properties: [] },
+    })).toBe("Exile 1 Creature card from your graveyard");
+  });
+
+  it("formats a raw-number plural exile count", () => {
+    expect(formatAbilityCost({
+      type: "Exile",
+      count: 2,
       zone: "Graveyard",
       filter: { type: "Typed", type_filters: ["Creature"], controller: null, properties: [] },
     })).toBe("Exile 2 Creature cards from your graveyard");
@@ -738,5 +870,27 @@ describe("unlessPaymentCanBeDeclined follows the engine's payment stage", () => 
     expect(unlessPaymentCanBeDeclined({ cards: 1, instructions: 2, stage: "Continuing" })).toBe(
       false,
     );
+  });
+});
+
+describe("optional mana operands", () => {
+  const choices = (data: unknown) => additionalCostChoices({ type: "Optional", data } as AdditionalCost, 0, "Other");
+  it.each([
+    [0, [], "{0}"], [3, [], "{3}"], [2, ["Blue"], "{2}{U}"],
+    [3, ["X"], "{3}{X}"],
+  ] as const)("preserves an explicit price %s %j", (generic, shards, label) => {
+    expect(choices({ cost: { type: "Mana", cost: { type: "Cost", generic, shards } } }).options)
+      .toEqual([{ id: "0", label: `Pay ${label}` }, { id: "1", label: "Skip" }]);
+  });
+  it.each([
+    undefined, {}, { cost: { type: "Mana" } },
+    ...[{ generic: 3 }, { shards: [] },
+      ...[-1, 0.5, 2 ** 32, "3"].map((generic) => ({ generic, shards: [] })),
+      ...[["X", "Bogus"], ["Bogus"], [null], {}, 7].map((shards) => ({ generic: 3, shards })),
+    ].map((fields) => ({ cost: { type: "Mana", cost: { type: "Cost", ...fields } } })),
+  ])("withholds actions and prices for %j", (data) => {
+    const prompt = choices(data);
+    expect(prompt.options).toEqual([]);
+    expect(prompt.title).not.toMatch(/[{}]/);
   });
 });

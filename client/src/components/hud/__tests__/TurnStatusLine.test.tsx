@@ -16,7 +16,9 @@ import {
   buildGameState,
   buildStackEntry,
   targetSelectionWaitingForFactory,
+  waitingForFactory,
 } from "../../../test/factories/gameStateFactory.ts";
+import { envelopeAutoPass, passTurnEnvelopes } from "../../../test/factories/passTurnEnvelopes.ts";
 import { TurnStatusLine } from "../TurnStatusLine.tsx";
 
 function createGameState(o: { active_player?: number; phase?: Phase; stack?: StackEntry[] } = {}) {
@@ -31,6 +33,7 @@ function createGameState(o: { active_player?: number; phase?: Phase; stack?: Sta
 }
 
 const ONE_STACK_ENTRY = [buildStackEntry({ id: 50 })];
+const LITERAL_NAMES = ["<b>Ann</b>", "<0>Ann</0>", "a < b", "Tom & Jerry"];
 const initialVisualPreference = usePreferencesStore.getState().priorityAlertVisual;
 
 function setup(opts: { seat: number; waitingFor: WaitingFor; state?: Parameters<typeof createGameState>[0]; spectate?: boolean }) {
@@ -61,8 +64,62 @@ describe("TurnStatusLine", () => {
     usePreferencesStore.setState({ priorityAlertVisual: initialVisualPreference });
   });
 
+  it("asks the attacking seat to choose attackers instead of naming priority", () => {
+    setup({ seat: 0, waitingFor: { type: "DeclareAttackers", data: { player: 0, valid_attacker_ids: [] } } });
+    render(<TurnStatusLine />);
+
+    expect(screen.getByRole("status").textContent).toContain("Choose attackers");
+  });
+
+  it.each([
+    { decision: "attackers", waitingFor: { type: "DeclareAttackers", data: { player: 0, valid_attacker_ids: [101] } }, expected: "Choose attackers" },
+    { decision: "blockers", waitingFor: { type: "DeclareBlockers", data: { player: 0, valid_blocker_ids: [], valid_block_targets: {} } }, expected: "Your priority" },
+    { decision: "targets", waitingFor: targetSelectionWaitingForFactory.forPlayer(0).build(), expected: "Your priority" },
+  ] satisfies { decision: string; waitingFor: WaitingFor; expected: string }[])(
+    "keeps the viewer's $decision prompt while Pass turn remains armed",
+    ({ waitingFor, expected }) => {
+      setup({ seat: 0, waitingFor });
+      const state = createGameState();
+      useGameStore.setState({
+        gameState: { ...state, auto_pass: { 0: { type: "UntilTurnBoundary", until: "EndOfCurrentTurn" } } },
+      });
+      render(<TurnStatusLine />);
+
+      expect(screen.getByRole("status")).toHaveTextContent(expected);
+    },
+  );
+
+  it.each([
+    { request: "not armed", envelope: null },
+    { request: "held for a response", envelope: passTurnEnvelopes.heldOwnSeat },
+  ])("shows ordinary priority when Pass turn is $request", ({ envelope }) => {
+    setup({ seat: 0, waitingFor: waitingForFactory.priority(0).build(), state: { stack: ONE_STACK_ENTRY } });
+    if (envelope) {
+      useGameStore.setState({
+        gameState: { ...createGameState({ stack: ONE_STACK_ENTRY }), auto_pass: envelopeAutoPass(envelope) },
+        viewerInteraction: envelope.viewerInteraction,
+      });
+    }
+    render(<TurnStatusLine />);
+
+    expect(within(screen.getByRole("status")).getByText("Your priority", { exact: true })).toBeVisible();
+  });
+
+  it("shows ordinary priority at a window the engine stopped at while the request stays armed", () => {
+    const envelope = passTurnEnvelopes.plainOwnRequest;
+    setup({ seat: 0, waitingFor: waitingForFactory.priority(0).build(), state: { stack: ONE_STACK_ENTRY } });
+    useGameStore.setState({
+      gameState: { ...createGameState({ stack: ONE_STACK_ENTRY }), auto_pass: envelopeAutoPass(envelope) },
+      viewerInteraction: envelope.viewerInteraction,
+      autoPassRecommended: false,
+    });
+    render(<TurnStatusLine />);
+
+    expect(screen.getByRole("status").textContent).toContain("Your priority");
+  });
+
   // The consent dialog is the prompt; calling it priority, or naming the
-  // representative as who is awaited (CR 723.5), would both be wrong.
+  // representative as who is awaited (CR 724.5), would both be wrong.
   it.each([
     ["the representative", { seat: 0 }, false],
     ["another seat", { seat: 1 }, false],
@@ -106,6 +163,30 @@ describe("TurnStatusLine", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Waiting for Sorin");
     expect(screen.getByRole("tooltip", { hidden: true })).toHaveTextContent(
       "Waiting for Sorin — responding to the stack",
+    );
+  });
+
+  it.each(LITERAL_NAMES)("renders %s literally in the waiting pill and compact announcement", (name) => {
+    setup({ seat: 0, waitingFor: waitingForFactory.priority(1).build() });
+    useMultiplayerStore.setState({ playerNames: new Map([[1, name]]) });
+    const { rerender } = render(<TurnStatusLine />);
+    expect(screen.getByRole("status").textContent).toBe(`Waiting for ${name}`);
+
+    rerender(<TurnStatusLine compact />);
+    expect(screen.getByRole("status").querySelector(".sr-only")?.textContent).toBe(`Waiting for ${name}`);
+
+    const announcedName = () => within(screen.getByRole("status")).getByText(name, { ignore: "[aria-hidden]" });
+    const original = announcedName();
+    rerender(<TurnStatusLine compact />);
+    expect(announcedName()).toBe(original);
+  });
+
+  it.each(LITERAL_NAMES)("renders %s literally in the waiting reason tooltip", (name) => {
+    setup({ seat: 0, waitingFor: waitingForFactory.priority(1).build(), state: { stack: ONE_STACK_ENTRY } });
+    useMultiplayerStore.setState({ playerNames: new Map([[1, name]]) });
+    render(<TurnStatusLine compact />);
+    expect(screen.getByRole("tooltip", { hidden: true }).textContent).toBe(
+      `Waiting for ${name} — responding to the stack`,
     );
   });
 

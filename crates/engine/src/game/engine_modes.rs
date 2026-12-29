@@ -512,7 +512,7 @@ fn route_activated_modes(
                 source_id,
                 player,
                 Some(crate::types::events::Targeter::Ability(
-                    crate::types::ability::StackAbilityKind::Activated,
+                    crate::types::events::AbilityTargeter::announced_activation(),
                 )),
                 events,
             );
@@ -697,6 +697,9 @@ fn carry_trigger_provenance(
     if let Some(snapshot) = &pending.cost_paid_object {
         chosen.set_cost_paid_object_recursive(snapshot.clone());
     }
+    if let Some(snapshot) = &pending.sacrificed_object {
+        chosen.set_sacrificed_object_recursive(Some(snapshot));
+    }
     if chosen.unless_pay.is_none() {
         chosen.unless_pay.clone_from(&pending.unless_pay);
     }
@@ -798,6 +801,7 @@ fn handle_triggered_mode_choice(
         trigger.trigger_event.as_ref(),
         &trigger_event_batch,
         trigger.subject_match_count,
+        trigger.damage_total,
     );
     // CR 700.2 / CR 700.2b: slots + per-mode labels built together (Finding 4).
     let (target_slots, mode_labels) = match build_target_slots_labelled(

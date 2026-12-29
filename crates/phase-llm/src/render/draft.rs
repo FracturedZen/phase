@@ -370,10 +370,12 @@ mod tests {
             name: name.to_string(),
             set_code: "MRD".to_string(),
             collector_number: "1".to_string(),
+            printing: None,
             rarity: "common".to_string(),
             colors: colors.iter().map(|c| (*c).to_string()).collect(),
             cmc: 2,
             type_line: "Creature".to_string(),
+            land_kind: None,
             draft_effect: None,
         };
         let pool = vec![card("A", &["U"]), card("B", &[]), card("C", &["U"])];
@@ -521,10 +523,12 @@ mod tests {
             name: "Skyshroud Elf".to_string(),
             set_code: "MRD".to_string(),
             collector_number: "1".to_string(),
+            printing: None,
             rarity: "common".to_string(),
             colors: vec!["G".to_string()],
             cmc: 2,
             type_line: "Creature — Elf".to_string(),
+            land_kind: None,
             draft_effect: None,
         };
         let line = card_line(&card, None, 0);
