@@ -104,6 +104,7 @@ type SeparatePilesPartitionWaitingFor = Extract<WaitingFor, { type: "SeparatePil
 type SeparatePilesChoiceWaitingFor = Extract<WaitingFor, { type: "SeparatePilesChoice" }>;
 type LearnChoiceWaitingFor = Extract<WaitingFor, { type: "LearnChoice" }>;
 type EachPlayerCopyChosenWaitingFor = Extract<WaitingFor, { type: "EachPlayerCopyChosenSelection" }>;
+type RemoveCountersWaitingFor = Extract<WaitingFor, { type: "RemoveCountersChoice" }>;
 type WaitingForWithData = Extract<WaitingFor, { data: object }>;
 
 /**
@@ -370,7 +371,7 @@ export const separatePilesPartitionWaitingForFactory =
       eligible: [],
       remaining_subjects: [],
       completed: [],
-      chooser: 0,
+      chooser: { kind: "Seat", player: 0 },
       source_id: 1,
     },
   }));
@@ -545,6 +546,14 @@ export const discardChoiceWaitingForFactory =
       source_id: 1,
       effect_kind: "Discard",
     },
+  }));
+
+export class RemoveCountersWaitingForFactory extends PlayerWaitingForFactory<RemoveCountersWaitingFor> {}
+
+export const removeCountersWaitingForFactory =
+  RemoveCountersWaitingForFactory.define((): RemoveCountersWaitingFor => ({
+    type: "RemoveCountersChoice",
+    data: { player: 0, available: [], pending_effect: {} },
   }));
 
 export class ConniveDiscardWaitingForFactory extends PlayerWaitingForFactory<ConniveDiscardWaitingFor> {}
@@ -1027,6 +1036,10 @@ export class WaitingForVariantFactory extends Factory<WaitingFor, WaitingForTran
     return this.variant(discardChoiceWaitingForFactory.withData(data).build());
   }
 
+  removeCounters(data: Partial<RemoveCountersWaitingFor["data"]> = {}) {
+    return this.variant(removeCountersWaitingForFactory.withData(data).build());
+  }
+
   conniveDiscard(data: Partial<ConniveDiscardWaitingFor["data"]> = {}) {
     return this.variant(conniveDiscardWaitingForFactory.withData(data).build());
   }
@@ -1277,6 +1290,45 @@ export class GameStateFactory extends Factory<GameState> {
     });
   }
 
+  withCommandZone(...ids: ObjectId[]) {
+    return this.params({ command_zone: ids });
+  }
+
+  /** Replace both sides of a host's attachment list, including moves between hosts. */
+  withAttachments(host: ObjectId, ...ids: ObjectId[]) {
+    return this.afterBuild((state) => {
+      const objects = state.objects;
+      const next = new Set(ids);
+      for (const id of objects[host].attachments) {
+        if (!next.has(id)) objects[id] = { ...objects[id], attached_to: null };
+      }
+      for (const id of next) {
+        const previous = objects[id].attached_to;
+        if (previous?.type === "Object" && previous.data !== host) {
+          const oldHost = objects[previous.data];
+          objects[previous.data] = { ...oldHost, attachments: oldHost.attachments.filter((other) => other !== id) };
+        }
+        objects[id] = { ...objects[id], attached_to: { type: "Object", data: host } };
+      }
+      objects[host] = { ...objects[host], attachments: [...next] };
+    });
+  }
+
+  /** Put the supplied exile objects in the shared zone and publish their source links. */
+  withTrackedExiles(source: ObjectId, ...ids: ObjectId[]) {
+    return this.afterBuild((state) => {
+      state.exile.push(...ids);
+      state.exile_links = [...(state.exile_links ?? []),
+        ...ids.map((exiled_id) => ({ exiled_id, source_id: source, kind: "TrackedBySource" as const }))];
+      const linked = state.derived?.linked_exile_ids;
+      state.derived = { ...state.derived, linked_exile_ids: { ...linked, [source]: [...(linked?.[source] ?? []), ...ids] } };
+    });
+  }
+
+  withActivationPreviewText(text: NonNullable<DerivedViews["activation_preview_text"]>) {
+    return this.params({ derived: { activation_preview_text: text } });
+  }
+
   withStack(...entries: StackEntry[]) {
     return this.params({ stack: entries });
   }
@@ -1366,6 +1418,10 @@ export class GameStateFactory extends Factory<GameState> {
 
   discardChoice(data: Partial<DiscardChoiceWaitingFor["data"]> = {}) {
     return this.waitingFor(waitingForFactory.discardChoice(data).build());
+  }
+
+  removeCounters(data: Partial<RemoveCountersWaitingFor["data"]> = {}) {
+    return this.waitingFor(waitingForFactory.removeCounters(data).build());
   }
 
   conniveDiscard(data: Partial<ConniveDiscardWaitingFor["data"]> = {}) {
