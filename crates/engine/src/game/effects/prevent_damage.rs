@@ -9,7 +9,7 @@ use crate::types::ability::{
 };
 use crate::types::events::GameEvent;
 use crate::types::game_state::{GameState, PendingContinuation, WaitingFor};
-use crate::types::identifiers::{ObjectId, ObjectIncarnationRef};
+use crate::types::identifiers::ObjectId;
 use crate::types::player::PlayerId;
 use crate::types::replacements::ReplacementEvent;
 use crate::types::zones::Zone;
@@ -674,11 +674,10 @@ pub fn resolve(
         if lifetime.is_one_opportunity()
             && matches!(src_filter, TargetFilter::ChosenDamageSource { .. })
         {
-            shield.chosen_damage_source = state
-                .last_chosen_damage_source
-                .as_ref()
-                .and_then(|chosen| state.objects.get(&chosen.source_id))
-                .map(ObjectIncarnationRef::from_object);
+            shield.chosen_damage_source =
+                state.last_chosen_damage_source.as_ref().and_then(|chosen| {
+                    choose_damage_source::chosen_source_incarnation(state, chosen.source_id)
+                });
         }
         let resolved_filter = resolve_source_filter(&src_filter, state, ability);
         shield = shield.damage_source_filter(resolved_filter);
@@ -951,6 +950,7 @@ mod tests {
     };
     use crate::types::card_type::CoreType;
     use crate::types::game_state::{ChosenDamageSource, StackEntry, StackEntryKind};
+    use crate::types::identifiers::ObjectIncarnationRef;
     use crate::types::identifiers::{CardId, ObjectId};
     use crate::types::keywords::Keyword;
     use crate::types::mana::ManaColor;
