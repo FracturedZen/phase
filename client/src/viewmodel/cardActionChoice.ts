@@ -40,6 +40,28 @@ export function isManaObjectAction(action: GameAction, object: GameObject | unde
 }
 
 /**
+ * CR 702.66a: the engine-published actions that exile a graveyard card to pay
+ * for a spell with delve. The single authority for whether a graveyard offers
+ * delve payment: the pile's glow, the zone viewer's clickable cards and the
+ * viewer staying open all read it.
+ *
+ * Reads the actions, not `convoke_mode`: a spell that also has convoke (Unmake
+ * the Graves cast with Teval, Arbiter of Virtue) is paid for in `Convoke` mode
+ * with its delve actions still published. Only permanents are tapped for
+ * convoke (CR 702.51a), so this action on a graveyard card is always delve.
+ */
+export function delveActionsForObject(
+  waitingFor: WaitingFor | null | undefined,
+  legalActionsByObject: Record<string, ObjectAction[]> | undefined,
+  object: GameObject,
+): ObjectAction[] {
+  if (waitingFor?.type !== "ManaPayment" || object.zone !== "Graveyard") return [];
+  return collectObjectActions(legalActionsByObject, object.id).filter(
+    (action) => action.type === "TapForConvoke",
+  );
+}
+
+/**
  * An action with meaningful one-shot consequences that must NOT be
  * auto-dispatched on a single tap — the player must confirm via the choice
  * modal even when it is the only legal action.
@@ -154,9 +176,9 @@ export function playOrCastActionsForObject(
 }
 
 /**
- * The actions a zone surface (library pile, zone viewer, hand-fan graveyard /
- * exile wings) offers for a card: every engine-reported action except mana
- * payments (CR 605.1a), which the delve/convoke flow handles instead.
+ * The actions offered by zone piles and hand-fan graveyard/exile wings.
+ * These surfaces exclude mana actions (CR 605.1a); the zone viewer can
+ * surface them directly from the engine bucket.
  *
  * Engine authority — includes the play-or-cast family and activated abilities
  * that function from the card's zone, such as Unearth / Scavenge / Encore from
@@ -236,6 +258,15 @@ export function deriveActivationAffordances(
       // CR 118.12a: Disjunctive unless-cost — same input enablement as
       // UnlessPayment (player chooses among sub-costs).
       || (waitingFor.type === "UnlessPaymentChooseCost" && canActForWaitingState)
+      // CR 605.3a + CR 608.2d: an optional "you may pay {cost}" offer (Extort,
+      // Mentor of the Meek) lets the payer build their pool before answering.
+      // Mana abilities function while a spell or ability is resolving. The
+      // engine only exposes mana actions here when the offer's single
+      // Effect::PayCost "may" actually pays mana, so this arm is unconditional;
+      // a manaless may — and the deferred ResolutionOptionalPaymentChoice /
+      // repeated-payment sibling shapes — surface no mana actions and the ring
+      // stays empty.
+      || (waitingFor.type === "OptionalEffectChoice" && canActForWaitingState)
     );
 
   if (waitingFor?.type === "Priority" && canActForWaitingState) {
