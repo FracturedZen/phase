@@ -4,6 +4,7 @@
 //! `GameRunner` (step-by-step execution), and `GameSnapshot` (insta-compatible projections).
 //! Zero filesystem dependencies -- all cards are constructed inline.
 
+use crate::game::object_reads::Reader;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -26,8 +27,8 @@ use crate::types::counter::CounterType;
 use crate::types::events::GameEvent;
 use crate::types::game_state::{
     ActionResult, CastOfferKind, CastPaymentMode, CastingVariant, CastingVariantChoiceOption,
-    CastingVariantFace, ConvokeMode, GameState, ManaChoice, ManaChoicePrompt, PendingCast,
-    WaitingFor,
+    CastingVariantFace, ConvokeMode, DistributionScope, GameState, ManaChoice, ManaChoicePrompt,
+    PendingCast, ReplacementChoiceKind, WaitingFor,
 };
 use crate::types::identifiers::{CardId, ObjectId};
 use crate::types::keywords::Keyword;
@@ -141,8 +142,8 @@ fn build_face_from_oracle(
 
     let mut face = CardFace {
         name: obj.name.clone(),
-        power: obj.power.map(PtValue::Fixed),
-        toughness: obj.toughness.map(PtValue::Fixed),
+        power: obj.power(Reader::Outside).map(PtValue::Fixed),
+        toughness: obj.toughness(Reader::Outside).map(PtValue::Fixed),
         card_type: obj.card_types.clone(),
         mana_cost: obj.mana_cost.clone(),
         oracle_text: Some(oracle_text.to_string()),
@@ -341,7 +342,7 @@ impl GameScenario {
                 .objects
                 .get_mut(&object_id)
                 .expect("object must exist")
-                .counters
+                .counters_mut(Reader::Outside)
                 .entry(counter)
                 .or_insert(0) += count;
         }
@@ -389,10 +390,10 @@ impl GameScenario {
         let obj = self.state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(power);
-        obj.toughness = Some(toughness);
-        obj.base_power = Some(power);
-        obj.base_toughness = Some(toughness);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
+        obj.set_copiable_base_power(Some(power));
+        obj.set_copiable_base_toughness(Some(toughness));
         obj.entered_battlefield_turn = Some(entered_turn);
         // CR 302.6: Scenario builder places pre-existing creatures (entered
         // on a prior turn), so they are not summoning-sick. `create_object`
@@ -532,10 +533,10 @@ impl GameScenario {
         let obj = self.state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(power);
-        obj.toughness = Some(toughness);
-        obj.base_power = Some(power);
-        obj.base_toughness = Some(toughness);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
+        obj.set_copiable_base_power(Some(power));
+        obj.set_copiable_base_toughness(Some(toughness));
 
         CardBuilder {
             state: &mut self.state,
@@ -564,10 +565,10 @@ impl GameScenario {
         let obj = self.state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(power);
-        obj.toughness = Some(toughness);
-        obj.base_power = Some(power);
-        obj.base_toughness = Some(toughness);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
+        obj.set_copiable_base_power(Some(power));
+        obj.set_copiable_base_toughness(Some(toughness));
 
         CardBuilder {
             state: &mut self.state,
@@ -639,10 +640,10 @@ impl GameScenario {
         let obj = self.state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(power);
-        obj.toughness = Some(toughness);
-        obj.base_power = Some(power);
-        obj.base_toughness = Some(toughness);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
+        obj.set_copiable_base_power(Some(power));
+        obj.set_copiable_base_toughness(Some(toughness));
 
         CardBuilder {
             state: &mut self.state,
@@ -864,8 +865,8 @@ impl GameScenario {
         // dependency on an incidental layer pass rather than repairing a
         // permanent loss.
         let obj = builder.state.objects.get_mut(&id).unwrap();
-        obj.loyalty = Some(loyalty);
-        obj.counters
+        obj.set_loyalty(Some(loyalty));
+        obj.counters_mut(Reader::Outside)
             .insert(crate::types::counter::CounterType::Loyalty, loyalty);
         builder
     }
@@ -958,6 +959,42 @@ impl GameScenario {
         builder
     }
 
+    /// CR 310.1 + CR 310.12: Add a Siege card to hand with abilities
+    /// parsed from Oracle text. Siege-subtyped before synthesis so the
+    /// face carries the Siege intrinsics (as-enters protector choice,
+    /// CR 310.12a), and battle-typed from the start, so a cast Siege
+    /// enters as a Siege with its ETB ability — never a converted
+    /// creature. Set
+    /// printed defense plus counters on the battlefield object after
+    /// the cast (CR 310.4b sets them from the printed card, which an
+    /// Oracle-text card does not carry).
+    pub fn add_siege_to_hand_from_oracle(
+        &mut self,
+        player: PlayerId,
+        name: &str,
+        oracle_text: &str,
+    ) -> CardBuilder<'_> {
+        let card_id = CardId(self.state.next_object_id);
+        let id = create_object(
+            &mut self.state,
+            card_id,
+            player,
+            name.to_string(),
+            Zone::Hand,
+        );
+        let obj = self.state.objects.get_mut(&id).unwrap();
+        obj.card_types.core_types.push(CoreType::Battle);
+        obj.card_types.subtypes = vec!["Siege".to_string()];
+        obj.base_card_types = obj.card_types.clone();
+
+        let mut builder = CardBuilder {
+            state: &mut self.state,
+            id,
+        };
+        builder.from_oracle_text(oracle_text);
+        builder
+    }
+
     /// Add an enchantment card to hand with abilities parsed from Oracle text.
     ///
     /// Mirrors `add_artifact_to_hand_from_oracle` for enchantments (CR 303.1).
@@ -981,7 +1018,7 @@ impl GameScenario {
         obj.card_types.core_types.push(CoreType::Enchantment);
         obj.base_card_types = obj.card_types.clone();
         // CR 208.3: a noncreature object not on the battlefield has power or
-        // toughness only if it has a power and toughness printed on it.
+        // toughness only if it has a printed power and toughness that isn't part of an ability.
 
         let mut builder = CardBuilder {
             state: &mut self.state,
@@ -1036,10 +1073,10 @@ impl GameScenario {
         let obj = self.state.objects.get_mut(&id).unwrap();
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(power);
-        obj.toughness = Some(toughness);
-        obj.base_power = Some(power);
-        obj.base_toughness = Some(toughness);
+        obj.set_power(Some(power));
+        obj.set_toughness(Some(toughness));
+        obj.set_copiable_base_power(Some(power));
+        obj.set_copiable_base_toughness(Some(toughness));
         self.place_on_library_top(player, id);
 
         CardBuilder {
@@ -1459,14 +1496,26 @@ impl<'a> CardBuilder<'a> {
             obj.card_types.core_types.push(CoreType::Planeswalker);
         }
         obj.card_types.subtypes = vec![subtype.to_string()];
-        obj.power = None;
-        obj.toughness = None;
-        obj.base_power = None;
-        obj.base_toughness = None;
-        obj.loyalty = Some(loyalty);
+        obj.set_power(None);
+        obj.set_toughness(None);
+        obj.set_copiable_base_power(None);
+        obj.set_copiable_base_toughness(None);
+        obj.set_loyalty(Some(loyalty));
         obj.base_loyalty = Some(loyalty);
         if obj.zone == Zone::Battlefield {
-            obj.counters.insert(CounterType::Loyalty, loyalty);
+            obj.counters_mut(Reader::Outside)
+                .insert(CounterType::Loyalty, loyalty);
+        }
+        self.sync_base_card_types();
+        self
+    }
+
+    /// Add the Basic supertype (CR 205.4c). Set any land subtypes separately
+    /// with `.with_subtypes(..)`.
+    pub fn as_basic(&mut self) -> &mut Self {
+        let obj = self.obj();
+        if !obj.card_types.supertypes.contains(&Supertype::Basic) {
+            obj.card_types.supertypes.push(Supertype::Basic);
         }
         self.sync_base_card_types();
         self
@@ -1579,14 +1628,22 @@ impl<'a> CardBuilder<'a> {
     /// Add +1/+1 counters to this creature.
     pub fn with_plus_counters(&mut self, count: u32) -> &mut Self {
         let counter = crate::types::counter::CounterType::Plus1Plus1;
-        *self.obj().counters.entry(counter).or_insert(0) += count;
+        *self
+            .obj()
+            .counters_mut(Reader::Outside)
+            .entry(counter)
+            .or_insert(0) += count;
         self
     }
 
     /// Add -1/-1 counters to this creature.
     pub fn with_minus_counters(&mut self, count: u32) -> &mut Self {
         let counter = crate::types::counter::CounterType::Minus1Minus1;
-        *self.obj().counters.entry(counter).or_insert(0) += count;
+        *self
+            .obj()
+            .counters_mut(Reader::Outside)
+            .entry(counter)
+            .or_insert(0) += count;
         self
     }
 
@@ -1607,7 +1664,7 @@ impl<'a> CardBuilder<'a> {
 
     /// Pre-mark damage on this permanent (for SBA / deathtouch tests).
     pub fn with_damage_marked(&mut self, damage: u32) -> &mut Self {
-        self.obj().damage_marked = damage;
+        self.obj().set_damage_marked(damage);
         self
     }
 
@@ -1814,7 +1871,7 @@ impl GameRunner {
     /// individual-turn formats (`teammates` is empty there), so single-seat
     /// drivers keep their behavior.
     ///
-    /// CR 723.3 + CR 723.5: each seat's pass is submitted as its authorized
+    /// CR 724.3 + CR 724.5: each seat's pass is submitted as its authorized
     /// submitter, so a controlled seat's pass is made by its controller —
     /// the same mapping `apply_as_current` performs.
     pub fn pass_holding_team(&mut self) -> Result<Vec<GameEvent>, EngineError> {
@@ -2262,6 +2319,7 @@ impl GameRunner {
             WaitingFor::MeldPairChoice { .. } => "MeldPairChoice",
             WaitingFor::MeldAttackTargetChoice { .. } => "MeldAttackTargetChoice",
             WaitingFor::EntryAttackTargetChoice { .. } => "EntryAttackTargetChoice",
+            WaitingFor::EntryBlockingAttackerChoice { .. } => "EntryBlockingAttackerChoice",
             WaitingFor::MulliganDecision { .. } => "MulliganDecision",
             WaitingFor::OpeningHandBottomCards { .. } => "OpeningHandBottomCards",
             WaitingFor::ManaPayment { .. } => "ManaPayment",
@@ -2467,6 +2525,7 @@ impl GameRunner {
             WaitingFor::ChooseAnnouncingOpponent { .. } => "ChooseAnnouncingOpponent",
             WaitingFor::ClashCardPlacement { .. } => "ClashCardPlacement",
             WaitingFor::PhysicalContest { .. } => "PhysicalContest",
+            WaitingFor::AuctionBid { .. } => "AuctionBid",
             WaitingFor::VoteChoice { .. } => "VoteChoice",
             WaitingFor::CategoryChoice { .. } => "CategoryChoice",
             WaitingFor::EachPlayerCopyChosenSelection { .. } => "EachPlayerCopyChosenSelection",
@@ -2713,7 +2772,7 @@ impl<'a> SpellCast<'a> {
     }
 
     /// Choose the creature face (`true`) or Adventure face (`false`) when the
-    /// engine offers an Adventure cast choice (CR 715.3a).
+    /// engine offers an Adventure cast choice (CR 716.3a).
     pub fn adventure_face(mut self, creature: bool) -> Self {
         self.adventure_creature = Some(creature);
         self
@@ -2757,15 +2816,15 @@ impl<'a> SpellCast<'a> {
         self.pay_cost_with(objects)
     }
 
-    /// Submit an explicit distribution for a `DistributeAmong` prompt
-    /// (CR 601.2d / CR 608.2d).
+    /// Submit one distribution (CR 601.2d / CR 608.2d). For a CR 614.9
+    /// redirection, include every incoming occurrence in order, even zeros.
     pub fn distribute_among(mut self, distribution: &[(TargetRef, u32)]) -> Self {
         self.distribution = Some(distribution.to_vec());
         self
     }
 
     /// Choose which face of a spell//spell MDFC or split card to cast (CR
-    /// 712.11b / CR 709.3). Required when the engine surfaces
+    /// 712.8b / CR 709.3). Required when the engine surfaces
     /// `WaitingFor::ModalFaceChoice`.
     pub fn modal_back_face(mut self, back: bool) -> Self {
         self.modal_back_face = Some(back);
@@ -2855,7 +2914,7 @@ impl<'a> SpellCast<'a> {
             target_players,
             target_objects,
             cost_objects,
-            distribution,
+            mut distribution,
             convoke_with,
             delve_with,
             optional,
@@ -3086,10 +3145,16 @@ impl<'a> SpellCast<'a> {
                         &mut events,
                     )?;
                 }
-                WaitingFor::DistributeAmong { total, targets, .. } => {
-                    let distribution = distribution
-                        .clone()
-                        .unwrap_or_else(|| default_distribution(*total, targets));
+                WaitingFor::DistributeAmong {
+                    total,
+                    targets,
+                    scope,
+                    ..
+                } => {
+                    let distribution = scenario_distribution(&mut distribution, scope, *total, targets)
+                        .ok_or_else(|| EngineError::InvalidAction(
+                            "Damage redirection requires an explicit distribution before cast commitment".into(),
+                        ))?;
                     act_collect(
                         runner,
                         GameAction::DistributeAmong { distribution },
@@ -3529,6 +3594,22 @@ fn pick_declared_cards(
     selected
 }
 
+/// CR 614.9: one declared answer belongs to one prompt. Never apply a
+/// division from a previous prompt to the next shield's occurrences.
+fn scenario_distribution(
+    declared: &mut Option<Vec<(TargetRef, u32)>>,
+    scope: &DistributionScope,
+    total: u32,
+    targets: &[TargetRef],
+) -> Option<Vec<(TargetRef, u32)>> {
+    declared.take().or_else(|| match scope {
+        DistributionScope::DamageReplacement { .. } => None,
+        DistributionScope::AnnouncedTargets | DistributionScope::ResolutionCandidates { .. } => {
+            Some(default_distribution(total, targets))
+        }
+    })
+}
+
 fn default_distribution(total: u32, targets: &[TargetRef]) -> Vec<(TargetRef, u32)> {
     if total == 0 || targets.is_empty() {
         return Vec::new();
@@ -3918,8 +3999,8 @@ pub struct ResolutionPolicy {
     /// Player targets the driver may assign, reusable across slots (one player
     /// may be targeted by several modes — see [`pick_slot_target`]).
     pub targets_players: Vec<PlayerId>,
-    /// Explicit distribution for `DistributeAmong`; otherwise the driver uses a
-    /// deterministic legal split.
+    /// Explicit distribution for the first `DistributeAmong`. Without one the
+    /// driver stops at damage redirection and defaults other divisions.
     pub distribution: Option<Vec<(TargetRef, u32)>>,
     /// How to answer a `SearchChoice` (CR 701.23). Defaults to `Stop`.
     pub search_pick: SearchPolicy,
@@ -3962,6 +4043,8 @@ fn drive_resolution(
     let mut remaining_players: Vec<PlayerId> = policy.targets_players.clone();
     let mut discard_cards = policy.discard_cards.clone();
     let mut effect_zone_cards = policy.effect_zone_cards.clone();
+    let mut distribution = policy.distribution.clone();
+    let mut replacement_choice = policy.replacement_choice;
     let mut events = Vec::new();
 
     for _ in 0..64 {
@@ -3994,9 +4077,9 @@ fn drive_resolution(
                 act_collect(runner, GameAction::SelectCards { cards }, &mut events)?;
             }
             // CR 705.1 + CR 614.1a: with replacement-created multiple flip
-            // results, keep the first required result deterministically.
-            WaitingFor::CoinFlipKeepChoice { keep_count, .. } => {
-                let keep_indices = (0..*keep_count).collect();
+            // results, keep the first coin of each flip deterministically.
+            WaitingFor::CoinFlipKeepChoice { sets, .. } => {
+                let keep_indices = vec![0; sets.len()];
                 act_collect(
                     runner,
                     GameAction::SelectCoinFlips { keep_indices },
@@ -4097,11 +4180,17 @@ fn drive_resolution(
                     &mut events,
                 )?;
             }
-            WaitingFor::DistributeAmong { total, targets, .. } => {
-                let distribution = policy
-                    .distribution
-                    .clone()
-                    .unwrap_or_else(|| default_distribution(*total, targets));
+            WaitingFor::DistributeAmong {
+                total,
+                targets,
+                scope,
+                ..
+            } => {
+                let Some(distribution) =
+                    scenario_distribution(&mut distribution, scope, *total, targets)
+                else {
+                    break;
+                };
                 act_collect(
                     runner,
                     GameAction::DistributeAmong { distribution },
@@ -4179,10 +4268,13 @@ fn drive_resolution(
                     &mut events,
                 )?;
             }
-            WaitingFor::ReplacementChoice { .. } => {
-                let Some(index) = policy.replacement_choice else {
+            WaitingFor::ReplacementChoice { kind, .. } => {
+                let Some(index) = replacement_choice else {
                     break;
                 };
+                if matches!(kind, ReplacementChoiceKind::DamageBatch) {
+                    replacement_choice = None;
+                }
                 act_collect(runner, GameAction::ChooseReplacement { index }, &mut events)?;
             }
             WaitingFor::NamedChoice { .. } => {
@@ -4213,12 +4305,13 @@ fn drive_resolution(
                 cards,
                 count,
                 up_to,
+                min_count,
                 ..
             } => {
                 if discard_cards.is_empty() {
                     break;
                 }
-                let min = if *up_to { 0 } else { *count };
+                let min = if *up_to { *min_count } else { *count };
                 let chosen =
                     pick_declared_cards(cards, min, *count, &mut discard_cards, "DiscardChoice");
                 act_collect(
@@ -4486,7 +4579,7 @@ impl Outcome {
         self.state
             .objects
             .get(&obj)
-            .and_then(|o| o.counters.get(&kind).copied())
+            .and_then(|o| o.counters(Reader::Outside).get(&kind).copied())
             .unwrap_or(0)
     }
 
@@ -4534,7 +4627,12 @@ impl Outcome {
         self.state
             .objects
             .get(&obj)
-            .map(|o| (o.power.unwrap_or(0), o.toughness.unwrap_or(0)))
+            .map(|o| {
+                (
+                    o.power(Reader::Outside).unwrap_or(0),
+                    o.toughness(Reader::Outside).unwrap_or(0),
+                )
+            })
             .unwrap_or((0, 0))
     }
 
@@ -4550,7 +4648,7 @@ impl Outcome {
         self.state
             .objects
             .get(&obj)
-            .map(|o| o.damage_marked)
+            .map(|o| o.damage_marked(Reader::Outside))
             .unwrap_or(0)
     }
 
@@ -4825,10 +4923,10 @@ impl GameSnapshot {
             .map(|o| BattlefieldEntry {
                 name: o.name.clone(),
                 owner: o.owner.0,
-                power: o.power,
-                toughness: o.toughness,
+                power: o.power(Reader::Outside),
+                toughness: o.toughness(Reader::Outside),
                 tapped: o.tapped,
-                damage: o.damage_marked,
+                damage: o.damage_marked(Reader::Outside),
                 keywords: o.keywords.iter().map(|k| format!("{:?}", k)).collect(),
             })
             .collect();
@@ -6529,10 +6627,10 @@ mod tests {
 
         let obj = &state.objects[&bear_id];
         assert_eq!(obj.name, "Bear");
-        assert_eq!(obj.power, Some(2));
-        assert_eq!(obj.toughness, Some(2));
-        assert_eq!(obj.base_power, Some(2));
-        assert_eq!(obj.base_toughness, Some(2));
+        assert_eq!(obj.power(Reader::Outside), Some(2));
+        assert_eq!(obj.toughness(Reader::Outside), Some(2));
+        assert_eq!(obj.copiable_base_power(Reader::Outside), Some(2));
+        assert_eq!(obj.copiable_base_toughness(Reader::Outside), Some(2));
         assert!(obj.card_types.core_types.contains(&CoreType::Creature));
         assert_eq!(obj.zone, Zone::Battlefield);
         // Not summoning sick by default (entered previous turn)
@@ -6551,8 +6649,8 @@ mod tests {
 
         let obj = &state.objects[&id];
         assert!(obj.card_types.core_types.contains(&CoreType::Creature));
-        assert_eq!(obj.power, Some(2));
-        assert_eq!(obj.toughness, Some(2));
+        assert_eq!(obj.power(Reader::Outside), Some(2));
+        assert_eq!(obj.toughness(Reader::Outside), Some(2));
         assert_eq!(obj.zone, Zone::Battlefield);
     }
 
@@ -6936,10 +7034,10 @@ mod tests {
         let obj = &runner.state().objects[&id];
 
         assert_eq!(obj.name, "Bear");
-        assert_eq!(obj.power, Some(2));
-        assert_eq!(obj.toughness, Some(2));
-        assert_eq!(obj.base_power, Some(2));
-        assert_eq!(obj.base_toughness, Some(2));
+        assert_eq!(obj.power(Reader::Outside), Some(2));
+        assert_eq!(obj.toughness(Reader::Outside), Some(2));
+        assert_eq!(obj.copiable_base_power(Reader::Outside), Some(2));
+        assert_eq!(obj.copiable_base_toughness(Reader::Outside), Some(2));
         assert!(obj.card_types.core_types.contains(&CoreType::Creature));
     }
 
@@ -7063,8 +7161,16 @@ mod tests {
         assert!(obj.card_types.core_types.contains(&CoreType::Instant));
         assert!(!obj.abilities.is_empty());
         // Instants/sorceries must not have power/toughness
-        assert_eq!(obj.power, None, "instants should not have power");
-        assert_eq!(obj.toughness, None, "instants should not have toughness");
+        assert_eq!(
+            obj.power(Reader::Outside),
+            None,
+            "instants should not have power"
+        );
+        assert_eq!(
+            obj.toughness(Reader::Outside),
+            None,
+            "instants should not have toughness"
+        );
     }
 
     #[test]
@@ -7080,7 +7186,7 @@ mod tests {
 
         assert!(obj.keywords.contains(&Keyword::Flying));
         assert_eq!(
-            obj.counters
+            obj.counters(Reader::Outside)
                 .get(&crate::types::counter::CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -7100,7 +7206,7 @@ mod tests {
         let obj = &runner.state().objects[&id];
 
         assert_eq!(obj.name, "Vanilla Bear");
-        assert_eq!(obj.power, Some(2));
+        assert_eq!(obj.power(Reader::Outside), Some(2));
         assert!(obj.abilities.is_empty());
         assert!(obj.keywords.is_empty());
     }
@@ -7180,7 +7286,7 @@ mod tests {
             "CR 701.19b: a regenerated creature is tapped"
         );
         assert_eq!(
-            outcome.state().objects[&victim].damage_marked,
+            outcome.state().objects[&victim].damage_marked(Reader::Outside),
             0,
             "CR 701.19a: regeneration removes all marked damage"
         );
@@ -7275,16 +7381,16 @@ mod tests {
 
         // (c) CR 613.4b: base power and toughness set to 1/1.
         assert_eq!(
-            obj.power,
+            obj.power(Reader::Outside),
             Some(1),
             "effective power must be 1, got {:?}",
-            obj.power
+            obj.power(Reader::Outside)
         );
         assert_eq!(
-            obj.toughness,
+            obj.toughness(Reader::Outside),
             Some(1),
             "effective toughness must be 1, got {:?}",
-            obj.toughness
+            obj.toughness(Reader::Outside)
         );
     }
 }

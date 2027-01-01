@@ -27,13 +27,21 @@ const persistence = vi.hoisted(() => ({
   ),
 }));
 
+// draft-core's workspace operations cannot load under vitest; contract-faithful
+// fakes stand in for them (and for the preparation that loads them).
+vi.mock("../draft-adapter", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../draft-adapter")>(),
+  ...(await import("../../test/helpers/draftWorkspaceEngineFake")).draftWorkspaceEngineFakeExports,
+}));
 vi.mock("../../services/draftPersistence", () => persistence);
 
 import { EMPTY_DRAFT_POOL_GROUPS, type DraftPlayerView } from "../draft-adapter";
 import { P2PDraftGuest, type DraftGuestConnection, type DraftGuestEvent } from "../p2p-draft-guest";
 import { Draft27IncompatibilityError, type Draft27CompatibilityError } from "../draft-compatibility";
 import { PEER_CONNECT_OPTIONS } from "../../network/connection";
-import { DRAFT_PROTOCOL_VERSION, decodeDraftWireMessage, type DraftP2PMessage } from "../../network/draftProtocol";
+import {
+  DRAFT_PROTOCOL_VERSION, decodeDraftWireMessage, type DraftP2PMessage, type DraftReceivedMessage,
+} from "../../network/draftProtocol";
 import * as protocol from "../../network/draftProtocol";
 import { FakeDraftDataConnection } from "../../network/__tests__/fakeDraftDataConnection";
 import type { DraftWorkspaceState } from "../../components/draft/workspace/types";
@@ -104,7 +112,7 @@ function view(pickNumber: number): DraftPlayerView {
   };
 }
 
-function welcome(initialView: DraftPlayerView): DraftP2PMessage {
+function welcome(initialView: DraftPlayerView): Extract<DraftP2PMessage, { type: "draft_welcome" }> {
   return {
     type: "draft_welcome",
     draftProtocolVersion: DRAFT_PROTOCOL_VERSION,
@@ -335,6 +343,47 @@ describe("P2P draft guest receive ordering", () => {
     for (const guest of guests.splice(0)) guest.dispose();
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it("accepts a reserved launch for the pod named in the lobby welcome and refuses another pod", async () => {
+    const { guest, conn, events } = createGuest({ kind: "new", roomCode: "ABCDE", displayName: "Alice" });
+    const podId = "5G9CD0";
+    const initialized = guest.initialize();
+    await conn.receiveRaw(rawMessage({ ...welcome({ ...view(1), status: "Lobby" }), draftCode: podId }));
+    await initialized;
+
+    function reservedLaunch(podId: string): Extract<DraftP2PMessage, { type: "draft_match_start" }> {
+      const matchId = "r1-t0";
+      const roomCode = `${podId}-${matchId}`;
+      const binding = {
+        podId, matchId, round: 1, revision: 0, matchAuthoritySeat: 1,
+        sessionKey: crypto.randomUUID(), lease: crypto.randomUUID(), nonce: crypto.randomUUID(),
+      };
+      return {
+        type: "draft_match_start",
+        launch: {
+          type: "HumanGuest", matchId, round: 1, localSeat: 2, opponentSeat: 1, opponentName: "Opponent",
+          matchRoomCode: roomCode, matchHostPeerId: roomCode, binding, matchConfig: { match_type: "Bo1" },
+          localDeck: { main_deck: ["Typhoid Rats"], sideboard: [], commander: [] },
+          roomAdmission: {
+            credential: crypto.randomUUID(),
+            binding: {
+              route: "OrdinaryLimited", roomCode, match: binding, lifetime: crypto.randomUUID(),
+              minimumDeckSize: 40, gameToPod: [1, 2], podToGame: { 1: 0, 2: 1 },
+              hostEndpoint: { roomId: `draft-endpoint-${crypto.randomUUID()}`, proofKey: crypto.randomUUID() },
+            },
+          },
+        },
+      };
+    }
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await conn.receiveRaw(rawMessage(reservedLaunch("0YR0Z6")));
+    expect(warn).toHaveBeenCalledExactlyOnceWith("[P2PDraftGuest] Reserved launch refused for the current pod or seat");
+    const expected = reservedLaunch(podId);
+    await conn.receiveRaw(rawMessage(expected));
+    expect(events.filter((event) => event.type === "matchStart"))
+      .toEqual([{ type: "matchStart", launch: expected.launch }]);
   });
 
   it.each(["new", "reconnect"] as const)(
@@ -1449,6 +1498,31 @@ describe("P2P draft guest receive ordering", () => {
     },
   );
 
+  // Review F1: every engine view publishes `addable_cards`, and the deck
+  // builder reads it as it renders. A frame without it never reaches the
+  // guest's view; the same frame with an empty list installs.
+  it("never installs a view without its addable names, and installs an empty list", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { guest, conn, events } = createGuest({ kind: "new", roomCode: "ABCDE", displayName: "Alice" });
+    const initialized = guest.initialize();
+    await conn.receiveRaw(rawMessage(welcome(view(1))));
+    await initialized;
+    events.length = 0;
+
+    const { addable_cards: _omitted, ...withoutAddables } = view(2);
+    await conn.receiveRaw(rawMessage({ type: "draft_state_update", view: withoutAddables as DraftPlayerView }));
+    expect(warn.mock.calls
+      .filter(([label]) => label === "[DraftPeerSession] decode error:")
+      .map(([, error]) => String(error)))
+      .toEqual(["Error: Invalid draft message: addable_cards must be an array of at most 1011 entries"]);
+    expect(events.some((event) => event.type === "viewUpdated")).toBe(false);
+    expect(guest.view).toEqual(view(1));
+
+    const empty = { ...view(2), addable_cards: [] };
+    await conn.receiveRaw(rawMessage({ type: "draft_state_update", view: empty }));
+    await vi.waitFor(() => expect(guest.view).toEqual(empty));
+  });
+
   it("still reports an active handshake persistence failure", async () => {
     persistence.saveDraftGuestSession.mockRejectedValueOnce(new Error("IDB unavailable"));
     const { guest, conn, events } = createGuest({ kind: "new", roomCode: "ABCDE", displayName: "Alice" });
@@ -1545,4 +1619,271 @@ describe("P2P draft guest receive ordering", () => {
     "refuses a FIFO Review view before %s carrier effects",
     (carrier) => expectFifoViewRefused(carrier, fifoPlayerView("review_view")),
   );
+
+  describe("an acknowledgement answers the first contact that asked for it", () => {
+    const CONNECTIONS = {
+      new: { kind: "new", roomCode: "ABCDE", displayName: "Alice" },
+      reconnect: { kind: "reconnect", roomCode: "ABCDE", displayName: "Alice", draftToken: "guest-token" },
+    } as const satisfies Record<string, DraftGuestConnection>;
+    const KINDS = ["new", "reconnect"] as const;
+    const MISMATCHES = [["new", "reconnect"], ["reconnect", "new"]] as const;
+
+    it.each(KINDS)("admits a %s acknowledgement once", async (kind) => {
+      const decode = vi.spyOn(protocol, "decodeDraftWireMessage");
+      const { guest, conn, events } = createGuest(CONNECTIONS[kind]);
+      const initialized = guest.initialize(undefined, 1);
+      await conn.receiveRaw(rawMessage(firstContact(kind, view(1))));
+      await initialized;
+      const admitted = [...events];
+      const decodes = decode.mock.calls.length;
+
+      const repeat: Record<string, unknown> = { ...firstContact(kind, view(2)), workspaceState: workspace };
+      await conn.receiveRaw(rawMessage(repeat));
+
+      // Reach: the repeat reached the production decoder.
+      expect(decode.mock.calls.length).toBe(decodes + 1);
+      expect(events).toEqual(admitted);
+      expect(persistence.saveDraftGuestSession).toHaveBeenCalledOnce();
+      expect(guest.view).toEqual(view(1));
+      // The session stays current: a later view is still installed.
+      await conn.receiveRaw(rawMessage({ type: "draft_state_update", view: view(3) }));
+      expect(guest.view).toEqual(view(3));
+    });
+
+    it("admits one of two reconnect acknowledgements sent back to back", async () => {
+      const { guest, conn, events } = createGuest(CONNECTIONS.reconnect);
+      const initialized = guest.initialize(undefined, 1);
+      const first = conn.receiveRaw(rawMessage(firstContact("reconnect", view(1))));
+      const repeat = conn.receiveRaw(rawMessage(firstContact("reconnect", view(2))));
+      await Promise.all([initialized, first, repeat]);
+      expect(events.filter((event) => event.type === "reconnected")).toHaveLength(1);
+      expect(guest.view).toEqual(view(1));
+    });
+
+    it.each(MISMATCHES)("leaves a %s first contact waiting when a %s acknowledgement arrives", async (sent, answered) => {
+      const { guest, conn, events } = createGuest(CONNECTIONS[sent]);
+      const initialized = guest.initialize(undefined, 1);
+      await conn.receiveRaw(rawMessage(firstContact(answered, view(1))));
+      expect(events).toEqual([]);
+      expect(guest.view).toBeNull();
+      expect(persistence.saveDraftGuestSession).not.toHaveBeenCalled();
+
+      await conn.receiveRaw(rawMessage(firstContact(sent, view(2))));
+      await initialized;
+      expect(guest.view).toEqual(view(2));
+    });
+
+    it.each(KINDS)("refuses a repeated %s acknowledgement whose view is incompatible", async (kind) => {
+      const { guest, conn, events } = createGuest(CONNECTIONS[kind]);
+      const initialized = guest.initialize(undefined, 1);
+      await conn.receiveRaw(rawMessage(firstContact(kind, view(1))));
+      await initialized;
+      events.length = 0;
+
+      await conn.receiveRaw(rawMessage(firstContact(kind, withIncompatibleShape(view(2), "fifoFlow"))));
+
+      expect(events).toEqual([
+        {
+          type: "reconnectFailed",
+          failure: { kind: "incompatible", message: INCOMPATIBLE_SHAPE_MESSAGES.fifoFlow, code: INCOMPATIBLE_SHAPE_CODES.fifoFlow },
+        },
+        { type: "error", message: INCOMPATIBLE_SHAPE_MESSAGES.fifoFlow },
+      ]);
+      expect(guest.view).toEqual(view(1));
+    });
+
+    it.each(MISMATCHES)("refuses a %s first contact answered by an incompatible %s carrier", async (sent, answered) => {
+      const { guest, conn, events } = createGuest(CONNECTIONS[sent]);
+      const initialized = guest.initialize(undefined, 1);
+      // The refusal rejects this; the rejection is asserted below.
+      initialized.catch(() => {});
+      await conn.receiveRaw(rawMessage(firstContact(answered, withIncompatibleShape(view(2), "fifoFlow"))));
+      expect(events.map((event) => event.type)).toEqual(["reconnectFailed", "error"]);
+      await expect(initialized).rejects.toBeInstanceOf(Draft27IncompatibilityError);
+      expect(guest.view).toBeNull();
+    });
+  });
+
+  // The last draft protocol without the FIFO message families.
+  const DRAFT_PROTOCOL_BEFORE_MESSAGE_FAMILIES = 38;
+
+  it.each(["new", "reconnect"] as const)(
+    "refuses a %s first contact from a host on the draft protocol before message families, with one attempt",
+    async (kind) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { guest, conn, events } = createGuest(kind === "new"
+        ? { kind: "new", roomCode: "ABCDE", displayName: "Alice" }
+        : { kind: "reconnect", roomCode: "ABCDE", displayName: "Alice", draftToken: "guest-token" });
+      const initialized = kind === "new" ? guest.initialize() : guest.initialize(undefined, 3);
+      initialized.catch(() => {});
+      const older: Record<string, unknown> = {
+        ...firstContact(kind, view(1)),
+        draftProtocolVersion: DRAFT_PROTOCOL_BEFORE_MESSAGE_FAMILIES,
+      };
+
+      await conn.receiveRaw(rawMessage(older));
+
+      const failures = events.flatMap((event) => (event.type === "reconnectFailed" ? [event.failure] : []));
+      expect(failures).toEqual([{
+        kind: "incompatible",
+        message: `Draft protocol mismatch: host v${DRAFT_PROTOCOL_BEFORE_MESSAGE_FAMILIES}, client v${DRAFT_PROTOCOL_VERSION}. Refresh both windows.`,
+      }]);
+      expect(failures[0]).not.toHaveProperty("code");
+      await expect(initialized).rejects.toThrow("Draft protocol mismatch");
+      // One first-contact frame, and no retry.
+      expect(conn.sentRaw).toHaveLength(1);
+      expect(events.some((event) => event.type === "reconnecting")).toBe(false);
+      // That host's own exact check refuses the frame: it names a later protocol.
+      const sent = await decodeDraftWireMessage(conn.sentRaw[0]!);
+      expect(sent.type).toBe(kind === "new" ? "draft_join" : "draft_reconnect");
+      expect(sent).not.toHaveProperty("draftProtocolVersion", DRAFT_PROTOCOL_BEFORE_MESSAGE_FAMILIES);
+    },
+  );
+
+  /**
+   * Delivers a FIFO carrier to an admitted guest. `decoded` is what the decoder
+   * leaves in the view's place: the validated view, or its refusal.
+   */
+  async function expectFifoCarrierRefused(message: Record<string, unknown>, decoded: "view" | "refusal") {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const decode = vi.spyOn(protocol, "decodeDraftWireMessage");
+    const { guest, conn, events } = createGuest({ kind: "new", roomCode: "ABCDE", displayName: "Alice" });
+    const admittedView = view(1);
+    const initialized = guest.initialize();
+    await conn.receiveRaw(rawMessage(welcome(admittedView)));
+    await initialized;
+    events.length = 0;
+    const decodes = decode.mock.calls.length;
+
+    await conn.receiveRaw(rawMessage(message));
+
+    // Reach: the frame reached the production decoder and decoded.
+    expect(decode.mock.calls.length).toBe(decodes + 1);
+    expect(warn.mock.calls
+      .filter(([label]) => label === "[DraftPeerSession] decode error:")
+      .map(([, error]) => String(error))).toEqual([]);
+    const received = await decode.mock.results.at(-1)!.value as DraftReceivedMessage;
+    const carried = received.type === "draft_fifo_selection_result" && received.outcome.type === "Accepted"
+      ? received.outcome.data
+      : received;
+    expect(carried).toHaveProperty(decoded);
+    expect(carried).not.toHaveProperty(decoded === "view" ? "refusal" : "view");
+    expect(events).toEqual([
+      {
+        type: "reconnectFailed",
+        failure: { kind: "incompatible", message: INCOMPATIBLE_SHAPE_MESSAGES.fifoFlow, code: "fifo_flow" },
+      },
+      { type: "error", message: INCOMPATIBLE_SHAPE_MESSAGES.fifoFlow },
+    ]);
+    expect(guest.view).toEqual(admittedView);
+    expect(persistence.clearDraftGuestRecovery).not.toHaveBeenCalled();
+
+    // The refusal ended the session: a later legacy view installs nothing.
+    await conn.receiveRaw(rawMessage({ type: "draft_state_update", view: view(2) }));
+    expect(events).toHaveLength(2);
+    expect(guest.view).toEqual(admittedView);
+  }
+
+  const fifoSnapshot = (snapshotView: unknown) => ({ type: "draft_fifo_snapshot", view: snapshotView, hostNowMs: 1000 });
+  const FIFO_PROMPT = { session_id: "incarnation-one", seat: 2, generation: 1 };
+  const fifoResult = (outcome: unknown) => ({ type: "draft_fifo_selection_result", requestId: "r-1", prompt_id: FIFO_PROMPT, outcome });
+  const fifoAccepted = (acceptedView: unknown) => fifoResult({
+    type: "Accepted",
+    data: {
+      view: acceptedView,
+      selection: {
+        prompt_id: FIFO_PROMPT,
+        seat: 2,
+        picked_card_instance_ids: ["c1"],
+        burned_card_instance_ids: [],
+        returned_card_instance_ids: [],
+        discarded_card_instance_ids: [],
+      },
+      hostNowMs: 1000,
+    },
+  });
+
+  it("refuses a FIFO snapshot before any view effect", () =>
+    expectFifoCarrierRefused(fifoSnapshot(fifoPlayerView("queued_view")), "view"));
+
+  it("refuses a FIFO snapshot carrying the spectator arm before any view effect", () => {
+    const queued = fifoPlayerView("queued_view") as unknown as { fifo: { state: unknown } };
+    return expectFifoCarrierRefused(fifoSnapshot({ ...queued, fifo: queued.fifo.state }), "refusal");
+  });
+
+  it("refuses a FIFO snapshot whose seat holds 256 packs before any view effect", () => {
+    const queued = fifoPlayerView("queued_view");
+    return expectFifoCarrierRefused(fifoSnapshot({
+      ...queued,
+      seats: queued.seats.map((seat) => (seat.seat_index === 1 ? { ...seat, active_pack_count: 256 } : seat)),
+    }), "refusal");
+  });
+
+  it("refuses an accepted FIFO selection result before any view effect", () =>
+    expectFifoCarrierRefused(fifoAccepted(fifoPlayerView("queued_view")), "view"));
+
+  it("refuses an accepted FIFO selection result carrying the spectator arm before any view effect", () => {
+    const queued = fifoPlayerView("queued_view") as unknown as { fifo: { state: unknown } };
+    return expectFifoCarrierRefused(fifoAccepted({ ...queued, fifo: queued.fifo.state }), "refusal");
+  });
+
+  it("changes nothing for a FIFO selection result without a view", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const decode = vi.spyOn(protocol, "decodeDraftWireMessage");
+    const { guest, conn, events } = createGuest({ kind: "new", roomCode: "ABCDE", displayName: "Alice" });
+    const initialized = guest.initialize();
+    await conn.receiveRaw(rawMessage(welcome(view(1))));
+    await initialized;
+    events.length = 0;
+    const decodes = decode.mock.calls.length;
+
+    await conn.receiveRaw(rawMessage(fifoResult({ type: "Rejected", data: { reason: "FIFO drafting is not supported by this runtime" } })));
+    await conn.receiveRaw(rawMessage(fifoResult({ type: "ResultUnsaved" })));
+
+    // Reach: both frames reached the production decoder and decoded.
+    expect(decode.mock.calls.length).toBe(decodes + 2);
+    expect(warn.mock.calls
+      .filter(([label]) => label === "[DraftPeerSession] decode error:")
+      .map(([, error]) => String(error))).toEqual([]);
+    expect(events).toEqual([]);
+
+    // The session stays current: a later legacy view is still installed.
+    await conn.receiveRaw(rawMessage({ type: "draft_state_update", view: view(2) }));
+    expect(events.some((event) => event.type === "viewUpdated")).toBe(true);
+    expect(guest.view).toEqual(view(2));
+  });
+
+  it("changes nothing for a FIFO selection sent by the host", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const decode = vi.spyOn(protocol, "decodeDraftWireMessage");
+    const { guest, conn, events } = createGuest({ kind: "new", roomCode: "ABCDE", displayName: "Alice" });
+    const initialized = guest.initialize();
+    await conn.receiveRaw(rawMessage(welcome(view(1))));
+    await initialized;
+    events.length = 0;
+    const decodes = decode.mock.calls.length;
+
+    await conn.receiveRaw(rawMessage({
+      type: "draft_fifo_select",
+      requestId: "r-1",
+      selection: {
+        prompt_id: FIFO_PROMPT,
+        picked_card_instance_ids: ["c1"],
+        burned_card_instance_ids: [],
+        effect_card_instance_ids: [],
+      },
+    }));
+
+    // Reach: the frame reached the production decoder and decoded.
+    expect(decode.mock.calls.length).toBe(decodes + 1);
+    expect(warn.mock.calls
+      .filter(([label]) => label === "[DraftPeerSession] decode error:")
+      .map(([, error]) => String(error))).toEqual([]);
+    expect(events).toEqual([]);
+
+    // The session stays current: a later legacy view is still installed.
+    await conn.receiveRaw(rawMessage({ type: "draft_state_update", view: view(2) }));
+    expect(events.some((event) => event.type === "viewUpdated")).toBe(true);
+    expect(guest.view).toEqual(view(2));
+  });
 });

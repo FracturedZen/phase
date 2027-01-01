@@ -7,9 +7,10 @@ use nom::sequence::{preceded, terminated};
 use nom::Parser;
 
 use crate::types::ability::{
-    ChosenCounterCountCondition, Comparator, CounterMoveSelection, CounterTransferMode,
-    DoublePTMode, DoubleTarget, Effect, EffectScope, EventCounterReproductionCount, FilterProp,
-    MultiTargetSpec, ObjectScope, QuantityExpr, QuantityRef, TargetFilter, XModification,
+    ChosenCounterCountCondition, Comparator, CounterMoveSelection, CounterRemovalScope,
+    CounterTransferMode, DoublePTMode, DoubleTarget, Effect, EventCounterReproductionCount,
+    FilterProp, MultiTargetSpec, ObjectScope, QuantityExpr, QuantityRef, TargetFilter,
+    XModification,
 };
 use crate::types::counter::{parse_counter_type, CounterType};
 use crate::types::mana::ManaColor;
@@ -670,6 +671,28 @@ pub(super) fn try_parse_put_chosen_counter(input: &str) -> Option<Effect> {
     })
 }
 
+/// CR 122.1 + CR 608.2c: "give <referent> another counter of that kind". The
+/// referent restates the instruction's own target, so it carries no filter.
+/// Giving a counter is putting one on a permanent or having a player get one
+/// (Skyship Plunderer ruling), so the caller maps this to a placement.
+pub(super) fn parse_give_another_counter_of_that_kind(input: &str) -> OracleResult<'_, ()> {
+    value(
+        (),
+        (
+            tag("give "),
+            alt((
+                tag("that permanent or player"),
+                tag("that permanent"),
+                tag("that player"),
+                tag("them"),
+                tag("it"),
+            )),
+            tag(" another counter of that kind"),
+        ),
+    )
+    .parse(input)
+}
+
 pub(super) fn try_parse_put_counter<'a>(
     lower: &str,
     text: &'a str,
@@ -813,11 +836,8 @@ pub(super) fn try_parse_put_counter<'a>(
                 // parse, fall through (return None) to preserve prior dispatch.
                 // Emitting a placeholder here would bind a wrong 0-count AND orphan
                 // the unparsed quantity / trailing conditional as a swallowed
-                // clause — the regression this guard prevents: Drizzt Do'Urden
-                // ("...equal to the difference") and Jared Carthalion ("...equal to
-                // the number of colors it is") left their following intervening-if
-                // / conditional clauses swallowed (Condition_If) when the count
-                // silently became a placeholder.
+                // clause. Amzu, Swarm's Hunger ("...equal to the greatest mana
+                // value among those cards") is such a clause today.
                 if nom_on_lower(trimmed, trimmed, |i| value((), tag("equal to ")).parse(i))
                     .is_some()
                 {
@@ -1146,18 +1166,15 @@ pub(super) fn try_parse_remove_counter(lower: &str, ctx: &mut ParseContext) -> O
             counter_type: ctx.counter_anaphor_kind.clone(),
             count: QuantityExpr::Fixed { value: -1 },
             target: TargetFilter::SelfRef,
-            scope: EffectScope::Single,
+            scope: CounterRemovalScope::Single,
         });
     }
 
     // CR 122.1: "remove all" uses sentinel count -1, resolved to actual count at runtime.
     // Also handle "up to N" prefix (player may remove fewer).
-    // CR 615.5 + CR 608.2h: "that many" / "that much" binds the prevented-damage
-    // amount of an enclosing prevention replacement (Protean Hydra class:
-    // "prevent that damage and remove that many +1/+1 counters from it"). The
-    // amount is the info the rider reads from the prevented event at resolution.
-    // Resolves to `EventContextAmount`, matching the `PutCounter` "that many"
-    // path used by the Vigor / Phyrexian Hydra cohort.
+    // CR 615.5 + CR 615.12: Parse the demonstrative as an event reference.
+    // The enclosing prevention parser binds it to the offered damage when
+    // the antecedent is the damage offered to the shield.
     let (count, rest) = if let Ok((rest, qty)) = nom_quantity::parse_that_much_or_many(after_remove)
     {
         (QuantityExpr::Ref { qty }, rest.trim_start())
@@ -1223,22 +1240,27 @@ pub(super) fn try_parse_remove_counter(lower: &str, ctx: &mut ParseContext) -> O
     })?;
     let target_text = target_text.trim();
 
-    // CR 608.2d: "remove any number of counters from among <objects>" distributes
-    // the removal, at resolution, among any number of UNTARGETED permanents — a
-    // MULTI-SOURCE choice. The single-source interactive path (Rhys, Tetravus)
-    // cannot model "from among", so leave such cards Unimplemented (out of scope)
-    // rather than silently collapsing them to a single-source removal (Galloping
-    // Lizrog, Eventide's Shadow, and the capped "remove up to three stun
-    // counters from among all permanents" of Sensational Spider-Man). Scoped to
-    // the `UpTo` ("any number" / "up to N") branches so non-interactive removals
-    // are untouched.
-    if count.is_up_to()
-        && nom_on_lower(target_text, target_text, |i| {
-            value((), tag("among ")).parse(i)
-        })
-        .is_some()
+    // CR 115.10a + CR 608.2d: "from among" distributes the choice at
+    // resolution across an untargeted battlefield population.
+    if let Some(((), population)) = nom_on_lower(target_text, target_text, |i| {
+        value((), tag("among ")).parse(i)
+    })
+    .filter(|_| count.is_up_to())
     {
-        return None;
+        if classify_removal_source(population) != RemovalSource::Mass
+            || contains_target_word(population)
+        {
+            return None;
+        }
+        let (target, remainder) = resolve_counter_target_with_remainder(population, ctx);
+        return removable_population_is_admissible(&target, remainder).then_some(
+            Effect::RemoveCounter {
+                counter_type,
+                count,
+                target,
+                scope: CounterRemovalScope::Among,
+            },
+        );
     }
 
     // CR 115.10a + CR 608.2d: a recipient the text chooses ("a creature you
@@ -1260,7 +1282,7 @@ pub(super) fn try_parse_remove_counter(lower: &str, ctx: &mut ParseContext) -> O
             counter_type,
             count,
             target,
-            scope: EffectScope::Single,
+            scope: CounterRemovalScope::Single,
         });
     }
 
@@ -1287,7 +1309,7 @@ pub(super) fn try_parse_remove_counter(lower: &str, ctx: &mut ParseContext) -> O
             counter_type,
             count,
             target,
-            scope: EffectScope::Single,
+            scope: CounterRemovalScope::Single,
         });
     }
 
@@ -1299,7 +1321,7 @@ pub(super) fn try_parse_remove_counter(lower: &str, ctx: &mut ParseContext) -> O
                 counter_type,
                 count,
                 target,
-                scope: EffectScope::All,
+                scope: CounterRemovalScope::All,
             })
         }
         // Fail closed: a population the gate cannot admit, or a recipient with no
@@ -1403,11 +1425,15 @@ fn mass_removal_is_admissible(
         | QuantityExpr::Difference { .. }
         | QuantityExpr::Max { .. } => false,
     };
+    count_is_supported && removable_population_is_admissible(target, remainder)
+}
+
+fn removable_population_is_admissible(target: &TargetFilter, remainder: &str) -> bool {
     target.names_enumerable_population()
+        && !target.contains_source_attachment_host()
         && !target.is_context_ref()
         && remainder.trim().is_empty()
         && recipient_zone_is_battlefield(target)
-        && count_is_supported
 }
 
 /// CR 115.1d + CR 122.1: Extract the fixed resolution-time selection in
@@ -2190,11 +2216,52 @@ fn parse_mana_color_from_text(text: &str) -> Option<ManaColor> {
 mod tests {
     use super::*;
     use crate::parser::oracle_ir::diagnostic::OracleDiagnostic;
-    use crate::types::ability::TargetChoiceTiming;
+    use crate::types::ability::{
+        AbilityKind, ContinuousModification, Duration, TargetChoiceTiming,
+    };
+    use crate::types::keywords::Keyword;
+    use crate::types::statics::StaticMode;
     use crate::types::{ControllerRef, FilterProp, TypeFilter, TypedFilter};
 
     fn default_ctx() -> ParseContext {
         ParseContext::default()
+    }
+
+    /// CR 122.1: every referent of the shared "give ... another counter of that
+    /// kind" clause is consumed whole, and nearby wordings are not.
+    ///
+    /// Only "that permanent or player" is printed (Animation Module, Skyship
+    /// Plunderer, Maulfist Revolutionary, Powerful Broker). The shorter referents are
+    /// synthetic; the shared clause already accepted them.
+    #[test]
+    fn give_another_counter_of_that_kind_reads_each_referent() {
+        for referent in [
+            "that permanent or player",
+            "that permanent",
+            "that player",
+            "them",
+            "it",
+        ] {
+            let text = format!("give {referent} another counter of that kind");
+            assert!(
+                all_consuming(parse_give_another_counter_of_that_kind)
+                    .parse(text.as_str())
+                    .is_ok(),
+                "{text}"
+            );
+        }
+        for text in [
+            "give that player a counter",
+            "give that player a counter of that kind",
+            "give that player another counter of that kind and draw a card",
+        ] {
+            assert!(
+                all_consuming(parse_give_another_counter_of_that_kind)
+                    .parse(text)
+                    .is_err(),
+                "{text}"
+            );
+        }
     }
 
     /// CR 608.2c + CR 122.1: Aven Courier's destination and chosen-counter
@@ -3176,81 +3243,48 @@ mod tests {
             "the trigger's execute sub-tree must be fully supported"
         );
 
-        // POSITIVE REACH-GUARD: the rest of the card still parses, so the trigger
-        // assertions above cannot pass because the card failed to parse at all.
-        assert!(
-            parsed.abilities.iter().any(|a| matches!(
-                &*a.effect,
-                Effect::PutCounter {
-                    counter_type: crate::types::counter::CounterType::Plus1Plus1,
-                    target: TargetFilter::SelfRef,
-                    ..
-                }
-            )),
-            "the Camouflage activated ability must still lower a PutCounter on the source: {:?}",
-            parsed
-                .abilities
-                .iter()
-                .map(|a| &a.effect)
-                .collect::<Vec<_>>()
-        );
-
-        // DISCLOSED, PINNED GAP (backlog root cause 14) — NOT fixed by this change.
-        // The Camouflage line's "He gains hexproof and becomes colorless until end
-        // of turn" conjoins a keyword grant with a COLOUR change, and only the
-        // keyword survives: `oracle_effect/subject.rs`'s
-        // `try_parse_become_color_modification` has no "colorless" arm (it handles
-        // "all colors" / "every color" / a chosen colour), so the colour conjunct is
-        // dropped silently. That is a different root cause from this change's
-        // counter doubling, at a different seam, and is left for its own fix — the
-        // card is listed under root cause 14 in `docs/parser-misparse-backlog.md`
-        // precisely so it is not lost.
-        //
-        // The measured shape is pinned rather than merely described: when a
-        // colour-setting arm lands, the second assertion FAILS and whoever adds it
-        // is told to drop the backlog entry in the same change. Without this the
-        // card reads as fully modelled (`cargo coverage` reports it supported once
-        // the trigger is fixed) while still being wrong about colour.
-        fn collect_mods(
-            def: &crate::types::ability::AbilityDefinition,
-            out: &mut Vec<crate::types::ability::ContinuousModification>,
-        ) {
-            if let Effect::GenericEffect {
-                static_abilities, ..
-            } = &*def.effect
-            {
-                for st in static_abilities {
-                    out.extend(st.modifications.iter().cloned());
-                }
+        // SHAPE. CR 201.5 + CR 608.2c: Camouflage puts the counter on its source first.
+        let camouflage = parsed
+            .abilities
+            .iter()
+            .find(|ability| ability.kind == AbilityKind::Activated)
+            .expect("expected the Camouflage activation");
+        assert!(matches!(
+            camouflage.effect.as_ref(),
+            Effect::PutCounter {
+                counter_type: CounterType::Plus1Plus1,
+                count: QuantityExpr::Fixed { value: 1 },
+                target: TargetFilter::SelfRef,
             }
-            if let Some(sub) = &def.sub_ability {
-                collect_mods(sub, out);
-            }
-            if let Some(other) = &def.else_ability {
-                collect_mods(other, out);
-            }
-        }
-        let mut grants = Vec::new();
-        for ability in &parsed.abilities {
-            collect_mods(ability, &mut grants);
-        }
-        assert!(
-            grants.iter().any(|m| matches!(
-                m,
-                crate::types::ability::ContinuousModification::AddKeyword { keyword }
-                    if *keyword == crate::types::keywords::Keyword::Hexproof
-            )),
-            "reach-guard: the hexproof half of the Camouflage grant must parse, or the              colour assertion below is vacuous: {grants:?}"
-        );
-        assert!(
-            !grants.iter().any(|m| matches!(
-                m,
-                crate::types::ability::ContinuousModification::SetColor { .. }
-            )),
-            "KNOWN GAP (parser-misparse-backlog root cause 14): the `becomes colorless` conjunct \
-             is still dropped. If this assertion now FAILS, a colour-setting arm landed — \
-             remove Ultimate Spider-Man from root cause 14 in \
-             docs/parser-misparse-backlog.md as part of that change: {grants:?}"
+        ));
+        // CR 115.10a + CR 611.2a: both temporary changes refer to that source without targeting.
+        let followup = camouflage
+            .sub_ability
+            .as_deref()
+            .expect("expected the grant");
+        let Effect::GenericEffect {
+            static_abilities,
+            duration: Some(Duration::UntilEndOfTurn),
+            target: None,
+            ..
+        } = followup.effect.as_ref()
+        else {
+            panic!("expected a temporary self grant, got {:?}", followup.effect);
+        };
+        let [grant] = static_abilities.as_slice() else {
+            panic!("expected one grant, got {static_abilities:?}");
+        };
+        assert_eq!(grant.mode, StaticMode::Continuous);
+        assert_eq!(grant.affected, Some(TargetFilter::SelfRef));
+        // CR 113.10 + CR 105.2c: grant hexproof and leave the source with no colors.
+        assert_eq!(
+            grant.modifications,
+            [
+                ContinuousModification::AddKeyword {
+                    keyword: Keyword::Hexproof
+                },
+                ContinuousModification::SetColor { colors: vec![] },
+            ]
         );
     }
 
@@ -3357,7 +3391,7 @@ mod tests {
             counter_type,
             count,
             target,
-            scope: crate::types::ability::EffectScope::Single,
+            scope: CounterRemovalScope::Single,
         }) = result
         else {
             panic!("expected RemoveCounter, got {result:?}");
@@ -3424,7 +3458,7 @@ mod tests {
             counter_type,
             count,
             target,
-            scope: crate::types::ability::EffectScope::Single,
+            scope: CounterRemovalScope::Single,
         }) = result
         else {
             panic!("expected RemoveCounter, got {result:?}");
@@ -3466,7 +3500,7 @@ mod tests {
 
     /// CR 608.2d: the capped "up to N ... from among <objects>" is the same
     /// multi-source distribution as "any number ... from among", which the
-    /// single-source removal cannot model; it stays out of this builder. The
+    /// single-source removal cannot model. The
     /// positive control is the single-source sibling of the same clause.
     #[test]
     fn remove_counter_up_to_n_from_among_is_not_a_single_source_removal() {
@@ -3478,13 +3512,19 @@ mod tests {
             .is_some(),
             "reach guard: the single-source clause parses"
         );
-        assert_eq!(
+        assert!(matches!(
             try_parse_remove_counter(
                 "remove up to three stun counters from among all permanents",
                 &mut default_ctx(),
             ),
-            None
-        );
+            Some(Effect::RemoveCounter {
+                counter_type: Some(CounterType::Stun),
+                count,
+                target: TargetFilter::Typed(filter),
+                scope: CounterRemovalScope::Among,
+            }) if count == QuantityExpr::up_to(QuantityExpr::Fixed { value: 3 })
+                && filter == TypedFilter::permanent()
+        ));
     }
 
     /// The full verbatim Hex Parasite line: the removal is capped at X and its
@@ -3563,7 +3603,7 @@ mod tests {
                 counter_type,
                 count,
                 target,
-                scope: crate::types::ability::EffectScope::Single,
+                scope: CounterRemovalScope::Single,
             }) = result
             else {
                 panic!("{input}: expected RemoveCounter, got {result:?}");
@@ -3596,7 +3636,7 @@ mod tests {
             counter_type,
             count,
             target,
-            scope: crate::types::ability::EffectScope::Single,
+            scope: CounterRemovalScope::Single,
         }) = result
         else {
             panic!("expected RemoveCounter, got {result:?}");
@@ -5128,7 +5168,7 @@ mod tests {
         try_parse_remove_counter(text, &mut default_ctx())
     }
 
-    fn scope_of(effect: &Effect) -> EffectScope {
+    fn scope_of(effect: &Effect) -> CounterRemovalScope {
         match effect {
             Effect::RemoveCounter { scope, .. } => *scope,
             other => panic!("expected RemoveCounter, got {other:?}"),
@@ -5182,7 +5222,7 @@ mod tests {
                 counter_type: None,
                 count: QuantityExpr::Fixed { value: -1 },
                 target: TargetFilter::Typed(TypedFilter::permanent()),
-                scope: EffectScope::All,
+                scope: CounterRemovalScope::All,
             }
         );
         assert!(effect.target_filter().is_none(), "no target slot");
@@ -5199,7 +5239,7 @@ mod tests {
                 counter_type: Some(CounterType::Generic("gold".to_string())),
                 count: QuantityExpr::Fixed { value: -1 },
                 target: TargetFilter::Typed(TypedFilter::creature()),
-                scope: EffectScope::All,
+                scope: CounterRemovalScope::All,
             }
         );
         let haze = remove_counter("remove two loyalty counters from each planeswalker").unwrap();
@@ -5209,7 +5249,7 @@ mod tests {
                 counter_type: Some(CounterType::Loyalty),
                 count: QuantityExpr::Fixed { value: 2 },
                 target: TargetFilter::Typed(TypedFilter::new(TypeFilter::Planeswalker)),
-                scope: EffectScope::All,
+                scope: CounterRemovalScope::All,
             }
         );
         let heartmender =
@@ -5220,7 +5260,7 @@ mod tests {
                 counter_type: Some(CounterType::Minus1Minus1),
                 count: QuantityExpr::Fixed { value: 1 },
                 target: TargetFilter::Typed(TypedFilter::creature().controller(ControllerRef::You)),
-                scope: EffectScope::All,
+                scope: CounterRemovalScope::All,
             }
         );
         for effect in [gold, haze, heartmender] {
@@ -5236,7 +5276,7 @@ mod tests {
             .expect("bare plural mass removal must parse");
         let Effect::RemoveCounter {
             target: TargetFilter::Typed(filter),
-            scope: EffectScope::All,
+            scope: CounterRemovalScope::All,
             ..
         } = &effect
         else {
@@ -5264,14 +5304,14 @@ mod tests {
             "remove a +1/+1 counter from each of two creatures you control",
         ] {
             let effect = remove_counter(text).unwrap_or_else(|| panic!("{text}: must parse"));
-            assert_eq!(scope_of(&effect), EffectScope::Single, "{text}");
+            assert_eq!(scope_of(&effect), CounterRemovalScope::Single, "{text}");
         }
         // Reach guard: the same function admits the distributive form.
         let mass = remove_counter("remove a counter from each permanent you control");
         assert!(mass.is_none(), "untyped finite mass is refused: {mass:?}");
         let typed = remove_counter("remove a time counter from each permanent you control")
             .expect("typed finite mass parses");
-        assert_eq!(scope_of(&typed), EffectScope::All);
+        assert_eq!(scope_of(&typed), CounterRemovalScope::All);
     }
 
     /// N3: anaphors and self references stay single-scope context references.
@@ -5283,7 +5323,7 @@ mod tests {
             "remove those counters",
         ] {
             let effect = remove_counter(text).unwrap_or_else(|| panic!("{text}: must parse"));
-            assert_eq!(scope_of(&effect), EffectScope::Single, "{text}");
+            assert_eq!(scope_of(&effect), CounterRemovalScope::Single, "{text}");
         }
     }
 
@@ -5338,7 +5378,7 @@ mod tests {
                 target: TargetFilter::Typed(
                     TypedFilter::creature().properties(vec![FilterProp::EnchantedBy])
                 ),
-                scope: EffectScope::Single,
+                scope: CounterRemovalScope::Single,
             })
         );
     }
@@ -5400,7 +5440,7 @@ mod tests {
             );
             assert_eq!(
                 scope_of(&admitted_def.effect),
-                EffectScope::All,
+                CounterRemovalScope::All,
                 "{admitted}: {admitted_def:#?}"
             );
             assert!(admitted_def.effect.target_filter().is_none(), "{admitted}");
@@ -5463,7 +5503,7 @@ mod tests {
 
         let admitted = remove_counter("remove all counters from each creature you control")
             .expect("the paired population parses");
-        assert_eq!(scope_of(&admitted), EffectScope::All);
+        assert_eq!(scope_of(&admitted), CounterRemovalScope::All);
     }
 
     /// CR 400.1: the mass gate checks every zone the population names. A
@@ -5521,19 +5561,21 @@ mod tests {
         )));
         let admitted = remove_counter("remove all counters from all creatures")
             .expect("the battlefield population parses");
-        assert_eq!(scope_of(&admitted), EffectScope::All);
+        assert_eq!(scope_of(&admitted), CounterRemovalScope::All);
     }
 
-    /// N2: Sensational Spider-Man's "up to three ... from among all permanents"
-    /// is still refused by the multi-source "from among" rule, not reclassified.
     #[test]
-    fn up_to_from_among_stays_refused() {
+    fn up_to_from_among_names_an_untargeted_population() {
         let text = "remove up to three stun counters from among all permanents";
-        assert!(remove_counter(text).is_none());
-        // Reach guard: the same count and kind parse against a single target.
+        let among = remove_counter(text).expect("from-among removal parses");
+        assert_eq!(scope_of(&among), CounterRemovalScope::Among);
+        assert!(matches!(among, Effect::RemoveCounter {
+            counter_type: Some(CounterType::Stun), count, ..
+        } if count == QuantityExpr::up_to(QuantityExpr::Fixed { value: 3 })));
+        // The same count and kind parse against a single target.
         let single = remove_counter("remove up to three stun counters from target permanent")
             .expect("single up-to removal parses");
-        assert_eq!(scope_of(&single), EffectScope::Single);
+        assert_eq!(scope_of(&single), CounterRemovalScope::Single);
     }
 
     /// Whole-card parses of the printed mass-removal class (Oracle text
@@ -5627,7 +5669,7 @@ mod tests {
             // Corrosion's cumulative upkeep is a keyword cost, not a RemoveCounter
             // effect; every card here prints exactly one removal clause.
             assert_eq!(removals.len(), 1, "{name}: {parsed:#?}");
-            assert_eq!(scope_of(&removals[0]), EffectScope::All, "{name}");
+            assert_eq!(scope_of(&removals[0]), CounterRemovalScope::All, "{name}");
             assert!(removals[0].target_filter().is_none(), "{name}");
         }
     }
@@ -5654,7 +5696,7 @@ mod tests {
         else {
             panic!("expected one typed RemoveCounter, got {removals:#?}");
         };
-        assert_eq!(*scope, EffectScope::All);
+        assert_eq!(*scope, CounterRemovalScope::All);
         assert_eq!(
             *counter_type,
             Some(CounterType::Generic("hourglass".into()))
@@ -5702,7 +5744,7 @@ mod tests {
             "target": { "type": "SelfRef" }
         });
         let effect: Effect = serde_json::from_value(legacy).expect("legacy payload");
-        assert_eq!(scope_of(&effect), EffectScope::Single);
+        assert_eq!(scope_of(&effect), CounterRemovalScope::Single);
         let single = serde_json::to_value(&effect).unwrap();
         assert!(single.get("scope").is_none(), "{single}");
 

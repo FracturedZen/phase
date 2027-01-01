@@ -268,7 +268,7 @@ pub(crate) fn resolve_with_face_policy(
         return Ok(());
     }
 
-    state.waiting_for = WaitingFor::CastOffer {
+    state.set_waiting_for(WaitingFor::CastOffer {
         player: controller,
         kind: CastOfferKind::FreeCastWindow {
             candidates,
@@ -280,7 +280,7 @@ pub(crate) fn resolve_with_face_policy(
             member_pool,
             enters_with_modifications,
         },
-    };
+    });
 
     Ok(())
 }
@@ -345,8 +345,8 @@ pub(in crate::game) fn eligible_candidates(
 
     for id in candidate_ids {
         // CR 108.2 + CR 109.1: the pool is the CARDS in the named zones; the
-        // CR 722.3c retained prepare copy in exile is not a card and is cast
-        // only through its own CR 722.3c permission.
+        // CR 723.3c retained prepare copy in exile is not a card and is cast
+        // only through its own CR 723.3c permission.
         if !state.objects.get(&id).is_some_and(|object| {
             zones.contains(&object.zone) && object.is_card_population_member()
         }) {
@@ -468,6 +468,7 @@ fn member_pool_filter(filter: &TargetFilter) -> TargetFilter {
         | TargetFilter::AmassedArmy
         | TargetFilter::ChosenCard
         | TargetFilter::TrackedSet { .. }
+        | TargetFilter::ChoiceResult
         | TargetFilter::ChoiceAssignment { .. }
         | TargetFilter::ExiledBySource
         | TargetFilter::ExiledCardByIndex { .. }
@@ -942,24 +943,25 @@ mod tests {
                 })
                 .unwrap();
         }
-        for (expected_kind, card) in [
-            (PayCostKind::Discard, discard),
-            (PayCostKind::Sacrifice, fodder),
-        ] {
-            assert!(
-                matches!(
-                    &runner.state().waiting_for,
-                    WaitingFor::PayCost { player: P0, kind, choices, count: 1, .. }
-                        if *kind == expected_kind && choices.contains(&card)
-                ),
-                "{:?}",
-                runner.state().waiting_for
-            );
-            runner
-                .act(GameAction::SelectCards { cards: vec![card] })
-                .unwrap();
-        }
+        // CR 601.2h + CR 701.9b: select the sacrifice before committing
+        // the forced discard. Only the sacrifice needs a prompt.
+        assert!(
+            matches!(
+                &runner.state().waiting_for,
+                WaitingFor::PayCost { player: P0, kind: PayCostKind::Sacrifice, choices, count: 1, .. }
+                    if choices.contains(&fodder)
+            ),
+            "{:?}",
+            runner.state().waiting_for
+        );
+        assert_eq!(runner.state().objects[&discard].zone, Zone::Hand);
+        runner
+            .act(GameAction::SelectCards {
+                cards: vec![fodder],
+            })
+            .unwrap();
         assert_eq!(runner.state().objects[&hit].zone, Zone::Stack);
+        assert_eq!(runner.state().objects[&discard].zone, Zone::Graveyard);
         runner.advance_until_stack_empty();
 
         let state = runner.state();
@@ -1603,10 +1605,10 @@ mod tests {
         id
     }
 
-    /// CR 108.2 + CR 109.1 + CR 722.3c: a free-cast window over exile offers
-    /// the CARDS in exile. A non-card copy of a card (the CR 722.3c retained
+    /// CR 108.2 + CR 109.1 + CR 723.3c: a free-cast window over exile offers
+    /// the CARDS in exile. A non-card copy of a card (the CR 723.3c retained
     /// prepare copy's shape: `is_copy`, not a token, an Instant owned by P0) is
-    /// not offered — it is cast only through its own CR 722.3c permission —
+    /// not offered — it is cast only through its own CR 723.3c permission —
     /// while a real Instant card of the same shape is.
     #[test]
     fn exile_card_population_free_cast_pool_offers_only_cards() {

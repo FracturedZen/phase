@@ -25,7 +25,7 @@ import {
  *
  * The projection is keyed on the RENDERED perspective (the seat drawn at the
  * bottom); the armed auto-pass mode is keyed on the REAL seat, because the
- * engine stores it under the client that armed it. Under CR 723 turn control
+ * engine stores it under the client that armed it. Under CR 724 turn control
  * those are different players.
  */
 export function useStateDisplay(): StateDisplay {
@@ -37,6 +37,8 @@ export function useStateDisplay(): StateDisplay {
   const localPlayerId = usePlayerId();
   const canActLocal = useCanActForWaitingState();
   const autoPass = gameState?.auto_pass?.[localPlayerId];
+  // The engine publishes the object a reaction-aware Pass turn is held for.
+  const passTurnResponseTo = useGameStore((s) => s.viewerInteraction?.passTurnResponseTo ?? null);
   // A replaced game is a new pause: the clock never carries a wait across
   // sessions, even when the same seat holds priority in both.
   const sessionGeneration = useGameStore((s) => s.gameSessionGeneration);
@@ -52,6 +54,8 @@ export function useStateDisplay(): StateDisplay {
       perspective,
       canActLocal,
       autoPass,
+      passTurnResponseTo,
+      actingSeat: localPlayerId,
       spectating: isSpectator || gameMode === "spectate",
     }),
     [
@@ -60,6 +64,8 @@ export function useStateDisplay(): StateDisplay {
       perspective,
       canActLocal,
       autoPass,
+      passTurnResponseTo,
+      localPlayerId,
       isSpectator,
       gameMode,
     ],

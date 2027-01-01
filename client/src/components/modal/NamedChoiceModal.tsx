@@ -5,17 +5,19 @@ import { motion } from "framer-motion";
 
 import { CardTextboxPreview } from "./CardTextboxPreview.tsx";
 import { ChoiceOverlay, ConfirmButton } from "./ChoiceOverlay.tsx";
+import { NumberEntry } from "./NumberEntry.tsx";
 import { useGameDispatch } from "../../hooks/useGameDispatch.ts";
 import { useGameStore } from "../../stores/gameStore.ts";
 import { useSeatColor } from "../../hooks/useSeatColor.ts";
 import { usePlayerId } from "../../hooks/usePlayerId.ts";
 import { usePlayerAvatarImage } from "../../hooks/usePlayerAvatarImage.ts";
 import { getCardNames } from "../../services/cardNames.ts";
+import { searchNames } from "../../services/cardNameSearch.ts";
 import {
   getPlayerDisplayName,
   useMultiplayerStore,
 } from "../../stores/multiplayerStore.ts";
-import type { FreeEntry, PlayerId, WaitingFor } from "../../adapter/types.ts";
+import type { PlayerId, WaitingFor } from "../../adapter/types.ts";
 
 type OptionChoice = Extract<
   WaitingFor,
@@ -87,6 +89,9 @@ export function SecretAgendaModal({ data }: { data: SecretAgendaChoice["data"] }
 }
 
 export function NamedChoiceModal({ data }: { data: OptionChoice["data"] }) {
+  const { t } = useTranslation("game");
+  const dispatch = useGameDispatch();
+  const promptIdentity = useGameStore((s) => s.gameState?.derived?.waiting_for_identity);
   const typeKey = getChoiceTypeKey(data.choice_type);
   // CR 201.4: the open card-name prompt publishes no options (any card name may
   // be typed). A closed card-name domain (Garth One-Eye) publishes exactly its
@@ -100,66 +105,23 @@ export function NamedChoiceModal({ data }: { data: OptionChoice["data"] }) {
   // choice carries no contract and keeps its grid.
   const freeEntry = "free_entry" in data ? data.free_entry : undefined;
   if (freeEntry?.kind === "Number") {
-    return <NumberEntry contract={freeEntry} />;
-  }
-  return <ButtonGrid data={data} typeKey={typeKey} />;
-}
-
-/** CR 107.1a/b: free-entry numeric prompt, rendered and bounded entirely from
- *  the engine's published contract.
- *
- *  The engine validates the submitted answer authoritatively
- *  (`ChoiceType::accepts_free_entry_answer`) against the same bounds it
- *  published here, so this check can only ever agree with it. Deriving the
- *  bounds locally instead — from the choice type's shape, or from a hard-coded
- *  numeric ceiling — would make the client a second authority, free to reject a
- *  value the engine accepts and to drift when the engine's domain changes. */
-function NumberEntry({ contract }: { contract: FreeEntry }) {
-  const { min, max } = contract;
-  const { t } = useTranslation("game");
-  const dispatch = useGameDispatch();
-  const [value, setValue] = useState(String(min));
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    inputRef.current?.focus();
-    inputRef.current?.select();
-  }, []);
-
-  const parsed = /^\d+$/.test(value.trim()) ? Number(value.trim()) : null;
-  const valid =
-    parsed !== null &&
-    Number.isSafeInteger(parsed) &&
-    parsed >= min &&
-    parsed <= max;
-
-  const confirm = useCallback(() => {
-    if (valid) {
-      dispatch({ type: "ChooseOption", data: { choice: String(parsed) } });
-    }
-  }, [dispatch, parsed, valid]);
-
-  return (
-    <ChoiceOverlay
-      title={t("namedChoice.title.numberRange")}
-      subtitle={t("namedChoice.numberSubtitle", { min })}
-      footer={<ConfirmButton onClick={confirm} disabled={!valid} />}
-    >
-      <input
-        ref={inputRef}
-        type="text"
-        inputMode="numeric"
-        value={value}
-        onChange={(e) => setValue(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" && valid) {
-            e.preventDefault();
-            confirm();
-          }
-        }}
-        className="w-40 rounded-lg border-2 border-gray-600 bg-gray-900/90 px-4 py-3 text-center text-xl text-white outline-none transition focus:border-cyan-400"
+    return (
+      <NumberEntry
+        contract={freeEntry}
+        title={t("namedChoice.title.numberRange")}
+        subtitle={t("namedChoice.numberSubtitle", { min: freeEntry.min })}
+        onSubmit={(value) => dispatch({ type: "ChooseOption", data: { choice: String(value) } })}
       />
-    </ChoiceOverlay>
+    );
+  }
+  const answerSeat = "persist_player" in data ? data.persist_player : undefined;
+  const subjectId = "decision_subject_id" in data ? data.decision_subject_id : undefined;
+  return (
+    <ButtonGrid
+      key={promptIdentity ?? `${typeKey}/${data.player}/${answerSeat}/${subjectId}`}
+      data={data}
+      typeKey={typeKey}
+    />
   );
 }
 
@@ -174,7 +136,7 @@ function CardNameSearch({ title, subtitle, onConfirm }: CardNameSearchProps) {
   const dispatch = useGameDispatch();
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
-  const [allNames, setAllNames] = useState<string[]>([]);
+  const [allNames, setAllNames] = useState<readonly string[]>([]);
   const [highlightIndex, setHighlightIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -188,19 +150,7 @@ function CardNameSearch({ title, subtitle, onConfirm }: CardNameSearchProps) {
 
   const matches = useMemo(() => {
     if (query.length < 2) return [];
-    const lower = query.toLowerCase();
-    const prefix: string[] = [];
-    const substring: string[] = [];
-    for (const name of allNames) {
-      const nameLower = name.toLowerCase();
-      if (nameLower.startsWith(lower)) {
-        prefix.push(name);
-      } else if (nameLower.includes(lower)) {
-        substring.push(name);
-      }
-      if (prefix.length + substring.length >= MAX_RESULTS) break;
-    }
-    return [...prefix, ...substring].slice(0, MAX_RESULTS);
+    return searchNames(allNames, query, MAX_RESULTS);
   }, [query, allNames]);
 
   // Reset highlight when matches change
@@ -355,7 +305,20 @@ function ButtonGrid({ data, typeKey }: { data: OptionChoice["data"]; typeKey: st
     }
   }, [dispatch, selected]);
 
-  const title = t(CHOICE_TYPE_TITLE_KEYS.get(typeKey) ?? "namedChoice.title.fallback");
+  const answerSeat = "persist_player" in data ? data.persist_player : undefined;
+  const ordersPlayers = "purpose" in data && data.purpose === "PerPlayerChoiceOrder";
+  const subtitle = ordersPlayers
+    ? t("zoneOpponentChooser.orderSubtitle")
+    : "substituted_quality" in data && data.substituted_quality
+      ? t("zoneOpponentChooser.substituteSubtitle")
+      : answerSeat != null && answerSeat !== data.player
+        ? t("namedChoice.delegatedSubtitle", {
+            player: getPlayerDisplayName(answerSeat, undefined, "seat"),
+          })
+        : t("namedChoice.buttonSubtitle");
+  const title = ordersPlayers
+    ? t("zoneOpponentChooser.orderTitle")
+    : t(CHOICE_TYPE_TITLE_KEYS.get(typeKey) ?? "namedChoice.title.fallback");
   const isPlayerChoice = typeKey === "Player" || typeKey === "Opponent";
   const showFilter = !isPlayerChoice && data.options.length > FILTERABLE_OPTION_THRESHOLD;
 
@@ -375,11 +338,18 @@ function ButtonGrid({ data, typeKey }: { data: OptionChoice["data"]; typeKey: st
   return (
     <ChoiceOverlay
       title={title}
-      subtitle={t("namedChoice.buttonSubtitle")}
+      subtitle={subtitle}
       widthClassName="w-fit max-w-full"
       maxWidthClassName="max-w-3xl"
       footer={<ConfirmButton onClick={handleConfirm} disabled={selected === null} />}
     >
+      {"prior_quality_choices" in data && !!data.prior_quality_choices?.length && (
+        <ul className="mx-auto mb-4 w-full max-w-sm px-6 text-sm">
+          {data.prior_quality_choices.map(([seat, answer]) => (
+            <li key={seat}>{getPlayerDisplayName(seat, undefined, "seat")} · {answer}</li>
+          ))}
+        </ul>
+      )}
       {subject && (
         <div className="mx-auto mb-4 w-full max-w-sm px-6" data-testid="named-choice-subject">
           <CardTextboxPreview
@@ -417,6 +387,7 @@ function ButtonGrid({ data, typeKey }: { data: OptionChoice["data"]; typeKey: st
               <PlayerOptionButton
                 key={option}
                 option={option}
+                fallback={ordersPlayers ? "seat" : "opponent"}
                 isSelected={isSelected}
                 index={index}
                 onClick={onClick}
@@ -456,11 +427,13 @@ function ButtonGrid({ data, typeKey }: { data: OptionChoice["data"]; typeKey: st
  *  we render presentation here and pass the raw id back on confirm. */
 function PlayerOptionButton({
   option,
+  fallback,
   isSelected,
   index,
   onClick,
 }: {
   option: string;
+  fallback: NonNullable<Parameters<typeof getPlayerDisplayName>[2]>;
   isSelected: boolean;
   index: number;
   onClick: () => void;
@@ -470,7 +443,7 @@ function PlayerOptionButton({
   const seatColor = useSeatColor(playerId);
   const avatarIdentity = useMultiplayerStore((s) => s.playerAvatars.get(playerId) ?? null);
   const avatar = usePlayerAvatarImage(avatarIdentity);
-  const displayName = getPlayerDisplayName(playerId, myId);
+  const displayName = getPlayerDisplayName(playerId, myId, fallback);
   const activeAvatarSrc = avatar.src;
 
   return (
