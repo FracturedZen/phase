@@ -700,6 +700,7 @@ mod tests {
                     without_paying_mana_cost: false,
                     land_enter_tapped: crate::types::zones::EtbTapState::Unspecified,
                     invalidation: None,
+                    grants_look: false,
                     play_window: None,
                 },
                 target,

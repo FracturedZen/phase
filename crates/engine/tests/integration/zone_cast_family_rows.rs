@@ -1369,6 +1369,7 @@ fn an_exile_cast_round_trips_its_rebound_owner() {
                 source_id: None,
                 source_name: None,
                 invalidation: None,
+                grants_look: false,
                 exiled_by_ability_controller: None,
                 mana_spend_permission: None,
                 graveyard_replacement: None,

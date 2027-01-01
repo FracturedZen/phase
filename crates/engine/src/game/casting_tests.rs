@@ -60790,6 +60790,7 @@ fn warped_space_free_exile_pending(
             frequency: CastFrequency::Unlimited,
             source_id: None,
             invalidation: None,
+            grants_look: false,
             source_name: None,
             exiled_by_ability_controller: None,
             mana_spend_permission: None,
