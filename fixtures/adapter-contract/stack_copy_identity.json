@@ -1807,6 +1807,9 @@
             "distinct_colors_spent": 1
           }
         },
+        "steps_started_this_turn": {
+          "PreCombatMain": 1
+        },
         "steps_to_skip": [
           {},
           {}
@@ -3215,6 +3218,9 @@
             "actual_mana_spent": 2,
             "distinct_colors_spent": 1
           }
+        },
+        "steps_started_this_turn": {
+          "PreCombatMain": 1
         },
         "steps_to_skip": [
           {},
