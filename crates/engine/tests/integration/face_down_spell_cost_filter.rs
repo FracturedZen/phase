@@ -339,6 +339,7 @@ fn exile_morph_with_competing_permissions(
     });
     obj.casting_permissions
         .push(CastingPermission::PlayFromExile {
+            graveyard_replacement: None,
             provenance: engine::types::ability::PlayFromExileProvenance::Impulse,
             duration: Duration::UntilEndOfTurn,
             granted_to: P0,
@@ -347,6 +348,7 @@ fn exile_morph_with_competing_permissions(
             source_id: None,
             invalidation: None,
             grants_look: false,
+            source_name: None,
             exiled_by_ability_controller: None,
             mana_spend_permission: None,
             card_filter: None,
@@ -356,6 +358,7 @@ fn exile_morph_with_competing_permissions(
             alt_ability_cost: None,
             without_paying_mana_cost: false,
             land_enter_tapped: EtbTapState::Unspecified,
+            play_window: None,
         });
     (runner, morph)
 }

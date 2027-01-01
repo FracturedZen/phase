@@ -2,6 +2,7 @@ import type {
   AutoPassMode,
   GameState,
   PlayerId,
+  TurnOwner,
   WaitingFor,
 } from "../adapter/types.ts";
 import { waitingPlayer } from "../hooks/usePlayerId.ts";
@@ -60,6 +61,7 @@ export const DECISION_BY_VARIANT: Record<WaitingFor["type"], DecisionId> = {
   MeldPairChoice: "castOrEnter",
   MeldAttackTargetChoice: "targets",
   EntryAttackTargetChoice: "targets",
+  EntryBlockingAttackerChoice: "targets",
   ActivationCostOneOfChoice: "payCost",
   MulliganDecision: "mulligan",
   OpeningHandBottomCards: "bottomCards",
@@ -193,6 +195,7 @@ export const DECISION_BY_VARIANT: Record<WaitingFor["type"], DecisionId> = {
   ChooseGiftRecipient: "choosePlayers",
   ClashCardPlacement: "order",
   PhysicalContest: "contest",
+  AuctionBid: "decide",
   VoteChoice: "voteOrPiles",
   ChooseDungeon: "decide",
   ChooseDungeonRoom: "decide",
@@ -229,7 +232,7 @@ export function waitingActors(waitingFor: WaitingFor | null): PlayerId[] {
 }
 
 /**
- * CR 805.5a + CR 723.5: the semantic decision owners the engine published for a
+ * CR 805.5a + CR 724.5: the semantic decision owners the engine published for a
  * live priority window — every living teammate that still owes the decision,
  * each paired with its authorized actor. Empty when the engine collapsed the
  * list (an individual seat, or a teammate who already passed owes nothing), so
@@ -278,7 +281,7 @@ export interface StateDisplay {
   /**
    * The seat rendered at the bottom of the board (the perspective). Every
    * per-seat question — who pulses, which side the light takes — resolves
-   * against this one value, never against the raw local seat: under CR 723
+   * against this one value, never against the raw local seat: under CR 724
    * turn control they are different players, and mixing the two lights both
    * plates.
    */
@@ -289,6 +292,18 @@ export interface StateDisplay {
   light: { side: LightSide; tone: LightTone };
   autoPass: AutoPassKind;
   spectating: boolean;
+  /**
+   * Whose turn it is, resolved once against the rendered perspective.
+   * `"beforeGame"` is no published turn view: the pregame procedure (CR 103.5,
+   * CR 103.8), or a payload that carries none. `"none"` is a published view with
+   * no owner, a turn whose active player left (CR 800.4j).
+   */
+  turn: "beforeGame" | "none" | "mine" | "theirs";
+  turnTone: "emerald" | "rose" | "neutral";
+  /** CR 805.4a: the engine-published turn owner, or `null` when none is published. */
+  turnOwner: TurnOwner | null;
+  /** Every seat the engine says shares the turn; a singleton when individual. */
+  turnSeats: PlayerId[];
   /**
    * The seat whose ordinary priority window the shared pause measures, or
    * `null` when the pending prompt is not such a window. Independent of how
@@ -309,7 +324,7 @@ export interface StateDisplay {
   /**
    * True when this client may answer the prompt AND the prompt names this
    * seat: the bottom seat is the one acting. A named seat the engine gave no
-   * submission to (a controlled player, CR 723.5) is not.
+   * submission to (a controlled player, CR 724.5) is not.
    */
   mine: boolean;
 }
@@ -321,6 +336,20 @@ export interface StateDisplayInput {
   perspective: PlayerId;
   canActLocal: boolean;
   autoPass: AutoPassMode | null | undefined;
+  /**
+   * The object the engine published a reaction-aware Pass turn as held for
+   * (`ViewerInteraction.passTurnResponseTo`), or null/absent. A held request is
+   * a live priority window the player decides, so it is not narrated as
+   * automation: the engine has already declined to pass this window.
+   */
+  passTurnResponseTo?: number | null;
+  /**
+   * The seat this client submits for (`usePlayerId()`), which differs from
+   * `perspective` under turn control: the controller renders the controlled
+   * seat at the bottom. Used only to recognise a published binding it is the
+   * authorized actor for (CR 724.5 + CR 805.5b).
+   */
+  actingSeat?: PlayerId;
   spectating: boolean;
 }
 
@@ -340,9 +369,22 @@ export function stateDisplayFor({
   perspective,
   canActLocal,
   autoPass,
+  passTurnResponseTo = null,
+  actingSeat,
   spectating,
 }: StateDisplayInput): StateDisplay {
-  const autoKind = spectating ? "none" : autoPassKind(autoPass);
+  // A Pass turn held for a response is an ordinary priority window for the
+  // viewer: the light, the pause and the action button all read it as such, so
+  // none of them disagrees with the actionable priority row. The engine
+  // publishes the reason to the viewer who decides the held window, so it does
+  // not matter which request the viewer's OWN seat carries: a controller keeps
+  // its own "my next turn" request while it decides a controlled seat's hold.
+  const passTurnHeld = !spectating
+    && passTurnResponseTo !== null
+    && canActLocal
+    && waitingFor?.type === "Priority";
+  const autoKind = spectating || passTurnHeld ? "none" : autoPassKind(autoPass);
+  const turnDisplay = turnDisplayFor(gameState, perspective, spectating);
   // The engine's published bindings name every unpassed owner on a shared-team
   // priority window; `waitingFor` names only the parked representative. Prefer
   // the live authority whenever it published one.
@@ -360,7 +402,7 @@ export function stateDisplayFor({
   // excludes every owner who already passed. Only the legacy/collapsed path
   // needs the local-authority fallback below.
   const bindingsAuthoritative = publishedActors.length > 0;
-  // CR 723.5: a named seat's decision is someone else's to submit only when the
+  // CR 724.5: a named seat's decision is someone else's to submit only when the
   // engine published ONE authorized submitter for it. A team window (CR 805.5a)
   // authorizes every teammate, so with several submitters it publishes none and
   // the named seat stays the actor; when one player controls the whole team,
@@ -379,15 +421,25 @@ export function stateDisplayFor({
     actors = [perspective];
   }
   // The seat is named by the prompt AND this client may submit for it. A named
-  // seat without a submission (the controlled player under CR 723.5) is only
+  // seat without a submission (the controlled player under CR 724.5) is only
   // waited on, so it never reads as the local action cue.
   // The opening-hand prompts publish their own roster of undecided seats, which
   // is the engine's answer for them: no single named seat exists for
   // `canActLocal` to compare against.
   const rosterPrompt = waitingFor?.type === "MulliganDecision"
     || waitingFor?.type === "OpeningHandBottomCards";
-  const localIsActor = !spectating && actors.includes(perspective)
-    && (canActLocal || rosterPrompt);
+  // CR 724.5 + CR 805.5b: the controller of a team decides for owners that are
+  // not the seat it renders. Once the engine names the authorized actors and
+  // this client knows which seat acts for it, those bindings alone decide.
+  const bindingDecides = bindingsAuthoritative && actingSeat !== undefined
+    && waitingFor?.type === "Priority";
+  const localIsActor = !spectating && (
+    bindingDecides
+      ? (gameState?.derived?.priority_decision_bindings ?? []).some(
+        (binding) => binding.authorized_actor === actingSeat,
+      )
+      : actors.includes(perspective) && (canActLocal || rosterPrompt)
+  );
   const mine = localIsActor;
   const pending = waitingFor != null && waitingFor.type !== "GameOver"
     && waitingFor.type !== "ResolveAllReady"
@@ -442,6 +494,7 @@ export function stateDisplayFor({
     light,
     autoPass: autoKind,
     spectating,
+    ...turnDisplay,
     // The underlying wait, not the presentation: an armed auto-pass changes
     // `light` but leaves the seat the table is waiting on.
     prioritySeat: priorityWaitSeat(waitingFor),
@@ -449,6 +502,49 @@ export function stateDisplayFor({
     priorityPauseLit: true,
     mine,
   };
+}
+
+type TurnDisplay = Pick<StateDisplay, "turn" | "turnTone" | "turnOwner" | "turnSeats">;
+
+/**
+ * Whose turn it is, from the engine's published `derived.turn` (CR 805.4a) and
+ * the rendered perspective. With no view, or a view with no owner, no seat is
+ * marked: the client never names a turn from `active_player`.
+ */
+export function turnDisplayFor(
+  gameState: GameState | null,
+  perspective: PlayerId,
+  spectating: boolean,
+): TurnDisplay {
+  const view = gameState?.derived?.turn;
+  const turnOwner = view?.owner ?? null;
+  if (turnOwner === null) {
+    return { turn: view ? "none" : "beforeGame", turnTone: "neutral", turnOwner, turnSeats: [] };
+  }
+  const turnSeats = turnOwner.type === "Team" ? turnOwner.data : [turnOwner.data];
+  const mine = !spectating && turnSeats.includes(perspective);
+  return {
+    turn: mine ? "mine" : "theirs",
+    turnTone: mine ? "emerald" : "rose",
+    turnOwner,
+    turnSeats,
+  };
+}
+
+/**
+ * The turn mark one seat's plate carries, or `null` when the seat does not own
+ * the turn. CR 805.4a: every seat of a shared turn carries it (both teammates),
+ * and a teammate's turn reads emerald like the viewer's own; an opponent's is
+ * rose. A spectator has no side, so the bottom seat is emerald and every other
+ * seat rose.
+ */
+export function seatTurnTone(
+  display: Pick<StateDisplay, "turn" | "turnSeats" | "spectating" | "perspective">,
+  seat: PlayerId,
+): "emerald" | "rose" | null {
+  if (!display.turnSeats.includes(seat)) return null;
+  if (display.spectating) return seat === display.perspective ? "emerald" : "rose";
+  return display.turn === "mine" ? "emerald" : "rose";
 }
 
 /**

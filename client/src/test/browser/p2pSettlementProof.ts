@@ -1,18 +1,40 @@
-import { createElement } from "react";
+import { createElement, type ComponentType } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { BrowserRouter, Route, Routes, useNavigate } from "react-router";
 import "../../i18n";
+import "../../index.css";
 import { P2PGuestAdapter, P2PHostAdapter } from "../../adapter/p2p-adapter";
-import { persistedGameStateView, type GameAction, type GameEvent, type PhaseStop, type SubmitResult } from "../../adapter/types";
-import { getSharedAdapter, type WasmAdapter } from "../../adapter/wasm-adapter";
+import { persistedGameStateView, type GameAction, type GameEvent, type PersistedGameState, type PhaseStop, type SubmitResult } from "../../adapter/types";
+import { createHostSessionOwner, getHostAdapter, getSharedAdapter, WasmAdapter } from "../../adapter/wasm-adapter";
+import type { AcceptedLimitedRegistrations } from "../../adapter/engine-worker-client";
+import type { GameState } from "../../adapter/types";
 import { formatMetadata } from "../../data/formatRegistry";
 import { FakeDataConnection } from "../../network/__tests__/fakeDataConnection";
 import type { PeerSession } from "../../network/peer";
 import { decodeWireMessage, type P2PMessage } from "../../network/protocol";
 import type { TransportConnection, TransportPeer } from "../../network/transport";
+import { installPeerTransportSelector } from "../../network/transport";
+import { useMultiplayerDraftStore, type DraftSessionOpenOutcome } from "../../stores/multiplayerDraftStore";
+import type { PoolInput } from "../../adapter/draft-adapter";
+import { TURN_CREDENTIALS_URL } from "../../network/connection";
+import { getPlayerId } from "../../hooks/usePlayerId";
+import { dispatchActionWithOutcome } from "../../game/dispatch";
+import { PlayerHand } from "../../components/hand/PlayerHand";
+import { CardFoilClockProvider } from "../../components/animation/cardVfx/CardFoilOverlay";
+import { AppShell } from "../../components/chrome/AppShell";
+import {
+  ACTIVE_DECK_KEY, GAME_CHECKPOINTS_PREFIX, GAME_KEY_PREFIX, STORAGE_KEY_PREFIX,
+  loadActiveDeck, loadSavedDeckFormat,
+} from "../../constants/storage";
+import { GamePage } from "../../pages/GamePage";
+import { GameSetupPage } from "../../pages/GameSetupPage";
+import { MenuPage } from "../../pages/MenuPage";
 import { loadP2PTerminalResult, p2pFinalStateCommitment, type P2PTerminalResult } from "../../services/p2pTerminalResult";
 import { GameProvider } from "../../providers/GameProvider";
-import { loadCheckpoints, loadGame, saveCheckpoints, saveResumableGameStrict } from "../../services/gamePersistence";
-import { useGameStore } from "../../stores/gameStore";
+import {
+  loadCheckpoints, loadGame, loadGameStrict, saveCheckpoints, saveResumableGameStrict,
+} from "../../services/gamePersistence";
+import { loadActiveGame, useGameStore } from "../../stores/gameStore";
 import { usePreferencesStore } from "../../stores/preferencesStore";
 
 interface Gate {
@@ -118,6 +140,51 @@ class BinaryConnection extends FakeDataConnection {
   }
 }
 
+async function draftWorkerInitializersKeepTheSelectedFinish(): Promise<void> {
+  const rats = "Typhoid Rats";
+  const main_deck = [rats, ...Array<string>(39).fill("Forest")];
+  const registration: AcceptedLimitedRegistrations = [{
+    main_slots: [
+      { kind: "physical", name: rats, printing: {
+        set_code: "isd", collector_number: "120", finish: { foil: "standard" },
+      } },
+      ...Array.from({ length: 39 }, () => ({ kind: "virtual" as const })),
+    ],
+    sideboard: [{ name: rats, printing: { set_code: "isd", collector_number: "120", finish: "nonfoil" } }],
+  }, null];
+  const payload = {
+    player: { main_deck, sideboard: [rats] },
+    opponent: { main_deck: Array<string>(40).fill("Forest") },
+  };
+  const config = formatMetadata("Limited")!.default_config;
+  for (const host of [false, true]) {
+    const wasm = new WasmAdapter();
+    try {
+      await wasm.initialize();
+      requirePremise(wasm.getEngineClient(), "draft proof is using the real worker");
+      if (host) {
+        await wasm.initializeMultiplayerHostGame(payload, config, 2, undefined, 0, undefined, undefined, registration);
+      } else {
+        await wasm.initializeGame(payload, config, 2, undefined, 0, undefined, registration);
+      }
+      const { state } = JSON.parse(await wasm.exportPersistenceState()) as { state: GameState };
+      const copies = Object.values(state.objects).filter((object) =>
+        object.owner === 0 && object.name === rats && (object.zone === "Library" || object.zone === "Hand"));
+      requirePremise(copies.length === 1, "the selected Rat is in the live starting deck");
+      const printing = copies[0].printing;
+      requirePremise(
+        printing?.set_code === "isd" && printing.collector_number === "120"
+          && typeof printing.resolved_finish === "object" && printing.resolved_finish.foil === "standard",
+        `the ${host ? "host" : "local"} worker retains the selected Rat's printing and foil finish`,
+      );
+    } finally {
+      wasm.dispose();
+    }
+  }
+}
+
+Reflect.set(globalThis, "draftWorkerInitializersKeepTheSelectedFinish", draftWorkerInitializersKeepTheSelectedFinish);
+
 const channel = new BinaryConnection();
 const peer = { id: "settlement-proof", destroy() {} } as unknown as TransportPeer;
 const deck = { player: { main_deck: Array<string>(40).fill("Mountain"), sideboard: [] } };
@@ -152,11 +219,384 @@ type GuestPreferencePoint = "guest-queued-preference" | "guest-queued-preference
 type HostExitPoint = "completion-ack-host-exit" | "completion-ack-host-exit-before-ack" | "completion-ack-host-terminate" | "completion-ack-host-exit-timeout"
   | "completion-ack-host-terminate-timeout" | "completion-ack-host-exit-local-restore" | "completion-ack-host-exit-local-busy";
 
-/** A valid, distinct local game saved by the real worker before it hosts P2P.
- * Mount the production provider at that game's existing URL, not a replacement
- * restore/clear implementation. Full control prevents automatic local passes. */
-async function prepareLocalSave(wasm: WasmAdapter) {
-  requirePremise(wasm === getSharedAdapter(), "the memory-constrained host uses the local singleton");
+const localSaveGameId = "settlement-local-save";
+const localResumeProofDeckName = "Local Resume Proof Deck";
+const localResumeProofFormat = "Standard";
+
+interface LocalResumeProofState {
+  gameId: string | null;
+  life: number | undefined;
+  newGames: number;
+  boardPublished: boolean;
+  historyLength: number;
+  turnCheckpoints: number;
+}
+
+let localResumeProofRoot: Root | null = null;
+let localResumeTargetUrl: string | null = null;
+function unmountLocalResumeProof(): void {
+  localResumeProofRoot?.unmount();
+  localResumeProofRoot = null;
+}
+
+/** Home stand-in. A refused local save is retried by reopening its URL, or by
+ *  Home once it offers Resume. */
+function ResumeHome() {
+  const navigate = useNavigate();
+  return createElement("div", null,
+    createElement("h1", null, "Home"),
+    createElement("button", {
+      type: "button",
+      onClick: () => {
+        if (localResumeTargetUrl) navigate(localResumeTargetUrl);
+      },
+    }, "Resume saved game"),
+  );
+}
+
+function installLaunchableLocalDeck(): void {
+  localStorage.setItem(STORAGE_KEY_PREFIX + localResumeProofDeckName, JSON.stringify({
+    main: [{ name: "Mountain", count: 60 }], sideboard: [], format: localResumeProofFormat,
+  }));
+  localStorage.setItem(ACTIVE_DECK_KEY, localResumeProofDeckName);
+  const deck = loadActiveDeck();
+  requirePremise(deck?.main.length === 1 && deck.main[0]?.name === "Mountain" && deck.main[0]?.count === 60,
+    "the active local deck loads through product storage");
+  requirePremise(loadSavedDeckFormat(localResumeProofDeckName) === localResumeProofFormat,
+    "the active local deck carries the direct setup format");
+}
+
+const newGameCounters = new WeakMap<WasmAdapter, { count: number }>();
+function newGameCounter(wasm: WasmAdapter) {
+  const existing = newGameCounters.get(wasm);
+  if (existing) return existing;
+  const counter = { count: 0 };
+  newGameCounters.set(wasm, counter);
+  const initialize = wasm.initializeGame.bind(wasm);
+  wasm.initializeGame = (...args) => {
+    counter.count += 1;
+    return initialize(...args);
+  };
+  return counter;
+}
+
+function mountLocalResumeProof(wasm: WasmAdapter, home: ComponentType = ResumeHome) {
+  const counter = newGameCounter(wasm);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  localResumeProofRoot = root;
+  root.render(createElement(BrowserRouter, { useTransitions: false },
+    createElement(CardFoilClockProvider, null,
+      createElement(Routes, null,
+        createElement(Route, { element: createElement(AppShell) },
+          createElement(Route, { path: "/setup", element: createElement(GameSetupPage) }),
+          createElement(Route, { path: "/", element: createElement(home) }),
+        ),
+        createElement(Route, { path: "/game/:id", element: createElement(GamePage) }),
+      ),
+    ),
+  ));
+
+  const inspect = (): LocalResumeProofState => {
+    const state = useGameStore.getState();
+    return {
+      gameId: state.gameId,
+      life: state.gameState?.players[0].life,
+      newGames: counter.count,
+      boardPublished: state.gameState !== null,
+      historyLength: state.stateHistory.length,
+      turnCheckpoints: state.turnCheckpoints.length,
+    };
+  };
+  Reflect.set(globalThis, "inspectLocalResumeProof", inspect);
+  return inspect;
+}
+
+Reflect.set(globalThis, "openLocalResumeProof", async (
+  failure: "engine" | "storage" | "card-data" | "continuation",
+  invalidAbilityKey: string,
+) => {
+  let wasm = getSharedAdapter();
+  const gameId = localSaveGameId;
+  const { saved, checkpoints } = failure === "continuation"
+    ? await seedContinuationRefusalSave(wasm, gameId)
+    : await seedLocalSave(wasm);
+  if (failure === "card-data") {
+    wasm.dispose();
+    wasm = getSharedAdapter();
+    usePreferencesStore.getState().setLanguage("ja");
+  }
+  if (failure === "storage" || failure === "continuation") installLaunchableLocalDeck();
+  const otherGameId = "other-local-save";
+  await saveResumableGameStrict(otherGameId, checkpoints[0]);
+  usePreferencesStore.setState(failure === "continuation"
+    ? { priorityPassingMode: "Standard", phaseStops: [] }
+    : { priorityPassingMode: "FullControl" });
+
+  let expectedSave = saved;
+  const read = IDBObjectStore.prototype.get;
+  Reflect.set(globalThis, "restoreLocalResumeReads", () => { IDBObjectStore.prototype.get = read; });
+  const failReads = () => {
+    IDBObjectStore.prototype.get = function (this: IDBObjectStore, key) {
+      if (key === GAME_KEY_PREFIX + gameId) throw new Error("Saved game temporarily unavailable");
+      return read.call(this, key);
+    };
+  };
+  Reflect.set(globalThis, "failLocalResumeReads", failReads);
+  if (failure === "engine") {
+    expectedSave = structuredClone(saved);
+    Reflect.set(persistedGameStateView(expectedSave), "activated_abilities_this_turn", { [invalidAbilityKey]: 1 });
+    await saveResumableGameStrict(gameId, expectedSave);
+  } else if (failure === "storage") {
+    failReads();
+  }
+
+  const gameUrl = failure === "continuation"
+    ? `/game/${gameId}?mode=local&format=${localResumeProofFormat}`
+    : `/game/${gameId}?mode=local`;
+  localResumeTargetUrl = gameUrl;
+  history.replaceState(null, "", "/");
+  const inspect = mountLocalResumeProof(wasm);
+  Reflect.set(globalThis, "retainedLocalResumeProof", async () => {
+    const failedRead = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = read;
+    try {
+      return {
+        save: JSON.stringify(await loadGameStrict(gameId)) === JSON.stringify(expectedSave),
+        checkpoints: JSON.stringify(await loadCheckpoints(gameId)) === JSON.stringify(checkpoints),
+        otherSave: JSON.stringify(await loadGameStrict(otherGameId)) === JSON.stringify(checkpoints[0]),
+        ...inspect(),
+      };
+    } finally {
+      IDBObjectStore.prototype.get = failedRead;
+    }
+  });
+});
+
+Reflect.set(globalThis, "openHomeImportProof", async () => {
+  const wasm = getSharedAdapter();
+  const { saved } = await seedLocalSave(wasm);
+  await wasm.resetGameState();
+  installLaunchableLocalDeck();
+  const read = IDBObjectStore.prototype.get;
+  // The write succeeds on Home; only the game route's read of it fails.
+  IDBObjectStore.prototype.get = function (this: IDBObjectStore, key) {
+    if (typeof key === "string" && key.startsWith(GAME_KEY_PREFIX) && location.pathname !== "/") {
+      throw new Error("Saved game temporarily unavailable");
+    }
+    return read.call(this, key);
+  };
+  history.replaceState(null, "", "/");
+  mountLocalResumeProof(wasm, MenuPage);
+  Reflect.set(globalThis, "importedSaveSurvives", async () => {
+    IDBObjectStore.prototype.get = read;
+    const id = loadActiveGame()?.id;
+    return id !== undefined && JSON.stringify(await loadGameStrict(id)) === JSON.stringify(saved);
+  });
+  return JSON.stringify(saved);
+});
+
+function hostFormatConfig() {
+  return { ...formatMetadata("Limited")!.default_config, allow_debug_actions: true };
+}
+
+async function cleanHostPersistence(): Promise<PersistedGameState> {
+  const seed = new WasmAdapter();
+  try {
+    await seed.initialize();
+    await seed.initializeMultiplayerHostGame(
+      { player: deck.player, opponent: deck.player }, hostFormatConfig(), 2, undefined, 0,
+    );
+    return JSON.parse(await seed.exportPersistenceState()) as PersistedGameState;
+  } finally {
+    seed.dispose();
+  }
+}
+
+interface ContinuationHostReport {
+  kind: "start" | "resume";
+  sharedAdapter: boolean;
+  sharedWorker: boolean;
+  installed: boolean;
+  waitingFor: string;
+  error: string;
+}
+
+/** Start or resume a P2P host through the shared worker the refused local
+ *  resume left installed. Failures are returned for the spec to assert on. */
+async function hostAfterContinuationRefusal(kind: "start" | "resume"): Promise<ContinuationHostReport> {
+  const hostAdapter = getHostAdapter();
+  const shared = getSharedAdapter();
+  const report: ContinuationHostReport = {
+    kind,
+    sharedAdapter: hostAdapter === shared,
+    sharedWorker: shared.getEngineClient() !== null,
+    installed: false,
+    waitingFor: "",
+    error: "",
+  };
+  const owner = createHostSessionOwner();
+  let claimed = false;
+  try {
+    if (kind === "start") {
+      await hostAdapter.initializeMultiplayerHostGame(
+        { player: deck.player, opponent: deck.player }, hostFormatConfig(), 2, undefined, 0, owner,
+      );
+    } else {
+      const saved = await cleanHostPersistence();
+      await hostAdapter.resumeMultiplayerHostState(saved, owner);
+    }
+    claimed = true;
+    report.installed = true;
+    report.waitingFor = (await hostAdapter.getState()).waiting_for.type;
+  } catch (error) {
+    report.error = error instanceof Error ? error.message : String(error);
+  } finally {
+    if (claimed) {
+      try {
+        await hostAdapter.releaseHostSession(true, owner);
+      } catch {
+        // Teardown is not the subject; the install assertion above is.
+      }
+    }
+  }
+  return report;
+}
+
+Reflect.set(globalThis, "startHostAfterContinuationRefusal", () => hostAfterContinuationRefusal("start"));
+Reflect.set(globalThis, "resumeHostAfterContinuationRefusal", () => hostAfterContinuationRefusal("resume"));
+
+Reflect.set(globalThis, "openLocalRematchReadProof", async () => {
+  unmountLocalResumeProof();
+  await nextTurn();
+  const wasm = getSharedAdapter();
+  installLaunchableLocalDeck();
+  usePreferencesStore.setState({ priorityPassingMode: "FullControl" });
+  const sourceId = "local-rematch-source";
+  const search = `?format=${localResumeProofFormat}&difficulty=Medium&first=play`;
+  requirePremise(!new URLSearchParams(search).has("mode"), "the rematch source is inferred local without a raw mode");
+  history.replaceState(null, "", `/game/${sourceId}${search}`);
+  mountLocalResumeProof(wasm);
+  await until(() => useGameStore.getState().gameId === sourceId && useGameStore.getState().gameState !== null);
+
+  const conceded = await dispatchActionWithOutcome({ type: "Concede", data: { player_id: 1 } }, 1);
+  requirePremise(conceded.status === "applied", `the rematch source ends normally (${conceded.status})`);
+  const rematchButton = () => Array.from(document.querySelectorAll("button"))
+    .find((button) => button.textContent?.trim() === "Rematch");
+  await until(() => Boolean(rematchButton()));
+  const button = rematchButton();
+  requirePremise(button, "the local game-over screen offers Rematch");
+
+  const read = IDBObjectStore.prototype.get;
+  let gameReads = 0;
+  let checkpointReads = 0;
+  const faultingRead = function (this: IDBObjectStore, key: IDBValidKey | IDBKeyRange) {
+    if (typeof key === "string") {
+      if (key.startsWith(GAME_KEY_PREFIX)) {
+        gameReads += 1;
+        throw new Error("Saved game temporarily unavailable");
+      }
+      if (key.startsWith(GAME_CHECKPOINTS_PREFIX)) {
+        checkpointReads += 1;
+        throw new Error("Checkpoint history temporarily unavailable");
+      }
+    }
+    return read.call(this, key);
+  };
+  IDBObjectStore.prototype.get = faultingRead;
+  const gamesBeforeRematch = newGameCounters.get(wasm)?.count ?? 0;
+  button.click();
+  await until(() => {
+    const state = useGameStore.getState();
+    return (state.gameId !== null && state.gameId !== sourceId && state.gameState !== null) ||
+      location.pathname === "/setup";
+  });
+  const rematchState = useGameStore.getState();
+  const rematchId = location.pathname === "/setup" ? null : rematchState.gameId;
+  const historyState = history.state as { usr?: { freshAiGameId?: string } } | null;
+  const report = {
+    rematchId,
+    rematchUrl: location.pathname + location.search,
+    rematchNewGames: (newGameCounters.get(wasm)?.count ?? 0) - gamesBeforeRematch,
+    rematchGameReads: gameReads,
+    rematchCheckpointReads: checkpointReads,
+    rematchRefused: location.pathname === "/setup",
+    rematchMarker: historyState?.usr?.freshAiGameId ?? null,
+    rematchSearchHasMode: new URLSearchParams(location.search).has("mode"),
+    rematchLife: rematchId ? rematchState.gameState?.players[0].life ?? null : null,
+  };
+  if (!rematchId || report.rematchRefused) return report;
+
+  Reflect.set(globalThis, "revisitLocalRematchProof", async () => {
+    IDBObjectStore.prototype.get = read;
+    await nextTurn();
+    const saved = JSON.parse(await wasm.exportPersistenceState());
+    await saveResumableGameStrict(rematchId, saved);
+    await saveCheckpoints(rematchId, [JSON.parse(JSON.stringify(saved))]);
+    const markerBeforeUnmount = (history.state as { usr?: { freshAiGameId?: string } } | null)?.usr?.freshAiGameId;
+    const urlBeforeUnmount = location.pathname + location.search;
+    unmountLocalResumeProof();
+    await nextTurn();
+    requirePremise(location.pathname + location.search === urlBeforeUnmount,
+      "unmount leaves the rematch URL untouched");
+    const expectedSaveJson = JSON.stringify(await loadGameStrict(rematchId));
+    const expectedCheckpointsJson = JSON.stringify(await loadCheckpoints(rematchId));
+    requirePremise(expectedSaveJson !== "null" && expectedCheckpointsJson !== "[]",
+      "the rematch save and checkpoint are stored before the revisit");
+    const markerAtRevisit = (history.state as { usr?: { freshAiGameId?: string } } | null)?.usr?.freshAiGameId;
+    let revisitGameReads = 0;
+    let revisitCheckpointReads = 0;
+    const revisitFault = function (this: IDBObjectStore, key: IDBValidKey | IDBKeyRange) {
+      if (typeof key === "string") {
+        if (key.startsWith(GAME_KEY_PREFIX)) {
+          revisitGameReads += 1;
+          throw new Error("Saved game temporarily unavailable");
+        }
+        if (key.startsWith(GAME_CHECKPOINTS_PREFIX)) {
+          revisitCheckpointReads += 1;
+          throw new Error("Checkpoint history temporarily unavailable");
+        }
+      }
+      return read.call(this, key);
+    };
+    IDBObjectStore.prototype.get = revisitFault;
+    const gamesBeforeRevisit = newGameCounters.get(wasm)?.count ?? 0;
+    mountLocalResumeProof(wasm);
+    await until(() => location.pathname === "/setup" ||
+      (useGameStore.getState().gameId === rematchId && useGameStore.getState().gameState !== null));
+    const revisitState = useGameStore.getState();
+    const revisitHistoryState = history.state as { usr?: { setupError?: string } } | null;
+    const revisitReport = {
+      revisitMarker: markerAtRevisit,
+      markerBeforeUnmount,
+      revisitGameReads,
+      revisitCheckpointReads,
+      revisitRefused: location.pathname === "/setup",
+      revisitNewGames: (newGameCounters.get(wasm)?.count ?? 0) - gamesBeforeRevisit,
+      revisitGameId: revisitState.gameId,
+      revisitLife: revisitState.gameState?.players[0].life ?? null,
+      revisitBoardPublished: revisitState.gameState !== null,
+      revisitTurnCheckpoints: revisitState.turnCheckpoints.length,
+      revisitHistoryLength: revisitState.stateHistory.length,
+      revisitSetupPath: location.pathname,
+      revisitSetupError: revisitHistoryState?.usr?.setupError ?? null,
+      revisitSaveUnchanged: false,
+      revisitCheckpointsUnchanged: false,
+    };
+    IDBObjectStore.prototype.get = read;
+    try {
+      revisitReport.revisitSaveUnchanged = JSON.stringify(await loadGameStrict(rematchId)) === expectedSaveJson;
+      revisitReport.revisitCheckpointsUnchanged = JSON.stringify(await loadCheckpoints(rematchId)) === expectedCheckpointsJson;
+    } finally {
+      IDBObjectStore.prototype.get = revisitFault;
+    }
+    return revisitReport;
+  });
+  return report;
+});
+
+async function initializeLocalDebugGame(wasm: WasmAdapter) {
   await wasm.initialize();
   const worker = wasm.getEngineClient();
   requirePremise(worker, "the shared-worker path is active, not main-thread fallback");
@@ -175,21 +615,77 @@ async function prepareLocalSave(wasm: WasmAdapter) {
     } else throw new Error(`Unexpected local opening decision: ${waiting.type}`);
   }
   requirePremise((await wasm.getState()).waiting_for.type === "Priority", "the local save is a live priority decision");
+  return worker;
+}
+
+async function seedLocalSave(wasm: WasmAdapter) {
+  const gameId = localSaveGameId;
+  const worker = await initializeLocalDebugGame(wasm);
   const checkpoint = JSON.parse(await wasm.exportPersistenceState());
   await wasm.submitAction({ type: "Debug", data: { type: "SetLife", data: { player_id: 0, life: 17 } } }, 0);
   const saved = JSON.parse(await wasm.exportPersistenceState());
-  const gameId = "settlement-local-save";
   await saveResumableGameStrict(gameId, saved);
   await saveCheckpoints(gameId, [checkpoint]);
   const checkpoints = await loadCheckpoints(gameId);
   requirePremise(checkpoints.length === 1 && await loadGame(gameId), "save and undo checkpoint exist in IndexedDB before hosting");
   await wasm.resetGameState();
+  return { saved, checkpoints, worker };
+}
+
+async function seedContinuationRefusalSave(wasm: WasmAdapter, gameId: string) {
+  const worker = await initializeLocalDebugGame(wasm);
+  await wasm.submitAction({ type: "SetPriorityPassingMode", data: { mode: "FullControl" } }, 0);
+  await wasm.submitAction({ type: "Debug", data: { type: "CreateCard", data: {
+    card_name: "Tune the Narrative", owner: 0, zone: "Hand", run_etb: false, nonlegendary: false, creation_kind: "Card", count: 1,
+  } } }, 0);
+  const created = await wasm.getState();
+  const spell = Object.values(created.objects).find((object) =>
+    object.owner === 0 && object.zone === "Hand" && object.name === "Tune the Narrative");
+  requirePremise(spell, "Tune the Narrative is in player 0's hand");
+  await wasm.submitAction({ type: "Debug", data: { type: "AddMana", data: { player_id: 0, mana: ["Blue"] } } }, 0);
+  await wasm.submitAction({ type: "CastSpell", data: { object_id: spell.id, card_id: spell.card_id, targets: [] } }, 0);
+  const cast = await wasm.getState();
+  requirePremise(cast.waiting_for.type === "Priority" && cast.stack.length === 1,
+    `the full-control cast holds one spell on the stack (${cast.waiting_for.type}, ${cast.stack.length})`);
+  await wasm.submitAction({ type: "BeginResolveAll", data: { max_resolutions: 0, scope: { type: "Shared" } } }, 0);
+  const consent = await wasm.getState();
+  const consentWaiting = consent.waiting_for;
+  if (consentWaiting.type !== "ResolveAllConsent") {
+    throw new Error(`Expected shared Resolve All consent, got ${consentWaiting.type}`);
+  }
+  await wasm.submitAction({
+    type: "RespondResolveAllConsent",
+    data: { epoch: consentWaiting.data.epoch, decision: { type: "Grant" } },
+  }, 1);
+  const granted = await wasm.getState();
+  requirePremise(granted.waiting_for.type === "Priority" && granted.stack.length === 1,
+    `the granted shared session stays paused on its stack entry (${granted.waiting_for.type}, ${granted.stack.length})`);
+  const persisted = JSON.parse(await wasm.exportPersistenceState());
+  const checkpoint = JSON.parse(JSON.stringify(persisted));
+  const view = persistedGameStateView(persisted);
+  // Seed the storage boundary directly; the recovery UX must preserve even
+  // a save whose pending printed spell would overflow on continuation.
+  view.players[0].energy = 0xffffffff;
+  Reflect.set(view, "priority_passing_modes", {});
+  await saveResumableGameStrict(gameId, persisted);
+  await saveCheckpoints(gameId, [checkpoint]);
+  const checkpoints = await loadCheckpoints(gameId);
+  requirePremise(checkpoints.length === 1 && await loadGame(gameId),
+    "continuation save and checkpoint exist in IndexedDB");
+  await wasm.resetGameState();
+  return { saved: persisted, checkpoints, worker };
+}
+
+/** A valid, distinct local game saved by the shared worker before it hosts P2P. */
+async function prepareLocalSave(wasm: WasmAdapter) {
+  requirePremise(wasm === getSharedAdapter(), "the memory-constrained host uses the local singleton");
+  const gameId = localSaveGameId;
+  const { checkpoints, worker } = await seedLocalSave(wasm);
   let root: Root | null = null;
   const report = {
     sharedWorker: true,
     status: "pending",
     error: "",
-    resetNotified: false,
     drainOpenAtRestore: false,
     completionAckHeldAtRestore: false,
     resumedLife: null as number | null,
@@ -210,17 +706,19 @@ async function prepareLocalSave(wasm: WasmAdapter) {
         gameId: location.pathname.split("/")[2],
         mode: "local",
         children: createElement("p", null, "Saved local game"),
-        onResumeReset: () => { report.resetNotified = true; },
         onNoDeck: (reason) => {
           report.error = reason ?? "";
-          report.status = report.resetNotified ? "reset" : "refused";
+          report.status = "refused";
+        },
+        onResumeFailed: (reason) => {
+          report.error = reason;
+          report.status = "refused";
         },
       }));
       await until(() => report.status !== "pending" || useGameStore.getState().gameId === gameId);
       if (report.status === "pending") report.status = "resumed";
       const state = useGameStore.getState();
       report.resumedLife = state.gameId === gameId ? state.gameState?.players[0].life ?? null : null;
-      // Let the provider's failure branch enqueue its real clear before reading.
       await nextTurn();
       const retained = await loadGame(gameId);
       report.savedLife = retained ? persistedGameStateView(retained).players[0].life : null;
@@ -1791,3 +2289,251 @@ Reflect.set(globalThis, "runTerminalRecoveryProof", async (shared: boolean) => {
     host.dispose();
   }
 });
+
+/** Separate Playwright contexts relay transport bytes by connection ID. Both
+ * the pod and the room use the same production transport selection seam. */
+function installDraftFoilTransport() {
+  const channels = new Map<string, BinaryConnection>();
+  const peers = new Map<string, (connection: TransportConnection) => Promise<void>>();
+  const register = Reflect.get(globalThis, "registerDraftFoilPeer") as (id: string) => Promise<void>;
+  const dial = Reflect.get(globalThis, "dialDraftFoilPeer") as (
+    host: string, guest: string, channelId: string,
+  ) => Promise<void>;
+  const relay = Reflect.get(globalThis, "relayDraftFoilBytes") as (id: string, bytes: number[]) => Promise<void>;
+
+  function channel(id: string, remote: string) {
+    const connection = new class extends BinaryConnection {
+      private relayQueue = Promise.resolve();
+      override send(bytes: unknown) {
+        requirePremise(this.open && bytes instanceof Uint8Array, "draft and room use open binary peer sessions");
+        this.relayQueue = this.relayQueue.then(() => relay(id, Array.from(bytes)));
+        this.pendingDecodes.push(this.relayQueue);
+      }
+    }(remote);
+    connection.open = false;
+    channels.set(id, connection);
+    return connection;
+  }
+
+  installPeerTransportSelector(() => ({
+    create(requestedId) {
+      const id = requestedId ?? crypto.randomUUID();
+      const listeners = new Map<string, Set<(...args: never[]) => void>>();
+      const transport = {
+        id, destroyed: false, disconnected: false,
+        on(event: string, listener: (...args: never[]) => void) {
+          const handlers = listeners.get(event) ?? new Set();
+          handlers.add(listener);
+          listeners.set(event, handlers);
+          return this;
+        },
+        once(event: string, listener: (...args: never[]) => void) {
+          const once = (...args: never[]) => {
+            this.off(event, once);
+            listener(...args);
+          };
+          return this.on(event, once);
+        },
+        off(event: string, listener: (...args: never[]) => void) {
+          listeners.get(event)?.delete(listener);
+          return this;
+        },
+        connect(host: string) {
+          const channelId = crypto.randomUUID();
+          const connection = channel(channelId, host);
+          void dial(host, id, channelId).then(() => connection.simulateOpen(), (error: Error) => {
+            connection.simulateError(error);
+          });
+          return connection;
+        },
+        destroy() {
+          this.destroyed = true;
+          peers.delete(id);
+          for (const listener of listeners.get("close") ?? []) listener();
+        },
+        reconnect() {},
+      };
+      peers.set(id, async (connection) => {
+        await until(() => (listeners.get("connection")?.size ?? 0) > 0);
+        for (const listener of listeners.get("connection") ?? []) listener(connection as never);
+      });
+      void register(id).then(() => {
+        for (const listener of listeners.get("open") ?? []) listener();
+      });
+      return transport as unknown as TransportPeer;
+    },
+  }));
+
+  Reflect.set(globalThis, "acceptDraftFoilDial", async (host: string, guest: string, id: string) => {
+    const accept = peers.get(host);
+    requirePremise(accept, "dial reached a registered pod or announced room");
+    const connection = channel(id, guest);
+    await accept(connection as unknown as TransportConnection);
+    connection.simulateOpen();
+  });
+  Reflect.set(globalThis, "receiveDraftFoilBytes", (id: string, bytes: number[]) => {
+    const connection = channels.get(id);
+    requirePremise(connection, "frame reached its paired transport connection");
+    void connection.simulateData(new Uint8Array(bytes));
+  });
+  return TURN_CREDENTIALS_URL;
+}
+
+const foilProofRat = "Typhoid Rats";
+
+function foilProofPool(kind: "Premier" | "Sealed"): PoolInput {
+  const rat = { name: foilProofRat, set_code: "isd", collector_number: "120", rarity: "common", weight: 1 };
+  return {
+    type: "Set",
+    data: {
+      pools: [{
+        code: "ISD", name: "Innistrad", release_date: null,
+        pack_variants: [{
+          weight: 1,
+          contents: [
+            { slot: "common", count: 1, choices: [{ sheet: "common", weight: 1 }] },
+            { slot: "foil", count: 13, choices: [{ sheet: "foil", weight: 1 }] },
+          ],
+        }],
+        pack_variants_total_weight: 1,
+        sheets: {
+          common: { cards: [rat], total_weight: 1, foil: false, balance_colors: false },
+          foil: { cards: [{ ...rat, foil_finish: { foil: "standard" } }], total_weight: 1, foil: true, balance_colors: false, allow_duplicates: true },
+        },
+        prints: [],
+        basic_lands: [],
+      }],
+      sequence: Array<string>(kind === "Sealed" ? 6 : 3).fill("ISD"),
+    },
+  };
+}
+
+const draft = useMultiplayerDraftStore.getState;
+const foilProofRoomCode = "FDRAF";
+const foilProofPregameAnswers = new Set<"ChooseStartingPlayer" | "MulliganDecision">();
+
+async function openFoilProofDraft(open: () => Promise<DraftSessionOpenOutcome>): Promise<DraftSessionOpenOutcome> {
+  try {
+    return await open();
+  } catch (error) {
+    return { status: "failed", error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+const draftFoilProof = {
+  install: installDraftFoilTransport,
+  host: (kind: "Premier" | "Sealed") => openFoilProofDraft(() => draft().hostDraft({
+    poolInput: foilProofPool(kind), kind, podSize: 4, hostDisplayName: "Coordinator",
+    tournamentFormat: "Swiss", podPolicy: "Casual", persistenceId: "foil-proof",
+    preferredRoomCode: foilProofRoomCode,
+  })),
+  join: (seat: number) => openFoilProofDraft(() => draft().joinDraft({
+    kind: "new", roomCode: foilProofRoomCode, displayName: `Drafter ${seat}`,
+  })),
+  start: () => draft().startDraft(false),
+  pick: async () => {
+    const { view, seatIndex } = draft();
+    if (!view || seatIndex === null || view.seats[seatIndex].pick_status !== "Pending") return;
+    const pack = view.current_pack ?? [];
+    // Take the nonfoil from each opening pack, then the passed foils.
+    const card = pack.find((copy) => typeof copy.printing?.resolved_finish !== "object") ?? pack[0];
+    if (card) await draft().submitPick(card.instance_id);
+  },
+  status: () => {
+    const { view, seatIndex, error, matchPairing } = draft();
+    return {
+      status: view?.status, seat: seatIndex, error,
+      launch: matchPairing && {
+        type: matchPairing.type,
+        localSeat: matchPairing.localSeat,
+        opponentSeat: matchPairing.type === "Bot" ? null : matchPairing.opponentSeat,
+        reserved: matchPairing.type !== "Bot" && !!matchPairing.roomAdmission,
+      },
+    };
+  },
+  submit: async () => {
+    const { view, workspaceState } = draft();
+    requirePremise(view?.deck_submission_open && workspaceState, "the production reducer opened submission");
+    const nonfoil = view.pool.findIndex((copy) => typeof copy.printing?.resolved_finish !== "object");
+    const selected = view.pool.slice(nonfoil + 1)
+      .filter((copy) => typeof copy.printing?.resolved_finish === "object").slice(0, 39);
+    requirePremise(nonfoil >= 0 && selected.length >= 34, "the pool has an earlier nonfoil and enough later foils to force one into the opening hand");
+    const ids = new Set(selected.map((copy) => copy.instance_id));
+    draft().setWorkspaceState({
+      ...workspaceState,
+      placements: Object.fromEntries(view.pool.map((copy, order) => [copy.instance_id, {
+        zone: ids.has(copy.instance_id) ? "deck" : "sideboard", row: 0, column: 0, order,
+      }])),
+    });
+    for (let i = selected.length; i < view.min_deck_size; i++) draft().addBasicLand("Forest");
+    await draft().submitDeck();
+    return selected.length;
+  },
+  enter: async () => {
+    usePreferencesStore.setState({ priorityPassingMode: "FullControl" });
+    const gameId = await draft().startMatch();
+    requirePremise(gameId, draft().error ?? "room attached");
+    const adapter = draft().matchAdapter;
+    if (adapter instanceof P2PHostAdapter) {
+      const { wasm } = adapter as unknown as { wasm: WasmAdapter };
+      requirePremise(wasm.getEngineClient(), "the actual match host is using the engine worker");
+    }
+    const container = document.createElement("div");
+    document.body.append(container);
+    const ready = gate();
+    createRoot(container).render(createElement(GameProvider, {
+      mode: "draft-match", gameId, children: null, onReady: ready.resolve,
+    }));
+    await ready.promise;
+    return gameId;
+  },
+  pregame: async () => {
+    const { waitingFor } = useGameStore.getState();
+    const seat = getPlayerId();
+    let action: Extract<GameAction, { type: "ChooseStartingPlayer" | "MulliganDecision" }>;
+    if (waitingFor?.type === "ChooseStartingPlayer" && waitingFor.data.player === seat) {
+      action = { type: "ChooseStartingPlayer", data: { player: 0 } };
+    } else if (waitingFor?.type === "MulliganDecision"
+      && waitingFor.data.pending.some((entry) => entry.player === seat && entry.phase.type === "Declare")
+      && !waitingFor.data.declared?.some((entry) => entry.player === seat)) {
+      action = { type: "MulliganDecision", data: { choice: { type: "Keep" } } };
+    } else {
+      return;
+    }
+
+    // Each endpoint keeps its first hand. Claim the answer before awaiting
+    // the shared dispatch queue, which also serializes GameProvider preferences.
+    if (foilProofPregameAnswers.has(action.type)) return;
+    foilProofPregameAnswers.add(action.type);
+    const outcome = await dispatchActionWithOutcome(action, seat);
+    if (outcome.status === "refused") throw outcome.error;
+    if (outcome.status === "superseded") {
+      if (outcome.cause === "queue-dropped") {
+        // The queue discarded the action before sending it. Recheck the live
+        // decision on the next poll.
+        foilProofPregameAnswers.delete(action.type);
+        return;
+      }
+      requirePremise(
+        outcome.cause === "stale-commit" || outcome.cause === "later-board" || outcome.cause === "state-withheld",
+        `seat ${seat} did not complete ${action.type} (${outcome.cause})`,
+      );
+    }
+    return action.type;
+  },
+  waiting: () => useGameStore.getState().waitingFor?.type,
+  render: () => {
+    const seat = getPlayerId();
+    const state = useGameStore.getState().gameState;
+    requirePremise(state && (seat === 0 || seat === 1), "the attached game owns this hand");
+    const rat = state.players[seat].hand.map((id) => state.objects[id])
+      .find((object) => object.name === foilProofRat);
+    requirePremise(rat, "the kept hand has a selected Rat");
+    const container = document.createElement("div");
+    document.body.append(container);
+    createRoot(container).render(createElement(PlayerHand));
+    return { seat, objectId: rat.id, printing: rat.printing };
+  },
+};
+
+Reflect.set(globalThis, "draftFoilProof", draftFoilProof);

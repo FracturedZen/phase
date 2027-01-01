@@ -336,6 +336,7 @@ fn fireball_distribution_resume_preserves_elected_exile_permission() {
         .unwrap()
         .casting_permissions = vec![
         CastingPermission::PlayFromExile {
+            graveyard_replacement: None,
             provenance: engine::types::ability::PlayFromExileProvenance::Impulse,
             duration: Duration::Permanent,
             granted_to: P1,
@@ -344,6 +345,7 @@ fn fireball_distribution_resume_preserves_elected_exile_permission() {
             source_id: None,
             invalidation: None,
             grants_look: false,
+            source_name: None,
             exiled_by_ability_controller: None,
             mana_spend_permission: None,
             card_filter: None,
@@ -353,8 +355,10 @@ fn fireball_distribution_resume_preserves_elected_exile_permission() {
             alt_ability_cost: None,
             without_paying_mana_cost: false,
             land_enter_tapped: EtbTapState::Unspecified,
+            play_window: None,
         },
         CastingPermission::PlayFromExile {
+            graveyard_replacement: None,
             provenance: engine::types::ability::PlayFromExileProvenance::Impulse,
             duration: Duration::Permanent,
             granted_to: P0,
@@ -363,6 +367,7 @@ fn fireball_distribution_resume_preserves_elected_exile_permission() {
             source_id: None,
             invalidation: None,
             grants_look: false,
+            source_name: None,
             exiled_by_ability_controller: None,
             mana_spend_permission: Some(ManaSpendPermission::AnyColor),
             card_filter: None,
@@ -372,6 +377,7 @@ fn fireball_distribution_resume_preserves_elected_exile_permission() {
             alt_ability_cost: None,
             without_paying_mana_cost: false,
             land_enter_tapped: EtbTapState::Unspecified,
+            play_window: None,
         },
     ];
 

@@ -132,11 +132,11 @@ vi.mock("../../services/nativeEngine", () => ({
 
 vi.mock("../../services/nativeEngineSocket", () => ({ NativeEngineSocket: class {} }));
 
-// A P2P host reads its pending Full terminal cleanup before building a deck;
-// jsdom has no IndexedDB, so these launches start with none pending.
+// No pending cleanup or save for these fresh launches.
 vi.mock("../../services/gamePersistence", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../services/gamePersistence")>(),
   loadFullTerminalCleanupStrict: vi.fn(async () => null),
+  loadGameStrict: vi.fn(async () => null),
 }));
 
 vi.mock("../../stores/gameStore", () => ({
@@ -144,7 +144,6 @@ vi.mock("../../stores/gameStore", () => ({
   clearGame: vi.fn(),
   clearP2PHostSession: vi.fn(),
   loadActiveGame: vi.fn(() => null),
-  loadGame: vi.fn(async () => null),
   hasLocalInstallation: vi.fn(() => false),
   retireLocalInstallation: vi.fn(),
   loadP2PHostSession: vi.fn(async () => null),
@@ -173,15 +172,14 @@ vi.mock("../../services/deckCompatibility", () => ({
 }));
 // Stands in for `estimate_bracket_for_deck` with no combo table loaded, where the
 // floor comes only from `combo_declaration_floor`: the engine's own
-// `declared_early_combo_raises_tier_above_the_card_derived_floor` pins that half.
+// `declared_combo_raises_tier_to_b4_whatever_its_window`
+// (crates/engine/src/game/bracket_estimate.rs) pins that every intended answer,
+// whatever window a saved deck carries, floors to B4.
 vi.mock("../../services/bracketEstimate", () => ({
-  estimateDeckBracket: vi.fn(async ({ deck }: { deck: { combo_declaration: ComboDeclaration } }) => {
-    const declaration = deck.combo_declaration;
-    const tier = declaration.kind !== "intended"
-      ? "core"
-      : declaration.window === "early_game" ? "optimized" : "upgraded";
-    return { kind: "estimate", estimate: { tier } };
-  }),
+  estimateDeckBracket: vi.fn(async ({ deck }: { deck: { combo_declaration: ComboDeclaration } }) => ({
+    kind: "estimate",
+    estimate: { tier: deck.combo_declaration.kind === "intended" ? "optimized" : "core" },
+  })),
 }));
 vi.mock("../../hooks/useDecks", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../hooks/useDecks")>(),
@@ -222,7 +220,6 @@ vi.mock("../../services/multiplayerSession", () => ({
   loadWsSession: vi.fn(() => null),
   saveWsSession: vi.fn(),
 }));
-vi.mock("../../pwa/updateMarker", () => ({ consumeRecentAutoUpdateMarker: vi.fn() }));
 vi.mock("../../services/quickDraftPersistence", () => ({
   loadDraftRun: vi.fn(),
   inspectActiveQuickDraftLifecycle: vi.fn(),
@@ -235,6 +232,7 @@ import { GameProvider } from "../GameProvider";
 
 const EARLY: ComboDeclaration = { kind: "intended", window: "early_game" };
 const LATE: ComboDeclaration = { kind: "intended", window: "late_game" };
+const INTENDED: ComboDeclaration = { kind: "intended", window: null };
 const NONE_INTENDED: ComboDeclaration = { kind: "none_intended" };
 const UNDECLARED: ComboDeclaration = { kind: "undeclared" };
 
@@ -256,13 +254,17 @@ function seat(deckId: string) {
   return { difficulty: "Medium", deckId };
 }
 
-async function startedDeckList(playerCount: number): Promise<DeckList> {
+async function startedDeckList(
+  playerCount: number,
+  launchAiSeats?: { difficulty: string; deckId: string }[],
+): Promise<DeckList> {
   render(
     <GameProvider
       gameId="saved-declarations"
       mode="ai"
       playerCount={playerCount}
       formatConfig={formatMetadata("Commander")!.default_config}
+      launchAiSeats={launchAiSeats}
     >
       <div />
     </GameProvider>,
@@ -284,37 +286,47 @@ describe("a saved deck's combo declaration reaches its own seat", () => {
   afterEach(cleanup);
 
   it("carries each picked deck's answer to the player and every AI seat", async () => {
-    saveDeck("Human Early", EARLY);
+    saveDeck("Human Plain", UNDECLARED);
     saveDeck("Opponent Late", LATE);
-    saveDeck("Extra Plain", UNDECLARED);
-    saveDeck("Extra Refused", NONE_INTENDED);
+    saveDeck("Extra Early", EARLY);
+    saveDeck("Extra Unstated", INTENDED);
     localStorage.setItem(ACTIVE_DECK_KEY, RANDOM_DECK_SELECTION);
-    // Only the early deck estimates to bracket 4, so the human Random draw is forced.
-    preferences.aiBracketFilter = [OPTIMIZED_BRACKET];
+    // Every intended answer files in bracket 4, so the only bracket 2 deck is the human's: the Random draw is forced.
+    preferences.aiBracketFilter = [CORE_BRACKET];
     preferences.aiSeats = [
       seat("saved:Opponent Late"),
-      seat("saved:Extra Plain"),
-      seat("saved:Extra Refused"),
+      seat("saved:Extra Early"),
+      seat("saved:Extra Unstated"),
     ];
 
     const deckList = await startedDeckList(4);
 
-    expect(deckList.player.main_deck).toEqual(["Human Early Card"]);
-    expect(deckList.player.combo_declaration).toEqual(EARLY);
+    expect(deckList.player.main_deck).toEqual(["Human Plain Card"]);
+    expect(deckList.player.combo_declaration).toEqual(UNDECLARED);
     expect(deckList.opponent.main_deck).toEqual(["Opponent Late Card"]);
     expect(deckList.opponent.combo_declaration).toEqual(LATE);
     expect(deckList.ai_decks.map((deck) => deck.main_deck)).toEqual([
-      ["Extra Plain Card"],
-      ["Extra Refused Card"],
+      ["Extra Early Card"],
+      ["Extra Unstated Card"],
     ]);
     expect(deckList.ai_decks.map((deck) => deck.combo_declaration)).toEqual([
-      UNDECLARED,
-      NONE_INTENDED,
+      EARLY,
+      INTENDED,
     ]);
     // Untagged decks stay undeclared on the wire, so the engine plays each estimate.
     for (const deck of [deckList.player, deckList.opponent, ...deckList.ai_decks]) {
       expect(deck.bracket_tier).toBeNull();
     }
+  });
+
+  it("seats the launch's opponent over the preferences when the game's pointer was not stored", async () => {
+    for (const name of ["Mine", "Launched", "Preferred"]) saveDeck(name, UNDECLARED);
+    localStorage.setItem(ACTIVE_DECK_KEY, "Mine");
+    preferences.aiSeats = [seat("saved:Preferred")];
+
+    const deckList = await startedDeckList(2, [seat("saved:Launched")]);
+
+    expect(deckList.opponent.main_deck).toEqual(["Launched Card"]);
   });
 
   it("binds a saved custom sleeve to the extra AI seat and keeps its hash out of the deck list", async () => {
@@ -337,8 +349,10 @@ describe("a saved deck's combo declaration reaches its own seat", () => {
     ]);
   });
 
-  it("files an early-combo deck in bracket 4, so a bracket 2 pool never draws it", async () => {
+  it("files every intended-combo deck above bracket 2, whatever its saved window", async () => {
     saveDeck("Early Combo", EARLY);
+    saveDeck("Late Combo", LATE);
+    saveDeck("Unstated Combo", INTENDED);
     saveDeck("Fair Deck", UNDECLARED);
     saveDeck("Mine", UNDECLARED);
     localStorage.setItem(ACTIVE_DECK_KEY, "Mine");
@@ -351,20 +365,34 @@ describe("a saved deck's combo declaration reaches its own seat", () => {
     expect(seated).toContainEqual(["Fair Deck Card"]);
     expect(seated).toContainEqual(["Mine Card"]);
     expect(seated).not.toContainEqual(["Early Combo Card"]);
+    expect(seated).not.toContainEqual(["Late Combo Card"]);
+    expect(seated).not.toContainEqual(["Unstated Combo Card"]);
   });
 
-  it("seats the early-combo deck in a bracket 4 pool with the answer that put it there", async () => {
+  it("seats every intended-combo deck in a bracket 4 pool with the answer it was saved with", async () => {
     saveDeck("Early Combo", EARLY);
+    saveDeck("Late Combo", LATE);
+    saveDeck("Unstated Combo", INTENDED);
     saveDeck("Fair Deck", UNDECLARED);
     saveDeck("Mine", NONE_INTENDED);
     localStorage.setItem(ACTIVE_DECK_KEY, "Mine");
     preferences.aiBracketFilter = [OPTIMIZED_BRACKET];
-    preferences.aiSeats = [seat("Random")];
+    preferences.aiSeats = [seat("Random"), seat("Random"), seat("Random")];
 
-    const deckList = await startedDeckList(2);
+    const deckList = await startedDeckList(4);
 
-    expect(deckList.opponent.main_deck).toEqual(["Early Combo Card"]);
-    expect(deckList.opponent.combo_declaration).toEqual(EARLY);
+    const seats = [deckList.opponent, ...deckList.ai_decks];
+    expect(seats.map((deck) => deck.main_deck[0]).sort()).toEqual([
+      "Early Combo Card",
+      "Late Combo Card",
+      "Unstated Combo Card",
+    ]);
+    const saved: Record<string, ComboDeclaration> = {
+      "Early Combo Card": EARLY,
+      "Late Combo Card": LATE,
+      "Unstated Combo Card": INTENDED,
+    };
+    for (const deck of seats) expect(deck.combo_declaration).toEqual(saved[deck.main_deck[0]]);
     // A fixed human deck keeps its own sidecar, whatever the AI drew.
     expect(deckList.player.main_deck).toEqual(["Mine Card"]);
     expect(deckList.player.combo_declaration).toEqual(NONE_INTENDED);

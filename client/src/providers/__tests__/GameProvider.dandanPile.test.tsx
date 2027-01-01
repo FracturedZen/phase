@@ -127,6 +127,8 @@ vi.mock("../../services/nativeEngineSocket", () => ({ NativeEngineSocket: class 
 // jsdom has no IndexedDB, so these launches start with none pending.
 vi.mock("../../services/gamePersistence", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../services/gamePersistence")>(),
+  loadGameStrict: vi.fn(async () => null),
+  loadP2PHostSessionStrict: vi.fn(async () => null),
   loadFullTerminalCleanupStrict: vi.fn(async () => null),
 }));
 
@@ -135,7 +137,6 @@ vi.mock("../../stores/gameStore", () => ({
   clearGame: vi.fn(),
   clearP2PHostSession: vi.fn(),
   loadActiveGame: vi.fn(() => null),
-  loadGame: vi.fn(async () => null),
   hasLocalInstallation: vi.fn(() => false),
   retireLocalInstallation: vi.fn(),
   loadP2PHostSession: vi.fn(async () => null),
@@ -187,7 +188,6 @@ vi.mock("../../services/multiplayerSession", () => ({
   loadWsSession: vi.fn(() => null),
   saveWsSession: vi.fn(),
 }));
-vi.mock("../../pwa/updateMarker", () => ({ consumeRecentAutoUpdateMarker: vi.fn() }));
 vi.mock("../../services/quickDraftPersistence", () => ({
   loadDraftRun: vi.fn(),
   inspectActiveQuickDraftLifecycle: vi.fn(),

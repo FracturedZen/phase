@@ -27,6 +27,7 @@ const WARPED_SPACE_TEXT: &str = "Once each turn, you may pay {0} rather than pay
 
 fn exile_permission() -> CastingPermission {
     CastingPermission::PlayFromExile {
+        graveyard_replacement: None,
         provenance: engine::types::ability::PlayFromExileProvenance::Impulse,
         duration: Duration::UntilEndOfTurn,
         granted_to: P0,
@@ -35,6 +36,7 @@ fn exile_permission() -> CastingPermission {
         source_id: None,
         invalidation: None,
         grants_look: false,
+        source_name: None,
         exiled_by_ability_controller: None,
         mana_spend_permission: None,
         card_filter: None,
@@ -44,6 +46,7 @@ fn exile_permission() -> CastingPermission {
         alt_ability_cost: None,
         without_paying_mana_cost: false,
         land_enter_tapped: EtbTapState::Unspecified,
+        play_window: None,
     }
 }
 

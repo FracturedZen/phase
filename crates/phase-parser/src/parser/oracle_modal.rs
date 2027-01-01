@@ -1416,12 +1416,50 @@ fn modal_relative_player_scope_for_trigger(trigger: &TriggerIr) -> Option<Contro
     }
 }
 
+const MODAL_WEIGHTED_BUDGET_EQUALS: &str = "ModalWeightedBudgetEquals";
+
+/// CR 700.2i: A pawprint modal spell chooses up to a specified total. A printed
+/// "{P} worth of modes equal to" instruction instead requires an exact total,
+/// which the fixed count fallback cannot represent.
+fn report_unsupported_pawprint_budget(header: &ModalHeaderAst, ctx: &mut ParseContext) {
+    use super::oracle_ir::diagnostic::OracleDiagnostic;
+
+    let lower = header.raw.to_lowercase();
+    let prefix = preceded(
+        opt(tag("you may ")),
+        tag::<_, _, OracleError<'_>>("choose {p} worth of modes equal to "),
+    );
+    if preceded(
+        prefix,
+        nom::combinator::verify(rest, |text: &str| !text.trim().is_empty()),
+    )
+    .parse(lower.trim())
+    .is_ok()
+    {
+        ctx.diagnostics.push(OracleDiagnostic::swallowed_clause(
+            MODAL_WEIGHTED_BUDGET_EQUALS,
+            &header.raw,
+            None,
+        ));
+    }
+}
+
 pub(crate) fn lower_oracle_block_ir(
     block: OracleBlockAst,
     card_name: &str,
     host_self_reference: Option<TargetFilter>,
     ctx: &mut ParseContext,
 ) -> OracleBlockIr {
+    match &block {
+        OracleBlockAst::ActivatedModal { header, modes, .. }
+        | OracleBlockAst::Modal { header, modes }
+        | OracleBlockAst::TriggeredModal { header, modes, .. }
+            if pawprint_block_id(modes).is_some() =>
+        {
+            report_unsupported_pawprint_budget(header, ctx);
+        }
+        _ => {}
+    }
     match block {
         OracleBlockAst::ActivatedModal {
             cost_text,
@@ -1750,6 +1788,7 @@ fn parse_modal_mode_irs(
     kind: AbilityKind,
     base_ctx: &mut ParseContext,
 ) -> Vec<ModalModeIr> {
+    let pawprint_block = pawprint_block_id(modes);
     modes
         .iter()
         .map(|mode| {
@@ -1775,15 +1814,18 @@ fn parse_modal_mode_irs(
                     replace_characteristic_only_mode_effect(&mut ability, effect);
                 }
             }
-            guard_unsupported_mode_qualifiers_ir(&mut ability, kind, &mode_ctx);
             base_ctx.diagnostics.extend(mode_ctx.diagnostics);
             // CR 700.2: the selected modes resolve as one chain, so their declared-player groups must not repeat.
             base_ctx.next_declared_player_group = mode_ctx.next_declared_player_group;
-            ModalModeIr {
+            let mut row = ModalModeIr {
                 source_text: mode.source_text.clone(),
                 source_line: mode.source_line,
                 ability: Box::new(ability),
-            }
+            };
+            row.ability.shell.pawprint_row = pawprint_block
+                .zip(row.source_line)
+                .map(|(block, line)| crate::types::ability::PawprintRow { block, line });
+            row
         })
         .collect()
 }
@@ -2349,6 +2391,15 @@ fn build_mode_costs(modes: &[ModeAst]) -> Vec<ManaCost> {
     }
 }
 
+fn pawprint_block_id(modes: &[ModeAst]) -> Option<crate::types::ability::PawprintBlockId> {
+    if !modes.iter().any(|mode| mode.mode_pawprint.is_some()) {
+        return None;
+    }
+    // The physical block collector starts immediately after the header.
+    let header_line = modes.first()?.source_line?.checked_sub(1)?;
+    Some(crate::types::ability::PawprintBlockId(header_line))
+}
+
 fn build_modal_choice(header: &ModalHeaderAst, modes: &[ModeAst]) -> ModalChoice {
     let mode_count = modes.len();
     let mode_pawprints: Vec<u8> = modes.iter().filter_map(|m| m.mode_pawprint).collect();
@@ -2372,6 +2423,18 @@ fn build_modal_choice(header: &ModalHeaderAst, modes: &[ModeAst]) -> ModalChoice
             !mode_pawprints.is_empty(),
         ),
         mode_costs: build_mode_costs(modes),
+        pawprint_block: pawprint_block_id(modes).map(|id| {
+            Box::new(crate::types::ability::PawprintBlock {
+                id,
+                rows: modes
+                    .iter()
+                    .filter_map(|mode| {
+                        mode.source_line
+                            .map(|line| crate::types::ability::PawprintRow { block: id, line })
+                    })
+                    .collect(),
+            })
+        }),
         mode_pawprints,
         entwine_cost: None,
         // CR 700.2e: the player who chooses the mode(s).
@@ -2492,7 +2555,7 @@ fn lower_mode_abilities_with_context(
 ///     CR 700.2 describes. It arrives inline (rather than as its own lines,
 ///     which `collect_mode_asts` handles) whenever a preprocessor has already
 ///     joined the bullet lines into a single body — as the Saga chapter
-///     preprocessor does for a `"{rN} — Choose one —"` chapter (CR 714.2b).
+///     preprocessor does for a `"{rN} — Choose one —"` chapter (CR 715.2b).
 ///   * **`"; or "`-delimited** — `mode one; or mode two`.
 ///
 /// Bullets are tried first because a bulleted body is the printed modal form,
@@ -2563,7 +2626,7 @@ fn split_inline_modal_parts(effect_body: &str) -> Option<(ModalHeaderAst, Vec<Mo
 ///
 /// CR 700.2b: the controller of a modal *triggered* ability chooses the mode(s)
 /// as it is put on the stack. A Saga chapter ability is a triggered ability
-/// (CR 714.2b), so a chapter whose body is `"Choose one — • … • …"` must become
+/// (CR 715.2b), so a chapter whose body is `"Choose one — • … • …"` must become
 /// a real modal ability rather than a sequential chain of every bullet.
 ///
 /// Lowers through the same chokepoints as the trigger modal path
@@ -2636,98 +2699,6 @@ pub(crate) fn try_parse_inline_modal_ir(effect_body: &str, ctx: &ParseContext) -
         modes: parse_modal_mode_irs(None, &modes, AbilityKind::Spell, &mut mode_ctx),
         optionality: header.optionality,
     })
-}
-
-/// Replace a parsed mode ability with `Effect::Unimplemented` when the mode body
-/// contains a filter qualifier that the current parser silently drops, which
-/// would otherwise produce a rules-incorrect (overly-permissive) effect at
-/// resolution time.
-///
-/// CR 700.2 (modal): A mode's effect must faithfully represent the printed
-/// text. If the parser consumes a filter core but discards a restrictive
-/// qualifier (e.g. "with total mana value 4 or less", "that's a creature or
-/// Vehicle"), the resulting effect would execute against a broader class of
-/// objects than the card allows. Marking such modes as Unimplemented is the
-/// rules-safe fallback — the trigger/modal structure is preserved for the
-/// coverage report, but the unsupported mode body does not execute.
-///
-/// The guard is intentionally conservative: it fires only on phrases that the
-/// `parse_target` / `parse_dig_from_among` pipelines do not currently lower
-/// into a typed constraint. When the relevant selection primitives
-/// (e.g. `TotalManaValueAtMost`) or filter extensions (core-type + subtype
-/// disjunction in `that's a X or Y`) are introduced, this guard will be
-/// tightened to only fire on the residual unsupported forms.
-#[cfg(test)]
-#[allow(dead_code)]
-fn guard_unsupported_mode_qualifiers(
-    body: &str,
-    parsed: AbilityDefinition,
-    kind: AbilityKind,
-) -> AbilityDefinition {
-    let lower = body.to_lowercase();
-
-    // Budgeted-selection qualifier on Dig-class modes — currently unsupported.
-    // Example (Ao, the Dawn Sky): "Put any number of nonland permanent cards
-    // with total mana value 4 or less from among them onto the battlefield."
-    // Presence check only (word-boundary scan); not a parsing-dispatch `contains`.
-    let dig_with_total_mv = matches!(&*parsed.effect, Effect::Dig { .. })
-        && nom_primitives::scan_contains(&lower, "with total mana value");
-
-    // "that's a X or Y" relative-clause narrowing on PutCounterAll/PutCounter
-    // targets — parser drops the clause, producing an overly-permissive filter.
-    // Example (Ao mode 2): "Put two +1/+1 counters on each permanent you control
-    // that's a creature or Vehicle."
-    let put_counter_with_thats_a = matches!(
-        &*parsed.effect,
-        Effect::PutCounterAll { .. } | Effect::PutCounter { .. }
-    ) && nom_primitives::scan_contains(&lower, "that's a ");
-
-    if dig_with_total_mv || put_counter_with_thats_a {
-        return AbilityDefinition::new(
-            kind,
-            Effect::unimplemented("modal_mode_unsupported_qualifier", body),
-        )
-        .description(body.to_string());
-    }
-
-    parsed
-}
-
-/// IR-native qualifier guard for the modal migration. It inspects every parsed
-/// clause against its enclosing mode source; it never lowers an `AbilityIr`
-/// merely to decide whether a restrictive qualifier was swallowed.
-fn guard_unsupported_mode_qualifiers_ir(
-    ability: &mut AbilityIr,
-    kind: AbilityKind,
-    ctx: &ParseContext,
-) {
-    let lower = ability.source_text.to_lowercase();
-    let has_unsupported_qualifier = ability.body.clauses.iter().any(|clause| {
-        let dig_with_total_mv = matches!(&clause.parsed.effect, Effect::Dig { .. })
-            && nom_primitives::scan_contains(&lower, "with total mana value");
-        let put_counter_with_thats_a = matches!(
-            &clause.parsed.effect,
-            Effect::PutCounterAll { .. } | Effect::PutCounter { .. }
-        ) && nom_primitives::scan_contains(&lower, "that's a ");
-        dig_with_total_mv || put_counter_with_thats_a
-    });
-
-    if !has_unsupported_qualifier {
-        return;
-    }
-
-    let source = ability.source_text.clone();
-    ability.body = EffectChainIr::single_clause(
-        &source,
-        kind,
-        parsed_clause(Effect::unimplemented(
-            "modal_mode_unsupported_qualifier",
-            &source,
-        )),
-        None,
-        ctx.actor.clone(),
-        ctx.in_trigger,
-    );
 }
 
 /// Parse the "choose N" count from the modal header line.
@@ -2837,6 +2808,7 @@ pub(super) const ABILITY_WORD_NAMES: &[&str] = &[
     "addendum",
     "alliance",
     "battalion",
+    "battlefront",
     "bloodrush",
     "celebration",
     "channel",
@@ -2856,6 +2828,7 @@ pub(super) const ABILITY_WORD_NAMES: &[&str] = &[
     "enrage",
     "fateful hour",
     "fathomless descent",
+    "federation",
     "ferocious",
     "flurry",
     "formidable",
@@ -2888,8 +2861,11 @@ pub(super) const ABILITY_WORD_NAMES: &[&str] = &[
     "rally",
     "renew",
     "revolt",
+    "rulebreaker",
     "secret council",
+    "seek out",
     "spell mastery",
+    "strange new worlds",
     "strive",
     "survival",
     "sweep",
@@ -2940,8 +2916,8 @@ pub(super) fn parse_known_ability_word_name(
     )))
 }
 
-/// CR 701: the keyword actions the Comprehensive Rules list (CR 701.2–701.71, rules effective
-/// September 25, 2026), lowercase; CR 701.26 gives "tap" and "untap". Regenerate from
+/// CR 701: the keyword actions the Comprehensive Rules list (CR 701.2–701.72, rules effective
+/// November 6, 2026), lowercase; CR 701.26 gives "tap" and "untap". Regenerate from
 /// `docs/MagicCompRules.txt` (fetch it with `scripts/fetch-comp-rules.sh`): every `701.N.` heading
 /// with N ≥ 2, lowercased. A keyword the CR adds after these rules is read past until it is added
 /// here.
@@ -3017,6 +2993,7 @@ const KEYWORD_ACTION_NAMES: &[&str] = &[
     "heal",
     "recruit",
     "empower jace",
+    "assimilate",
 ];
 
 /// CR 702: the keyword abilities the Comprehensive Rules list (CR 702.2–702.195, rules effective
@@ -3239,9 +3216,9 @@ const RULES_LABEL_TERMS: &[&str] = &[
     "survivors",
     // CR 702.159b: "Prize" opens the second paragraph of an Attraction's visit ability.
     "prize",
-    // CR 719.3a: "To solve — [Condition]" is a Case's solve trigger.
+    // CR 720.3a: "To solve — [Condition]" is a Case's solve trigger.
     "to solve",
-    // CR 711.2 + CR 716.2a: the level symbol and a Class's "Level N —".
+    // CR 711.2 + CR 717.2a: the level symbol and a Class's "Level N —".
     "level",
     // CR 700.2 + CR 614.12c: a bullet opens a mode or an anchor-word ability.
     "•",
@@ -3847,6 +3824,32 @@ mod tests {
         assert_eq!(header.optionality, ModalOptionality::Mandatory);
         assert_eq!(header.min_choices, 0);
         assert_eq!(header.max_choices, 2);
+    }
+
+    // Blustering Barnyard's printed Oracle text, as exported to
+    // `crates/engine/tests/fixtures/blustering_barnyard_pawprint.json`.
+    const BLUSTERING_BARNYARD_ORACLE: &str = "Storm (Pretend it works on a land.)\n{T}: Add one mana of any color and lose life equal to the number of barnyards you control.\nChannelstorm \u{2014} {5}, Discard this card: Choose {P} worth of modes equal to the number of spells that have been cast this turn.\n{P} \u{2014} Create a 1/1 white Bird token with flying.\n{P}{P} \u{2014} Create a 2/2 white Horse token with horsemanship.\n{P}{P}{P} \u{2014} Create a 3/3 green Ox token with trample.";
+
+    #[test]
+    fn blustering_barnyard_warns_once_on_the_channelstorm_header() {
+        let parsed = crate::parser::oracle::parse_oracle_text(
+            BLUSTERING_BARNYARD_ORACLE,
+            "Blustering Barnyard",
+            &["Storm".to_owned()],
+            &["Land".to_owned()],
+            &["Barnyard".to_owned()],
+        );
+        let budget_warning_lines: Vec<_> = parsed
+            .parse_warnings
+            .iter()
+            .filter(|warning| {
+                matches!(warning, super::super::oracle_ir::diagnostic::OracleDiagnostic::SwallowedClause { detector, .. }
+                    if detector == MODAL_WEIGHTED_BUDGET_EQUALS)
+            })
+            .map(|warning| warning.line_index())
+            .collect();
+        // Line 2 (zero-based) is the printed Channelstorm header.
+        assert_eq!(budget_warning_lines, [2]);
     }
 
     #[test]
@@ -4588,9 +4591,11 @@ mod tests {
     use crate::parser::oracle_ir::doc::OracleNodeIr;
     use crate::parser::oracle_ir::trigger::TriggerNodeIr;
     use crate::types::ability::{
-        ChoiceType, ContinuousModification, ControllerRef, Effect, PtValue, QuantityExpr,
-        QuantityRef, StaticCondition, TargetFilter, TargetSelectionMode, TriggerCondition,
+        ChoiceType, ChooseFromZoneConstraint, Comparator, ContinuousModification, ControllerRef,
+        DigRestOrder, Effect, PtValue, QuantityExpr, QuantityRef, StaticCondition, TargetFilter,
+        TargetSelectionMode, TriggerCondition, TypeFilter, TypedFilter,
     };
+    use crate::types::counter::CounterType;
     use crate::types::keywords::Keyword;
     use crate::types::mana::ManaColor;
     use crate::types::replacements::ReplacementEvent;
@@ -4892,28 +4897,80 @@ mod tests {
     }
 
     #[test]
-    fn ao_mode_bodies_guarded_as_unimplemented() {
-        // Both modes carry filter qualifiers the parser silently drops:
-        //   - mode 1: "with total mana value 4 or less" (no budgeted-selection
-        //     primitive yet; Dig would otherwise admit unlimited-MV cards).
-        //   - mode 2: "that's a creature or Vehicle" (relative clause dropped;
-        //     PutCounterAll would otherwise apply to every permanent you
-        //     control, not just creatures/Vehicles).
-        // CR 700.2 requires the mode effect to faithfully match printed text;
-        // the guard replaces each mode with Effect::Unimplemented preserving
-        // the original body for coverage reporting.
+    fn ao_modes_lower_to_budgeted_dig_and_counters() {
+        // CR 700.2: Ao's dies trigger has two modes.
+        // CR 701.20e + CR 608.2d + CR 202.3: the dig mode (`mode_abilities[0]`)
+        // privately looks at seven cards and keeps any number of nonland
+        // permanent cards whose mana values total 4 or less.
+        // CR 122.1 + CR 205.3g: the counter mode (`mode_abilities[1]`) reads
+        // "each permanent you control that's a creature or Vehicle" as a
+        // permanent that is a creature or has the artifact subtype Vehicle.
         let parsed = parse_oracle_text(AO_ORACLE, "Ao, the Dawn Sky", &[], &[], &[]);
         let execute = parsed.triggers[0]
             .execute
             .as_deref()
             .expect("trigger execute");
-        for mode in &execute.mode_abilities {
-            assert!(
-                matches!(*mode.effect, Effect::Unimplemented { .. }),
-                "mode should be guarded as Unimplemented: {:?}",
-                mode.effect
-            );
-        }
+        let [dig_mode, counter_mode] = execute.mode_abilities.as_slice() else {
+            panic!("expected two modes, got {:?}", execute.mode_abilities);
+        };
+        let Effect::Dig {
+            count,
+            destination,
+            keep_count,
+            up_to,
+            filter,
+            rest_destination,
+            rest_order,
+            constraint,
+            ..
+        } = &*dig_mode.effect
+        else {
+            panic!("the dig mode lowers to a Dig: {:?}", dig_mode.effect);
+        };
+        assert_eq!(*count, QuantityExpr::Fixed { value: 7 });
+        assert_eq!(*destination, Some(Zone::Battlefield));
+        assert_eq!(*keep_count, Some(u32::MAX));
+        assert!(*up_to);
+        assert_eq!(
+            *filter,
+            TargetFilter::Typed(TypedFilter {
+                type_filters: vec![
+                    TypeFilter::Permanent,
+                    TypeFilter::Non(Box::new(TypeFilter::Land)),
+                ],
+                controller: None,
+                properties: vec![],
+            })
+        );
+        assert_eq!(*rest_destination, Some(Zone::Library));
+        assert_eq!(*rest_order, DigRestOrder::Random);
+        assert_eq!(
+            *constraint,
+            Some(ChooseFromZoneConstraint::TotalManaValue {
+                comparator: Comparator::LE,
+                value: 4,
+            })
+        );
+        assert!(dig_mode.target_constraints.is_empty());
+        assert_eq!(
+            *counter_mode.effect,
+            Effect::PutCounterAll {
+                counter_type: CounterType::Plus1Plus1,
+                count: QuantityExpr::Fixed { value: 2 },
+                target: TargetFilter::Typed(TypedFilter {
+                    type_filters: vec![
+                        TypeFilter::AnyOf(vec![
+                            TypeFilter::Creature,
+                            TypeFilter::Subtype("Vehicle".to_string()),
+                        ]),
+                        TypeFilter::Permanent,
+                    ],
+                    controller: Some(ControllerRef::You),
+                    properties: vec![],
+                }),
+            },
+            "the counter mode reads the mixed relative clause"
+        );
     }
 
     const RUINOUS_ORACLE: &str = "The Ruinous Wrecking Crew enters with X +1/+1 counters on it.\n\
@@ -6546,5 +6603,31 @@ When The Ruinous Wrecking Crew enters, choose up to X —\n\
             }
         }
         assert!(mismatches.is_empty(), "{mismatches:?}");
+    }
+
+    /// CR 207.2c: battlefront, federation, rulebreaker, seek out and strange new worlds are ability words.
+    #[test]
+    fn new_ability_words_are_known() {
+        for word in [
+            "battlefront",
+            "federation",
+            "rulebreaker",
+            "seek out",
+            "strange new worlds",
+        ] {
+            assert!(is_known_ability_word(word), "{word}");
+            assert_eq!(
+                parse_known_ability_word_name(&format!("{word} — whenever"))
+                    .map(|(_, name)| name)
+                    .ok(),
+                Some(word)
+            );
+        }
+    }
+
+    /// CR 701.72: assimilate is a keyword action.
+    #[test]
+    fn assimilate_label_names_rules_term() {
+        assert!(label_names_rules_term("assimilate"));
     }
 }

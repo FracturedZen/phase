@@ -8,8 +8,9 @@ use crate::types::player::PlayerId;
 
 use super::ability_utils::{
     assign_selected_slots_in_chain, assign_targets_in_chain, choose_target_for_ability,
-    declared_targets_in_chain, distribution_targets, require_pristine_target_selection,
-    validate_selected_targets_for_ability, TargetSelectionAdvance,
+    declared_targets_in_chain, distribution_targets, record_announced_division,
+    require_pristine_target_selection, validate_selected_targets_for_ability,
+    TargetSelectionAdvance,
 };
 use super::casting_targets::extract_distribution_total;
 use super::effects;
@@ -140,7 +141,11 @@ fn place_trigger_targets(
         trigger.source_id,
         trigger.controller,
         Some(crate::types::events::Targeter::Ability(
-            crate::types::ability::StackAbilityKind::Triggered,
+            crate::types::events::AbilityTargeter {
+                kind: crate::types::ability::StackAbilityKind::Triggered,
+                // CR 603.3d: the entry was pushed before its targets were chosen.
+                stack_entry: state.pending_trigger_entry,
+            },
         )),
         events,
     );
@@ -160,8 +165,10 @@ fn place_trigger_targets(
             extract_distribution_total(state, &trigger.ability, &trigger.ability.effect)
         {
             match dist_targets.as_slice() {
-                [] => trigger.ability.distribution = Some(Vec::new()),
-                [target] => trigger.ability.distribution = Some(vec![(target.clone(), total)]),
+                [] => record_announced_division(&mut trigger.ability, Vec::new()),
+                [target] => {
+                    record_announced_division(&mut trigger.ability, vec![(target.clone(), total)]);
+                }
                 _ => {
                     // CR 601.2d: Distribution still outstanding. Entry is already
                     // on the stack with empty `distribution`; mutate the on-stack
@@ -219,7 +226,7 @@ fn place_trigger_targets(
 
 /// CR 706.2 + CR 603.12: Re-stamp the pending trigger's carried die-roll
 /// result into resolution scope before computing or validating targets, so a
-/// dynamic `TargetSelectionConstraint::TotalManaValue` cap whose value is
+/// dynamic `TargetSelectionConstraint::Total` cap whose value is
 /// `EventContextAmount` ("where X is the result") resolves against the rolled
 /// number during the legality check or the step-by-step choose walk. The next
 /// `apply()` clears `die_result_this_resolution`, so this cannot leak.
@@ -570,7 +577,7 @@ pub(super) fn handle_multi_target_selection(
     let mut ability = pending_ability;
     ability.set_unpinned_targets(selected.iter().map(|&id| TargetRef::Object(id)).collect());
 
-    state.waiting_for = WaitingFor::Priority { player };
+    state.set_waiting_for(WaitingFor::Priority { player });
     state.priority_player = player;
     let events_before = events.len();
     let _ = effects::resolve_ability_chain(state, &ability, events, 0);
@@ -582,9 +589,9 @@ pub(super) fn handle_multi_target_selection(
         && !effects::mandatory_parent_effect_performed(&ability.effect, &events[events_before..])
     {
         if let Some(acceptor) = ability.context.accepting_player {
-            state
-                .player_actions_this_way
-                .remove(&(acceptor, PlayerActionKind::AcceptedOptionalEffect));
+            crate::game::effects::edit_player_actions_this_way(state, |set| {
+                set.remove(&(acceptor, PlayerActionKind::AcceptedOptionalEffect))
+            });
             if let Some(frame) = state
                 .active_ability_continuation_frame_mut()
                 .filter(|frame| frame.pending.chain.context.accepting_player == Some(acceptor))
